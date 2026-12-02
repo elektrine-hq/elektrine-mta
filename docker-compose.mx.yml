@@ -109,7 +109,6 @@ services:
     environment:
       ELEKTRINE_PRIMARY_DOMAIN: ${ELEKTRINE_PRIMARY_DOMAIN:-elektrine.com}
       # Append the host mesh/VPN listener (127.0.0.1:18080,<MESH_IP>:18080) in /opt/elektrine-mta/mta.env.
-      ELEKTRINE_HTTP_API_LISTEN: ${ELEKTRINE_HTTP_API_LISTEN:-127.0.0.1:18080}
       ELEKTRINE_DKIM_DIR: /var/lib/elektrine/dkim
       ELEKTRINE_LEGACY_DKIM_DIRS: /etc/elektrine/legacy-dkim
       ELEKTRINE_DKIM_SELECTOR: ${ELEKTRINE_DKIM_SELECTOR:-default}
