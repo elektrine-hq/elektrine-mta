@@ -31,6 +31,12 @@ docker run --rm --entrypoint sha256sum elektrine-mta-outbound:repro /usr/local/b
 
 Note: release parity still depends on matching the Debian Bookworm APT toolchain packages installed during `deps-stub`.
 
+### Verifying AMD SEV-SNP Attestation
+
+1. Fetch `https://elektrine.com/api/mta/attestations` and inspect the relay entry (for example `mx.elektrine.com`).
+2. Compare `binary_sha256` against `/usr/local/bin/mta-inbound` built from the matching `mta-<tree>` tag.
+3. Base64-decode `sev_snp_report` (1184 bytes), verify `POLICY.DEBUG == 0` and `REPORT_DATA == SHA-512(public_key)` (bytes `0x50..0x90`), and verify the ECDSA P-384 SHA-384 signature against AMD's `ARK -> ASK -> VCEK` certificate chain from `https://kdsintf.amd.com/vcek/v1/Milan/cert_chain`.
+
 ## Source
 
 `https://github.com/elektrine-hq/elektrine-mta`

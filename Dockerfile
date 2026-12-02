@@ -5,6 +5,7 @@ ARG DEBIAN_IMAGE="debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca
 ARG SOURCE_DATE_EPOCH=0
 
 FROM ${RUST_IMAGE} AS deps-stub
+ARG SOURCE_DATE_EPOCH=0
 WORKDIR /build
 
 ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
@@ -45,7 +46,7 @@ RUN cargo build --locked --release --bin mta-inbound --bin mta-outbound --bin mo
 
 COPY crates/ ./crates/
 
-RUN find crates -type f -exec touch {} + \
+RUN find crates -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
  && cargo build --locked --release --bin mta-inbound --bin mta-outbound --bin monarch
 
 FROM deps-stub AS tester
@@ -59,7 +60,7 @@ RUN cargo test --locked --workspace --no-run \
 
 COPY crates/ ./crates/
 
-RUN find crates -type f -exec touch {} + \
+RUN find crates -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
  && cargo test --locked --workspace
 
 FROM ${DEBIAN_IMAGE} AS runtime-base
