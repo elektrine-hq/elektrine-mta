@@ -69,8 +69,13 @@ fn csprng_entropy_source_portability() {
 
 #[test]
 fn conditional_compilation_audit_for_linux_and_macos() {
-    let secret_ram_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mta-inbound/src/secret_ram.rs");
+    let mta_inbound_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mta-inbound");
+    if !mta_inbound_dir.exists() {
+        // Standalone vendored builds (such as elektrine-suite) do not ship the
+        // sibling elektrine-mta crates; the audit runs in elektrine-mta CI.
+        return;
+    }
+    let secret_ram_path = mta_inbound_dir.join("src/secret_ram.rs");
     assert!(
         secret_ram_path.exists(),
         "missing expected sibling file: {}",
