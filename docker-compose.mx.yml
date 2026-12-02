@@ -1,0 +1,195 @@
+name: elektrine-mta-mx
+
+x-hardened-ram: &hardened-ram
+  read_only: true
+  cap_drop:
+    - ALL
+  cap_add:
+    - IPC_LOCK
+  security_opt:
+    - no-new-privileges:true
+  ulimits:
+    memlock:
+      soft: 536870912
+      hard: 536870912
+    core:
+      soft: 0
+      hard: 0
+  logging:
+    driver: journald
+    options:
+      tag: "{{.Name}}"
+  restart: unless-stopped
+
+services:
+  host-swap-guard:
+    <<: *hardened-ram
+    user: "0:0"
+    mem_limit: 64m
+    pids_limit: 32
+    ulimits:
+      memlock:
+        soft: 67108864
+        hard: 67108864
+      core:
+        soft: 0
+        hard: 0
+    image: elektrine-mta-outbound:${MTA_IMAGE_TAG:-release}
+    restart: "no"
+    cap_add:
+      - IPC_LOCK
+      - DAC_OVERRIDE
+      - FOWNER
+    volumes:
+      - elektrine_mx_ipc:/run/elektrine
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ "$(wc -l < /proc/swaps)" -gt 1 ]; then
+          echo "FATAL: swap is active on MX host; run swapoff -a first" >&2
+          exit 1
+        fi
+        chmod 1777 /run/elektrine
+
+  rspamd:
+    <<: *hardened-ram
+    mem_limit: 512m
+    pids_limit: 128
+    image: rspamd/rspamd:3.14.3@sha256:b2fc96714bc4e376c87c5f2ee405f6edcc7acaa10b1ad04e023c4854ef47c6fc
+    depends_on:
+      host-swap-guard:
+        condition: service_completed_successfully
+    dns:
+      - 1.1.1.1
+      - 9.9.9.9
+    networks:
+      - mta_egress
+    tmpfs:
+      - /tmp:size=64m,mode=1777,nosuid,nodev,noexec
+      - /var/lib/rspamd:size=128m,mode=0777,nosuid,nodev,noexec
+      - /run/rspamd:size=16m,mode=0777,nosuid,nodev,noexec
+      - /var/log/rspamd:size=16m,mode=0777,nosuid,nodev,noexec
+    volumes:
+      - /opt/elektrine-mta/config/rspamd/local.d:/etc/rspamd/local.d:ro
+      - /opt/elektrine-mta/config/rspamd/override.d:/etc/rspamd/override.d:ro
+      - elektrine_mx_ipc:/run/elektrine
+    labels:
+      elektrine.config.sha: "${RSPAMD_CONFIG_SHA:-static}"
+
+  mta-outbound:
+    <<: *hardened-ram
+    user: "0:0"
+    mem_limit: 512m
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./seccomp-mta-outbound.json
+    image: elektrine-mta-outbound:${MTA_IMAGE_TAG:-release}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: mta-outbound
+    network_mode: "host"
+    depends_on:
+      host-swap-guard:
+        condition: service_completed_successfully
+      rspamd:
+        condition: service_started
+    cap_add:
+      - IPC_LOCK
+      - DAC_READ_SEARCH
+      - SETUID
+      - SETGID
+    # Optionally split outbound secrets into /opt/elektrine-mta/mta-outbound.env
+    # via MTA_OUTBOUND_ENV_FILE (MTA_HTTP_API_KEY, MTA_IDENTITY_ED25519_SEED_HEX);
+    # defaults to shared /opt/elektrine-mta/mta.env for backwards compatibility.
+    env_file:
+      - ${MTA_OUTBOUND_ENV_FILE:-/opt/elektrine-mta/mta.env}
+    environment:
+      ELEKTRINE_PRIMARY_DOMAIN: ${ELEKTRINE_PRIMARY_DOMAIN:-elektrine.com}
+      # Append the host mesh/VPN listener (127.0.0.1:18080,<MESH_IP>:18080) in /opt/elektrine-mta/mta.env.
+      ELEKTRINE_HTTP_API_LISTEN: ${ELEKTRINE_HTTP_API_LISTEN:-127.0.0.1:18080}
+      ELEKTRINE_DKIM_DIR: /var/lib/elektrine/dkim
+      ELEKTRINE_LEGACY_DKIM_DIRS: /etc/elektrine/legacy-dkim
+      ELEKTRINE_DKIM_SELECTOR: ${ELEKTRINE_DKIM_SELECTOR:-default}
+      ELEKTRINE_RSPAMD_SOCKET: /run/elektrine/rspamd.sock
+      ELEKTRINE_DNS_SERVERS: ${ELEKTRINE_DNS_SERVERS:-1.1.1.1:53,9.9.9.9:53}
+      ELEKTRINE_DNSSEC_VALIDATE: ${ELEKTRINE_DNSSEC_VALIDATE:-1}
+    tmpfs:
+      - /tmp:size=16m,mode=1777,nosuid,nodev,noexec
+    volumes:
+      - elektrine_mx_ipc:/run/elektrine
+      - elektrine_mta_dkim:/var/lib/elektrine/dkim
+      - /opt/elektrine-mta/dkim:/etc/elektrine/legacy-dkim:ro
+    labels:
+      elektrine.mta.tree: "${MTA_TREE_SHA:-manual}"
+
+  mta-inbound:
+    <<: *hardened-ram
+    user: "0:0"
+    mem_limit: 1g
+    pids_limit: 256
+    ulimits:
+      memlock:
+        soft: 1073741824
+        hard: 1073741824
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./seccomp-mta-inbound.json
+    image: elektrine-mta-inbound:${MTA_IMAGE_TAG:-release}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: mta-inbound
+    network_mode: "host"
+    depends_on:
+      host-swap-guard:
+        condition: service_completed_successfully
+      rspamd:
+        condition: service_started
+      mta-outbound:
+        condition: service_started
+    cap_add:
+      - IPC_LOCK
+      - NET_BIND_SERVICE
+      - DAC_READ_SEARCH
+      - SETUID
+      - SETGID
+    # Optionally split inbound secrets into /opt/elektrine-mta/mta-inbound.env
+    # via MTA_INBOUND_ENV_FILE (MTA_INBOUND_API_KEY, ELEKTRINE_FRANKING_KEY,
+    # ELEKTRINE_KT_VERIFY_PUBKEY_HEX); defaults to shared /opt/elektrine-mta/mta.env.
+    env_file:
+      - ${MTA_INBOUND_ENV_FILE:-/opt/elektrine-mta/mta.env}
+    environment:
+      ELEKTRINE_MX_HOSTNAME: ${ELEKTRINE_MX_HOSTNAME:-mx.elektrine.com}
+      ELEKTRINE_MX_ROLE: ${ELEKTRINE_MX_ROLE:-primary}
+      ELEKTRINE_MX_COUNTRY: ${ELEKTRINE_MX_COUNTRY:-BG}
+      ELEKTRINE_SMTP_LISTEN_V4: ${ELEKTRINE_SMTP_LISTEN_V4:-0.0.0.0:25}
+      ELEKTRINE_OUTBOUND_HTTP_URL: http://127.0.0.1:18080
+      ELEKTRINE_TLS_CERT: /etc/elektrine/tls/elektrine.com.fullchain.pem
+      ELEKTRINE_TLS_KEY: /etc/elektrine/tls/elektrine.com.key.pem
+      ELEKTRINE_RSPAMD_SOCKET: /run/elektrine/rspamd.sock
+    tmpfs:
+      - /tmp:size=16m,mode=1777,nosuid,nodev,noexec
+    volumes:
+      - elektrine_mx_ipc:/run/elektrine
+      - /opt/elektrine/certs:/etc/elektrine/tls:ro
+    labels:
+      elektrine.mta.tree: "${MTA_TREE_SHA:-manual}"
+
+volumes:
+  elektrine_mx_ipc:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=67108864,mode=1777,nosuid,nodev,noexec"
+  elektrine_mta_dkim:
+
+networks:
+  mta_egress:
+    driver: bridge

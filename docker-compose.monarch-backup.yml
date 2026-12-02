@@ -1,0 +1,39 @@
+name: elektrine-monarch-backup
+
+services:
+  monarch-oracle:
+    container_name: elektrine-monarch-backup
+    image: elektrine-monarch:${MONARCH_IMAGE_TAG:-pinned}
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - IPC_LOCK
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      core:
+        soft: 0
+        hard: 0
+    env_file:
+      - /opt/elektrine-monarch/monarch.env
+    environment:
+      ELEKTRINE_ORACLE_ONLY: "1"
+      MONARCH_LISTEN: "0.0.0.0:18081"
+      MONARCH_LOCAL_ADDR: "127.0.0.1:18081"
+    entrypoint: ["/usr/local/bin/monarch", "daemon"]
+    networks:
+      - elektrine_mta_shared
+    restart: unless-stopped
+    logging:
+      driver: journald
+      options:
+        tag: "{{.Name}}"
+
+networks:
+  elektrine_mta_shared:
+    external: true
+    name: elektrine-mta-shared

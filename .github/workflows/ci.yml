@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*", "mta-*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Check no_std core
+        run: cargo check -p elektrine-core --no-default-features
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --locked --workspace
+
+  repro-build:
+    needs: [check]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build release containers
+        run: |
+          docker build --target mta-inbound -t elektrine-mta-inbound:ci .
+          docker build --target mta-outbound -t elektrine-mta-outbound:ci .
+
+      - name: Print binary checksums
+        run: |
+          {
+            echo "### Release Binary SHA-256 Checksums"
+            echo ""
+            echo "\`\`\`text"
+            docker run --rm --entrypoint sha256sum elektrine-mta-inbound:ci /usr/local/bin/mta-inbound
+            docker run --rm --entrypoint sha256sum elektrine-mta-outbound:ci /usr/local/bin/mta-outbound /usr/local/bin/monarch
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"

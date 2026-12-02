@@ -1,0 +1,12 @@
+/target/
+**/target/
+*.profraw
+*.pdb
+*.sock
+.env
+.env.*
+!.env.example
+.DS_Store
+*.swp
+*.swo
+*~

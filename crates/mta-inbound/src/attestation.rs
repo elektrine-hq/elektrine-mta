@@ -1,0 +1,673 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::{self, File};
+use std::io::Read;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use data_encoding::{BASE64, HEXLOWER};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{Map as JsonMap, Value as JsonValue, json};
+use sha2::{Digest, Sha256, Sha512};
+use zeroize::Zeroizing;
+
+use crate::error::AirlockError;
+use crate::phoenix_bridge::PhoenixBridgeConfig;
+use crate::secret_ram::SecretRamBuffer;
+use elektrine_core::CoreError;
+
+pub const ATTESTATION_VERSION: &str = "mta-ram-attest-v1";
+pub const ATTESTATION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
+pub struct AttestationIdentity {
+    signing_seed: Arc<Zeroizing<[u8; 32]>>,
+    public_key_b64: String,
+    booted_at: String,
+    boot_id: String,
+    binary_sha256: String,
+    kernel_release: String,
+    hostname: String,
+    role: String,
+    country_code: Option<String>,
+    mlockall_active: bool,
+    memfd_secret_active: bool,
+    cached_sev_snp_report: Option<String>,
+}
+
+impl AttestationIdentity {
+    pub fn capture(
+        hostname: String,
+        role: String,
+        country_code: Option<String>,
+        mlockall_active: bool,
+    ) -> Result<Self, AirlockError> {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *seed)
+            .map_err(|_| AirlockError::Crypto(CoreError::EntropyUnavailable))?;
+        let signing_key = SigningKey::from_bytes(&seed);
+        let public_key_b64 = BASE64.encode(signing_key.verifying_key().as_bytes());
+
+        let booted_at = format_utc_iso8601(SystemTime::now());
+        let boot_id = read_boot_id();
+        let binary_sha256 = compute_self_binary_sha256();
+        let kernel_release = read_kernel_release();
+        let memfd_secret_active = probe_memfd_secret();
+        let normalized_host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        let normalized_role = normalize_role(&role, &normalized_host);
+        let normalized_country = normalize_country(country_code);
+        let cached_sev_snp_report = capture_sev_snp_report(&public_key_b64);
+
+        Ok(Self {
+            signing_seed: Arc::new(seed),
+            public_key_b64,
+            booted_at,
+            boot_id,
+            binary_sha256,
+            kernel_release,
+            hostname: normalized_host,
+            role: normalized_role,
+            country_code: normalized_country,
+            mlockall_active,
+            memfd_secret_active,
+            cached_sev_snp_report,
+        })
+    }
+
+    pub fn public_key_b64(&self) -> &str {
+        &self.public_key_b64
+    }
+
+    pub fn build_signed_payload(&self) -> JsonValue {
+        let attested_at = format_utc_iso8601(SystemTime::now());
+        let swap_bytes = read_swap_bytes();
+        let readonly_root = read_readonly_root();
+        let rlimit_core_zero = check_rlimit_core_zero();
+        let sev_snp_report = read_sev_snp_report().or_else(|| self.cached_sev_snp_report.clone());
+
+        self.sign_measurements(LiveMeasurements {
+            attested_at,
+            swap_bytes,
+            readonly_root,
+            rlimit_core_zero,
+            sev_snp_report,
+        })
+    }
+
+    fn sign_measurements(&self, live: LiveMeasurements) -> JsonValue {
+        let mut canonical_fields = BTreeMap::new();
+        canonical_fields.insert("attested_at".to_string(), live.attested_at.clone());
+        canonical_fields.insert("binary_sha256".to_string(), self.binary_sha256.clone());
+        canonical_fields.insert("boot_id".to_string(), self.boot_id.clone());
+        canonical_fields.insert("booted_at".to_string(), self.booted_at.clone());
+        if let Some(ref cc) = self.country_code {
+            canonical_fields.insert("country_code".to_string(), cc.clone());
+        }
+        canonical_fields.insert("hostname".to_string(), self.hostname.clone());
+        canonical_fields.insert("kernel_release".to_string(), self.kernel_release.clone());
+        canonical_fields.insert(
+            "memfd_secret_active".to_string(),
+            self.memfd_secret_active.to_string(),
+        );
+        canonical_fields.insert(
+            "mlockall_active".to_string(),
+            self.mlockall_active.to_string(),
+        );
+        canonical_fields.insert("ram_only".to_string(), "true".to_string());
+        canonical_fields.insert("readonly_root".to_string(), live.readonly_root.to_string());
+        canonical_fields.insert(
+            "rlimit_core_zero".to_string(),
+            live.rlimit_core_zero.to_string(),
+        );
+        canonical_fields.insert("role".to_string(), self.role.clone());
+        if let Some(ref report) = live.sev_snp_report {
+            canonical_fields.insert("sev_snp_report".to_string(), report.clone());
+        }
+        canonical_fields.insert("swap_bytes".to_string(), live.swap_bytes.to_string());
+
+        let canonical = build_canonical_payload(&canonical_fields);
+        let signing_key = SigningKey::from_bytes(&self.signing_seed);
+        let sig = signing_key.sign(canonical.as_bytes());
+        let sig_b64 = BASE64.encode(&sig.to_bytes());
+
+        let mut measurements = JsonMap::new();
+        measurements.insert("hostname".into(), json!(self.hostname));
+        measurements.insert("role".into(), json!(self.role));
+        if let Some(ref cc) = self.country_code {
+            measurements.insert("country_code".into(), json!(cc));
+        }
+        measurements.insert("ram_only".into(), json!(true));
+        measurements.insert("readonly_root".into(), json!(live.readonly_root));
+        measurements.insert("mlockall_active".into(), json!(self.mlockall_active));
+        measurements.insert("rlimit_core_zero".into(), json!(live.rlimit_core_zero));
+        measurements.insert(
+            "memfd_secret_active".into(),
+            json!(self.memfd_secret_active),
+        );
+        measurements.insert("swap_bytes".into(), json!(live.swap_bytes));
+        measurements.insert("boot_id".into(), json!(self.boot_id));
+        measurements.insert("kernel_release".into(), json!(self.kernel_release));
+        measurements.insert("binary_sha256".into(), json!(self.binary_sha256));
+        measurements.insert("booted_at".into(), json!(self.booted_at));
+        measurements.insert("attested_at".into(), json!(live.attested_at));
+        if let Some(report) = live.sev_snp_report {
+            measurements.insert("sev_snp_report".into(), json!(report));
+        }
+
+        json!({
+            "version": ATTESTATION_VERSION,
+            "public_key": self.public_key_b64,
+            "signature": sig_b64,
+            "measurements": JsonValue::Object(measurements),
+        })
+    }
+}
+
+struct LiveMeasurements {
+    attested_at: String,
+    swap_bytes: u64,
+    readonly_root: bool,
+    rlimit_core_zero: bool,
+    sev_snp_report: Option<String>,
+}
+
+pub fn build_canonical_payload(fields: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str(ATTESTATION_VERSION);
+    out.push('\n');
+    for (k, v) in fields {
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn spawn_attestation_heartbeat(
+    bridge_cfg: Arc<PhoenixBridgeConfig>,
+    identity: Arc<AttestationIdentity>,
+) {
+    tokio::spawn(async move {
+        let initial_delays = [
+            Duration::from_secs(0),
+            Duration::from_secs(5),
+            Duration::from_secs(15),
+            Duration::from_secs(30),
+        ];
+
+        let mut initial_ok = false;
+        for delay in initial_delays {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if post_once(&bridge_cfg, &identity).await {
+                initial_ok = true;
+                break;
+            }
+        }
+
+        if !initial_ok {
+            eprintln!("WARN: initial RAM attestation failed; will retry on heartbeat interval");
+        }
+
+        let mut ticker = tokio::time::interval(ATTESTATION_HEARTBEAT_INTERVAL);
+        ticker.tick().await;
+
+        loop {
+            ticker.tick().await;
+            let _ = post_once(&bridge_cfg, &identity).await;
+        }
+    });
+}
+
+async fn post_once(bridge_cfg: &PhoenixBridgeConfig, identity: &AttestationIdentity) -> bool {
+    let payload = identity.build_signed_payload();
+    let body = match serde_json::to_vec(&payload) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("WARN: failed to serialize RAM attestation payload: {err}");
+            return false;
+        }
+    };
+
+    match bridge_cfg.publish_ram_attestation(&body).await {
+        Ok((200..=299, _resp)) => true,
+        Ok((status, resp)) => {
+            let preview = String::from_utf8_lossy(&resp[..resp.len().min(200)]);
+            eprintln!("WARN: RAM attestation rejected by Phoenix (HTTP {status}): {preview}");
+            false
+        }
+        Err(err) => {
+            eprintln!("WARN: RAM attestation post failed: {err}");
+            false
+        }
+    }
+}
+
+fn normalize_role(role: &str, hostname: &str) -> String {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "primary" => "primary".to_string(),
+        "backup" => "backup".to_string(),
+        _ => {
+            if hostname.starts_with("mail.") {
+                "backup".to_string()
+            } else {
+                "primary".to_string()
+            }
+        }
+    }
+}
+
+fn normalize_country(country: Option<String>) -> Option<String> {
+    let raw = country?;
+    let up = raw.trim().to_ascii_uppercase();
+    if up.len() == 2 && up.bytes().all(|b| b.is_ascii_uppercase()) {
+        Some(up)
+    } else {
+        None
+    }
+}
+
+fn probe_memfd_secret() -> bool {
+    SecretRamBuffer::allocate(4096)
+        .map(|buf| buf.uses_memfd_secret())
+        .unwrap_or(false)
+}
+
+fn read_boot_id() -> String {
+    if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 128 {
+            return trimmed.to_string();
+        }
+    }
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn read_kernel_release() -> String {
+    if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/osrelease") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 128 {
+            return trimmed.to_string();
+        }
+    }
+    format!("{}-{}", env::consts::OS, env::consts::ARCH)
+}
+
+fn compute_self_binary_sha256() -> String {
+    let path = if std::path::Path::new("/proc/self/exe").exists() {
+        std::path::PathBuf::from("/proc/self/exe")
+    } else if let Ok(p) = env::current_exe() {
+        p
+    } else {
+        return "0".repeat(64);
+    };
+
+    match hash_file_sha256(&path) {
+        Ok(hex) => hex,
+        Err(_) => "0".repeat(64),
+    }
+}
+
+fn hash_file_sha256(path: &std::path::Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(HEXLOWER.encode(&hasher.finalize()))
+}
+
+fn parse_swap_read_result(res: std::io::Result<String>, fail_closed: bool) -> u64 {
+    match res {
+        Ok(content) => parse_proc_swaps(&content),
+        Err(_) if fail_closed => u64::MAX,
+        Err(_) => 0,
+    }
+}
+
+fn read_swap_bytes() -> u64 {
+    parse_swap_read_result(fs::read_to_string("/proc/swaps"), cfg!(target_os = "linux"))
+}
+
+pub fn parse_proc_swaps(content: &str) -> u64 {
+    let mut total_kib: u64 = 0;
+    for line in content.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(size_str) = trimmed.split_whitespace().nth(2) {
+            total_kib = total_kib.saturating_add(size_str.parse::<u64>().unwrap_or(1));
+        } else {
+            total_kib = total_kib.saturating_add(1);
+        }
+    }
+    total_kib.saturating_mul(1024)
+}
+
+fn read_readonly_root() -> bool {
+    match fs::read_to_string("/proc/mounts") {
+        Ok(content) => parse_proc_mounts_ro_root(&content),
+        Err(_) => false,
+    }
+}
+
+pub fn parse_proc_mounts_ro_root(content: &str) -> bool {
+    let mut ro = false;
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let _dev = parts.next();
+        let mount_point = parts.next();
+        let _fstype = parts.next();
+        let options = parts.next();
+        if mount_point == Some("/")
+            && let Some(opts) = options
+        {
+            ro = opts.split(',').any(|o| o == "ro");
+        }
+    }
+    ro
+}
+
+fn check_rlimit_core_zero() -> bool {
+    let mut rlim = libc::rlimit {
+        rlim_cur: 1,
+        rlim_max: 1,
+    };
+    // SAFETY: Standard POSIX getrlimit call for RLIMIT_CORE.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut rlim) };
+    rc == 0 && rlim.rlim_cur == 0 && rlim.rlim_max == 0
+}
+
+const SEV_SNP_REPORT_BYTES: usize = 1184;
+const SEV_SNP_RESP_HEADER_BYTES: usize = 32;
+
+#[repr(C)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct SnpGuestRequestIoctl {
+    msg_version: u8,
+    req_data: u64,
+    resp_data: u64,
+    exitinfo2: u64,
+}
+
+#[repr(C)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct SnpReportReq {
+    user_data: [u8; 64],
+    vmpl: u32,
+    rsvd: [u8; 28],
+}
+
+#[repr(C)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct SnpReportResp {
+    data: [u8; 4000],
+}
+
+pub fn sev_snp_report_user_data(public_key_b64: &str) -> [u8; 64] {
+    Sha512::digest(public_key_b64.as_bytes()).into()
+}
+
+pub fn encode_sev_guest_response(raw_resp: &[u8]) -> Option<String> {
+    if raw_resp.len() < SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES {
+        return None;
+    }
+    let status = u32::from_le_bytes(raw_resp[0..4].try_into().ok()?);
+    let report_size = u32::from_le_bytes(raw_resp[4..8].try_into().ok()?) as usize;
+    if status != 0 || report_size != SEV_SNP_REPORT_BYTES {
+        return None;
+    }
+    let end = SEV_SNP_RESP_HEADER_BYTES + report_size;
+    Some(BASE64.encode(&raw_resp[SEV_SNP_RESP_HEADER_BYTES..end]))
+}
+
+fn capture_sev_snp_report(public_key_b64: &str) -> Option<String> {
+    if let Some(explicit) = read_sev_snp_report() {
+        return Some(explicit);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        open_and_ioctl_sev_guest(public_key_b64)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = public_key_b64;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_and_ioctl_sev_guest(public_key_b64: &str) -> Option<String> {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+
+    const SNP_GET_REPORT: u64 = 0xC020_5300;
+
+    let path = Path::new("/dev/sev-guest");
+    if !path.exists() {
+        return None;
+    }
+
+    let file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("WARN: /dev/sev-guest present but open failed: {err}");
+            return None;
+        }
+    };
+
+    let req = SnpReportReq {
+        user_data: sev_snp_report_user_data(public_key_b64),
+        vmpl: 0,
+        rsvd: [0u8; 28],
+    };
+    let mut resp = SnpReportResp { data: [0u8; 4000] };
+    let mut ioctl_arg = SnpGuestRequestIoctl {
+        msg_version: 1,
+        req_data: (&req as *const SnpReportReq) as u64,
+        resp_data: (&mut resp as *mut SnpReportResp) as u64,
+        exitinfo2: 0,
+    };
+
+    // SAFETY: Standard Linux `/dev/sev-guest` `SNP_GET_REPORT` ioctl with
+    // properly aligned UAPI request and response structs kept alive across the call.
+    let rc = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            SNP_GET_REPORT as libc::Ioctl,
+            &mut ioctl_arg as *mut SnpGuestRequestIoctl,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        eprintln!(
+            "WARN: /dev/sev-guest SNP_GET_REPORT ioctl failed ({err}, exitinfo2=0x{:x})",
+            ioctl_arg.exitinfo2
+        );
+        return None;
+    }
+
+    let encoded = encode_sev_guest_response(&resp.data);
+    if encoded.is_none() {
+        let status = u32::from_le_bytes(resp.data[0..4].try_into().unwrap_or([0; 4]));
+        let report_size = u32::from_le_bytes(resp.data[4..8].try_into().unwrap_or([0; 4]));
+        eprintln!(
+            "WARN: /dev/sev-guest returned invalid report envelope (status={status}, size={report_size})"
+        );
+    }
+    encoded
+}
+
+fn read_sev_snp_report() -> Option<String> {
+    if let Ok(raw) = env::var("ELEKTRINE_SEV_SNP_REPORT") {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 16 && trimmed.len() <= 8192 && !trimmed.contains(['\n', '\r', '\0']) {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    if let Ok(path) = env::var("ELEKTRINE_SEV_SNP_REPORT_PATH") {
+        let trimmed_path = path.trim();
+        if !trimmed_path.is_empty()
+            && let Ok(raw) = fs::read_to_string(trimmed_path)
+        {
+            let trimmed = raw.trim();
+            if trimmed.len() >= 16 && trimmed.len() <= 8192 && !trimmed.contains(['\n', '\r', '\0'])
+            {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    None
+}
+
+pub fn format_utc_iso8601(ts: SystemTime) -> String {
+    let secs = ts
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    #[test]
+    fn format_utc_iso8601_matches_known_timestamps() {
+        assert_eq!(format_utc_iso8601(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        let ts = UNIX_EPOCH + Duration::from_secs(1_796_060_712);
+        assert_eq!(format_utc_iso8601(ts), "2026-11-30T17:45:12Z");
+    }
+
+    #[test]
+    fn parse_proc_swaps_handles_empty_and_active_swap() {
+        let empty = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
+        assert_eq!(parse_proc_swaps(empty), 0);
+
+        let active = "Filename\tType\tSize\tUsed\tPriority\n/swapfile\tfile\t1048576\t0\t-2\n";
+        assert_eq!(parse_proc_swaps(active), 1_048_576 * 1024);
+    }
+
+    #[test]
+    fn parse_proc_mounts_detects_readonly_root() {
+        let ro_mounts = "overlay / overlay ro,relatime,lowerdir=/a,upperdir=/b 0 0\nproc /proc proc rw,nosuid 0 0\n";
+        assert!(parse_proc_mounts_ro_root(ro_mounts));
+
+        let rw_mounts = "overlay / overlay rw,relatime 0 0\n";
+        assert!(!parse_proc_mounts_ro_root(rw_mounts));
+    }
+
+    #[test]
+    fn parse_swap_read_result_fails_closed_on_linux_errors() {
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(parse_swap_read_result(Err(err), true), u64::MAX);
+        let err2 = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert_eq!(parse_swap_read_result(Err(err2), false), 0);
+    }
+
+    #[test]
+    fn signed_payload_verifies_canonical_ed25519_signature() {
+        let identity = AttestationIdentity::capture(
+            "mx.elektrine.com".to_string(),
+            "primary".to_string(),
+            Some("BG".to_string()),
+            true,
+        )
+        .expect("capture attestation identity");
+
+        let payload = identity.sign_measurements(LiveMeasurements {
+            attested_at: "2026-11-30T17:45:12Z".to_string(),
+            swap_bytes: 0,
+            readonly_root: true,
+            rlimit_core_zero: true,
+            sev_snp_report: None,
+        });
+
+        assert_eq!(payload["version"], ATTESTATION_VERSION);
+        let pub_bytes = BASE64
+            .decode(payload["public_key"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let sig_bytes = BASE64
+            .decode(payload["signature"].as_str().unwrap().as_bytes())
+            .unwrap();
+
+        let vk = VerifyingKey::from_bytes(&pub_bytes.try_into().unwrap()).unwrap();
+        let sig = Signature::from_bytes(&sig_bytes.try_into().unwrap());
+
+        let measurements = payload["measurements"].as_object().unwrap();
+        let mut sorted = BTreeMap::new();
+        for (k, v) in measurements {
+            let s = match v {
+                JsonValue::String(s) => s.clone(),
+                JsonValue::Bool(b) => b.to_string(),
+                JsonValue::Number(n) => n.to_string(),
+                other => other.to_string(),
+            };
+            sorted.insert(k.clone(), s);
+        }
+        let canonical = build_canonical_payload(&sorted);
+        assert!(vk.verify(canonical.as_bytes(), &sig).is_ok());
+        assert_eq!(measurements["hostname"], "mx.elektrine.com");
+        assert_eq!(measurements["country_code"], "BG");
+        assert_eq!(measurements["role"], "primary");
+        assert_eq!(measurements["swap_bytes"], 0);
+    }
+
+    #[test]
+    fn sev_guest_uapi_structs_match_kernel_abi() {
+        assert_eq!(std::mem::size_of::<SnpGuestRequestIoctl>(), 32);
+        assert_eq!(std::mem::size_of::<SnpReportReq>(), 96);
+        assert_eq!(std::mem::size_of::<SnpReportResp>(), 4000);
+
+        let user_data = sev_snp_report_user_data("dGVzdC1wdWJrZXk=");
+        assert_eq!(user_data.len(), 64);
+        assert_ne!(user_data, [0u8; 64]);
+
+        let mut buf = vec![0u8; 32 + 1184];
+        buf[0..4].copy_from_slice(&0u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&1184u32.to_le_bytes());
+        buf[32..32 + 64].copy_from_slice(&[0xAB; 64]);
+
+        let b64 = encode_sev_guest_response(&buf).expect("valid response");
+        let decoded = BASE64.decode(b64.as_bytes()).unwrap();
+        assert_eq!(decoded.len(), 1184);
+        assert_eq!(&decoded[0..64], &[0xAB; 64]);
+
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(encode_sev_guest_response(&buf).is_none());
+    }
+}

@@ -1,0 +1,1543 @@
+use super::*;
+
+pub async fn serve_phoenix_smtp_listener(
+    listener: TcpListener,
+    tls_acceptor: TlsAcceptor,
+    mode: ListenerMode,
+    cfg: Arc<PhoenixBridgeConfig>,
+) -> Result<(), AirlockError> {
+    let reject_writers = Arc::new(tokio::sync::Semaphore::new(MAX_FLOOD_REJECT_WRITERS));
+    loop {
+        let (mut tcp_stream, peer_addr) = accept_resilient(&listener).await?;
+        let Some(conn_permit) = cfg.flood_guard.try_acquire_connection(peer_addr.ip()) else {
+            if let Ok(reject_permit) = reject_writers.clone().try_acquire_owned() {
+                tokio::spawn(async move {
+                    let _reject_permit = reject_permit;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tcp_stream.write_all(b"421 4.7.0 Server busy, try again later\r\n"),
+                    )
+                    .await;
+                });
+            } else {
+                drop(tcp_stream);
+            }
+            continue;
+        };
+
+        let tls = tls_acceptor.clone();
+        let cfg_clone = Arc::clone(&cfg);
+
+        tokio::spawn(async move {
+            let _permit = conn_permit;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(300),
+                handle_phoenix_smtp_session(tcp_stream, peer_addr.ip(), tls, mode, cfg_clone),
+            )
+            .await;
+        });
+    }
+}
+
+pub(crate) struct SmtpTxState {
+    pub(crate) helo: String,
+    pub(crate) authenticated_user: Option<String>,
+    pub(crate) allowed_senders: Option<HashSet<String>>,
+    pub(crate) failed_auth_attempts: u32,
+    pub(crate) mail_from: Option<String>,
+    pub(crate) recipients: Vec<String>,
+    pub(crate) recipient_edge_seals: HashMap<String, Option<EdgeSealConfig>>,
+}
+
+impl SmtpTxState {
+    pub(crate) fn new() -> Self {
+        Self {
+            helo: String::new(),
+            authenticated_user: None,
+            allowed_senders: None,
+            failed_auth_attempts: 0,
+            mail_from: None,
+            recipients: Vec::new(),
+            recipient_edge_seals: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn reset_envelope(&mut self) {
+        if let Some(mut mf) = self.mail_from.take() {
+            zeroize_with_fence(&mut mf);
+        }
+        for mut r in self.recipients.drain(..) {
+            zeroize_with_fence(&mut r);
+        }
+        for (mut k, _) in self.recipient_edge_seals.drain() {
+            zeroize_with_fence(&mut k);
+        }
+    }
+}
+
+impl Drop for SmtpTxState {
+    fn drop(&mut self) {
+        self.reset_envelope();
+        if let Some(mut u) = self.authenticated_user.take() {
+            zeroize_with_fence(&mut u);
+        }
+        if let Some(mut allowed) = self.allowed_senders.take() {
+            for mut addr in allowed.drain() {
+                zeroize_with_fence(&mut addr);
+            }
+        }
+    }
+}
+
+pub(crate) async fn handle_phoenix_smtp_session(
+    mut tcp_stream: TcpStream,
+    remote_ip: IpAddr,
+    tls_acceptor: TlsAcceptor,
+    mode: ListenerMode,
+    cfg: Arc<PhoenixBridgeConfig>,
+) -> Result<(), AirlockError> {
+    let mut state = SmtpTxState::new();
+
+    if mode == ListenerMode::ImplicitTls465 {
+        let tls_stream =
+            tokio::time::timeout(SMTP_TLS_HANDSHAKE_TIMEOUT, tls_acceptor.accept(tcp_stream))
+                .await
+                .map_err(|_| AirlockError::TlsConfig("TLS handshake timeout".into()))?
+                .map_err(|e| AirlockError::TlsConfig(e.to_string()))?;
+        let (r, mut w) = tokio::io::split(tls_stream);
+        w.write_all(format!("220 {} ESMTP Elektrine-MTA\r\n", cfg.mx_hostname).as_bytes())
+            .await?;
+        let mut reader = BufReader::new(r);
+        return run_smtp_command_loop(&mut reader, &mut w, remote_ip, true, mode, &cfg, &mut state)
+            .await;
+    }
+
+    tcp_stream
+        .write_all(format!("220 {} ESMTP Elektrine-MTA\r\n", cfg.mx_hostname).as_bytes())
+        .await?;
+
+    let require_tls = mode == ListenerMode::SubmissionStartTls587 || cfg.require_starttls_port25;
+    let mut line = Vec::with_capacity(512);
+    let upgrade_to_tls: bool;
+
+    {
+        let (r, mut w) = tcp_stream.split();
+        let mut reader = BufReader::new(r);
+        loop {
+            match read_bounded_smtp_line(
+                &mut reader,
+                &mut line,
+                MAX_SMTP_CMD_LINE_BYTES,
+                SMTP_CMD_IDLE_TIMEOUT,
+            )
+            .await?
+            {
+                SmtpLineOutcome::Eof => return Ok(()),
+                SmtpLineOutcome::TimedOut => {
+                    let _ = w.write_all(b"421 4.4.2 Connection timed out\r\n").await;
+                    return Ok(());
+                }
+                SmtpLineOutcome::TooLong => {
+                    let _ = w.write_all(b"500 5.5.1 Command line too long\r\n").await;
+                    return Ok(());
+                }
+                SmtpLineOutcome::Line(_) => {}
+            }
+            if has_bare_cr_in_cmd_line(&line) {
+                zeroize_with_fence(&mut line);
+                let _ = w
+                    .write_all(b"500 5.5.1 Bare CR not allowed in SMTP command\r\n")
+                    .await;
+                return Ok(());
+            }
+            let mut cmd = String::from_utf8_lossy(&line).trim().to_string();
+            zeroize_with_fence(&mut line);
+            let upper = cmd.to_ascii_uppercase();
+
+            if upper.starts_with("EHLO ")
+                || upper.starts_with("HELO ")
+                || upper == "EHLO"
+                || upper == "HELO"
+            {
+                state.helo = if cmd.len() > 5 {
+                    cmd[5..].trim().to_string()
+                } else {
+                    String::new()
+                };
+                let ehlo_resp = format!(
+                    "250-{}\r\n250-STARTTLS\r\n250-SIZE {MAX_PHOENIX_DATA_BYTES}\r\n250-8BITMIME\r\n250-PIPELINING\r\n250 ENHANCEDSTATUSCODES\r\n",
+                    cfg.mx_hostname
+                );
+                w.write_all(ehlo_resp.as_bytes()).await?;
+            } else if upper == "STARTTLS" {
+                if !reader.buffer().is_empty() {
+                    w.write_all(b"501 5.5.0 Unexpected pipelined data after STARTTLS\r\n")
+                        .await?;
+                    zeroize_with_fence(&mut cmd);
+                    return Ok(());
+                }
+                w.write_all(b"220 2.0.0 Ready to start TLS\r\n").await?;
+                zeroize_with_fence(&mut cmd);
+                upgrade_to_tls = true;
+                break;
+            } else if upper == "QUIT" {
+                w.write_all(b"221 2.0.0 Bye\r\n").await?;
+                zeroize_with_fence(&mut cmd);
+                return Ok(());
+            } else if upper == "NOOP" {
+                w.write_all(b"250 2.0.0 Ok\r\n").await?;
+            } else if upper == "RSET" {
+                state.reset_envelope();
+                w.write_all(b"250 2.0.0 Ok\r\n").await?;
+            } else if upper.starts_with("VRFY") {
+                w.write_all(b"252 2.5.2 Cannot VRFY user\r\n").await?;
+            } else if mode == ListenerMode::InboundMx25
+                && (upper == "AUTH" || upper.starts_with("AUTH "))
+            {
+                w.write_all(b"503 5.5.1 AUTH not supported on inbound MX\r\n")
+                    .await?;
+            } else if require_tls {
+                w.write_all(b"530 5.7.0 Must issue a STARTTLS command first\r\n")
+                    .await?;
+            } else {
+                let keep_going = process_single_smtp_command(
+                    &cmd,
+                    &upper,
+                    &mut reader,
+                    &mut w,
+                    remote_ip,
+                    false,
+                    mode,
+                    &cfg,
+                    &mut state,
+                )
+                .await?;
+                zeroize_with_fence(&mut cmd);
+                if !keep_going {
+                    return Ok(());
+                }
+                continue;
+            }
+            zeroize_with_fence(&mut cmd);
+        }
+    }
+
+    if upgrade_to_tls {
+        state.reset_envelope();
+        let tls_stream =
+            tokio::time::timeout(SMTP_TLS_HANDSHAKE_TIMEOUT, tls_acceptor.accept(tcp_stream))
+                .await
+                .map_err(|_| AirlockError::TlsConfig("TLS handshake timeout".into()))?
+                .map_err(|e| AirlockError::TlsConfig(e.to_string()))?;
+        let (r, mut w) = tokio::io::split(tls_stream);
+        let mut reader = BufReader::new(r);
+        run_smtp_command_loop(&mut reader, &mut w, remote_ip, true, mode, &cfg, &mut state).await?;
+    }
+
+    Ok(())
+}
+
+pub(crate) async fn run_smtp_command_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+    remote_ip: IpAddr,
+    tls_active: bool,
+    mode: ListenerMode,
+    cfg: &PhoenixBridgeConfig,
+    state: &mut SmtpTxState,
+) -> Result<(), AirlockError> {
+    let mut line = Vec::with_capacity(512);
+    loop {
+        match read_bounded_smtp_line(
+            reader,
+            &mut line,
+            MAX_SMTP_CMD_LINE_BYTES,
+            SMTP_CMD_IDLE_TIMEOUT,
+        )
+        .await?
+        {
+            SmtpLineOutcome::Eof => break,
+            SmtpLineOutcome::TimedOut => {
+                let _ = writer
+                    .write_all(b"421 4.4.2 Connection timed out\r\n")
+                    .await;
+                break;
+            }
+            SmtpLineOutcome::TooLong => {
+                let _ = writer
+                    .write_all(b"500 5.5.1 Command line too long\r\n")
+                    .await;
+                break;
+            }
+            SmtpLineOutcome::Line(_) => {}
+        }
+        if has_bare_cr_in_cmd_line(&line) {
+            zeroize_with_fence(&mut line);
+            let _ = writer
+                .write_all(b"500 5.5.1 Bare CR not allowed in SMTP command\r\n")
+                .await;
+            break;
+        }
+        let mut cmd = String::from_utf8_lossy(&line).trim().to_string();
+        zeroize_with_fence(&mut line);
+        let upper = cmd.to_ascii_uppercase();
+
+        let keep_going = process_single_smtp_command(
+            &cmd, &upper, reader, writer, remote_ip, tls_active, mode, cfg, state,
+        )
+        .await?;
+        zeroize_with_fence(&mut cmd);
+        if !keep_going {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn process_single_smtp_command<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    cmd: &str,
+    upper: &str,
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+    remote_ip: IpAddr,
+    tls_active: bool,
+    mode: ListenerMode,
+    cfg: &PhoenixBridgeConfig,
+    state: &mut SmtpTxState,
+) -> Result<bool, AirlockError> {
+    let allow_auth = tls_active && mode != ListenerMode::InboundMx25;
+
+    if upper.starts_with("EHLO ")
+        || upper.starts_with("HELO ")
+        || upper == "EHLO"
+        || upper == "HELO"
+    {
+        state.helo = if cmd.len() > 5 {
+            cmd[5..].trim().to_string()
+        } else {
+            String::new()
+        };
+        let auth_line = if allow_auth {
+            "250-AUTH PLAIN LOGIN\r\n"
+        } else {
+            ""
+        };
+        let resp = format!(
+            "250-{}\r\n{auth_line}250-SIZE {MAX_PHOENIX_DATA_BYTES}\r\n250-8BITMIME\r\n250-PIPELINING\r\n250 ENHANCEDSTATUSCODES\r\n",
+            cfg.mx_hostname
+        );
+        writer.write_all(resp.as_bytes()).await?;
+    } else if upper == "AUTH" || upper.starts_with("AUTH ") {
+        if mode == ListenerMode::InboundMx25 {
+            writer
+                .write_all(b"503 5.5.1 AUTH not supported on inbound MX\r\n")
+                .await?;
+            return Ok(true);
+        }
+        if !allow_auth {
+            writer
+                .write_all(
+                    b"538 5.7.11 Encryption required for requested authentication mechanism\r\n",
+                )
+                .await?;
+            return Ok(true);
+        }
+        if state.authenticated_user.is_some() {
+            writer
+                .write_all(b"503 5.5.1 Already authenticated\r\n")
+                .await?;
+            return Ok(true);
+        }
+        return handle_smtp_auth(cmd, reader, writer, remote_ip, cfg, state).await;
+    } else if upper.starts_with("MAIL FROM:") {
+        if (mode == ListenerMode::SubmissionStartTls587 || mode == ListenerMode::ImplicitTls465)
+            && state.authenticated_user.is_none()
+        {
+            writer
+                .write_all(b"530 5.7.0 Authentication required\r\n")
+                .await?;
+            return Ok(true);
+        }
+        let addr = parse_smtp_path(&cmd[10..]);
+        if state.authenticated_user.is_some()
+            && !is_owned_authenticated_sender(cfg, state, &addr).await
+        {
+            writer
+                .write_all(b"553 5.7.1 Sender address not owned by authenticated account\r\n")
+                .await?;
+            return Ok(true);
+        }
+        state.reset_envelope();
+        state.mail_from = Some(addr);
+        writer.write_all(b"250 2.1.0 Ok\r\n").await?;
+    } else if upper.starts_with("RCPT TO:") {
+        if state.mail_from.is_none() {
+            writer
+                .write_all(b"503 5.5.1 Need MAIL FROM before RCPT TO\r\n")
+                .await?;
+            return Ok(true);
+        }
+        if state.recipients.len() >= MAX_SMTP_RECIPIENTS {
+            writer
+                .write_all(b"452 4.5.3 Too many recipients\r\n")
+                .await?;
+            return Ok(true);
+        }
+        let rcpt = parse_smtp_path(&cmd[8..]);
+        if rcpt.is_empty() || !rcpt.contains('@') {
+            writer
+                .write_all(b"501 5.1.3 Bad recipient address syntax\r\n")
+                .await?;
+            return Ok(true);
+        }
+
+        if state.authenticated_user.is_some() {
+            let rcpt_domain = rcpt.rsplit('@').next().unwrap_or("");
+            if cfg.is_hosted_domain(rcpt_domain).await {
+                match cfg.verify_recipient_with_seal(&rcpt).await {
+                    Ok(ver) if ver.exists => {
+                        let norm_rcpt = rcpt.trim().to_ascii_lowercase();
+                        state.recipient_edge_seals.insert(norm_rcpt, ver.edge_seal);
+                        state.recipients.push(rcpt);
+                        writer.write_all(b"250 2.1.5 Ok\r\n").await?;
+                    }
+                    Ok(_) => {
+                        writer.write_all(b"550 5.1.1 User Unknown\r\n").await?;
+                    }
+                    Err(_) => {
+                        writer
+                            .write_all(b"451 4.3.0 Temporary lookup failure\r\n")
+                            .await?;
+                    }
+                }
+            } else {
+                state.recipients.push(rcpt);
+                writer.write_all(b"250 2.1.5 Ok\r\n").await?;
+            }
+        } else {
+            match cfg.verify_recipient_with_seal(&rcpt).await {
+                Ok(ver) if ver.exists => {
+                    let norm_rcpt = rcpt.trim().to_ascii_lowercase();
+                    state.recipient_edge_seals.insert(norm_rcpt, ver.edge_seal);
+                    state.recipients.push(rcpt);
+                    writer.write_all(b"250 2.1.5 Ok\r\n").await?;
+                }
+                Ok(_) => {
+                    writer.write_all(b"550 5.1.1 User Unknown\r\n").await?;
+                }
+                Err(_) => {
+                    writer
+                        .write_all(b"451 4.3.0 Temporary lookup failure\r\n")
+                        .await?;
+                }
+            }
+        }
+    } else if upper == "DATA" {
+        if state.mail_from.is_none() || state.recipients.is_empty() {
+            writer
+                .write_all(b"503 5.5.1 Need MAIL FROM and RCPT TO before DATA\r\n")
+                .await?;
+            return Ok(true);
+        }
+        let Some(_data_permit) = cfg
+            .flood_guard
+            .acquire_data_permit(Duration::from_secs(15))
+            .await
+        else {
+            writer
+                .write_all(b"451 4.3.0 Server busy, try again shortly\r\n")
+                .await?;
+            return Ok(true);
+        };
+        writer
+            .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+            .await?;
+
+        let res = ingest_and_forward_to_phoenix(reader, remote_ip, cfg, state).await;
+        drop(_data_permit);
+        state.reset_envelope();
+
+        match res {
+            Ok(WebhookDeliveryOutcome::Accepted250) => {
+                writer.write_all(b"250 2.0.0 Queued\r\n").await?;
+            }
+            Ok(WebhookDeliveryOutcome::PermReject550) => {
+                writer
+                    .write_all(b"550 5.7.1 Message rejected by recipient policy\r\n")
+                    .await?;
+            }
+            Ok(WebhookDeliveryOutcome::TempDefer451) => {
+                writer
+                    .write_all(b"451 4.3.0 Temporary processing error\r\n")
+                    .await?;
+            }
+            Err(AirlockError::UnauthorizedSender550) => {
+                writer
+                    .write_all(
+                        b"550 5.7.1 From header address not authorized for authenticated user\r\n",
+                    )
+                    .await?;
+            }
+            Err(AirlockError::SmtpProtocol(msg)) => {
+                let reply: &[u8] = if msg.contains("Bare CR") {
+                    b"550 5.6.11 Bare CR forbidden\r\n"
+                } else {
+                    b"550 5.6.11 Bare CR or LF not allowed in DATA\r\n"
+                };
+                writer.write_all(reply).await?;
+                writer.flush().await?;
+                return Ok(false);
+            }
+            Err(AirlockError::MessageTooLarge552) => {
+                writer
+                    .write_all(b"552 5.3.4 Message size exceeds fixed maximum\r\n")
+                    .await?;
+                writer.flush().await?;
+                return Ok(false);
+            }
+            Err(AirlockError::SpamRejected554 { .. }) => {
+                writer
+                    .write_all(b"554 5.7.1 Message rejected as spam\r\n")
+                    .await?;
+            }
+            Err(AirlockError::RspamdIpc(_)) => {
+                writer
+                    .write_all(b"451 4.3.0 Temporary content scan failure\r\n")
+                    .await?;
+            }
+            Err(AirlockError::Io(ref e)) if e.kind() == io::ErrorKind::TimedOut => {
+                let _ = writer
+                    .write_all(b"421 4.4.2 Connection timed out\r\n")
+                    .await;
+                let _ = writer.flush().await;
+                return Ok(false);
+            }
+            Err(_) => {
+                writer
+                    .write_all(b"451 4.3.0 Temporary processing error\r\n")
+                    .await?;
+                writer.flush().await?;
+                return Ok(false);
+            }
+        }
+    } else if upper == "RSET" {
+        state.reset_envelope();
+        writer.write_all(b"250 2.0.0 Ok\r\n").await?;
+    } else if upper == "NOOP" {
+        writer.write_all(b"250 2.0.0 Ok\r\n").await?;
+    } else if upper.starts_with("VRFY") {
+        writer.write_all(b"252 2.5.2 Cannot VRFY user\r\n").await?;
+    } else if upper == "QUIT" {
+        writer.write_all(b"221 2.0.0 Bye\r\n").await?;
+        return Ok(false);
+    } else {
+        writer
+            .write_all(b"502 5.5.2 Command not implemented\r\n")
+            .await?;
+    }
+
+    Ok(true)
+}
+
+pub(crate) async fn record_auth_failure_and_reply<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    state: &mut SmtpTxState,
+    default_reply: &[u8],
+) -> Result<bool, AirlockError> {
+    state.failed_auth_attempts = state.failed_auth_attempts.saturating_add(1);
+    if state.failed_auth_attempts >= MAX_SMTP_AUTH_FAILURES {
+        writer
+            .write_all(b"421 4.7.0 Too many failed authentication attempts\r\n")
+            .await?;
+        writer.flush().await?;
+        return Ok(false);
+    }
+    writer.write_all(default_reply).await?;
+    Ok(true)
+}
+
+pub(crate) async fn handle_smtp_auth<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    cmd: &str,
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+    remote_ip: IpAddr,
+    cfg: &PhoenixBridgeConfig,
+    state: &mut SmtpTxState,
+) -> Result<bool, AirlockError> {
+    if state.failed_auth_attempts >= MAX_SMTP_AUTH_FAILURES {
+        writer
+            .write_all(b"421 4.7.0 Too many failed authentication attempts\r\n")
+            .await?;
+        writer.flush().await?;
+        return Ok(false);
+    }
+
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    let mech = parts
+        .get(1)
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_default();
+
+    let (username, password) = if mech == "PLAIN" {
+        let b64 = if let Some(initial) = parts.get(2) {
+            Zeroizing::new((*initial).to_string())
+        } else {
+            writer.write_all(b"334 \r\n").await?;
+            let mut line = Vec::with_capacity(512);
+            match read_bounded_smtp_line(
+                reader,
+                &mut line,
+                MAX_SMTP_CMD_LINE_BYTES,
+                SMTP_CMD_IDLE_TIMEOUT,
+            )
+            .await?
+            {
+                SmtpLineOutcome::Line(_) => {
+                    if has_bare_cr_in_cmd_line(&line) {
+                        zeroize_with_fence(&mut line);
+                        writer
+                            .write_all(b"500 5.5.1 Bare CR not allowed in SMTP command\r\n")
+                            .await?;
+                        return Ok(false);
+                    }
+                    let s = Zeroizing::new(String::from_utf8_lossy(&line).trim().to_string());
+                    zeroize_with_fence(&mut line);
+                    s
+                }
+                _ => {
+                    writer
+                        .write_all(b"500 5.5.1 Invalid authentication line\r\n")
+                        .await?;
+                    return Ok(false);
+                }
+            }
+        };
+        let Ok(decoded_vec) = BASE64.decode(b64.as_bytes()) else {
+            return record_auth_failure_and_reply(
+                writer,
+                state,
+                b"535 5.7.8 Authentication credentials invalid\r\n",
+            )
+            .await;
+        };
+        let decoded = Zeroizing::new(decoded_vec);
+        let mut fields = decoded.split(|&b| b == 0);
+        let _authzid = fields.next();
+        let Some(u_bytes) = fields.next() else {
+            return record_auth_failure_and_reply(
+                writer,
+                state,
+                b"535 5.7.8 Authentication credentials invalid\r\n",
+            )
+            .await;
+        };
+        let Some(p_bytes) = fields.next() else {
+            return record_auth_failure_and_reply(
+                writer,
+                state,
+                b"535 5.7.8 Authentication credentials invalid\r\n",
+            )
+            .await;
+        };
+        (
+            Zeroizing::new(String::from_utf8_lossy(u_bytes).into_owned()),
+            Zeroizing::new(String::from_utf8_lossy(p_bytes).into_owned()),
+        )
+    } else if mech == "LOGIN" {
+        writer.write_all(b"334 VXNlcm5hbWU6\r\n").await?;
+        let mut u_raw = Vec::with_capacity(256);
+        if !matches!(
+            read_bounded_smtp_line(
+                reader,
+                &mut u_raw,
+                MAX_SMTP_CMD_LINE_BYTES,
+                SMTP_CMD_IDLE_TIMEOUT,
+            )
+            .await?,
+            SmtpLineOutcome::Line(_)
+        ) {
+            zeroize_with_fence(&mut u_raw);
+            writer
+                .write_all(b"500 5.5.1 Invalid authentication line\r\n")
+                .await?;
+            return Ok(false);
+        }
+        let u_raw_bad_cr = has_bare_cr_in_cmd_line(&u_raw);
+        let u_line = Zeroizing::new(String::from_utf8_lossy(&u_raw).trim().to_string());
+        zeroize_with_fence(&mut u_raw);
+        if u_raw_bad_cr {
+            writer
+                .write_all(b"500 5.5.1 Bare CR not allowed in SMTP command\r\n")
+                .await?;
+            return Ok(false);
+        }
+
+        writer.write_all(b"334 UGFzc3dvcmQ6\r\n").await?;
+        let mut p_raw = Vec::with_capacity(256);
+        if !matches!(
+            read_bounded_smtp_line(
+                reader,
+                &mut p_raw,
+                MAX_SMTP_CMD_LINE_BYTES,
+                SMTP_CMD_IDLE_TIMEOUT,
+            )
+            .await?,
+            SmtpLineOutcome::Line(_)
+        ) {
+            zeroize_with_fence(&mut p_raw);
+            writer
+                .write_all(b"500 5.5.1 Invalid authentication line\r\n")
+                .await?;
+            return Ok(false);
+        }
+        let p_raw_bad_cr = has_bare_cr_in_cmd_line(&p_raw);
+        let p_line = Zeroizing::new(String::from_utf8_lossy(&p_raw).trim().to_string());
+        zeroize_with_fence(&mut p_raw);
+        if p_raw_bad_cr {
+            writer
+                .write_all(b"500 5.5.1 Bare CR not allowed in SMTP command\r\n")
+                .await?;
+            return Ok(false);
+        }
+
+        let Ok(u_dec) = BASE64.decode(u_line.trim().as_bytes()) else {
+            return record_auth_failure_and_reply(
+                writer,
+                state,
+                b"535 5.7.8 Authentication credentials invalid\r\n",
+            )
+            .await;
+        };
+        let Ok(p_dec) = BASE64.decode(p_line.trim().as_bytes()) else {
+            return record_auth_failure_and_reply(
+                writer,
+                state,
+                b"535 5.7.8 Authentication credentials invalid\r\n",
+            )
+            .await;
+        };
+        let u_dec = Zeroizing::new(u_dec);
+        let p_dec = Zeroizing::new(p_dec);
+        (
+            Zeroizing::new(String::from_utf8_lossy(&u_dec).into_owned()),
+            Zeroizing::new(String::from_utf8_lossy(&p_dec).into_owned()),
+        )
+    } else {
+        return record_auth_failure_and_reply(
+            writer,
+            state,
+            b"504 5.5.4 Unrecognized authentication type\r\n",
+        )
+        .await;
+    };
+
+    match cfg.verify_smtp_auth(&username, &password, remote_ip).await {
+        Ok(auth_res) if auth_res.authenticated => {
+            state.authenticated_user = Some((*username).clone());
+            state.allowed_senders = auth_res.allowed_senders;
+            writer
+                .write_all(b"235 2.7.0 Authentication successful\r\n")
+                .await?;
+            Ok(true)
+        }
+        Ok(_) => {
+            record_auth_failure_and_reply(
+                writer,
+                state,
+                b"535 5.7.8 Authentication credentials invalid\r\n",
+            )
+            .await
+        }
+        Err(_) => {
+            record_auth_failure_and_reply(
+                writer,
+                state,
+                b"454 4.7.0 Temporary authentication failure\r\n",
+            )
+            .await
+        }
+    }
+}
+
+pub(crate) async fn is_owned_authenticated_sender(
+    cfg: &PhoenixBridgeConfig,
+    state: &SmtpTxState,
+    candidate_addr: &str,
+) -> bool {
+    let trimmed = candidate_addr.trim();
+    if trimmed.is_empty()
+        || !trimmed.contains('@')
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return false;
+    }
+    let Some(ref auth_user) = state.authenticated_user else {
+        return false;
+    };
+    if let Some(ref set) = state.allowed_senders {
+        return set.contains(&trimmed.to_ascii_lowercase());
+    }
+    authenticated_sender_matches_user(cfg, trimmed, auth_user).await
+}
+
+pub(crate) async fn authenticated_sender_matches_user(
+    cfg: &PhoenixBridgeConfig,
+    addr: &str,
+    auth_user: &str,
+) -> bool {
+    let auth_trimmed = auth_user.trim();
+    if auth_trimmed.is_empty() {
+        return false;
+    }
+    if auth_trimmed.contains('@') {
+        return addr.trim().eq_ignore_ascii_case(auth_trimmed);
+    }
+    let Some((local, domain)) = addr.trim().split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    local.eq_ignore_ascii_case(auth_trimmed) && cfg.is_hosted_domain(domain).await
+}
+
+pub(crate) fn has_unquoted_char(input: &str, needle: char) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = true;
+        } else if ch == needle {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn extract_strict_raw_addr_spec(raw_val: &str) -> Result<String, &'static str> {
+    if raw_val.contains('\u{FFFD}') {
+        return Err("invalid UTF-8 in address header");
+    }
+    if raw_val
+        .chars()
+        .any(|c| (c.is_ascii_control() && c != '\t') || c == '\0')
+    {
+        return Err("control character in address header");
+    }
+
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut lt_count = 0usize;
+    let mut gt_count = 0usize;
+    let mut unquoted_lt_pos: Option<usize> = None;
+    let mut unquoted_gt_pos: Option<usize> = None;
+    let mut unquoted_at_count = 0usize;
+
+    for (idx, ch) in raw_val.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                in_quotes = false;
+                continue;
+            }
+            if ch == '<' {
+                lt_count += 1;
+            } else if ch == '>' {
+                gt_count += 1;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_quotes = true,
+            '<' => {
+                lt_count += 1;
+                if unquoted_lt_pos.is_none() {
+                    unquoted_lt_pos = Some(idx);
+                }
+            }
+            '>' => {
+                gt_count += 1;
+                if unquoted_gt_pos.is_none() {
+                    unquoted_gt_pos = Some(idx);
+                }
+            }
+            '@' => {
+                unquoted_at_count += 1;
+            }
+            ',' | ';' => {
+                return Err("multiple addresses or group syntax not allowed");
+            }
+            _ => {}
+        }
+    }
+
+    if in_quotes {
+        return Err("unclosed quoted string in address header");
+    }
+    if lt_count > 1 || gt_count > 1 || lt_count != gt_count {
+        return Err("invalid or multiple angle brackets in address header");
+    }
+    if unquoted_at_count != 1 {
+        return Err("address header must contain exactly one unquoted '@'");
+    }
+
+    let addr_candidate = if lt_count == 1 {
+        let (Some(lt), Some(gt)) = (unquoted_lt_pos, unquoted_gt_pos) else {
+            return Err("angle brackets must not be quoted");
+        };
+        if lt >= gt {
+            return Err("malformed angle bracket order");
+        }
+        if !raw_val[gt + 1..].trim().is_empty() {
+            return Err("unexpected trailing tokens after '>'");
+        }
+        let prefix = &raw_val[..lt];
+        if has_unquoted_char(prefix, ':') || has_unquoted_char(prefix, '@') {
+            return Err("unexpected unquoted ':' or '@' in display-name");
+        }
+        raw_val[lt + 1..gt].trim()
+    } else {
+        let trimmed = raw_val.trim();
+        if trimmed.contains('"') || trimmed.contains('(') || trimmed.contains(')') {
+            return Err("quotes or comments not allowed in bare addr-spec");
+        }
+        trimmed
+    };
+
+    if addr_candidate.is_empty()
+        || addr_candidate.len() > 320
+        || addr_candidate.contains("=?")
+        || addr_candidate.chars().any(|c| {
+            c.is_whitespace()
+                || !c.is_ascii()
+                || matches!(c, '<' | '>' | '"' | ',' | ';' | ':' | '(' | ')' | '\\')
+        })
+    {
+        return Err("invalid characters in addr-spec");
+    }
+
+    let Some((local, domain)) = addr_candidate.split_once('@') else {
+        return Err("missing '@' in addr-spec");
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return Err("malformed local-part or domain in addr-spec");
+    }
+
+    Ok(addr_candidate.to_string())
+}
+
+pub fn validate_authenticated_raw_headers(
+    raw_msg: &[u8],
+) -> Result<(String, Option<String>), &'static str> {
+    if raw_msg.starts_with(b"\r\n") || raw_msg.starts_with(b"\n") {
+        return Err("empty header block missing From header");
+    }
+
+    let hdr_bytes = if let Some(pos) = raw_msg.windows(4).position(|w| w == b"\r\n\r\n") {
+        &raw_msg[..pos + 2]
+    } else if let Some(pos) = raw_msg.windows(2).position(|w| w == b"\n\n") {
+        &raw_msg[..pos + 1]
+    } else {
+        raw_msg
+    };
+
+    for i in 0..hdr_bytes.len() {
+        if hdr_bytes[i] == b'\r' && hdr_bytes.get(i + 1) != Some(&b'\n') {
+            return Err("bare CR without LF in header block");
+        }
+        if hdr_bytes[i] == 0 {
+            return Err("NUL byte in header block");
+        }
+    }
+
+    let mut unfolded_lines: Vec<String> = Vec::new();
+    for raw_line in hdr_bytes.split(|&b| b == b'\n') {
+        let trimmed_cr = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if trimmed_cr.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(trimmed_cr);
+        if s.starts_with(' ') || s.starts_with('\t') {
+            let Some(last) = unfolded_lines.last_mut() else {
+                return Err("folded continuation at start of header block");
+            };
+            last.push_str(&s);
+        } else {
+            unfolded_lines.push(s.into_owned());
+        }
+    }
+
+    let mut from_headers: Vec<&str> = Vec::new();
+    let mut sender_headers: Vec<&str> = Vec::new();
+
+    for line in &unfolded_lines {
+        let Some((raw_name, raw_val)) = line.split_once(':') else {
+            return Err("malformed header line missing colon");
+        };
+        let trimmed_name = raw_name.trim();
+        if trimmed_name.is_empty() {
+            return Err("empty header field name");
+        }
+        if trimmed_name.eq_ignore_ascii_case("from") {
+            if raw_name != trimmed_name {
+                return Err("whitespace not allowed in From header name");
+            }
+            from_headers.push(raw_val);
+        } else if trimmed_name.eq_ignore_ascii_case("sender") {
+            if raw_name != trimmed_name {
+                return Err("whitespace not allowed in Sender header name");
+            }
+            sender_headers.push(raw_val);
+        }
+    }
+
+    if from_headers.len() != 1 {
+        return Err("message must contain exactly one From header");
+    }
+    if sender_headers.len() > 1 {
+        return Err("message must contain at most one Sender header");
+    }
+
+    let from_addr = extract_strict_raw_addr_spec(from_headers[0])?;
+    let sender_addr = match sender_headers.first() {
+        Some(raw_s) => Some(extract_strict_raw_addr_spec(raw_s)?),
+        None => None,
+    };
+
+    Ok((from_addr, sender_addr))
+}
+
+pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    remote_ip: IpAddr,
+    cfg: &PhoenixBridgeConfig,
+    state: &SmtpTxState,
+) -> Result<WebhookDeliveryOutcome, AirlockError> {
+    let mut raw_buf = SecretRamBuffer::allocate(262_144)?;
+    let mut line_buf = Vec::with_capacity(1024);
+    let mut prev_ended_crlf = true;
+
+    loop {
+        match read_bounded_smtp_line(
+            reader,
+            &mut line_buf,
+            MAX_SMTP_DATA_LINE_BYTES,
+            SMTP_DATA_LINE_TIMEOUT,
+        )
+        .await
+        {
+            Ok(SmtpLineOutcome::Line(_)) => {}
+            Ok(SmtpLineOutcome::TimedOut) => {
+                raw_buf.clear_and_zeroize();
+                return Err(AirlockError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "SMTP DATA line read timeout",
+                )));
+            }
+            Ok(SmtpLineOutcome::TooLong) => {
+                raw_buf.clear_and_zeroize();
+                return Err(AirlockError::MessageTooLarge552);
+            }
+            Ok(SmtpLineOutcome::Eof) => {
+                raw_buf.clear_and_zeroize();
+                return Err(AirlockError::SmtpProtocol("EOF inside DATA"));
+            }
+            Err(e) => {
+                raw_buf.clear_and_zeroize();
+                return Err(e);
+            }
+        }
+        if !line_buf.ends_with(b"\n") {
+            let has_bare_cr = line_buf.contains(&b'\r');
+            zeroize_with_fence(&mut line_buf);
+            raw_buf.clear_and_zeroize();
+            if has_bare_cr {
+                return Err(AirlockError::SmtpProtocol("550 5.6.11 Bare CR forbidden"));
+            }
+            return Err(AirlockError::SmtpProtocol("EOF inside DATA"));
+        }
+        let ended_crlf = line_buf.ends_with(b"\r\n");
+        if prev_ended_crlf && line_buf.as_slice() == b".\r\n" {
+            zeroize_with_fence(&mut line_buf);
+            break;
+        }
+        if !ended_crlf {
+            let has_bare_cr = line_buf.contains(&b'\r');
+            zeroize_with_fence(&mut line_buf);
+            raw_buf.clear_and_zeroize();
+            if has_bare_cr {
+                return Err(AirlockError::SmtpProtocol("550 5.6.11 Bare CR forbidden"));
+            }
+            return Err(AirlockError::SmtpProtocol(
+                "bare LF not allowed in DATA per RFC 5321",
+            ));
+        }
+        if line_buf[..line_buf.len() - 2].contains(&b'\r') {
+            zeroize_with_fence(&mut line_buf);
+            raw_buf.clear_and_zeroize();
+            return Err(AirlockError::SmtpProtocol("550 5.6.11 Bare CR forbidden"));
+        }
+        prev_ended_crlf = ended_crlf;
+
+        let unstuffed: &[u8] = if line_buf.starts_with(b"..") {
+            &line_buf[1..]
+        } else {
+            &line_buf[..]
+        };
+
+        let needed = raw_buf.as_slice().len().saturating_add(unstuffed.len());
+        if needed > MAX_PHOENIX_DATA_BYTES {
+            zeroize_with_fence(&mut line_buf);
+            raw_buf.clear_and_zeroize();
+            return Err(AirlockError::MessageTooLarge552);
+        } else if raw_buf.push_slice(unstuffed).is_err() {
+            let next_cap = (needed * 2).min(MAX_PHOENIX_DATA_BYTES + 4096);
+            let mut grown = SecretRamBuffer::allocate(next_cap)?;
+            grown.push_slice(raw_buf.as_slice())?;
+            grown.push_slice(unstuffed)?;
+            raw_buf.clear_and_zeroize();
+            raw_buf = grown;
+        }
+        zeroize_with_fence(&mut line_buf);
+    }
+
+    if state.authenticated_user.is_some() {
+        let Ok((from_addr, sender_addr)) = validate_authenticated_raw_headers(raw_buf.as_slice())
+        else {
+            raw_buf.clear_and_zeroize();
+            compiler_fence(Ordering::SeqCst);
+            return Err(AirlockError::UnauthorizedSender550);
+        };
+        if !is_owned_authenticated_sender(cfg, state, &from_addr).await {
+            raw_buf.clear_and_zeroize();
+            compiler_fence(Ordering::SeqCst);
+            return Err(AirlockError::UnauthorizedSender550);
+        }
+        if let Some(ref s_addr) = sender_addr
+            && !is_owned_authenticated_sender(cfg, state, s_addr).await
+        {
+            raw_buf.clear_and_zeroize();
+            compiler_fence(Ordering::SeqCst);
+            return Err(AirlockError::UnauthorizedSender550);
+        }
+    }
+
+    let mail_from = state.mail_from.as_deref().unwrap_or("");
+    let first_rcpt = state.recipients.first().map(|s| s.as_str()).unwrap_or("");
+
+    let rspamd = if state.authenticated_user.is_none()
+        && let Some(ref sock) = cfg.rspamd_socket_path
+    {
+        match check_rspamd_verdict(
+            sock,
+            remote_ip,
+            &state.helo,
+            mail_from,
+            first_rcpt,
+            raw_buf.as_slice(),
+        )
+        .await
+        {
+            Ok(verdict) => verdict,
+            Err(err) if cfg.rspamd_fail_open => {
+                eprintln!(
+                    "WARN: Rspamd content scan failed ({err}); proceeding because ELEKTRINE_RSPAMD_FAIL_OPEN=1"
+                );
+                RspamdVerdict::default()
+            }
+            Err(err) => {
+                raw_buf.clear_and_zeroize();
+                compiler_fence(Ordering::SeqCst);
+                return Err(err);
+            }
+        }
+    } else {
+        RspamdVerdict::default()
+    };
+
+    if rspamd.reject {
+        raw_buf.clear_and_zeroize();
+        compiler_fence(Ordering::SeqCst);
+        return Err(AirlockError::SpamRejected554 {
+            score: rspamd.score,
+        });
+    }
+
+    let hosted_domains = cfg.hosted_domains_snapshot(&state.recipients).await;
+    let (parsed, sanitized_inbound_raw) = if state.authenticated_user.is_none() {
+        let scrubbed_raw = strip_forged_auth_results_from_raw_mime(
+            raw_buf.as_slice(),
+            &cfg.mx_hostname,
+            &hosted_domains,
+        );
+        let parsed_mime = parse_rfc5322_for_phoenix_with_policy(
+            &scrubbed_raw,
+            true,
+            &cfg.mx_hostname,
+            &hosted_domains,
+        );
+        (parsed_mime, Some(scrubbed_raw))
+    } else {
+        let parsed_mime = parse_rfc5322_for_phoenix_with_policy(
+            raw_buf.as_slice(),
+            false,
+            &cfg.mx_hostname,
+            &HashSet::new(),
+        );
+        (parsed_mime, None)
+    };
+
+    let auth_user_empty = state
+        .authenticated_user
+        .as_deref()
+        .is_none_or(|u| u.trim().is_empty());
+    if auth_user_empty && parsed.has_multiple_from_headers {
+        if let Some(mut scrubbed) = sanitized_inbound_raw {
+            zeroize_with_fence(&mut *scrubbed);
+        }
+        drop(parsed);
+        raw_buf.clear_and_zeroize();
+        compiler_fence(Ordering::SeqCst);
+        return Ok(WebhookDeliveryOutcome::PermReject550);
+    }
+    let from_domain_local_unauthenticated = compute_from_domain_local_unauthenticated(
+        auth_user_empty,
+        &parsed,
+        mail_from,
+        &hosted_domains,
+        &rspamd,
+    );
+
+    let mut hosted_rcpts = Vec::new();
+    let mut external_rcpts = Vec::new();
+    for rcpt in &state.recipients {
+        let dom = rcpt.rsplit('@').next().unwrap_or("");
+        if state.authenticated_user.is_some() && !cfg.is_hosted_domain(dom).await {
+            external_rcpts.push(rcpt.clone());
+        } else {
+            hosted_rcpts.push(rcpt.clone());
+        }
+    }
+
+    if !external_rcpts.is_empty()
+        && cfg
+            .relay_authenticated_outbound(mail_from, &external_rcpts, raw_buf.as_slice())
+            .await
+            .is_err()
+    {
+        if let Some(mut scrubbed) = sanitized_inbound_raw {
+            zeroize_with_fence(&mut *scrubbed);
+        }
+        drop(parsed);
+        raw_buf.clear_and_zeroize();
+        compiler_fence(Ordering::SeqCst);
+        return Ok(WebhookDeliveryOutcome::TempDefer451);
+    }
+
+    let mut sender_origin_hash_bytes = compute_sender_origin_hash(&cfg.franking_key.0, mail_from);
+    let sender_origin_hash_hex = HEXLOWER.encode(&sender_origin_hash_bytes);
+
+    let franking_stamp_json_opt = if cfg.franking_key_configured {
+        let (_, inbound_body_bytes) = split_headers_and_body(raw_buf.as_slice());
+        let franking_stamp = compute_franking_stamp(
+            &cfg.franking_key.0,
+            &sender_origin_hash_bytes,
+            inbound_body_bytes,
+        );
+        let epoch_day = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            / 86_400;
+        Some(json!({
+            "payload_blake3": HEXLOWER.encode(&franking_stamp.payload_blake3),
+            "sender_origin_hash": sender_origin_hash_hex,
+            "server_hmac_sha256": HEXLOWER.encode(&franking_stamp.server_hmac_sha256),
+            "epoch_day": epoch_day,
+        }))
+    } else {
+        None
+    };
+    zeroize_with_fence(&mut sender_origin_hash_bytes);
+
+    let raw_b64 = Arc::new({
+        let src_slice = sanitized_inbound_raw
+            .as_deref()
+            .map(Vec::as_slice)
+            .unwrap_or(raw_buf.as_slice());
+        let mut ip_scrubbed = strip_ip_headers_from_raw_bytes(src_slice);
+        let encoded = Zeroizing::new(BASE64.encode(&ip_scrubbed));
+        zeroize_with_fence(&mut *ip_scrubbed);
+        if let Some(mut scrubbed) = sanitized_inbound_raw {
+            zeroize_with_fence(&mut *scrubbed);
+        }
+        encoded
+    });
+    let parsed = Arc::new(parsed);
+    raw_buf.clear_and_zeroize();
+    drop(raw_buf);
+    compiler_fence(Ordering::SeqCst);
+
+    let mut outcomes: Vec<WebhookDeliveryOutcome> = Vec::with_capacity(hosted_rcpts.len());
+    for rcpt in &hosted_rcpts {
+        let norm_rcpt = rcpt.trim().to_ascii_lowercase();
+        let fetched_edge_seal: Option<EdgeSealConfig> =
+            if !state.recipient_edge_seals.contains_key(&norm_rcpt) {
+                match cfg.verify_recipient_with_seal(rcpt).await {
+                    Ok(ver) if ver.exists => ver.edge_seal,
+                    Ok(_) => continue,
+                    Err(_) => {
+                        drop(parsed);
+                        if let Ok(mut rb) = Arc::try_unwrap(raw_b64) {
+                            zeroize_with_fence(&mut *rb);
+                        }
+                        compiler_fence(Ordering::SeqCst);
+                        return Ok(WebhookDeliveryOutcome::TempDefer451);
+                    }
+                }
+            } else {
+                None
+            };
+        let maybe_edge_seal = state
+            .recipient_edge_seals
+            .get(&norm_rcpt)
+            .and_then(|opt| opt.as_ref())
+            .or(fetched_edge_seal.as_ref());
+
+        let mut payload = JsonMap::new();
+        if let Some(edge_seal) = maybe_edge_seal {
+            let seal_cfg = edge_seal.clone();
+            let parsed_arc = Arc::clone(&parsed);
+            let raw_b64_arc = Arc::clone(&raw_b64);
+            let mail_from_owned = mail_from.to_string();
+            let rcpt_owned = rcpt.clone();
+            let franking_owned = franking_stamp_json_opt.clone();
+            let sealed_res = tokio::task::spawn_blocking(move || {
+                seal_parsed_mime_for_recipient_inner(
+                    &seal_cfg,
+                    &parsed_arc,
+                    &mail_from_owned,
+                    &rcpt_owned,
+                    &raw_b64_arc,
+                    franking_owned.as_ref(),
+                    true,
+                )
+            })
+            .await
+            .map_err(|e| {
+                AirlockError::Io(io::Error::other(format!("edge seal task join error: {e}")))
+            })?;
+            let sealed = match sealed_res {
+                Ok(s) => s,
+                Err(err) => {
+                    drop(parsed);
+                    if let Ok(mut rb) = Arc::try_unwrap(raw_b64) {
+                        zeroize_with_fence(&mut *rb);
+                    }
+                    compiler_fence(Ordering::SeqCst);
+                    return Err(err);
+                }
+            };
+
+            payload.insert("mta_edge_sealed".into(), JsonValue::Bool(true));
+            payload.insert(
+                "sender_origin_hash".into(),
+                JsonValue::String(sender_origin_hash_hex.clone()),
+            );
+            payload.insert("rcpt_to".into(), JsonValue::String(rcpt.clone()));
+            payload.insert("to".into(), JsonValue::String(rcpt.clone()));
+            payload.insert("from".into(), JsonValue::String("Encrypted sender".into()));
+            payload.insert(
+                "subject".into(),
+                JsonValue::String("Encrypted message".into()),
+            );
+            payload.insert(
+                "spf".into(),
+                JsonValue::String(rspamd.spf.clone().unwrap_or_else(|| "none".into())),
+            );
+            payload.insert(
+                "dkim".into(),
+                JsonValue::String(rspamd.dkim.clone().unwrap_or_else(|| "none".into())),
+            );
+            payload.insert(
+                "dmarc".into(),
+                JsonValue::String(rspamd.dmarc.clone().unwrap_or_else(|| "none".into())),
+            );
+            payload.insert(
+                "spam_score".into(),
+                if rspamd.ran {
+                    json!(rspamd.score)
+                } else {
+                    JsonValue::Null
+                },
+            );
+            payload.insert(
+                "has_multiple_from_headers".into(),
+                JsonValue::Bool(parsed.has_multiple_from_headers),
+            );
+            payload.insert(
+                "from_domain_local_unauthenticated".into(),
+                JsonValue::Bool(from_domain_local_unauthenticated),
+            );
+            payload.insert(
+                "client_encrypted_payload".into(),
+                sealed.client_encrypted_payload,
+            );
+            payload.insert(
+                "client_encrypted_preview".into(),
+                sealed.client_encrypted_preview,
+            );
+            payload.insert("attachments".into(), JsonValue::Object(sealed.attachments));
+        } else {
+            if cfg.require_edge_seal {
+                drop(parsed);
+                if let Ok(mut rb) = Arc::try_unwrap(raw_b64) {
+                    zeroize_with_fence(&mut *rb);
+                }
+                compiler_fence(Ordering::SeqCst);
+                return Ok(WebhookDeliveryOutcome::TempDefer451);
+            }
+            if let Some(ref fs_json) = franking_stamp_json_opt {
+                payload.insert("franking_stamp".into(), fs_json.clone());
+            }
+            payload.insert(
+                "from".into(),
+                JsonValue::String(parsed.from.clone().unwrap_or_else(|| mail_from.to_string())),
+            );
+            payload.insert("mail_from".into(), JsonValue::String(mail_from.to_string()));
+            if let Some(ref rt) = parsed.reply_to {
+                payload.insert("reply_to".into(), JsonValue::String(rt.clone()));
+            }
+            payload.insert(
+                "to".into(),
+                JsonValue::String(parsed.to.clone().unwrap_or_else(|| rcpt.clone())),
+            );
+            payload.insert("rcpt_to".into(), JsonValue::String(rcpt.clone()));
+            if let Some(ref cc) = parsed.cc {
+                payload.insert("cc".into(), JsonValue::String(cc.clone()));
+            }
+            if let Some(ref subj) = parsed.subject {
+                payload.insert("subject".into(), JsonValue::String(subj.clone()));
+            }
+            if let Some(ref mid) = parsed.message_id {
+                payload.insert("message_id".into(), JsonValue::String(mid.clone()));
+            }
+            if let Some(ref irt) = parsed.in_reply_to {
+                payload.insert("in_reply_to".into(), JsonValue::String(irt.clone()));
+            }
+            if let Some(ref refs) = parsed.references {
+                payload.insert("references".into(), JsonValue::String(refs.clone()));
+            }
+            if let Some(ref auth_u) = state.authenticated_user {
+                payload.insert("auth_user".into(), JsonValue::String(auth_u.clone()));
+            }
+            payload.insert(
+                "spf".into(),
+                JsonValue::String(rspamd.spf.clone().unwrap_or_else(|| "none".into())),
+            );
+            payload.insert(
+                "dkim".into(),
+                JsonValue::String(rspamd.dkim.clone().unwrap_or_else(|| "none".into())),
+            );
+            payload.insert(
+                "dmarc".into(),
+                JsonValue::String(rspamd.dmarc.clone().unwrap_or_else(|| "none".into())),
+            );
+            if rspamd.ran {
+                payload.insert("spam_score".into(), json!(rspamd.score));
+            }
+            payload.insert(
+                "headers".into(),
+                JsonValue::Object(parsed.headers_map.clone()),
+            );
+            if !parsed.attachments.is_empty()
+                && let Ok(att_val) = serde_json::to_value(&parsed.attachments)
+            {
+                payload.insert("attachments".into(), att_val);
+            }
+            payload.insert(
+                "raw_base64".into(),
+                JsonValue::String(raw_b64.as_str().to_string()),
+            );
+        }
+
+        let mut body_bytes = Zeroizing::new(
+            serde_json::to_vec(&JsonValue::Object(payload))
+                .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?,
+        );
+        let post_res = cfg.post_inbound_webhook(&body_bytes).await;
+        zeroize_with_fence(&mut *body_bytes);
+        let outcome = match post_res {
+            Ok(o) => o,
+            Err(err) => {
+                drop(parsed);
+                if let Ok(mut rb) = Arc::try_unwrap(raw_b64) {
+                    zeroize_with_fence(&mut *rb);
+                }
+                compiler_fence(Ordering::SeqCst);
+                return Err(err);
+            }
+        };
+
+        outcomes.push(outcome);
+    }
+
+    let overall = aggregate_webhook_outcomes(&outcomes);
+    drop(parsed);
+    if let Ok(mut rb) = Arc::try_unwrap(raw_b64) {
+        zeroize_with_fence(&mut *rb);
+    }
+    compiler_fence(Ordering::SeqCst);
+    Ok(overall)
+}
+
+pub(crate) fn aggregate_webhook_outcomes(
+    outcomes: &[WebhookDeliveryOutcome],
+) -> WebhookDeliveryOutcome {
+    if outcomes.contains(&WebhookDeliveryOutcome::TempDefer451) {
+        WebhookDeliveryOutcome::TempDefer451
+    } else if outcomes.contains(&WebhookDeliveryOutcome::Accepted250) {
+        WebhookDeliveryOutcome::Accepted250
+    } else if outcomes.contains(&WebhookDeliveryOutcome::PermReject550) {
+        WebhookDeliveryOutcome::PermReject550
+    } else {
+        WebhookDeliveryOutcome::Accepted250
+    }
+}
+
+pub fn parse_smtp_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(start) = trimmed.find('<')
+        && let Some(end) = trimmed[start + 1..].find('>')
+    {
+        return trimmed[start + 1..start + 1 + end].trim().to_string();
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .to_string()
+}

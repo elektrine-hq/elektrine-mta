@@ -1,0 +1,43 @@
+[package]
+name = "mta-outbound"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Zero-disk outbound HTTP API, DKIM signer, DANE/MTA-STS SMTP relay, and encrypted RAM deferral ring"
+
+[lib]
+name = "mta_outbound"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mta-outbound"
+path = "src/main.rs"
+
+[dependencies]
+monarch.workspace = true
+chacha20poly1305 = { workspace = true, features = ["getrandom"] }
+data-encoding = { workspace = true, features = ["std"] }
+der.workspace = true
+elektrine-core = { workspace = true, features = ["std"] }
+getrandom = { workspace = true, features = ["std"] }
+hickory-resolver.workspace = true
+httparse.workspace = true
+libc.workspace = true
+mail-auth = { workspace = true, features = ["generate"] }
+rsa = { workspace = true, features = ["std"] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+sha2.workspace = true
+subtle = { workspace = true, features = ["std"] }
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+zeroize = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+uuid = { workspace = true, features = ["std"] }

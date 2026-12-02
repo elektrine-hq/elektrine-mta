@@ -1,0 +1,59 @@
+[package]
+name = "elektrine-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+publish = false
+description = "No-std/WASM shared post-quantum hybrid cryptography, dual-mode custody, alias SIV, blind vouchers, franking, and FTS5 query core for Elektrine"
+
+[lib]
+name = "elektrine_core"
+path = "src/lib.rs"
+
+[features]
+default = ["alloc"]
+alloc = []
+std = [
+    "alloc",
+    "blake3/std",
+    "data-encoding/std",
+    "getrandom/std",
+    "rsa/std",
+    "serde/std",
+    "subtle/std",
+    "unicode-normalization/std",
+    "zeroize/std",
+]
+wasm = [
+    "alloc",
+    "getrandom/wasm_js",
+]
+
+[dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+aes-siv = { version = "0.8.0", default-features = false, features = ["alloc", "zeroize"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+blake3 = { version = "1.8.7", default-features = false, features = ["pure", "zeroize"] }
+blind-rsa-signatures = { version = "0.19.0", default-features = false }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+crypto-bigint = { version = "0.7.11", default-features = false, features = ["alloc", "zeroize"] }
+curve25519-dalek = { version = "5.0.0", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
+data-encoding = { version = "2.11.1", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "fast", "rand_core", "zeroize"] }
+getrandom = { version = "0.4.3", default-features = false }
+hkdf = { version = "0.13.0", default-features = false }
+hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
+kem = { version = "0.3.0", default-features = false }
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"] }
+rand_core = { version = "0.10.1", default-features = false }
+rsa = { version = "0.10.0", default-features = false, features = ["encoding", "hazmat"] }
+serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
+sha2 = { version = "0.11.1", default-features = false, features = ["alloc", "oid", "zeroize"] }
+sha3 = { version = "0.12.0", default-features = false }
+shake = { version = "0.1.0", default-features = false }
+subtle = { version = "2.6.1", default-features = false }
+unicode-normalization = { version = "0.1.26", default-features = false }
+x-wing = { version = "0.1.1", default-features = false, features = ["hazmat", "zeroize"] }
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc", "derive"] }

@@ -1,0 +1,261 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+use core::fmt;
+use core::sync::atomic::{Ordering, compiler_fence};
+
+use hmac::Hmac;
+use sha2::Sha256;
+pub use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+pub mod edge_seal;
+pub mod hybrid;
+pub mod mail_format;
+pub mod opaque;
+pub mod ristretto_voprf;
+pub mod vault;
+pub mod voprf;
+pub mod vouchers;
+pub mod xwing;
+
+pub use ed25519_dalek::VerifyingKey as KtVerifyingKey;
+pub use edge_seal::*;
+pub use hybrid::*;
+pub use mail_format::*;
+pub use opaque::*;
+pub use ristretto_voprf::*;
+pub use vault::*;
+pub use voprf::*;
+pub use vouchers::*;
+pub use xwing::*;
+
+pub(crate) type HmacSha256 = Hmac<Sha256>;
+
+pub const HEADER_BLOB_LEN: usize = 2_048;
+
+pub const BODY_BLOB_LEN: usize = 65_536;
+
+pub const CHAT_FRAME_LEN: usize = 4_096;
+
+pub const CAS_CHUNK_LEN: usize = 1_048_576;
+
+pub const MVK_HEADER_FRAME_LEN: usize = 1_984;
+
+pub const MVK_HEADER_MAX_PAYLOAD_LEN: usize = MVK_HEADER_FRAME_LEN - 4;
+
+pub const MLKEM768_EK_LEN: usize = 1_184;
+
+pub const MLKEM768_SEED_LEN: usize = 64;
+
+pub const MLKEM768_DK_LEN: usize = 2_400;
+
+pub const MLKEM768_CT_LEN: usize = 1_088;
+
+pub const X25519_KEY_LEN: usize = 32;
+
+pub const XCHACHA_NONCE_LEN: usize = 24;
+
+pub const AEAD_TAG_LEN: usize = 16;
+
+pub const HYBRID_PUBKEY_BUNDLE_LEN: usize = 1 + X25519_KEY_LEN + MLKEM768_EK_LEN + 64;
+
+pub const HYBRID_ENVELOPE_OVERHEAD: usize =
+    1 + 1 + X25519_KEY_LEN + MLKEM768_CT_LEN + XCHACHA_NONCE_LEN + AEAD_TAG_LEN;
+
+pub const HYBRID_HEADER_MAX_PAYLOAD_LEN: usize = HEADER_BLOB_LEN - HYBRID_ENVELOPE_OVERHEAD - 4;
+
+pub const HYBRID_CHAT_MAX_PAYLOAD_LEN: usize = CHAT_FRAME_LEN - HYBRID_ENVELOPE_OVERHEAD - 4;
+
+pub const HYBRID_BODY_MAX_PAYLOAD_LEN: usize = BODY_BLOB_LEN - HYBRID_ENVELOPE_OVERHEAD - 4;
+
+pub const MVK_ENVELOPE_OVERHEAD: usize = 64;
+
+pub const MVK_BODY_MAX_PAYLOAD_LEN: usize = BODY_BLOB_LEN - MVK_ENVELOPE_OVERHEAD - 4;
+
+pub const CAS_CHUNK_OVERHEAD: usize = 1 + 1 + 4 + XCHACHA_NONCE_LEN + AEAD_TAG_LEN;
+
+pub const CAS_CHUNK_MAX_PAYLOAD_LEN: usize = CAS_CHUNK_LEN - CAS_CHUNK_OVERHEAD - 4;
+
+pub(crate) const SUITE_MVK_XCHACHA20_POLY1305: u8 = 0x01;
+pub(crate) const SUITE_HYBRID_X25519_MLKEM768_XCHACHA20: u8 = 0x02;
+pub(crate) const SUITE_CAS_STREAM_XCHACHA20: u8 = 0x03;
+
+pub(crate) const WRAPPED_MVK_VERSION_V1: u8 = 0x01;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreError {
+    EntropyUnavailable,
+    InvalidKeyEpoch,
+    InvalidCustodyMode,
+    InvalidRecoverySeedWordCount { found: usize },
+    KmsCustodyForbiddenInSovereignMode,
+    MissingRecoveryWrapForSovereignMode,
+    MissingKmsWrapInStandardMode,
+    KeyWrapFailed,
+    KeyUnwrapFailed,
+    Argon2DerivationFailed,
+    InvalidPublicKeyBundle,
+    PubkeyMerkleSignatureInvalid,
+    LowOrderSharedSecret,
+    PayloadTooLarge { len: usize, max: usize },
+    MalformedEnvelope,
+    EpochMismatch { expected: u8, actual: u8 },
+    UnsupportedSuite(u8),
+    AeadSealFailed,
+    AeadOpenFailed,
+    InvalidCanonicalEmail,
+    InvalidPublicHandle(&'static str),
+    ReservedRouteCollision,
+    BurnerAliasEncodingFailed,
+    BurnerAliasInvalidToken,
+    BurnerAliasRevoked { alias_index: u16 },
+    BlindSignatureMathError,
+    PrivacyPassVerificationFailed,
+    VoucherEpochMismatch { expected: u32, actual: u32 },
+    VoucherPurposeMismatch,
+    SerializationError,
+    EmptySearchQuery,
+    InvalidVoprfElement,
+    InvalidVoprfScalar,
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EntropyUnavailable => write!(f, "OS CSPRNG entropy unavailable"),
+            Self::InvalidKeyEpoch => write!(f, "key_epoch must be in 0x01..=0xFF"),
+            Self::InvalidCustodyMode => write!(f, "encryption_mode must be 0 or 1"),
+            Self::InvalidRecoverySeedWordCount { found } => {
+                write!(
+                    f,
+                    "recovery seed must contain exactly 12 words (found {found})"
+                )
+            }
+            Self::KmsCustodyForbiddenInSovereignMode => {
+                write!(f, "wrapped_mvk_kms must be NULL when encryption_mode = 1")
+            }
+            Self::MissingRecoveryWrapForSovereignMode => {
+                write!(
+                    f,
+                    "wrapped_mvk_recovery is required when encryption_mode = 1"
+                )
+            }
+            Self::MissingKmsWrapInStandardMode => {
+                write!(f, "wrapped_mvk_kms is missing for Mode 0 KMS unwrap")
+            }
+            Self::KeyWrapFailed => write!(f, "failed to AES-256-GCM wrap MasterVaultKey"),
+            Self::KeyUnwrapFailed => write!(f, "failed to unwrap MasterVaultKey"),
+            Self::Argon2DerivationFailed => write!(f, "Argon2id key derivation failed"),
+            Self::InvalidPublicKeyBundle => write!(f, "malformed HybridPublicKeyBundle"),
+            Self::PubkeyMerkleSignatureInvalid => {
+                write!(
+                    f,
+                    "HybridPublicKeyBundle Merkle leaf signature failed verification"
+                )
+            }
+            Self::LowOrderSharedSecret => write!(f, "rejected low-order X25519 point"),
+            Self::PayloadTooLarge { len, max } => {
+                write!(
+                    f,
+                    "payload length {len} exceeds uniform frame capacity {max}"
+                )
+            }
+            Self::MalformedEnvelope => write!(f, "malformed ciphertext envelope or padding length"),
+            Self::EpochMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "blob key_epoch 0x{actual:02x} did not match key 0x{expected:02x}"
+                )
+            }
+            Self::UnsupportedSuite(tag) => {
+                write!(f, "unsupported envelope cipher suite 0x{tag:02x}")
+            }
+            Self::AeadSealFailed => write!(f, "AEAD encryption failed"),
+            Self::AeadOpenFailed => write!(f, "AEAD authentication failed"),
+            Self::InvalidCanonicalEmail => write!(f, "invalid RFC 5321/6531 email address"),
+            Self::InvalidPublicHandle(reason) => write!(f, "invalid public handle: {reason}"),
+            Self::ReservedRouteCollision => {
+                write!(f, "handle collides with reserved application route")
+            }
+            Self::BurnerAliasEncodingFailed => write!(f, "AES-SIV burner alias encoding failed"),
+            Self::BurnerAliasInvalidToken => {
+                write!(f, "AES-SIV burner alias authentication failed")
+            }
+            Self::BurnerAliasRevoked { alias_index } => {
+                write!(f, "burner alias index {alias_index} is revoked")
+            }
+            Self::BlindSignatureMathError => {
+                write!(f, "RSA blind signature modular arithmetic error")
+            }
+            Self::PrivacyPassVerificationFailed => {
+                write!(f, "Privacy Pass RSA-PSS voucher signature invalid")
+            }
+            Self::VoucherEpochMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "voucher epoch {actual} does not match active epoch {expected}"
+                )
+            }
+            Self::VoucherPurposeMismatch => write!(f, "voucher purpose mismatch"),
+            Self::SerializationError => write!(f, "binary serialization error"),
+            Self::EmptySearchQuery => write!(f, "search query contains no indexable tokens"),
+            Self::InvalidVoprfElement => {
+                write!(
+                    f,
+                    "invalid RFC 3526 Group 16 VOPRF element or subgroup check failed"
+                )
+            }
+            Self::InvalidVoprfScalar => {
+                write!(
+                    f,
+                    "invalid RFC 3526 Group 16 VOPRF scalar (must be in 1..q)"
+                )
+            }
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for CoreError {}
+
+#[inline(always)]
+pub(crate) fn fill_random(dest: &mut [u8]) -> Result<(), CoreError> {
+    getrandom::fill(dest).map_err(|_| CoreError::EntropyUnavailable)
+}
+
+#[inline(always)]
+pub fn zeroize_with_fence<Z: Zeroize + ?Sized>(secret: &mut Z) {
+    secret.zeroize();
+    compiler_fence(Ordering::SeqCst);
+}
+
+pub(crate) struct CoreRng;
+
+impl rand_core::TryRng for CoreRng {
+    type Error = getrandom::Error;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        getrandom::fill(&mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        getrandom::fill(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::fill(dst)
+    }
+}
+
+impl rand_core::TryCryptoRng for CoreRng {}
+
+#[cfg(test)]
+mod tests;

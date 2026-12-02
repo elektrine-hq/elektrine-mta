@@ -1,0 +1,32 @@
+[package]
+name = "monarch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Standalone RAM-locked Monarch threshold VOPRF and AES-SIV blind oracle daemon and CLI"
+
+[lib]
+name = "monarch"
+path = "src/lib.rs"
+
+[[bin]]
+name = "monarch"
+path = "src/main.rs"
+
+[dependencies]
+data-encoding = { workspace = true, features = ["std"] }
+elektrine-core = { workspace = true, features = ["std"] }
+getrandom = { workspace = true, features = ["std"] }
+httparse.workspace = true
+libc.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+sha2.workspace = true
+subtle = { workspace = true, features = ["std"] }
+tokio.workspace = true
+zeroize = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+uuid = { workspace = true, features = ["std"] }

@@ -1,0 +1,199 @@
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::io::BufReader;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use mta_inbound::attestation::{AttestationIdentity, spawn_attestation_heartbeat};
+use mta_inbound::phoenix_bridge::{
+    ListenerMode, PhoenixBridgeConfig, build_mx_tls_acceptor, serve_phoenix_smtp_listener,
+};
+use mta_inbound::secret_ram::harden_process_ram;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use tokio::net::TcpListener;
+use zeroize::Zeroizing;
+
+fn drop_privileges_if_root(uid: libc::uid_t, gid: libc::gid_t) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: Drops supplementary groups, GID/UID when root, and disables ptrace/dumps via POSIX/Linux syscalls.
+    unsafe {
+        if libc::geteuid() == 0 {
+            if libc::setgroups(0, std::ptr::null()) != 0 {
+                return Err("setgroups failed while dropping privileges".into());
+            }
+            if libc::setresgid(gid, gid, gid) != 0 {
+                return Err("setresgid(10001) failed".into());
+            }
+            if libc::setresuid(uid, uid, uid) != 0 {
+                return Err("setresuid(10001) failed".into());
+            }
+        }
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            return Err("prctl(PR_SET_DUMPABLE, 0) failed".into());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (uid, gid);
+    Ok(())
+}
+
+fn first_non_empty_env(keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        if let Ok(val) = env::var(k) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    harden_process_ram()?;
+
+    let primary_domains: HashSet<String> =
+        first_non_empty_env(&["ELEKTRINE_PRIMARY_DOMAINS", "LOCAL_DOMAINS"])
+            .unwrap_or_else(|| "elektrine.com,elektrine.org".into())
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+    let cert_path = env::var("ELEKTRINE_TLS_CERT")
+        .unwrap_or_else(|_| "/etc/elektrine/tls/fullchain.pem".into());
+    let key_path =
+        env::var("ELEKTRINE_TLS_KEY").unwrap_or_else(|_| "/etc/elektrine/tls/privkey.pem".into());
+
+    let cert_bytes = fs::read(&cert_path)?;
+    let certs: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_reader_iter(&mut BufReader::new(&cert_bytes[..]))
+            .collect::<Result<Vec<_>, _>>()?;
+    let key_bytes = Zeroizing::new(fs::read(&key_path)?);
+    let priv_key = PrivateKeyDer::from_pem_slice(&key_bytes)?;
+
+    let resolved_phoenix_url = first_non_empty_env(&["PHOENIX_BASE_URL"]).or_else(|| {
+        first_non_empty_env(&["MTA_WEBHOOK_URL"]).map(|u| {
+            let stripped = u
+                .strip_suffix("/api/mta/inbound")
+                .unwrap_or_else(|| u.split("/api/mta/").next().unwrap_or(&u));
+            stripped.trim_end_matches('/').to_string()
+        })
+    });
+
+    let phoenix_url = resolved_phoenix_url
+        .ok_or("PHOENIX_BASE_URL or MTA_WEBHOOK_URL is required for inbound MX")?;
+
+    let phoenix_api_key =
+        first_non_empty_env(&["PHOENIX_API_KEY", "MTA_INBOUND_API_KEY", "MTA_API_KEY"])
+            .ok_or("PHOENIX_API_KEY / MTA_API_KEY must be set when PHOENIX_BASE_URL is enabled")?;
+
+    let mx_hostname = first_non_empty_env(&["ELEKTRINE_MX_HOSTNAME", "MTA_DOMAIN"])
+        .unwrap_or_else(|| "mx.elektrine.com".into());
+    let mx_role = first_non_empty_env(&["ELEKTRINE_MX_ROLE"]).unwrap_or_default();
+    let mx_country = first_non_empty_env(&["ELEKTRINE_MX_COUNTRY"]);
+    let attestation_identity = Arc::new(AttestationIdentity::capture(
+        mx_hostname.clone(),
+        mx_role,
+        mx_country,
+        cfg!(target_os = "linux"),
+    )?);
+    let outbound_http_url = first_non_empty_env(&["ELEKTRINE_OUTBOUND_HTTP_URL"]);
+    let outbound_api_key = first_non_empty_env(&[
+        "ELEKTRINE_OUTBOUND_API_KEY",
+        "MTA_HTTP_API_KEY",
+        "MTA_OUTBOUND_API_KEY",
+        "MTA_API_KEY",
+        "PHOENIX_API_KEY",
+    ]);
+    let rspamd_socket_path = env::var("ELEKTRINE_RSPAMD_SOCKET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let require_starttls_port25 = env::var("ELEKTRINE_REQUIRE_STARTTLS_PORT25")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+
+    let tls_acceptor = build_mx_tls_acceptor(certs, priv_key)?;
+    let bridge_cfg = Arc::new(PhoenixBridgeConfig::new(
+        mx_hostname,
+        phoenix_url,
+        phoenix_api_key,
+        outbound_http_url,
+        outbound_api_key,
+        rspamd_socket_path,
+        require_starttls_port25,
+        primary_domains,
+    )?);
+
+    let l587 = match first_non_empty_env(&["ELEKTRINE_SUBMISSION_LISTEN_587"]) {
+        Some(sub_587) => Some(TcpListener::bind(&sub_587).await?),
+        None => None,
+    };
+    let l465 = match first_non_empty_env(&["ELEKTRINE_SMTPS_LISTEN_465"]) {
+        Some(sub_465) => Some(TcpListener::bind(&sub_465).await?),
+        None => None,
+    };
+
+    let listen_25 = env::var("ELEKTRINE_SMTP_LISTEN_V4").unwrap_or_else(|_| "0.0.0.0:25".into());
+    let listener_25 = TcpListener::bind(&listen_25).await?;
+    let extra_v6 = match first_non_empty_env(&["ELEKTRINE_SMTP_LISTEN_V6"]) {
+        Some(v6) => match TcpListener::bind(&v6).await {
+            Ok(l) => Some(l),
+            Err(err) => {
+                eprintln!(
+                    "WARN: could not bind IPv6 SMTP listener {v6}: {err}; continuing on IPv4 only"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    drop_privileges_if_root(10001, 10001)?;
+
+    spawn_attestation_heartbeat(Arc::clone(&bridge_cfg), attestation_identity);
+
+    if let Some(l_v6) = extra_v6 {
+        let tls_v6 = tls_acceptor.clone();
+        let cfg_v6 = Arc::clone(&bridge_cfg);
+        tokio::spawn(async move {
+            let _ =
+                serve_phoenix_smtp_listener(l_v6, tls_v6, ListenerMode::InboundMx25, cfg_v6).await;
+        });
+    }
+
+    if let Some(l587) = l587 {
+        let tls_587 = tls_acceptor.clone();
+        let cfg_587 = Arc::clone(&bridge_cfg);
+        tokio::spawn(async move {
+            let _ = serve_phoenix_smtp_listener(
+                l587,
+                tls_587,
+                ListenerMode::SubmissionStartTls587,
+                cfg_587,
+            )
+            .await;
+        });
+    }
+
+    if let Some(l465) = l465 {
+        let tls_465 = tls_acceptor.clone();
+        let cfg_465 = Arc::clone(&bridge_cfg);
+        tokio::spawn(async move {
+            let _ =
+                serve_phoenix_smtp_listener(l465, tls_465, ListenerMode::ImplicitTls465, cfg_465)
+                    .await;
+        });
+    }
+
+    serve_phoenix_smtp_listener(
+        listener_25,
+        tls_acceptor,
+        ListenerMode::InboundMx25,
+        bridge_cfg,
+    )
+    .await?;
+    Ok(())
+}

@@ -1,0 +1,856 @@
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{Ordering, compiler_fence};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use data_encoding::{BASE64, HEXLOWER};
+use elektrine_core::{
+    BODY_BLOB_LEN, HEADER_BLOB_LEN, KeyEpoch, KtVerifyingKey, MLKEM768_EK_LEN, X25519_KEY_LEN,
+    compute_franking_stamp, compute_sender_origin_hash, padme_length, parse_kt_verifying_key_hex,
+    parse_rsa_public_key_pem, seal_mailbox_hybrid_v4_blob, seal_mailbox_rsa_v2, sha256_bytes,
+    verify_kt_inclusion_proof, zeroize_with_fence,
+};
+use rustls::{ClientConfig as RustlsClientConfig, ServerConfig as RustlsServerConfig};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map as JsonMap, Value as JsonValue, json};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tokio_rustls::client::TlsStream as ClientTlsStream;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::auth_headers::{
+    is_forged_inbound_auth_results, strip_forged_auth_results_from_raw_mime,
+};
+use crate::error::{AirlockError, ZeroizingKey32, parse_or_generate_franking_key_32};
+use crate::secret_ram::SecretRamBuffer;
+use crate::smtp_guard::{
+    MAX_FLOOD_REJECT_WRITERS, MAX_SMTP_CMD_LINE_BYTES, MAX_SMTP_DATA_LINE_BYTES,
+    SMTP_CMD_IDLE_TIMEOUT, SMTP_DATA_LINE_TIMEOUT, SMTP_TLS_HANDSHAKE_TIMEOUT, SmtpFloodGuard,
+    SmtpLineOutcome, accept_resilient, has_bare_cr_in_cmd_line, read_bounded_smtp_line,
+};
+
+pub const MAX_PHOENIX_DATA_BYTES: usize = 25 * 1_048_576;
+
+pub const MAX_SMTP_RECIPIENTS: usize = 100;
+
+pub const MAX_SMTP_AUTH_FAILURES: u32 = 5;
+
+#[derive(Debug, Clone)]
+pub struct SmtpAuthResult {
+    pub authenticated: bool,
+    pub allowed_senders: Option<HashSet<String>>,
+}
+
+pub type CachedDomains = Arc<RwLock<Option<(Instant, HashSet<String>)>>>;
+
+#[derive(Clone)]
+pub struct PhoenixBridgeConfig {
+    pub mx_hostname: String,
+    pub phoenix_base_url: String,
+    pub phoenix_api_key: Arc<Zeroizing<String>>,
+    pub outbound_http_url: Option<String>,
+    pub outbound_api_key: Option<Arc<Zeroizing<String>>>,
+    pub rspamd_socket_path: Option<PathBuf>,
+    pub rspamd_fail_open: bool,
+    pub require_starttls_port25: bool,
+    pub primary_domains: HashSet<String>,
+    pub cached_domains: CachedDomains,
+    pub https_connector: TlsConnector,
+    pub franking_key: Arc<ZeroizingKey32>,
+    pub franking_key_configured: bool,
+    pub kt_verify_pubkey: Option<KtVerifyingKey>,
+    pub burner_master_key: Option<Arc<Zeroizing<[u8; 64]>>>,
+    pub require_edge_seal: bool,
+    pub flood_guard: Arc<SmtpFloodGuard>,
+}
+
+pub(crate) fn parse_hex_64(hex_str: &str) -> Result<[u8; 64], ()> {
+    if hex_str.len() != 128 {
+        return Err(());
+    }
+    let mut out = [0u8; 64];
+    for i in 0..64 {
+        out[i] = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16).map_err(|_| ())?;
+    }
+    Ok(out)
+}
+
+impl PhoenixBridgeConfig {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        mx_hostname: String,
+        phoenix_base_url: String,
+        phoenix_api_key: String,
+        outbound_http_url: Option<String>,
+        outbound_api_key: Option<String>,
+        rspamd_socket_path: Option<PathBuf>,
+        require_starttls_port25: bool,
+        primary_domains: HashSet<String>,
+    ) -> Result<Self, AirlockError> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = RustlsClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|e| AirlockError::TlsConfig(e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let mut franking_env = std::env::var("ELEKTRINE_FRANKING_KEY").ok();
+        let franking_key_configured = franking_env
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty());
+        let franking_key_res = parse_or_generate_franking_key_32(franking_env.as_deref());
+        if let Some(ref mut fk) = franking_env {
+            zeroize_with_fence(fk);
+        }
+        let franking_key = Arc::new(franking_key_res?);
+
+        let kt_verify_pubkey = match std::env::var("ELEKTRINE_KT_VERIFY_PUBKEY_HEX").ok() {
+            Some(raw_hex) if !raw_hex.trim().is_empty() => {
+                Some(parse_kt_verifying_key_hex(&raw_hex).map_err(|_| {
+                    AirlockError::TlsConfig(
+                        "invalid ELEKTRINE_KT_VERIFY_PUBKEY_HEX: expected 64 hex chars".into(),
+                    )
+                })?)
+            }
+            _ => None,
+        };
+
+        let mut burner_env = std::env::var("ELEKTRINE_BURNER_MASTER_KEY_HEX")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("ELEKTRINE_ALIAS_SIV_KEY")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let burner_master_key = match burner_env.as_deref() {
+            Some(raw_hex) if !raw_hex.trim().is_empty() => {
+                let mut key_bytes = parse_hex_64(raw_hex.trim()).map_err(|_| {
+                    AirlockError::TlsConfig(
+                        "invalid ELEKTRINE_BURNER_MASTER_KEY_HEX: expected 128 hex chars".into(),
+                    )
+                })?;
+                let zk = Zeroizing::new(key_bytes);
+                zeroize_with_fence(&mut key_bytes);
+                Some(Arc::new(zk))
+            }
+            _ => None,
+        };
+        if let Some(ref mut bm) = burner_env {
+            zeroize_with_fence(bm);
+        }
+
+        let require_edge_seal = std::env::var("ELEKTRINE_REQUIRE_EDGE_SEAL")
+            .ok()
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
+
+        let rspamd_fail_open = std::env::var("ELEKTRINE_RSPAMD_FAIL_OPEN")
+            .ok()
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
+
+        Ok(Self {
+            mx_hostname,
+            phoenix_base_url: phoenix_base_url.trim_end_matches('/').to_string(),
+            phoenix_api_key: Arc::new(Zeroizing::new(phoenix_api_key)),
+            outbound_http_url: outbound_http_url.map(|u| u.trim_end_matches('/').to_string()),
+            outbound_api_key: outbound_api_key.map(|k| Arc::new(Zeroizing::new(k))),
+            rspamd_socket_path,
+            rspamd_fail_open,
+            require_starttls_port25,
+            primary_domains,
+            cached_domains: Arc::new(RwLock::new(None)),
+            https_connector: TlsConnector::from(Arc::new(client_cfg)),
+            franking_key,
+            franking_key_configured,
+            kt_verify_pubkey,
+            burner_master_key,
+            require_edge_seal,
+            flood_guard: Arc::new(SmtpFloodGuard::from_env()),
+        })
+    }
+
+    pub fn with_kt_verify_pubkey(mut self, key: KtVerifyingKey) -> Self {
+        self.kt_verify_pubkey = Some(key);
+        self
+    }
+
+    pub fn with_rspamd_fail_open(mut self, fail_open: bool) -> Self {
+        self.rspamd_fail_open = fail_open;
+        self
+    }
+
+    pub fn with_franking_key(mut self, mut key: [u8; 32]) -> Self {
+        let zk = ZeroizingKey32(key);
+        zeroize_with_fence(&mut key);
+        self.franking_key = Arc::new(zk);
+        self.franking_key_configured = true;
+        self
+    }
+
+    pub fn without_franking_key(mut self) -> Self {
+        self.franking_key_configured = false;
+        self
+    }
+}
+
+pub fn build_mx_tls_acceptor(
+    cert_chain: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+) -> Result<TlsAcceptor, AirlockError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut server_cfg = RustlsServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| AirlockError::TlsConfig(e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, private_key)
+        .map_err(|e| AirlockError::TlsConfig(e.to_string()))?;
+
+    server_cfg.alpn_protocols = Vec::new();
+    server_cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerMode {
+    InboundMx25,
+    SubmissionStartTls587,
+    ImplicitTls465,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebhookDeliveryOutcome {
+    Accepted250,
+    TempDefer451,
+    PermReject550,
+}
+
+mod http_client;
+mod mime;
+mod sealing;
+mod smtp;
+
+pub(crate) use http_client::*;
+pub(crate) use mime::*;
+pub use mime::{
+    ExtractedMimeAttachment, ParsedInboundMime, build_preview_snippet, parse_rfc5322_for_phoenix,
+    parse_rfc5322_for_phoenix_with_policy, truncate_references_utf8,
+};
+pub(crate) use sealing::*;
+pub use smtp::serve_phoenix_smtp_listener;
+pub(crate) use smtp::*;
+
+#[derive(Debug, Clone)]
+pub enum EdgeSealConfig {
+    HybridPqV4 {
+        epoch: KeyEpoch,
+        x25519_pub: [u8; X25519_KEY_LEN],
+        mlkem768_ek: Box<[u8; MLKEM768_EK_LEN]>,
+        kt_proof: Option<JsonValue>,
+    },
+    RsaOaepV2 {
+        rsa_spki_pem: String,
+        kt_proof: Option<JsonValue>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct RecipientVerification {
+    pub exists: bool,
+    pub edge_seal: Option<EdgeSealConfig>,
+}
+
+pub fn parse_edge_seal_config(val: &JsonValue) -> Result<Option<EdgeSealConfig>, AirlockError> {
+    let Some(raw_es) = val.get("edge_seal") else {
+        return Ok(None);
+    };
+    if raw_es.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = raw_es.as_object() else {
+        return Err(AirlockError::Io(io::Error::other(
+            "verify-recipient edge_seal must be an object or null",
+        )));
+    };
+
+    let suite = obj.get("suite").and_then(|v| v.as_str()).unwrap_or("");
+    let version = obj.get("version").and_then(|v| v.as_u64());
+    let kt_proof = obj.get("kt_proof").filter(|v| !v.is_null()).cloned();
+
+    match (suite, version) {
+        ("hybrid_x25519_mlkem768_xchacha20", Some(4) | None) => {
+            let epoch_raw = obj.get("epoch").and_then(|v| v.as_u64()).unwrap_or(1);
+            let epoch_u8 = u8::try_from(epoch_raw).map_err(|_| {
+                AirlockError::Io(io::Error::other("invalid epoch in edge_seal descriptor"))
+            })?;
+            let epoch = KeyEpoch::new(epoch_u8).map_err(|_| {
+                AirlockError::Io(io::Error::other("zero epoch in edge_seal descriptor"))
+            })?;
+
+            let x_b64 = obj
+                .get("x25519_pub")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    AirlockError::Io(io::Error::other("missing x25519_pub in edge_seal"))
+                })?;
+            let x_vec = BASE64.decode(x_b64.trim().as_bytes()).map_err(|_| {
+                AirlockError::Io(io::Error::other("invalid base64 x25519_pub in edge_seal"))
+            })?;
+            if x_vec.len() != X25519_KEY_LEN {
+                return Err(AirlockError::Io(io::Error::other(
+                    "invalid x25519_pub length in edge_seal",
+                )));
+            }
+            let mut x25519_pub = [0u8; X25519_KEY_LEN];
+            x25519_pub.copy_from_slice(&x_vec);
+
+            let ek_b64 = obj
+                .get("mlkem768_ek")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    AirlockError::Io(io::Error::other("missing mlkem768_ek in edge_seal"))
+                })?;
+            let ek_vec = BASE64.decode(ek_b64.trim().as_bytes()).map_err(|_| {
+                AirlockError::Io(io::Error::other("invalid base64 mlkem768_ek in edge_seal"))
+            })?;
+            if ek_vec.len() != MLKEM768_EK_LEN {
+                return Err(AirlockError::Io(io::Error::other(
+                    "invalid mlkem768_ek length in edge_seal",
+                )));
+            }
+            let mlkem768_ek: Box<[u8; MLKEM768_EK_LEN]> = ek_vec
+                .into_boxed_slice()
+                .try_into()
+                .map_err(|_| AirlockError::Io(io::Error::other("mlkem768_ek box length error")))?;
+
+            Ok(Some(EdgeSealConfig::HybridPqV4 {
+                epoch,
+                x25519_pub,
+                mlkem768_ek,
+                kt_proof,
+            }))
+        }
+        ("rsa_oaep_sha256_aes256gcm", Some(2) | None) => {
+            let pem = obj
+                .get("rsa_spki_pem")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    AirlockError::Io(io::Error::other("missing rsa_spki_pem in edge_seal"))
+                })?
+                .trim();
+            parse_rsa_public_key_pem(pem).map_err(|_| {
+                AirlockError::Io(io::Error::other("invalid rsa_spki_pem in edge_seal"))
+            })?;
+            Ok(Some(EdgeSealConfig::RsaOaepV2 {
+                rsa_spki_pem: pem.to_string(),
+                kt_proof,
+            }))
+        }
+        _ => Err(AirlockError::Io(io::Error::other(format!(
+            "unsupported edge_seal suite {suite:?} version {version:?}"
+        )))),
+    }
+}
+
+pub fn verify_edge_seal_kt_proof(
+    email: &str,
+    edge_seal: &EdgeSealConfig,
+    kt_key: &KtVerifyingKey,
+) -> Result<(), AirlockError> {
+    verify_edge_seal_kt_proof_with_burner(email, edge_seal, kt_key, None)
+}
+
+pub fn verify_edge_seal_kt_proof_with_burner(
+    email: &str,
+    edge_seal: &EdgeSealConfig,
+    kt_key: &KtVerifyingKey,
+    burner_master_key: Option<&[u8; 64]>,
+) -> Result<(), AirlockError> {
+    let (expected_kind, expected_fp_bytes, kt_proof_opt): (u8, [u8; 32], Option<&JsonValue>) =
+        match edge_seal {
+            EdgeSealConfig::HybridPqV4 {
+                x25519_pub,
+                mlkem768_ek,
+                kt_proof,
+                ..
+            } => {
+                let mut combined = Vec::with_capacity(X25519_KEY_LEN + MLKEM768_EK_LEN);
+                combined.extend_from_slice(x25519_pub);
+                combined.extend_from_slice(mlkem768_ek.as_slice());
+                (3u8, sha256_bytes(&combined), kt_proof.as_ref())
+            }
+            EdgeSealConfig::RsaOaepV2 {
+                rsa_spki_pem,
+                kt_proof,
+            } => {
+                let der_b64: String = rsa_spki_pem
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+                    .collect();
+                let der = BASE64.decode(der_b64.as_bytes()).map_err(|_| {
+                    AirlockError::Io(io::Error::other("invalid RSA SPKI PEM for KT check"))
+                })?;
+                (2u8, sha256_bytes(&der), kt_proof.as_ref())
+            }
+        };
+
+    let kt_target_addr: String = if let Some(mk) = burner_master_key {
+        if let Ok(decoded) = elektrine_core::decode_stateless_burner_alias(mk, email, None) {
+            let mut commit_input = Vec::with_capacity(23 + 16);
+            commit_input.extend_from_slice(b"elektrine-burner-kt-v1:");
+            commit_input.extend_from_slice(&decoded.account_uuid);
+            let digest_hex = HEXLOWER.encode(&sha256_bytes(&commit_input));
+            format!("_burner-acct-{digest_hex}@elektrine.internal")
+        } else {
+            email.to_string()
+        }
+    } else {
+        email.to_string()
+    };
+
+    let Some(kt_val) = kt_proof_opt else {
+        return Err(AirlockError::Io(io::Error::other(
+            "missing kt_proof in edge_seal when KT verification is enabled",
+        )));
+    };
+
+    let head = kt_val
+        .get("head")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("missing head in edge_seal kt_proof")))?;
+    let proof = kt_val
+        .get("proof")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("missing proof in edge_seal kt_proof")))?;
+
+    let tree_size = head
+        .get("size")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof head.size")))?;
+    let head_timestamp = head
+        .get("timestamp")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof head.timestamp")))?;
+    let root_b64 = head
+        .get("root")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof head.root")))?;
+    let sig_b64 = head
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof head.signature")))?;
+
+    let root_vec = BASE64
+        .decode(root_b64.trim().as_bytes())
+        .map_err(|_| AirlockError::Io(io::Error::other("invalid base64 kt_proof head.root")))?;
+    let head_root: [u8; 32] = root_vec
+        .try_into()
+        .map_err(|_| AirlockError::Io(io::Error::other("kt_proof head.root must be 32 bytes")))?;
+
+    let sig_vec = BASE64.decode(sig_b64.trim().as_bytes()).map_err(|_| {
+        AirlockError::Io(io::Error::other("invalid base64 kt_proof head.signature"))
+    })?;
+    let head_sig: [u8; 64] = sig_vec.try_into().map_err(|_| {
+        AirlockError::Io(io::Error::other("kt_proof head.signature must be 64 bytes"))
+    })?;
+
+    let leaf_b64 = proof
+        .get("leaf")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof proof.leaf")))?;
+    let leaf = BASE64
+        .decode(leaf_b64.trim().as_bytes())
+        .map_err(|_| AirlockError::Io(io::Error::other("invalid base64 kt_proof proof.leaf")))?;
+    let position = proof
+        .get("position")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof proof.position")))?;
+    let raw_path = proof
+        .get("path")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof proof.path")))?;
+
+    let mut audit_path = Vec::with_capacity(raw_path.len());
+    for entry in raw_path {
+        let s = entry
+            .as_str()
+            .ok_or_else(|| AirlockError::Io(io::Error::other("non-string kt_proof path item")))?;
+        let bytes = BASE64
+            .decode(s.trim().as_bytes())
+            .map_err(|_| AirlockError::Io(io::Error::other("invalid base64 kt_proof path item")))?;
+        let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+            AirlockError::Io(io::Error::other("kt_proof path item must be 32 bytes"))
+        })?;
+        audit_path.push(arr);
+    }
+
+    verify_kt_inclusion_proof(
+        kt_key,
+        &kt_target_addr,
+        expected_kind,
+        &expected_fp_bytes,
+        tree_size,
+        &head_root,
+        head_timestamp,
+        &head_sig,
+        &leaf,
+        position,
+        &audit_path,
+    )
+    .map_err(|_| {
+        AirlockError::Io(io::Error::other(
+            "edge_seal Key Transparency inclusion proof verification failed",
+        ))
+    })
+}
+
+pub(crate) fn parse_verify_recipient_response(
+    status: u16,
+    resp: &[u8],
+) -> Result<RecipientVerification, AirlockError> {
+    match status {
+        200..=299 => {
+            let v = serde_json::from_slice::<JsonValue>(resp).map_err(|e| {
+                AirlockError::Io(io::Error::other(format!(
+                    "verify-recipient returned invalid JSON: {e}"
+                )))
+            })?;
+            let exists = v.get("exists").and_then(|b| b.as_bool()).ok_or_else(|| {
+                AirlockError::Io(io::Error::other(
+                    "verify-recipient response missing boolean 'exists'",
+                ))
+            })?;
+            let edge_seal = if exists {
+                parse_edge_seal_config(&v)?
+            } else {
+                None
+            };
+            Ok(RecipientVerification { exists, edge_seal })
+        }
+        404 => Ok(RecipientVerification {
+            exists: false,
+            edge_seal: None,
+        }),
+        _ => Err(AirlockError::Io(io::Error::other(format!(
+            "verify-recipient returned HTTP {status}"
+        )))),
+    }
+}
+
+pub(crate) fn parse_smtp_auth_response(
+    status: u16,
+    resp: &[u8],
+) -> Result<SmtpAuthResult, AirlockError> {
+    match status {
+        200..=299 => {
+            let v = serde_json::from_slice::<JsonValue>(resp).map_err(|e| {
+                AirlockError::Io(io::Error::other(format!(
+                    "mta/auth returned invalid JSON: {e}"
+                )))
+            })?;
+            match v.get("authenticated").and_then(|b| b.as_bool()) {
+                Some(true) => {
+                    let allowed_senders =
+                        v.get("allowed_senders")
+                            .and_then(|a| a.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| item.as_str())
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                                    .filter(|s| !s.is_empty())
+                                    .collect::<HashSet<String>>()
+                            });
+                    Ok(SmtpAuthResult {
+                        authenticated: true,
+                        allowed_senders,
+                    })
+                }
+                Some(false) => Ok(SmtpAuthResult {
+                    authenticated: false,
+                    allowed_senders: None,
+                }),
+                None => Err(AirlockError::Io(io::Error::other(
+                    "mta/auth response missing boolean 'authenticated'",
+                ))),
+            }
+        }
+        401 | 403 => Ok(SmtpAuthResult {
+            authenticated: false,
+            allowed_senders: None,
+        }),
+        _ => Err(AirlockError::Io(io::Error::other(format!(
+            "mta/auth returned HTTP {status}"
+        )))),
+    }
+}
+
+impl PhoenixBridgeConfig {
+    pub async fn publish_ram_attestation(
+        &self,
+        json_body: &[u8],
+    ) -> Result<(u16, Zeroizing<Vec<u8>>), AirlockError> {
+        http_json_request(
+            &self.https_connector,
+            &self.phoenix_base_url,
+            "POST",
+            "/api/mta/attestation",
+            &self.phoenix_api_key,
+            Some(json_body),
+            Duration::from_secs(10),
+        )
+        .await
+    }
+
+    pub async fn verify_recipient(&self, email: &str) -> Result<bool, AirlockError> {
+        self.verify_recipient_with_seal(email)
+            .await
+            .map(|r| r.exists)
+    }
+
+    pub async fn verify_recipient_with_seal(
+        &self,
+        email: &str,
+    ) -> Result<RecipientVerification, AirlockError> {
+        let body = serde_json::to_vec(&json!({ "email": email }))
+            .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?;
+        let (status, resp) = http_json_request(
+            &self.https_connector,
+            &self.phoenix_base_url,
+            "POST",
+            "/api/mta/verify-recipient",
+            &self.phoenix_api_key,
+            Some(&body),
+            Duration::from_secs(10),
+        )
+        .await?;
+
+        let verified = parse_verify_recipient_response(status, &resp)?;
+        if verified.exists && self.require_edge_seal && verified.edge_seal.is_none() {
+            return Err(AirlockError::Io(io::Error::other(
+                "edge_seal required for recipient but server omitted it",
+            )));
+        }
+        if let (Some(kt_key), Some(edge_seal)) =
+            (self.kt_verify_pubkey.as_ref(), verified.edge_seal.as_ref())
+        {
+            verify_edge_seal_kt_proof_with_burner(
+                email,
+                edge_seal,
+                kt_key,
+                self.burner_master_key.as_deref().map(|k| &**k),
+            )?;
+        }
+        Ok(verified)
+    }
+
+    pub async fn verify_smtp_auth(
+        &self,
+        username: &str,
+        password: &str,
+        client_ip: IpAddr,
+    ) -> Result<SmtpAuthResult, AirlockError> {
+        let body = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "username": username,
+                "password": password,
+                "client_ip": client_ip.to_string(),
+            }))
+            .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?,
+        );
+        let (status, resp) = http_json_request(
+            &self.https_connector,
+            &self.phoenix_base_url,
+            "POST",
+            "/api/mta/auth",
+            &self.phoenix_api_key,
+            Some(&body),
+            Duration::from_secs(10),
+        )
+        .await?;
+
+        parse_smtp_auth_response(status, &resp)
+    }
+
+    pub async fn authenticate_user(
+        &self,
+        username: &str,
+        password: &str,
+        client_ip: IpAddr,
+    ) -> Result<SmtpAuthResult, AirlockError> {
+        self.verify_smtp_auth(username, password, client_ip).await
+    }
+
+    pub async fn hosted_domains_snapshot(&self, verified_rcpts: &[String]) -> HashSet<String> {
+        let mut set = self.primary_domains.clone();
+        let needs_fetch = {
+            let guard = self.cached_domains.read().await;
+            if let Some((fetched_at, ref cached)) = *guard
+                && fetched_at.elapsed() < Duration::from_secs(60)
+            {
+                set.extend(cached.iter().cloned());
+                false
+            } else {
+                true
+            }
+        };
+
+        if needs_fetch
+            && let Ok((200, resp)) = http_json_request(
+                &self.https_connector,
+                &self.phoenix_base_url,
+                "GET",
+                "/api/mta/domains",
+                &self.phoenix_api_key,
+                None,
+                Duration::from_secs(5),
+            )
+            .await
+            && let Ok(val) = serde_json::from_slice::<JsonValue>(&resp)
+            && let Some(arr) = val.get("domains").and_then(|d| d.as_array())
+        {
+            let mut fetched = self.primary_domains.clone();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let dom = s.trim().to_ascii_lowercase();
+                    if !dom.is_empty() {
+                        fetched.insert(dom.clone());
+                        set.insert(dom);
+                    }
+                }
+            }
+            let mut w = self.cached_domains.write().await;
+            *w = Some((Instant::now(), fetched));
+        }
+
+        for rcpt in verified_rcpts {
+            if let Some((_, dom)) = rcpt.rsplit_once('@') {
+                let clean = dom.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    set.insert(clean);
+                }
+            }
+        }
+        set
+    }
+
+    pub async fn is_hosted_domain(&self, domain: &str) -> bool {
+        let lower = domain.trim().to_ascii_lowercase();
+        if self.primary_domains.contains(&lower) {
+            return true;
+        }
+        {
+            let guard = self.cached_domains.read().await;
+            if let Some((fetched_at, ref set)) = *guard
+                && fetched_at.elapsed() < Duration::from_secs(60)
+            {
+                return set.contains(&lower);
+            }
+        }
+        if let Ok((200, resp)) = http_json_request(
+            &self.https_connector,
+            &self.phoenix_base_url,
+            "GET",
+            "/api/mta/domains",
+            &self.phoenix_api_key,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+            && let Ok(val) = serde_json::from_slice::<JsonValue>(&resp)
+            && let Some(arr) = val.get("domains").and_then(|d| d.as_array())
+        {
+            let mut set = self.primary_domains.clone();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    set.insert(s.trim().to_ascii_lowercase());
+                }
+            }
+            let found = set.contains(&lower);
+            let mut w = self.cached_domains.write().await;
+            *w = Some((Instant::now(), set));
+            return found;
+        }
+        false
+    }
+
+    pub async fn post_inbound_webhook(
+        &self,
+        payload_bytes: &[u8],
+    ) -> Result<WebhookDeliveryOutcome, AirlockError> {
+        let (status, _) = http_json_request(
+            &self.https_connector,
+            &self.phoenix_base_url,
+            "POST",
+            "/api/mta/inbound",
+            &self.phoenix_api_key,
+            Some(payload_bytes),
+            Duration::from_secs(30),
+        )
+        .await?;
+
+        match status {
+            200..=299 => Ok(WebhookDeliveryOutcome::Accepted250),
+            429 | 500..=599 => Ok(WebhookDeliveryOutcome::TempDefer451),
+            _ => Ok(WebhookDeliveryOutcome::PermReject550),
+        }
+    }
+
+    pub async fn relay_authenticated_outbound(
+        &self,
+        mail_from: &str,
+        rcpts: &[String],
+        raw_mime: &[u8],
+    ) -> Result<(), AirlockError> {
+        let (Some(url), Some(key)) = (&self.outbound_http_url, &self.outbound_api_key) else {
+            return Err(AirlockError::Io(io::Error::other(
+                "outbound relay URL not configured",
+            )));
+        };
+        let mut raw_b64 = BASE64.encode(raw_mime);
+        let body = Zeroizing::new(
+            serde_json::to_vec(&json!({
+                "raw_base64": raw_b64,
+                "from": mail_from,
+                "to": rcpts,
+            }))
+            .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?,
+        );
+        zeroize_with_fence(&mut raw_b64);
+
+        let (status, _) = http_json_request(
+            &self.https_connector,
+            url,
+            "POST",
+            "/api/v1/send",
+            key,
+            Some(&body),
+            Duration::from_secs(45),
+        )
+        .await?;
+
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(AirlockError::Io(io::Error::other(format!(
+                "outbound HTTP relay returned {status}"
+            ))))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

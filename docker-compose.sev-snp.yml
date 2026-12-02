@@ -1,0 +1,6 @@
+# Optional Compose override automatically applied by scripts/deploy/mta_deploy.sh
+# when /dev/sev-guest is present on an AMD SEV-SNP confidential VM host.
+services:
+  mta-inbound:
+    devices:
+      - /dev/sev-guest:/dev/sev-guest:rwm
