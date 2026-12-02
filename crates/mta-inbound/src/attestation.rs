@@ -276,13 +276,14 @@ fn probe_memfd_secret() -> bool {
 }
 
 fn read_boot_id() -> String {
+    let instance_id = uuid::Uuid::new_v4();
     if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() && trimmed.len() <= 128 {
-            return trimmed.to_string();
+        if !trimmed.is_empty() && trimmed.len() <= 90 {
+            return format!("{trimmed}:{instance_id}");
         }
     }
-    uuid::Uuid::new_v4().to_string()
+    instance_id.to_string()
 }
 
 fn read_kernel_release() -> String {
@@ -669,5 +670,55 @@ mod tests {
 
         buf[0..4].copy_from_slice(&1u32.to_le_bytes());
         assert!(encode_sev_guest_response(&buf).is_none());
+    }
+
+    #[test]
+    fn capture_generates_unique_boot_id_per_process_instance() {
+        let id1 = AttestationIdentity::capture(
+            "mx.elektrine.com".to_string(),
+            "primary".to_string(),
+            Some("BG".to_string()),
+            false,
+        )
+        .expect("capture first identity");
+        let id2 = AttestationIdentity::capture(
+            "mx.elektrine.com".to_string(),
+            "primary".to_string(),
+            Some("BG".to_string()),
+            false,
+        )
+        .expect("capture second identity");
+
+        let live = LiveMeasurements {
+            attested_at: "2026-12-02T20:00:00Z".to_string(),
+            swap_bytes: 0,
+            readonly_root: true,
+            rlimit_core_zero: true,
+            sev_snp_report: None,
+        };
+        let p1 = id1.sign_measurements(LiveMeasurements {
+            attested_at: live.attested_at.clone(),
+            swap_bytes: live.swap_bytes,
+            readonly_root: live.readonly_root,
+            rlimit_core_zero: live.rlimit_core_zero,
+            sev_snp_report: None,
+        });
+        let p2 = id2.sign_measurements(live);
+
+        let b1 = p1["measurements"]["boot_id"].as_str().unwrap();
+        let b2 = p2["measurements"]["boot_id"].as_str().unwrap();
+        assert!(!b1.is_empty() && b1.len() <= 128);
+        assert!(!b2.is_empty() && b2.len() <= 128);
+        assert_ne!(b1, b2);
+        assert_ne!(p1["public_key"], p2["public_key"]);
+
+        if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 90 {
+                let prefix = format!("{trimmed}:");
+                assert!(b1.starts_with(&prefix));
+                assert!(b2.starts_with(&prefix));
+            }
+        }
     }
 }

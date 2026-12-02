@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::BufReader;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -48,6 +50,32 @@ fn first_non_empty_env(keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+async fn bind_v6_listener(addr_str: &str) -> std::io::Result<TcpListener> {
+    if let Ok(std::net::SocketAddr::V6(v6_addr)) = addr_str.parse::<std::net::SocketAddr>() {
+        let socket = tokio::net::TcpSocket::new_v6()?;
+        socket.set_reuseaddr(true)?;
+        #[cfg(unix)]
+        // SAFETY: `socket` owns a valid IPv6 TCP file descriptor for the duration of this call,
+        // and `&raw const only` points to an initialized `c_int` of size `sizeof::<c_int>()`.
+        unsafe {
+            let only: libc::c_int = 1;
+            let rc = libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                (&raw const only).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        socket.bind(std::net::SocketAddr::V6(v6_addr))?;
+        return socket.listen(1024);
+    }
+    TcpListener::bind(addr_str).await
 }
 
 #[tokio::main]
@@ -140,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listen_25 = env::var("ELEKTRINE_SMTP_LISTEN_V4").unwrap_or_else(|_| "0.0.0.0:25".into());
     let listener_25 = TcpListener::bind(&listen_25).await?;
     let extra_v6 = match first_non_empty_env(&["ELEKTRINE_SMTP_LISTEN_V6"]) {
-        Some(v6) => match TcpListener::bind(&v6).await {
+        Some(v6) => match bind_v6_listener(&v6).await {
             Ok(l) => Some(l),
             Err(err) => {
                 eprintln!(
@@ -196,4 +224,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bind_v6_listener_coexists_with_ipv4_same_port() {
+        let v4 = TcpListener::bind("0.0.0.0:0").await.expect("bind ipv4");
+        let port = v4.local_addr().expect("v4 local addr").port();
+        match bind_v6_listener(&format!("[::]:{port}")).await {
+            Ok(_v6) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+                ) => {}
+            Err(err) => panic!("expected coexistence or missing IPv6, got {err}"),
+        }
+    }
 }
