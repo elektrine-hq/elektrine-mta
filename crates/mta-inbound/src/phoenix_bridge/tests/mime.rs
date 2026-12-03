@@ -357,3 +357,21 @@ fn extract_mime_filename_rfc5322_rfc2231_edge_cases() {
     assert_eq!(parsed_single_ct.attachments.len(), 1);
     assert_eq!(parsed_single_ct.attachments[0].filename, "hello'");
 }
+
+#[test]
+fn streaming_preview_snippet_handles_large_inputs_in_o1_memory() {
+    let ws_dense = "a ".repeat(1_000_000);
+    let snippet = build_preview_snippet(Some(&ws_dense), None);
+    assert_eq!(snippet.chars().count(), 200);
+    assert!(snippet.starts_with("a a a a "));
+
+    let mut html_large = String::from("<style>body{color:red}</style><script>alert(1)</script>");
+    for _ in 0..50_000 {
+        html_large.push_str("<p>Hello&nbsp;&amp;&nbsp;World</p>");
+    }
+    let html_snippet = build_preview_snippet(None, Some(&html_large));
+    assert_eq!(html_snippet.chars().count(), 200);
+    assert!(html_snippet.starts_with("Hello & World Hello & World"));
+    assert!(!html_snippet.contains("alert"));
+    assert!(!html_snippet.contains("color:red"));
+}

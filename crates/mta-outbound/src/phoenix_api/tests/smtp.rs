@@ -1361,7 +1361,789 @@ async fn tls_connector_cache_and_same_domain_multi_rcpt_batching() {
 
     let mut ring = srv.deferral_ring.lock().await;
     assert_eq!(ring.items.len(), 1);
-    while let Some((_mf, _rt, mut mime, _att)) = ring.pop_due() {
-        zeroize_with_fence(&mut *mime);
+    while let Some(mut popped) = ring.pop_due() {
+        zeroize_with_fence(&mut *popped.mime_bytes);
     }
+}
+
+#[tokio::test]
+async fn high4_deferral_drainer_is_concurrent_respects_per_domain_cap_and_deadline() {
+    let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_port = smtp_listener.local_addr().unwrap().port();
+    let fast_delivered = Arc::new(tokio::sync::Notify::new());
+    let fast_delivered_srv = Arc::clone(&fast_delivered);
+    let slow_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let slow_started_srv = Arc::clone(&slow_started);
+
+    let smtp_handle = tokio::spawn(async move {
+        while let Ok((sock, _)) = smtp_listener.accept().await {
+            let fast_notify = Arc::clone(&fast_delivered_srv);
+            let slow_cnt = Arc::clone(&slow_started_srv);
+            tokio::spawn(async move {
+                let (rh, mut wh) = sock.into_split();
+                let mut reader = BufReader::new(rh);
+                let _ = wh.write_all(b"220 mock-mx.example ESMTP\r\n").await;
+                let _ = wh.flush().await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let upper = line.trim().to_ascii_uppercase();
+                    if upper.starts_with("EHLO") || upper.starts_with("MAIL FROM") {
+                        let _ = wh.write_all(b"250 OK\r\n").await;
+                    } else if upper.starts_with("RCPT TO:") {
+                        if upper.contains("SLOW.TARPIT") {
+                            slow_cnt.fetch_add(1, Ordering::SeqCst);
+                            // Tarpit: hold connection open without replying.
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            break;
+                        } else {
+                            let _ = wh.write_all(b"250 OK\r\n").await;
+                        }
+                    } else if upper == "DATA" {
+                        let _ = wh.write_all(b"354 Go\r\n").await;
+                        let _ = wh.flush().await;
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == ".\r\n"
+                            {
+                                break;
+                            }
+                        }
+                        let _ = wh.write_all(b"250 OK\r\n").await;
+                        fast_notify.notify_one();
+                    } else if upper == "QUIT" {
+                        let _ = wh.write_all(b"221 Bye\r\n").await;
+                        let _ = wh.flush().await;
+                        break;
+                    }
+                    let _ = wh.flush().await;
+                }
+            });
+        }
+    });
+
+    let mut cfg = base_test_outbound_cfg("high4-concurrent-key");
+    cfg.smtp_port_override = Some(smtp_port);
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+
+    // Enqueue 3 due items to slow.tarpit (exceeding per-domain cap of 2) followed
+    // by 1 due item to fast.example.
+    {
+        let mut ring = srv.deferral_ring.lock().await;
+        let shared = ring
+            .encrypt_shared_mime(b"From: a@elektrine.com\r\nSubject: Hi\r\n\r\nBody\r\n")
+            .unwrap();
+        for i in 0..3 {
+            ring.push_with_shared_mime(
+                "a@elektrine.com".into(),
+                format!("u{i}@slow.tarpit"),
+                "elektrine.com".into(),
+                Arc::clone(&shared),
+                0,
+                Duration::ZERO,
+                false,
+            )
+            .unwrap();
+        }
+        ring.push_with_shared_mime(
+            "a@elektrine.com".into(),
+            "ok@fast.example".into(),
+            "elektrine.com".into(),
+            shared,
+            0,
+            Duration::ZERO,
+            false,
+        )
+        .unwrap();
+    }
+
+    srv.drain_due_deferrals().await;
+
+    // Fast domain MUST complete promptly even though slow.tarpit is stalled!
+    tokio::time::timeout(Duration::from_secs(2), fast_delivered.notified())
+        .await
+        .expect("healthy domain must not be blocked by slow.tarpit in deferral drainer");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // At most MAX_DEFERRAL_PER_DOMAIN_CONCURRENCY (2) slow.tarpit tasks may run concurrently;
+    // the 3rd slow.tarpit item must still be waiting in the ring.
+    assert_eq!(slow_started.load(Ordering::SeqCst), MAX_DEFERRAL_PER_DOMAIN_CONCURRENCY);
+    assert_eq!(srv.deferral_ring.lock().await.items.len(), 1);
+
+    // Overall wall-clock deadline on deliver_domain_recipients_with_deadline cancels stalled peer.
+    let res = srv
+        .deliver_domain_recipients_with_deadline(
+            "a@elektrine.com",
+            &["stall@slow.tarpit".to_string()],
+            "slow.tarpit",
+            b"Subject: Deadline\r\n\r\nBody\r\n",
+            Duration::from_millis(150),
+        )
+        .await;
+    assert_eq!(res.len(), 1);
+    assert!(
+        matches!(res[0].1, Err(DispatcherError::RemoteTempDeferral4xx(ref m)) if m.contains("deadline")),
+        "expected deadline deferral, got: {:?}",
+        res[0].1
+    );
+
+    smtp_handle.abort();
+}
+
+#[test]
+fn high5_and_med12_ram_ring_deduplicates_bytes_enforces_budget_and_encrypts_envelope() {
+    let mut ring = HttpRamDeferralRing::with_max_bytes(8_192).unwrap();
+    let payload_bytes = vec![b'X'; 4_096];
+    let shared = ring.encrypt_shared_mime(&payload_bytes).unwrap();
+
+    // Pushing 5 recipients sharing one Arc<EncryptedDeferredMime> counts the 4 KiB
+    // payload ONCE, fitting easily under the 8 KiB budget!
+    for i in 0..5 {
+        ring.push_with_shared_mime(
+            "secret-sender@elektrine.com".into(),
+            format!("secret-rcpt-{i}@external.org"),
+            "elektrine.com".into(),
+            Arc::clone(&shared),
+            0,
+            Duration::ZERO,
+            false,
+        )
+        .expect("shared MIME across 5 recipients must stay within 8 KiB budget");
+    }
+    assert_eq!(ring.items.len(), 5);
+    assert_eq!(ring.total_blob_bytes, 4_096 + 16);
+    assert!(ring.total_bytes() < 8_192);
+
+    // MED-12: Verify neither mail_from nor rcpt_to appears in plaintext inside RAM ring.
+    for item in &ring.items {
+        assert!(
+            !item
+                .envelope_ciphertext
+                .windows(b"secret-sender".len())
+                .any(|w| w == b"secret-sender"),
+            "mail_from must be AEAD-encrypted inside RAM ring"
+        );
+        assert!(
+            !item
+                .envelope_ciphertext
+                .windows(b"secret-rcpt".len())
+                .any(|w| w == b"secret-rcpt"),
+            "rcpt_to must be AEAD-encrypted inside RAM ring"
+        );
+    }
+
+    // Pushing a second distinct 5 KiB payload exceeds the 8 KiB byte budget and rejects cleanly.
+    let too_big = vec![b'Y'; 5_000];
+    assert!(
+        ring.encrypt_shared_mime(&too_big).is_err(),
+        "ring must reject when MAX_RAM_RING_BYTES budget would be exceeded"
+    );
+
+    // Popping all 5 recipients releases both envelope and shared blob accounting back to 0.
+    for _ in 0..5 {
+        let popped = ring.pop_due().expect("pop due item");
+        assert_eq!(popped.mail_from, "secret-sender@elektrine.com");
+        assert!(popped.rcpt_to.starts_with("secret-rcpt-"));
+    }
+    assert_eq!(ring.total_bytes(), 0);
+    assert!(ring.blob_refs.is_empty());
+}
+
+#[tokio::test]
+async fn high5_high6_and_med12_http_route_caps_health_close_newlines_and_hmac() {
+    use ::monarch::http::{HmacReplayVerifier, compute_http_hmac_sha256_hex};
+
+    let secret = "outbound-sec-test-key";
+    let srv = PhoenixOutboundServer::new_with_monarch_and_hmac(
+        base_test_outbound_cfg(secret),
+        MonarchBlindOracleConfig::default(),
+        HmacReplayVerifier::new(Zeroizing::new(secret.as_bytes().to_vec()), true),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn({
+        let srv = Arc::clone(&srv);
+        async move {
+            let _ = srv.serve_http(listener).await;
+        }
+    });
+
+    // HIGH-6: GET /health forces Connection: close even if client asks for keep-alive.
+    {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut resp))
+            .await
+            .expect("GET /health must close connection immediately")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.to_ascii_lowercase().contains("connection: close"));
+    }
+
+    // HIGH-6: Multiple leading blank lines rejected with 400.
+    {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"\r\n\r\nGET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 400 "), "got: {text}");
+    }
+
+    // MED-12: Unsigned authenticated request rejected when require_hmac = true.
+    let (st, _) = raw_http_call(addr, "GET", "/status", Some(secret), None).await;
+    assert_eq!(st, 401);
+
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+
+    let signed_request = |method: &str, path: &str, nonce: &str, body: &[u8]| {
+        let sig = compute_http_hmac_sha256_hex(secret.as_bytes(), method, path, &now_ts, nonce, body);
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {secret}\r\n\
+             X-Elektrine-Timestamp: {now_ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+             X-Elektrine-Signature: {sig}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let body_owned = body.to_vec();
+        async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(head.as_bytes()).await.unwrap();
+            if !body_owned.is_empty() {
+                // Server may reject early (e.g. 413) and close before reading the body.
+                let _ = s.write_all(&body_owned).await;
+            }
+            let mut resp = Vec::new();
+            let _ = s.read_to_end(&mut resp).await;
+            let text = String::from_utf8_lossy(&resp);
+            text.lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap()
+        }
+    };
+
+    // Valid signed GET /status succeeds, replayed nonce fails 401.
+    assert_eq!(signed_request("GET", "/status", "out-nonce-0001", b"").await, 200);
+    assert_eq!(signed_request("GET", "/status", "out-nonce-0001", b"").await, 401);
+
+    // HIGH-5: Route-specific body caps: GET with Content-Length > 0 -> 413; DKIM PUT > 64 KiB -> 413.
+    assert_eq!(signed_request("GET", "/status", "out-nonce-0002", b"hello").await, 413);
+    assert_eq!(
+        signed_request("DELETE", "/api/v1/dkim/domains/custom.example", "out-nonce-0003", b"x").await,
+        413
+    );
+    let oversized_dkim = vec![b'A'; 70_000];
+    assert_eq!(
+        signed_request(
+            "PUT",
+            "/api/v1/dkim/domains/custom.example",
+            "out-nonce-0004",
+            &oversized_dkim
+        )
+        .await,
+        413
+    );
+
+    // HIGH-5: Recipient cap > MAX_RECIPIENTS_PER_REQUEST (100) rejected with 400.
+    let too_many_rcpts: Vec<String> = (0..=MAX_RECIPIENTS_PER_REQUEST)
+        .map(|i| format!("user{i}@example.net"))
+        .collect();
+    let payload = Zeroizing::new(
+        json!({
+            "from": "sender@elektrine.com",
+            "to": too_many_rcpts,
+            "subject": "Cap test",
+            "text_body": "hi"
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let err = srv.handle_send_payload_outcome(payload).await.unwrap_err();
+    assert_eq!(err.0, 400);
+    assert!(err.1.contains("too many recipients"), "got: {}", err.1);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn med2_null_mx_returns_5xx_and_implicit_mx_enforces_dane_tlsa() {
+    use hickory_resolver::proto::op::{Message, ResponseCode};
+    use hickory_resolver::proto::rr::rdata::{A, MX};
+    use hickory_resolver::proto::rr::{Name, Record};
+    use tokio::net::UdpSocket;
+
+    // Unit check: RFC 7505 Null MX (`0 .`) returns MxLookupOutcome::NullMx.
+    let null_rec = Record::from_rdata(
+        Name::from_ascii("nullmx.example.").unwrap(),
+        300,
+        RData::MX(MX::new(0, Name::root())),
+    );
+    assert_eq!(
+        extract_mx_lookup_outcome(&[null_rec], true, false, true),
+        MxLookupOutcome::NullMx
+    );
+
+    let udp_dns = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let dns_addr = udp_dns.local_addr().unwrap();
+    let udp_srv = Arc::clone(&udp_dns);
+    let dns_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((len, peer)) = udp_srv.recv_from(&mut buf).await {
+            let Ok(req) = Message::from_vec(&buf[..len]) else {
+                continue;
+            };
+            let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+            resp.metadata.recursion_desired = req.metadata.recursion_desired;
+            resp.metadata.recursion_available = true;
+            for q in &req.queries {
+                resp.add_query(q.clone());
+                let qname = q.name().to_utf8().to_ascii_lowercase();
+                if qname == "nullmx.example." && q.query_type() == RecordType::MX {
+                    resp.metadata.response_code = ResponseCode::NoError;
+                    resp.metadata.authentic_data = true;
+                    resp.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::MX(MX::new(0, Name::root())),
+                    ));
+                } else if qname == "implicit-dane.example." && q.query_type() == RecordType::MX {
+                    // Empty MX (implicit-MX) with AD=1.
+                    resp.metadata.response_code = ResponseCode::NoError;
+                    resp.metadata.authentic_data = true;
+                } else if qname == "_25._tcp.implicit-dane.example."
+                    && q.query_type() == RecordType::TLSA
+                {
+                    // SERVFAIL on implicit-MX TLSA must fail closed if mx_dnssec_ad is set!
+                    resp.metadata.response_code = ResponseCode::ServFail;
+                } else if q.query_type() == RecordType::A {
+                    resp.metadata.response_code = ResponseCode::NoError;
+                    resp.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        60,
+                        RData::A(A::new(93, 184, 216, 34)),
+                    ));
+                } else {
+                    resp.metadata.response_code = ResponseCode::NoError;
+                }
+            }
+            if let Ok(wire) = resp.to_vec() {
+                let _ = udp_srv.send_to(&wire, peer).await;
+            }
+        }
+    });
+
+    let mut cfg = base_test_outbound_cfg("med2-test-key");
+    cfg.dns_servers = vec![dns_addr];
+    cfg.dnssec_validate = false;
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+
+    // 1. Null MX domain MUST hard-bounce 5xx instead of falling back to A/AAAA.
+    let null_res = srv
+        .deliver_single_recipient(
+            "a@elektrine.com",
+            "nobody@nullmx.example",
+            "nullmx.example",
+            b"Subject: Null MX\r\n\r\nBody\r\n",
+        )
+        .await;
+    assert!(
+        matches!(null_res, Err(DispatcherError::RemoteHardBounce5xx(ref m)) if m.contains("Null MX")),
+        "expected permanent 5xx Null MX bounce, got: {null_res:?}"
+    );
+
+    // 2. Implicit-MX domain MUST query `_25._tcp.<rcpt_domain>` TLSA and fail closed on SERVFAIL.
+    let implicit_res = srv
+        .deliver_single_recipient(
+            "a@elektrine.com",
+            "user@implicit-dane.example",
+            "implicit-dane.example",
+            b"Subject: Implicit MX DANE\r\n\r\nBody\r\n",
+        )
+        .await;
+    assert!(
+        matches!(implicit_res, Err(DispatcherError::RemoteTempDeferral4xx(ref m)) if m.contains("TLSA lookup")),
+        "expected implicit-MX TLSA SERVFAIL fail-closed deferral, got: {implicit_res:?}"
+    );
+
+    dns_task.abort();
+}
+
+#[tokio::test]
+async fn med12_outbound_rspamd_chunked_response_and_fail_closed() {
+    use tokio::net::UnixListener;
+
+    // Keep Unix socket path short to fit within macOS SUN_LEN (104 bytes).
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
+    let sock_path = PathBuf::from(format!("/tmp/elkr-rspamd-{short_id}.sock"));
+    let _ = fs::remove_file(&sock_path);
+
+    // 1. Missing socket fails closed (Unavailable -> 503).
+    assert_eq!(
+        outbound_rspamd_scan(&sock_path, "a@elektrine.com", "b@ext.org", b"Subject: Hi\r\n\r\nBody\r\n").await,
+        OutboundRspamdVerdict::Unavailable
+    );
+    let mut cfg_missing = base_test_outbound_cfg("med12-rspamd-key");
+    cfg_missing.rspamd_socket_path = Some(sock_path.clone());
+    let srv_missing = PhoenixOutboundServer::new(cfg_missing).unwrap();
+    let err_503 = srv_missing
+        .handle_send_payload_outcome(Zeroizing::new(
+            json!({
+                "from": "a@elektrine.com",
+                "to": ["b@ext.org"],
+                "subject": "Fail closed",
+                "text_body": "hello"
+            })
+            .to_string()
+            .into_bytes(),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err_503.0, 503);
+
+    // 2. Chunked HTTP response parsing + Settings-Id: elektrine_outbound verification.
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let saw_settings_id = Arc::new(AtomicBool::new(false));
+    let saw_settings_srv = Arc::clone(&saw_settings_id);
+    let rspamd_task = tokio::spawn(async move {
+        // First request: chunked reject
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let mut req_buf = vec![0u8; 4096];
+        let n = s1.read(&mut req_buf).await.unwrap();
+        let req_str = String::from_utf8_lossy(&req_buf[..n]);
+        if req_str.contains("Settings-Id: elektrine_outbound") {
+            saw_settings_srv.store(true, Ordering::SeqCst);
+        }
+        let chunk_body = b"{\"action\":\"reject\",\"symbols\":{}}";
+        let resp1 = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            chunk_body.len(),
+            std::str::from_utf8(chunk_body).unwrap()
+        );
+        s1.write_all(resp1.as_bytes()).await.unwrap();
+        let _ = s1.shutdown().await;
+
+        // Second request: chunked allow
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = s2.read(&mut req_buf).await.unwrap();
+        let chunk_ok = b"{\"action\":\"no action\",\"symbols\":{}}";
+        let resp2 = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            chunk_ok.len(),
+            std::str::from_utf8(chunk_ok).unwrap()
+        );
+        s2.write_all(resp2.as_bytes()).await.unwrap();
+        let _ = s2.shutdown().await;
+    });
+
+    assert_eq!(
+        outbound_rspamd_scan(&sock_path, "a@elektrine.com", "b@ext.org", b"Subject: Spam\r\n\r\nBad\r\n").await,
+        OutboundRspamdVerdict::Reject
+    );
+    assert!(
+        saw_settings_id.load(Ordering::SeqCst),
+        "mta-outbound must send Settings-Id: elektrine_outbound to Rspamd"
+    );
+    assert_eq!(
+        outbound_rspamd_scan(&sock_path, "a@elektrine.com", "b@ext.org", b"Subject: Clean\r\n\r\nOk\r\n").await,
+        OutboundRspamdVerdict::Allow
+    );
+
+    rspamd_task.await.unwrap();
+    let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn low6_and_low7_jpeg_mime_variants_raw_base64_and_mta_sts_cache_gen() {
+    let jpeg_with_exif = vec![
+        0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x08, b'E', b'x', b'i', b'f', 0x00, 0x00, 0xFF, 0xDB, 0x00,
+        0x04, 0x00, 0x10, 0xFF, 0xD9,
+    ];
+    let b64_jpeg = BASE64.encode(&jpeg_with_exif);
+
+    // Structured MIME: image/jpeg; name=..., image/jpg, and magic-byte sniff on octet-stream.
+    for ct in [
+        "image/jpeg; name=\"holiday.jpg\"",
+        "image/jpg",
+        "application/octet-stream",
+    ] {
+        let mut req: SendApiRequest = serde_json::from_value(json!({
+            "from": "alice@elektrine.com",
+            "to": ["bob@example.net"],
+            "subject": "Photo",
+            "text_body": "See attached",
+            "attachments": [{
+                "filename": "photo.bin",
+                "content_type": ct,
+                "encoding": "base64",
+                "data": b64_jpeg,
+            }]
+        }))
+        .unwrap();
+        let (mime, _) = build_structured_mime(&mut req, "elektrine.com").unwrap();
+        let mime_str = String::from_utf8_lossy(&mime);
+        assert!(
+            !mime_str.contains(&b64_jpeg),
+            "EXIF must be stripped for content_type={ct}"
+        );
+        // Extract base64 block of the attachment and decode to verify EXIF is gone.
+        let att_pos = mime_str.find("Content-Transfer-Encoding: base64\r\n\r\n").unwrap();
+        let after = &mime_str[att_pos + "Content-Transfer-Encoding: base64\r\n\r\n".len()..];
+        let end = after.find("\r\n--").unwrap();
+        let clean_b64: String = after[..end]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let decoded = BASE64.decode(clean_b64.as_bytes()).unwrap();
+        assert!(!decoded.windows(4).any(|w| w == b"Exif"));
+    }
+
+    // Raw MIME multipart/mixed strips EXIF; multipart/signed is left untouched.
+    let raw_mixed = format!(
+        "From: alice@elektrine.com\r\n\
+         Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n\
+         --b1\r\n\
+         Content-Type: image/jpeg; name=\"pic.jpg\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n\
+         {b64_jpeg}\r\n\
+         --b1--\r\n"
+    );
+    let scrubbed_mixed = strip_jpeg_exif_in_raw_mime_parts(raw_mixed.as_bytes());
+    let scrubbed_mixed_str = String::from_utf8_lossy(&scrubbed_mixed);
+    assert!(!scrubbed_mixed_str.contains(&b64_jpeg));
+
+    let raw_signed = format!(
+        "From: alice@elektrine.com\r\n\
+         Content-Type: multipart/signed; boundary=\"s1\"\r\n\r\n\
+         --s1\r\n\
+         Content-Type: image/jpeg\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n\
+         {b64_jpeg}\r\n\
+         --s1--\r\n"
+    );
+    let untouched_signed = strip_jpeg_exif_in_raw_mime_parts(raw_signed.as_bytes());
+    assert_eq!(untouched_signed.as_slice(), raw_signed.as_bytes());
+
+    // LOW-7: MTA-STS cache generation counter prevents stale queue entry from evicting updated policy.
+    let mut cache = MtaStsPolicyCache::with_capacity(2);
+    let mk_policy = |id: &str| MtaStsPolicy {
+        id: id.into(),
+        mode: MtaStsMode::Enforce,
+        max_age: 86_400,
+        mx_patterns: vec!["mx.example.com".into()],
+    };
+    cache.put("a.example".into(), mk_policy("a1"));
+    cache.put("b.example".into(), mk_policy("b1"));
+    // Refresh a.example (now newer than b.example).
+    cache.put("a.example".into(), mk_policy("a2"));
+    // Insert c.example -> must evict b.example (oldest active), NOT a.example!
+    cache.put("c.example".into(), mk_policy("c1"));
+
+    assert_eq!(
+        cache.get_unexpired("a.example").map(|p| p.id),
+        Some("a2".to_string()),
+        "stale order queue entry must not evict freshly updated a.example"
+    );
+    assert!(cache.get_unexpired("b.example").is_none());
+    assert_eq!(
+        cache.get_unexpired("c.example").map(|p| p.id),
+        Some("c1".to_string())
+    );
+}
+
+#[tokio::test]
+async fn http_body_budget_permit_released_during_smtp_and_deadline_defers_remaining() {
+    // 1. Slow mock MX that holds open for 220ms after accepting connection.
+    let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_port = smtp_listener.local_addr().unwrap().port();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+    let accepted_tx = Arc::new(Mutex::new(Some(accepted_tx)));
+    let accepted_clone = Arc::clone(&accepted_tx);
+
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = smtp_listener.accept().await {
+            if let Some(tx) = accepted_clone.lock().await.take() {
+                let _ = tx.send(());
+            }
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(sock);
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"220 slow-mx.example ESMTP\r\n")
+                    .await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let upper = line.to_ascii_uppercase();
+                    if upper.starts_with("EHLO")
+                        || upper.starts_with("MAIL FROM")
+                        || upper.starts_with("RCPT TO")
+                    {
+                        let _ = reader.get_mut().write_all(b"250 OK\r\n").await;
+                    } else if upper.starts_with("DATA") {
+                        let _ = reader.get_mut().write_all(b"354 Go\r\n").await;
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                                || line == ".\r\n"
+                            {
+                                break;
+                            }
+                        }
+                        let _ = reader.get_mut().write_all(b"250 Queued\r\n").await;
+                    } else if upper.starts_with("QUIT") {
+                        let _ = reader.get_mut().write_all(b"221 Bye\r\n").await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut cfg = base_test_outbound_cfg("budget-deadline-key");
+    cfg.smtp_port_override = Some(smtp_port);
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+
+    let big_body = "x".repeat(4096);
+    let payload = Zeroizing::new(
+        json!({
+            "from": "alice@elektrine.com",
+            "to": ["bob@dom-one.example", "carol@dom-two.example"],
+            "subject": "Budget & Deadline Test",
+            "text_body": big_body,
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let permit = srv
+        .http_body_budget_semaphore
+        .clone()
+        .try_acquire_many_owned(payload.len() as u32)
+        .expect("acquire permit");
+    assert!(
+        srv.http_body_budget_semaphore.available_permits() < MAX_INFLIGHT_HTTP_BODY_BYTES
+    );
+
+    let srv_run = Arc::clone(&srv);
+    let send_task = tokio::spawn(async move {
+        srv_run
+            .handle_send_payload_outcome_inner(payload, Some(permit), Duration::from_millis(120))
+            .await
+    });
+
+    // Once the SMTP connection is established, the HTTP body budget permit must already be freed.
+    tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+        .await
+        .expect("SMTP delivery should start")
+        .unwrap();
+    assert_eq!(
+        srv.http_body_budget_semaphore.available_permits(),
+        MAX_INFLIGHT_HTTP_BODY_BYTES,
+        "http_body_budget_semaphore permits must be released after JSON parse, not held across SMTP"
+    );
+
+    // Because overall deadline (120ms) expires before the 220ms mock MX finishes,
+    // all remaining unsent domains must be deferred in RAM (DeferredInRam -> 202).
+    let outcome = send_task.await.unwrap().expect("must defer cleanly on deadline");
+    assert!(
+        matches!(outcome, SendDispatchOutcome::DeferredInRam { .. }),
+        "expected DeferredInRam when wall-clock deadline exceeded, got: {outcome:?}"
+    );
+    let ring = srv.deferral_ring.lock().await;
+    assert_eq!(
+        ring.items.len(),
+        2,
+        "both unsent domains must be queued into the RAM deferral ring"
+    );
+}
+
+#[test]
+fn ram_deferral_ring_hkdf_subkey_separation_aad_and_popped_zeroize() {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::XChaCha20Poly1305;
+    use zeroize::Zeroize;
+
+    let mut ring = HttpRamDeferralRing::new().expect("create RAM deferral ring");
+    assert_ne!(*ring.mime_key, *ring.envelope_key);
+    assert_ne!(*ring.mime_key, *ring.tag_key);
+    assert_ne!(*ring.envelope_key, *ring.tag_key);
+
+    let mime = Zeroizing::new(b"From: a@elektrine.com\r\nSubject: Secret\r\n\r\nBody\r\n".to_vec());
+    let shared_mime = ring.encrypt_shared_mime(&mime).expect("encrypt shared mime");
+    ring.push_with_shared_mime(
+        "a@elektrine.com".to_string(),
+        "b@external.org".to_string(),
+        "elektrine.com".to_string(),
+        shared_mime,
+        1,
+        Duration::ZERO,
+        false,
+    )
+    .expect("enqueue item");
+
+    // Cross-decrypting envelope with mime_key or wrong AAD must fail.
+    let item = &ring.items[0];
+    let mime_cipher = XChaCha20Poly1305::new((&*ring.mime_key).into());
+    let env_cipher = XChaCha20Poly1305::new((&*ring.envelope_key).into());
+    assert!(
+        mime_cipher
+            .decrypt(
+                (&item.envelope_nonce).into(),
+                Payload {
+                    msg: &item.envelope_ciphertext,
+                    aad: RAM_RING_ENVELOPE_AAD,
+                }
+            )
+            .is_err(),
+        "mime_key must not decrypt envelope ciphertext"
+    );
+    assert!(
+        env_cipher
+            .decrypt(
+                (&item.envelope_nonce).into(),
+                Payload {
+                    msg: &item.envelope_ciphertext,
+                    aad: RAM_RING_MIME_AAD,
+                }
+            )
+            .is_err(),
+        "wrong AAD must fail envelope decryption"
+    );
+
+    let mut popped_item = ring.pop_due().expect("item must be immediately due");
+    assert_eq!(popped_item.mail_from, "a@elektrine.com");
+    assert_eq!(popped_item.rcpt_to, "b@external.org");
+    assert_eq!(popped_item.sign_domain, "elektrine.com");
+    assert_eq!(&*popped_item.mime_bytes, &*mime);
+
+    // Zeroize clears all secret fields in-place.
+    popped_item.zeroize();
+    assert!(popped_item.mail_from.is_empty());
+    assert!(popped_item.rcpt_to.is_empty());
+    assert!(popped_item.sign_domain.is_empty());
+    assert!(popped_item.mime_bytes.is_empty());
 }

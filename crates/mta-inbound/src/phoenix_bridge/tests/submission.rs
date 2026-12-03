@@ -758,3 +758,253 @@ async fn smtp_rejects_multi_from_and_flags_unaligned_spf() {
 
     let _ = std::fs::remove_file(&rspamd_sock);
 }
+
+#[tokio::test]
+async fn submission_blocks_rfc2047_display_injection_strips_outbound_ip_and_restricts_bare_user() {
+    // 1. Authenticated From: validation rejects RFC 2047 encoded display-name injection
+    assert!(
+        extract_strict_raw_addr_spec(
+            "=?UTF-8?B?Q0VPIDxjZW9AZWxla3RyaW5lLmNvbT4s?= <alice@elektrine.com>"
+        )
+        .is_err(),
+        "RFC 2047 display-name decoding to <addr>, must be rejected"
+    );
+    assert_eq!(
+        extract_strict_raw_addr_spec("=?UTF-8?B?QWxpY2UgU21pdGg=?= <alice@elektrine.com>")
+            .unwrap(),
+        "alice@elektrine.com"
+    );
+
+    // 2. Bare username without allowed_senders is restricted to primary_domains only
+    let mut primary = HashSet::new();
+    primary.insert("elektrine.com".into());
+    let cfg_bare = PhoenixBridgeConfig::new(
+        "mx.elektrine.com".into(),
+        "http://127.0.0.1:9".into(),
+        "k".into(),
+        None,
+        None,
+        None,
+        false,
+        primary,
+    )
+    .unwrap();
+    {
+        let mut cached = cfg_bare.cached_domains.write().await;
+        let mut hosted = HashSet::new();
+        hosted.insert("elektrine.com".to_string());
+        hosted.insert("other-tenant.org".to_string());
+        *cached = Some((Instant::now(), hosted));
+    }
+    let mut bare_state = SmtpTxState::new();
+    bare_state.authenticated_user = Some("alice".into());
+    bare_state.allowed_senders = None;
+    assert!(is_owned_authenticated_sender(&cfg_bare, &bare_state, "alice@elektrine.com").await);
+    assert!(
+        !is_owned_authenticated_sender(&cfg_bare, &bare_state, "alice@other-tenant.org").await,
+        "bare username without allowed_senders must not send from other tenant custom hosted domains"
+    );
+
+    // 3. Authenticated outbound relay strips client IP headers before forwarding to mta-outbound
+    let phoenix_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let phoenix_addr = phoenix_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = phoenix_listener.accept().await {
+            tokio::spawn(async move {
+                let (rh, mut wh) = sock.split();
+                let mut reader = BufReader::new(rh);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    let n = reader.read_line(&mut h).await.unwrap_or(0);
+                    if n == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body).await;
+                }
+                if req_line.starts_with("POST /api/mta/auth") {
+                    let resp = r#"{"authenticated":true,"allowed_senders":["alice@elektrine.com"]}"#;
+                    let _ = wh
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                                resp.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                } else if req_line.starts_with("GET /api/mta/domains") {
+                    let resp = r#"{"domains":["elektrine.com"]}"#;
+                    let _ = wh
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                                resp.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let outbound_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let outbound_addr = outbound_listener.local_addr().unwrap();
+    let captured_outbound = Arc::new(tokio::sync::Mutex::new(Vec::<JsonValue>::new()));
+    let captured_outbound_srv = Arc::clone(&captured_outbound);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = outbound_listener.accept().await {
+            let cap = Arc::clone(&captured_outbound_srv);
+            tokio::spawn(async move {
+                let (rh, mut wh) = sock.split();
+                let mut reader = BufReader::new(rh);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    let n = reader.read_line(&mut h).await.unwrap_or(0);
+                    if n == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body).await;
+                }
+                if req_line.starts_with("POST /api/v1/send") {
+                    let j: JsonValue = serde_json::from_slice(&body).unwrap_or_default();
+                    cap.lock().await.push(j);
+                    let resp = r#"{"status":"delivered"}"#;
+                    let _ = wh
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                                resp.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let mut primary2 = HashSet::new();
+    primary2.insert("elektrine.com".into());
+    let cfg = Arc::new(
+        PhoenixBridgeConfig::new(
+            "mx.elektrine.com".into(),
+            format!("http://{phoenix_addr}"),
+            "k".into(),
+            Some(format!("http://{outbound_addr}")),
+            Some("out-key".into()),
+            None,
+            false,
+            primary2,
+        )
+        .unwrap(),
+    );
+
+    let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_addr = smtp_listener.local_addr().unwrap();
+    let cfg_srv = Arc::clone(&cfg);
+    tokio::spawn(async move {
+        let (mut sock, peer) = smtp_listener.accept().await.unwrap();
+        sock.write_all(b"220 mx.elektrine.com ESMTP Elektrine-MTA\r\n")
+            .await
+            .unwrap();
+        let (r, mut w) = sock.split();
+        let mut reader = BufReader::new(r);
+        let mut st = SmtpTxState::new();
+        let _ = run_smtp_command_loop(
+            &mut reader,
+            &mut w,
+            peer.ip(),
+            true,
+            ListenerMode::ImplicitTls465,
+            &cfg_srv,
+            &mut st,
+        )
+        .await;
+    });
+
+    let mut client = TcpStream::connect(smtp_addr).await.unwrap();
+    let (cr, mut cw) = client.split();
+    let mut creader = BufReader::new(cr);
+    let mut line = String::new();
+    creader.read_line(&mut line).await.unwrap();
+    let auth_b64 = BASE64.encode(b"\0alice\0pass");
+    cw.write_all(format!("AUTH PLAIN {auth_b64}\r\n").as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    creader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("235 "));
+
+    cw.write_all(b"MAIL FROM:<alice@elektrine.com>\r\n")
+        .await
+        .unwrap();
+    line.clear();
+    creader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("250 "));
+
+    cw.write_all(b"RCPT TO:<friend@example.org>\r\n")
+        .await
+        .unwrap();
+    line.clear();
+    creader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("250 "));
+
+    cw.write_all(b"DATA\r\n").await.unwrap();
+    line.clear();
+    creader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("354 "));
+    cw.write_all(
+        b"From: Alice <alice@elektrine.com>\r\n\
+To: friend@example.org\r\n\
+X-Originating-IP: 203.0.113.99\r\n\
+X-Forwarded-For: 198.51.100.12\r\n\
+X-Real-IP: 192.0.2.5\r\n\
+X-Client-IP: 192.0.2.6\r\n\
+Subject: Clean Outbound\r\n\r\n\
+Hello\r\n.\r\n",
+    )
+    .await
+    .unwrap();
+    line.clear();
+    creader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("250 "));
+    let _ = cw.write_all(b"QUIT\r\n").await;
+
+    let sent = captured_outbound.lock().await;
+    assert_eq!(sent.len(), 1);
+    let raw_b64 = sent[0]["raw_base64"].as_str().unwrap();
+    let raw_bytes = BASE64.decode(raw_b64.as_bytes()).unwrap();
+    let raw_str = String::from_utf8(raw_bytes).unwrap();
+    assert!(!raw_str.contains("X-Originating-IP"));
+    assert!(!raw_str.contains("X-Forwarded-For"));
+    assert!(!raw_str.contains("X-Real-IP"));
+    assert!(!raw_str.contains("X-Client-IP"));
+    assert!(raw_str.contains("Subject: Clean Outbound"));
+}

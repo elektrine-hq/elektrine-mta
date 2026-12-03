@@ -59,16 +59,16 @@ pub(crate) fn extract_rspamd_dkim_domains(val: &JsonValue) -> Vec<String> {
     domains
 }
 
-pub(crate) async fn check_rspamd_verdict(
+pub(crate) async fn check_rspamd_verdict<S: AsRef<str>>(
     sock_path: &PathBuf,
     remote_ip: IpAddr,
     helo: &str,
     mail_from: &str,
-    rcpt_to: &str,
+    rcpt_tos: &[S],
     raw_msg: &[u8],
 ) -> Result<RspamdVerdict, AirlockError> {
     const RSPAMD_IO_TIMEOUT: Duration = Duration::from_secs(10);
-    const RSPAMD_MAX_RESP_BYTES: u64 = 64 * 1024;
+    const RSPAMD_MAX_RESP_BYTES: usize = 1_048_576;
 
     let mut stream = tokio::time::timeout(RSPAMD_IO_TIMEOUT, UnixStream::connect(sock_path))
         .await
@@ -79,7 +79,16 @@ pub(crate) async fn check_rspamd_verdict(
             ))
         })?
         .map_err(AirlockError::RspamdIpc)?;
-    let clean = |s: &str| -> String { s.chars().filter(|&c| c != '\r' && c != '\n').collect() };
+    let clean = |s: &str| -> String { s.chars().filter(|&c| !c.is_ascii_control()).collect() };
+    let mut rcpt_headers = String::new();
+    for r in rcpt_tos {
+        let cleaned = clean(r.as_ref());
+        if !cleaned.is_empty() {
+            rcpt_headers.push_str("Rcpt: ");
+            rcpt_headers.push_str(&cleaned);
+            rcpt_headers.push_str("\r\n");
+        }
+    }
     let req = format!(
         "POST /checkv2 HTTP/1.1\r\n\
          Host: localhost\r\n\
@@ -87,59 +96,39 @@ pub(crate) async fn check_rspamd_verdict(
          IP: {remote_ip}\r\n\
          Helo: {}\r\n\
          From: {}\r\n\
-         Rcpt: {}\r\n\
+         {rcpt_headers}\
          Content-Length: {}\r\n\r\n",
         clean(helo),
         clean(mail_from),
-        clean(rcpt_to),
         raw_msg.len()
     );
-    tokio::time::timeout(RSPAMD_IO_TIMEOUT, async {
-        stream.write_all(req.as_bytes()).await?;
-        stream.write_all(raw_msg).await
-    })
-    .await
-    .map_err(|_| {
-        AirlockError::RspamdIpc(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Rspamd request write timed out",
-        ))
-    })?
-    .map_err(AirlockError::RspamdIpc)?;
-    let mut resp = Zeroizing::new(Vec::with_capacity(4096));
-    tokio::time::timeout(
+    let (status_code, resp_body, _) = tokio::time::timeout(
         RSPAMD_IO_TIMEOUT,
-        stream.take(RSPAMD_MAX_RESP_BYTES).read_to_end(&mut resp),
+        write_and_read_http_response_bounded(
+            &mut stream,
+            req.as_bytes(),
+            raw_msg,
+            RSPAMD_MAX_RESP_BYTES,
+        ),
     )
     .await
     .map_err(|_| {
         AirlockError::RspamdIpc(io::Error::new(
             io::ErrorKind::TimedOut,
-            "Rspamd response read timed out",
+            "Rspamd IPC request/response timed out",
         ))
     })?
-    .map_err(AirlockError::RspamdIpc)?;
-    let Some(body_idx) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err(AirlockError::RspamdIpc(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "malformed HTTP response from Rspamd (missing header separator)",
-        )));
-    };
-    let status_line = std::str::from_utf8(&resp[..body_idx])
-        .ok()
-        .and_then(|hdrs| hdrs.lines().next())
-        .unwrap_or("");
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
+    .map_err(|err| {
+        AirlockError::RspamdIpc(io::Error::other(format!(
+            "Rspamd HTTP response failed: {err}"
+        )))
+    })?;
     if !(200..=299).contains(&status_code) {
         return Err(AirlockError::RspamdIpc(io::Error::other(format!(
             "Rspamd returned non-2xx HTTP status {status_code}"
         ))));
     }
-    let val = serde_json::from_slice::<JsonValue>(&resp[body_idx + 4..]).map_err(|e| {
+    let val = serde_json::from_slice::<JsonValue>(&resp_body).map_err(|e| {
         AirlockError::RspamdIpc(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid JSON response from Rspamd: {e}"),
@@ -265,6 +254,7 @@ impl Drop for ParsedInboundMime {
             hb.zeroize();
         }
         self.snippet.zeroize();
+        zeroize_json_map(&mut self.headers_map);
         compiler_fence(Ordering::SeqCst);
     }
 }
@@ -311,20 +301,24 @@ pub fn parse_rfc5322_for_phoenix_with_policy(
         }
         match lower.as_str() {
             "from" => {
-                let decoded_from = crate::auth_headers::decode_rfc2047_header(raw_val);
+                let decoded_from = crate::auth_headers::decode_rfc2047_address_header(raw_val);
                 if from.is_none() {
                     from = Some(decoded_from);
                 }
                 all_from_headers.push(raw_val.clone());
             }
             "reply-to" if reply_to.is_none() => {
-                let decoded_rt = crate::auth_headers::decode_rfc2047_header(raw_val);
+                let decoded_rt = crate::auth_headers::decode_rfc2047_address_header(raw_val);
                 if !decoded_rt.trim().is_empty() {
                     reply_to = Some(decoded_rt);
                 }
             }
-            "to" if to.is_none() => to = Some(crate::auth_headers::decode_rfc2047_header(raw_val)),
-            "cc" if cc.is_none() => cc = Some(crate::auth_headers::decode_rfc2047_header(raw_val)),
+            "to" if to.is_none() => {
+                to = Some(crate::auth_headers::decode_rfc2047_address_header(raw_val))
+            }
+            "cc" if cc.is_none() => {
+                cc = Some(crate::auth_headers::decode_rfc2047_address_header(raw_val))
+            }
             "subject" if subject.is_none() => {
                 subject = Some(crate::auth_headers::decode_rfc2047_header(raw_val))
             }
@@ -398,8 +392,13 @@ pub(crate) fn split_headers_and_body(raw: &[u8]) -> (&[u8], &[u8]) {
 }
 
 pub(crate) fn unfold_headers(hdr_bytes: &[u8]) -> Vec<(String, String)> {
+    let bounded = if hdr_bytes.len() > MAX_SMTP_HEADER_BLOCK_BYTES {
+        &hdr_bytes[..MAX_SMTP_HEADER_BLOCK_BYTES]
+    } else {
+        hdr_bytes
+    };
     let mut lines: Vec<String> = Vec::new();
-    for raw_line in hdr_bytes.split(|&b| b == b'\n') {
+    for raw_line in bounded.split(|&b| b == b'\n') {
         let trimmed_cr = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if trimmed_cr.is_empty() {
             continue;
@@ -949,14 +948,71 @@ pub(crate) fn extract_mime_parts_recursive(
     }
 }
 
+const PREVIEW_SNIPPET_MAX_CHARS: usize = 200;
+
+struct StreamingSnippetCollector {
+    out: String,
+    chars_written: usize,
+    pending_space: bool,
+    max_chars: usize,
+}
+
+impl StreamingSnippetCollector {
+    fn new(max_chars: usize) -> Self {
+        Self {
+            out: String::with_capacity(max_chars.min(256)),
+            chars_written: 0,
+            pending_space: false,
+            max_chars,
+        }
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.chars_written >= self.max_chars
+    }
+
+    #[inline]
+    fn push_char(&mut self, ch: char) {
+        if self.is_full() {
+            return;
+        }
+        if ch.is_whitespace() {
+            if self.chars_written > 0 {
+                self.pending_space = true;
+            }
+            return;
+        }
+        if self.pending_space {
+            self.out.push(' ');
+            self.chars_written += 1;
+            self.pending_space = false;
+            if self.is_full() {
+                return;
+            }
+        }
+        self.out.push(ch);
+        self.chars_written += 1;
+    }
+
+    fn finish(self) -> String {
+        self.out
+    }
+}
+
 pub(crate) fn strip_html_tags_for_snippet(html: &str) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(html.len().min(1024)));
+    let mut collector = StreamingSnippetCollector::new(PREVIEW_SNIPPET_MAX_CHARS);
+    stream_html_into_snippet(html, &mut collector);
+    Zeroizing::new(collector.finish())
+}
+
+fn stream_html_into_snippet(html: &str, collector: &mut StreamingSnippetCollector) {
     let bytes = html.as_bytes();
     let mut i = 0usize;
     let mut in_tag = false;
     let mut skip_until_close: Option<&'static [u8]> = None;
 
-    while i < bytes.len() {
+    while i < bytes.len() && !collector.is_full() {
         if let Some(close_seq) = skip_until_close {
             if bytes[i..].len() >= close_seq.len()
                 && bytes[i..i + close_seq.len()].eq_ignore_ascii_case(close_seq)
@@ -973,7 +1029,7 @@ pub(crate) fn strip_html_tags_for_snippet(html: &str) -> Zeroizing<String> {
         if in_tag {
             if bytes[i] == b'>' {
                 in_tag = false;
-                out.push(' ');
+                collector.push_char(' ');
             }
             i += 1;
             continue;
@@ -995,40 +1051,64 @@ pub(crate) fn strip_html_tags_for_snippet(html: &str) -> Zeroizing<String> {
             continue;
         }
 
+        if bytes[i] == b'&' {
+            let rest = &html[i..];
+            if let Some((entity_len, decoded_ch)) = match_html_entity(rest) {
+                collector.push_char(decoded_ch);
+                i += entity_len;
+                continue;
+            }
+        }
+
         if let Some(ch) = html[i..].chars().next() {
-            out.push(ch);
+            collector.push_char(ch);
             i += ch.len_utf8();
         } else {
             break;
         }
     }
+}
 
-    let decoded = out
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'");
-    zeroize_with_fence(&mut *out);
-    Zeroizing::new(decoded)
+#[inline]
+fn match_html_entity(rest: &str) -> Option<(usize, char)> {
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 6 && bytes[..6].eq_ignore_ascii_case(b"&nbsp;") {
+        Some((6, ' '))
+    } else if bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"&amp;") {
+        Some((5, '&'))
+    } else if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"&lt;") {
+        Some((4, '<'))
+    } else if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"&gt;") {
+        Some((4, '>'))
+    } else if bytes.len() >= 6 && bytes[..6].eq_ignore_ascii_case(b"&quot;") {
+        Some((6, '"'))
+    } else if bytes.len() >= 5 && &bytes[..5] == b"&#39;" {
+        Some((5, '\''))
+    } else {
+        None
+    }
 }
 
 pub fn build_preview_snippet(text_body: Option<&str>, html_body: Option<&str>) -> String {
-    let stripped_html;
-    let source = match text_body {
-        Some(t) if !t.trim().is_empty() => t,
-        _ => match html_body {
-            Some(h) if !h.trim().is_empty() => {
-                stripped_html = strip_html_tags_for_snippet(h);
-                stripped_html.as_str()
+    if let Some(t) = text_body {
+        let mut collector = StreamingSnippetCollector::new(PREVIEW_SNIPPET_MAX_CHARS);
+        for ch in t.chars() {
+            collector.push_char(ch);
+            if collector.is_full() {
+                break;
             }
-            _ => "",
-        },
-    };
+        }
+        let res = collector.finish();
+        if !res.is_empty() {
+            return res;
+        }
+    }
 
-    let collapsed = source.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(200).collect()
+    if let Some(h) = html_body {
+        return (*strip_html_tags_for_snippet(h)).clone();
+    }
+
+    String::new()
 }
 
 pub fn truncate_references_utf8(references: Option<&str>) -> Option<String> {

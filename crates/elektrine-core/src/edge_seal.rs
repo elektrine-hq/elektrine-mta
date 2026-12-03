@@ -42,8 +42,14 @@ pub fn padme_length(len: usize, floor: usize) -> usize {
     let e = len.ilog2() as usize;
     let s = (if e == 0 { 0 } else { e.ilog2() as usize }) + 1;
     let last_bits = e.saturating_sub(s);
-    let bit_mask = (1usize << last_bits) - 1;
-    let padded = (len + bit_mask) & !bit_mask;
+    let bit_mask = 1usize
+        .checked_shl(last_bits as u32)
+        .map(|v| v - 1)
+        .unwrap_or(usize::MAX);
+    let padded = len
+        .checked_add(bit_mask)
+        .map(|v| v & !bit_mask)
+        .unwrap_or(usize::MAX);
     padded.max(floor)
 }
 
@@ -605,6 +611,7 @@ pub struct OutboundEphemeralSealKey {
     ed25519_pub: [u8; 32],
     signature: [u8; 64],
     xwing_signature: [u8; 64],
+    bundle_signature: [u8; 64],
 }
 
 impl Drop for OutboundEphemeralSealKey {
@@ -670,6 +677,7 @@ const OUTBOUND_SEAL_KEY_ALG: &str = "X25519-XChaCha20-Poly1305";
 
 const OUTBOUND_XWING_SEAL_KEY_SIG_PREFIX: &[u8] = b"elektrine-mta-seal-key-xwing-v2|";
 pub const OUTBOUND_XWING_SEAL_KEY_ALG: &str = "X-Wing-XChaCha20-Poly1305";
+const OUTBOUND_BUNDLE_SEAL_KEY_SIG_PREFIX: &[u8] = b"elektrine-mta-seal-key-bundle-v2|";
 
 pub(crate) fn build_outbound_seal_key_transcript(
     key_id: &str,
@@ -713,6 +721,61 @@ pub(crate) fn build_outbound_xwing_seal_key_transcript(
     msg.push(b'|');
     msg.extend_from_slice(xwing_public_key);
     msg
+}
+
+pub(crate) fn build_outbound_bundle_seal_key_transcript(
+    key_id: &str,
+    algorithm: &str,
+    public_key: &[u8; X25519_KEY_LEN],
+    xwing_algorithm: &str,
+    xwing_public_key: &[u8; XWING_PUBLIC_KEY_LEN],
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(
+        OUTBOUND_BUNDLE_SEAL_KEY_SIG_PREFIX.len()
+            + key_id.len()
+            + 1
+            + algorithm.len()
+            + 1
+            + X25519_KEY_LEN
+            + 1
+            + xwing_algorithm.len()
+            + 1
+            + XWING_PUBLIC_KEY_LEN,
+    );
+    msg.extend_from_slice(OUTBOUND_BUNDLE_SEAL_KEY_SIG_PREFIX);
+    msg.extend_from_slice(key_id.as_bytes());
+    msg.push(b'|');
+    msg.extend_from_slice(algorithm.as_bytes());
+    msg.push(b'|');
+    msg.extend_from_slice(public_key);
+    msg.push(b'|');
+    msg.extend_from_slice(xwing_algorithm.as_bytes());
+    msg.push(b'|');
+    msg.extend_from_slice(xwing_public_key);
+    msg
+}
+
+pub fn verify_outbound_bundle_seal_key_descriptor(
+    key_id: &str,
+    algorithm: &str,
+    public_key: &[u8; X25519_KEY_LEN],
+    xwing_algorithm: &str,
+    xwing_public_key: &[u8; XWING_PUBLIC_KEY_LEN],
+    ed25519_pub: &[u8; 32],
+    bundle_signature: &[u8; 64],
+) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(ed25519_pub) else {
+        return false;
+    };
+    let sig = EdSignature::from_bytes(bundle_signature);
+    let transcript = build_outbound_bundle_seal_key_transcript(
+        key_id,
+        algorithm,
+        public_key,
+        xwing_algorithm,
+        xwing_public_key,
+    );
+    vk.verify(&transcript, &sig).is_ok()
 }
 
 pub fn verify_outbound_seal_key_descriptor(
@@ -799,6 +862,15 @@ impl OutboundEphemeralSealKey {
         );
         let xwing_signature = signer.sign(&xwing_transcript).to_bytes();
 
+        let bundle_transcript = build_outbound_bundle_seal_key_transcript(
+            &key_id,
+            OUTBOUND_SEAL_KEY_ALG,
+            &public_key,
+            OUTBOUND_XWING_SEAL_KEY_ALG,
+            xwing.public_key_bytes(),
+        );
+        let bundle_signature = signer.sign(&bundle_transcript).to_bytes();
+
         Self {
             xwing,
             key_id,
@@ -806,6 +878,7 @@ impl OutboundEphemeralSealKey {
             ed25519_pub,
             signature,
             xwing_signature,
+            bundle_signature,
         }
     }
 
@@ -847,6 +920,11 @@ impl OutboundEphemeralSealKey {
     #[inline]
     pub const fn xwing_signature_bytes(&self) -> &[u8; 64] {
         &self.xwing_signature
+    }
+
+    #[inline]
+    pub const fn bundle_signature_bytes(&self) -> &[u8; 64] {
+        &self.bundle_signature
     }
 
     pub fn unseal_payload(

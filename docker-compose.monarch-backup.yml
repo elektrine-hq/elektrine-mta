@@ -4,17 +4,25 @@ services:
   monarch-oracle:
     container_name: elektrine-monarch-backup
     image: elektrine-monarch:${MONARCH_IMAGE_TAG:-pinned}
+    # Start as root so CAP_IPC_LOCK is in CapEff for mlockall(), then
+    # permanently drop to 65534:65534 before serving requests.
+    user: "0:0"
     read_only: true
+    mem_limit: 256m
+    pids_limit: 128
     cap_drop:
       - ALL
     cap_add:
       - IPC_LOCK
+      - SETUID
+      - SETGID
     security_opt:
       - no-new-privileges:true
+      - seccomp:./seccomp-monarch.json
     ulimits:
       memlock:
-        soft: -1
-        hard: -1
+        soft: 268435456
+        hard: 268435456
       core:
         soft: 0
         hard: 0
@@ -26,7 +34,7 @@ services:
       MONARCH_LOCAL_ADDR: "127.0.0.1:18081"
     entrypoint: ["/usr/local/bin/monarch", "daemon"]
     networks:
-      - elektrine_mta_shared
+      - elektrine_monarch_internal
     restart: unless-stopped
     logging:
       driver: journald
@@ -34,6 +42,8 @@ services:
         tag: "{{.Name}}"
 
 networks:
-  elektrine_mta_shared:
+  # HIGH-8: Dedicated internal bridge network shared only with Elektrine app/admin/worker/mail
+  # (never shared with internet-facing mta-inbound on elektrine-mta-shared).
+  elektrine_monarch_internal:
+    name: elektrine-monarch-internal
     external: true
-    name: elektrine-mta-shared

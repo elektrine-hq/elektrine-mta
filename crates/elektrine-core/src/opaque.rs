@@ -482,8 +482,6 @@ pub fn opaque_login_finish(
     let envelope_nonce = &unmasked[NPK..NPK + NN];
     let auth_tag = &unmasked[NPK + NN..NPK + N_ENVELOPE];
 
-    let server_pk_pt = decode_nonzero_point(&server_pk)?;
-
     let mut auth_info = Vec::with_capacity(NN + 7);
     auth_info.extend_from_slice(envelope_nonce);
     auth_info.extend_from_slice(b"AuthKey");
@@ -515,6 +513,14 @@ pub fn opaque_login_finish(
         client_sk.zeroize();
         return Err(OpaqueClientError::InvalidCredentials);
     }
+
+    let server_pk_pt = match decode_nonzero_point(&server_pk) {
+        Ok(pt) => pt,
+        Err(err) => {
+            client_sk.zeroize();
+            return Err(err);
+        }
+    };
 
     let mut dh1 = Zeroizing::new(
         (server_ephem_pt * state.client_ephem_sk)
@@ -693,5 +699,38 @@ mod tests {
             opaque_login_finish(&classical.state, &ke2).unwrap_err(),
             OpaqueClientError::InvalidServerProof
         );
+    }
+
+    #[test]
+    fn wrong_password_always_returns_invalid_credentials_never_invalid_point() {
+        let blind_le =
+            hex32_be_to_le("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        let client_nonce = [0x33u8; 32];
+        let client_ephem_sk_le =
+            hex32_be_to_le("0f0e0d0c0b0a090807060504030201000f0e0d0c0b0a09080706050403020101");
+        let ke2 = BASE64
+            .decode(
+                b"3p/aPXkcKw6ZH4HkZCimJ1iuktd7kTA1aJkfMlORiABVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVYyDdHKGUIbQdB7FCZasVGTU/ekoondcPaFcyPX+okib6KKhTPPtHRVKhip99+8UsDIZOSn7tSVTbc7fNMoUH9Pn4fD9uE8Ki0YOcZcv7RK8i03DvtkeuHKppafQ7BOJ1ZRHjicph/iJ02jOcJBtQgZRj/1sg6PtCp0X8iLbtPRsREREREREREREREREREREREREREREREREREREREREREQe+gmACsS2JYwBzq2GL1r4Y/oCfSyzirFf/0Hk1+zMYm2fRN29wO/2vIaRDgDyujQQF3uWeP5/EkxEgxEazqnqoqh3D/bRcr+xClHwGrrfz4q5kzuvzTB3a2TS2/3rgNE=",
+            )
+            .unwrap();
+
+        for i in 0..32u32 {
+            let wrong_pw = alloc::format!("wrong-password-candidate-{i}");
+            let started = opaque_login_start_deterministic(
+                wrong_pw.as_bytes(),
+                &blind_le,
+                client_nonce,
+                &client_ephem_sk_le,
+                None,
+                None,
+            )
+            .unwrap();
+            let err = opaque_login_finish(&started.state, &ke2).unwrap_err();
+            assert_eq!(
+                err,
+                OpaqueClientError::InvalidCredentials,
+                "wrong password #{i} must fail with InvalidCredentials (RFC 9807 §4.1.2), not {err:?}"
+            );
+        }
     }
 }

@@ -1,17 +1,18 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{Ordering, compiler_fence};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::{BASE64, HEXLOWER};
 use elektrine_core::{
-    BODY_BLOB_LEN, HEADER_BLOB_LEN, KeyEpoch, KtVerifyingKey, MLKEM768_EK_LEN, X25519_KEY_LEN,
-    compute_franking_stamp, compute_sender_origin_hash, padme_length, parse_kt_verifying_key_hex,
-    parse_rsa_public_key_pem, seal_mailbox_hybrid_v4_blob, seal_mailbox_rsa_v2, sha256_bytes,
-    verify_kt_inclusion_proof, zeroize_with_fence,
+    BODY_BLOB_LEN, HEADER_BLOB_LEN, KeyEpoch, KtFreshnessWindow, KtVerifyingKey, MLKEM768_EK_LEN,
+    X25519_KEY_LEN, compute_franking_stamp, compute_sender_origin_hash, hmac_sha256_slices,
+    normalize_canonical_email, padme_length, parse_kt_verifying_key_hex, parse_rsa_public_key_pem,
+    seal_mailbox_hybrid_v4_blob, seal_mailbox_rsa_v2, sha256_bytes,
+    verify_kt_inclusion_proof_checked, zeroize_with_fence,
 };
 use rustls::{ClientConfig as RustlsClientConfig, ServerConfig as RustlsServerConfig};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -39,7 +40,13 @@ use crate::smtp_guard::{
 
 pub const MAX_PHOENIX_DATA_BYTES: usize = 25 * 1_048_576;
 
+pub const MAX_SMTP_HEADER_BLOCK_BYTES: usize = 256 * 1024;
+
 pub const MAX_SMTP_RECIPIENTS: usize = 100;
+
+pub const MAX_SMTP_FAILED_RCPTS: u32 = 20;
+
+pub const MAX_SMTP_COMMANDS_PER_SESSION: u32 = 500;
 
 pub const MAX_SMTP_AUTH_FAILURES: u32 = 5;
 
@@ -50,6 +57,98 @@ pub struct SmtpAuthResult {
 }
 
 pub type CachedDomains = Arc<RwLock<Option<(Instant, HashSet<String>)>>>;
+
+pub const DEFAULT_KT_MAX_STH_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
+pub const DEFAULT_KT_MAX_FUTURE_SKEW_MS: u64 = 5 * 60 * 1_000;
+const MAX_KT_RECIPIENT_PINS: usize = 16_384;
+
+#[derive(Debug, Default)]
+pub struct KtMonotonicState {
+    pub max_tree_size: u64,
+    pub max_head_timestamp_ms: u64,
+    pub last_head_root: Option<[u8; 32]>,
+    recipient_pins: HashMap<String, (u8, bool)>,
+    recipient_pin_order: VecDeque<String>,
+}
+
+impl KtMonotonicState {
+    pub(crate) fn check_and_record(
+        &mut self,
+        kt_target_addr: &str,
+        tree_size: u64,
+        head_timestamp_ms: u64,
+        head_root: [u8; 32],
+        edge_seal: &EdgeSealConfig,
+        authenticated_leaf_epoch: Option<u8>,
+    ) -> Result<(), AirlockError> {
+        if tree_size < self.max_tree_size {
+            return Err(AirlockError::Io(io::Error::other(
+                "KT STH tree_size rolled back below highest seen tree_size",
+            )));
+        }
+        if head_timestamp_ms < self.max_head_timestamp_ms {
+            return Err(AirlockError::Io(io::Error::other(
+                "KT STH head_timestamp rolled back below highest seen timestamp",
+            )));
+        }
+        if tree_size == self.max_tree_size
+            && self
+                .last_head_root
+                .is_some_and(|prev_root| prev_root != head_root)
+        {
+            return Err(AirlockError::Io(io::Error::other(
+                "KT STH root equivocation detected at identical tree_size",
+            )));
+        }
+
+        let prev_pin = self.recipient_pins.get(kt_target_addr).copied();
+        let next_pin = match edge_seal {
+            EdgeSealConfig::HybridPqV4 { epoch, .. } => {
+                // Only advance epoch pinning from an authenticated KT leaf epoch:
+                // legacy v1 leaves (`None`) authenticate only epoch 1; v2 leaves
+                // authenticate `Some(ep)`. Never trust an unauthenticated `edge_seal.epoch`.
+                let auth_ep = authenticated_leaf_epoch.unwrap_or(1);
+                if epoch.as_u8() != auth_ep {
+                    return Err(AirlockError::Io(io::Error::other(
+                        "KT HybridPqV4 edge_seal epoch does not match authenticated leaf epoch",
+                    )));
+                }
+                if let Some((prev_ep, _)) = prev_pin
+                    && auth_ep < prev_ep
+                {
+                    return Err(AirlockError::Io(io::Error::other(
+                        "KT HybridPqV4 key epoch downgraded below highest seen epoch",
+                    )));
+                }
+                (auth_ep.max(prev_pin.map(|p| p.0).unwrap_or(0)), true)
+            }
+            EdgeSealConfig::RsaOaepV2 { .. } => {
+                if let Some((_, true)) = prev_pin {
+                    return Err(AirlockError::Io(io::Error::other(
+                        "KT edge_seal downgraded from HybridPqV4 to RsaOaepV2",
+                    )));
+                }
+                (prev_pin.map(|p| p.0).unwrap_or(0), false)
+            }
+        };
+
+        self.max_tree_size = tree_size;
+        self.max_head_timestamp_ms = head_timestamp_ms;
+        self.last_head_root = Some(head_root);
+
+        if !self.recipient_pins.contains_key(kt_target_addr) {
+            if self.recipient_pins.len() >= MAX_KT_RECIPIENT_PINS
+                && let Some(oldest) = self.recipient_pin_order.pop_front()
+            {
+                self.recipient_pins.remove(&oldest);
+            }
+            self.recipient_pin_order.push_back(kt_target_addr.to_string());
+        }
+        self.recipient_pins
+            .insert(kt_target_addr.to_string(), next_pin);
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub struct PhoenixBridgeConfig {
@@ -67,6 +166,9 @@ pub struct PhoenixBridgeConfig {
     pub franking_key: Arc<ZeroizingKey32>,
     pub franking_key_configured: bool,
     pub kt_verify_pubkey: Option<KtVerifyingKey>,
+    pub kt_max_sth_age_ms: u64,
+    pub kt_max_future_skew_ms: u64,
+    pub kt_monotonic_state: Arc<StdMutex<KtMonotonicState>>,
     pub burner_master_key: Option<Arc<Zeroizing<[u8; 64]>>>,
     pub require_edge_seal: bool,
     pub flood_guard: Arc<SmtpFloodGuard>,
@@ -150,11 +252,24 @@ impl PhoenixBridgeConfig {
             zeroize_with_fence(bm);
         }
 
-        let require_edge_seal = std::env::var("ELEKTRINE_REQUIRE_EDGE_SEAL")
-            .ok()
-            .is_some_and(|v| {
+        let require_edge_seal = match std::env::var("ELEKTRINE_REQUIRE_EDGE_SEAL").ok() {
+            Some(v) if !v.trim().is_empty() => {
                 matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            });
+            }
+            _ => kt_verify_pubkey.is_some(),
+        };
+
+        let kt_max_sth_age_ms = std::env::var("ELEKTRINE_KT_MAX_STH_AGE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|secs| secs.saturating_mul(1_000))
+            .unwrap_or(DEFAULT_KT_MAX_STH_AGE_MS);
+
+        let kt_max_future_skew_ms = std::env::var("ELEKTRINE_KT_MAX_FUTURE_SKEW_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|secs| secs.saturating_mul(1_000))
+            .unwrap_or(DEFAULT_KT_MAX_FUTURE_SKEW_MS);
 
         let rspamd_fail_open = std::env::var("ELEKTRINE_RSPAMD_FAIL_OPEN")
             .ok()
@@ -177,6 +292,9 @@ impl PhoenixBridgeConfig {
             franking_key,
             franking_key_configured,
             kt_verify_pubkey,
+            kt_max_sth_age_ms,
+            kt_max_future_skew_ms,
+            kt_monotonic_state: Arc::new(StdMutex::new(KtMonotonicState::default())),
             burner_master_key,
             require_edge_seal,
             flood_guard: Arc::new(SmtpFloodGuard::from_env()),
@@ -185,6 +303,19 @@ impl PhoenixBridgeConfig {
 
     pub fn with_kt_verify_pubkey(mut self, key: KtVerifyingKey) -> Self {
         self.kt_verify_pubkey = Some(key);
+        let explicit_disable = std::env::var("ELEKTRINE_REQUIRE_EDGE_SEAL")
+            .ok()
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no")
+            });
+        if !explicit_disable {
+            self.require_edge_seal = true;
+        }
+        self
+    }
+
+    pub fn with_require_edge_seal(mut self, require: bool) -> Self {
+        self.require_edge_seal = require;
         self
     }
 
@@ -292,7 +423,12 @@ pub fn parse_edge_seal_config(val: &JsonValue) -> Result<Option<EdgeSealConfig>,
 
     match (suite, version) {
         ("hybrid_x25519_mlkem768_xchacha20", Some(4) | None) => {
-            let epoch_raw = obj.get("epoch").and_then(|v| v.as_u64()).unwrap_or(1);
+            let epoch_raw = match obj.get("epoch") {
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    AirlockError::Io(io::Error::other("invalid epoch in edge_seal descriptor"))
+                })?,
+                None => 1,
+            };
             let epoch_u8 = u8::try_from(epoch_raw).map_err(|_| {
                 AirlockError::Io(io::Error::other("invalid epoch in edge_seal descriptor"))
             })?;
@@ -365,6 +501,20 @@ pub fn parse_edge_seal_config(val: &JsonValue) -> Result<Option<EdgeSealConfig>,
     }
 }
 
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+fn canonicalize_kt_non_burner_email(email: &str) -> String {
+    normalize_canonical_email(email)
+        .map(|c| c.routing_address)
+        .unwrap_or_else(|_| email.trim().to_ascii_lowercase())
+}
+
 pub fn verify_edge_seal_kt_proof(
     email: &str,
     edge_seal: &EdgeSealConfig,
@@ -379,34 +529,66 @@ pub fn verify_edge_seal_kt_proof_with_burner(
     kt_key: &KtVerifyingKey,
     burner_master_key: Option<&[u8; 64]>,
 ) -> Result<(), AirlockError> {
-    let (expected_kind, expected_fp_bytes, kt_proof_opt): (u8, [u8; 32], Option<&JsonValue>) =
-        match edge_seal {
-            EdgeSealConfig::HybridPqV4 {
-                x25519_pub,
-                mlkem768_ek,
-                kt_proof,
-                ..
-            } => {
-                let mut combined = Vec::with_capacity(X25519_KEY_LEN + MLKEM768_EK_LEN);
-                combined.extend_from_slice(x25519_pub);
-                combined.extend_from_slice(mlkem768_ek.as_slice());
-                (3u8, sha256_bytes(&combined), kt_proof.as_ref())
-            }
-            EdgeSealConfig::RsaOaepV2 {
-                rsa_spki_pem,
-                kt_proof,
-            } => {
-                let der_b64: String = rsa_spki_pem
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && !l.starts_with("-----"))
-                    .collect();
-                let der = BASE64.decode(der_b64.as_bytes()).map_err(|_| {
-                    AirlockError::Io(io::Error::other("invalid RSA SPKI PEM for KT check"))
-                })?;
-                (2u8, sha256_bytes(&der), kt_proof.as_ref())
-            }
-        };
+    let freshness = KtFreshnessWindow {
+        now_ms: current_unix_ms(),
+        max_past_age_ms: DEFAULT_KT_MAX_STH_AGE_MS,
+        max_future_skew_ms: DEFAULT_KT_MAX_FUTURE_SKEW_MS,
+    };
+    verify_edge_seal_kt_proof_with_policy(
+        email,
+        edge_seal,
+        kt_key,
+        burner_master_key,
+        freshness,
+        None,
+    )
+}
+
+pub fn verify_edge_seal_kt_proof_with_policy(
+    email: &str,
+    edge_seal: &EdgeSealConfig,
+    kt_key: &KtVerifyingKey,
+    burner_master_key: Option<&[u8; 64]>,
+    freshness: KtFreshnessWindow,
+    monotonic_state: Option<&StdMutex<KtMonotonicState>>,
+) -> Result<(), AirlockError> {
+    let (expected_kind, expected_fp_bytes, expected_epoch, kt_proof_opt): (
+        u8,
+        [u8; 32],
+        Option<u8>,
+        Option<&JsonValue>,
+    ) = match edge_seal {
+        EdgeSealConfig::HybridPqV4 {
+            epoch,
+            x25519_pub,
+            mlkem768_ek,
+            kt_proof,
+        } => {
+            let mut combined = Vec::with_capacity(X25519_KEY_LEN + MLKEM768_EK_LEN);
+            combined.extend_from_slice(x25519_pub);
+            combined.extend_from_slice(mlkem768_ek.as_slice());
+            (
+                3u8,
+                sha256_bytes(&combined),
+                Some(epoch.as_u8()),
+                kt_proof.as_ref(),
+            )
+        }
+        EdgeSealConfig::RsaOaepV2 {
+            rsa_spki_pem,
+            kt_proof,
+        } => {
+            let der_b64: String = rsa_spki_pem
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+                .collect();
+            let der = BASE64.decode(der_b64.as_bytes()).map_err(|_| {
+                AirlockError::Io(io::Error::other("invalid RSA SPKI PEM for KT check"))
+            })?;
+            (2u8, sha256_bytes(&der), None, kt_proof.as_ref())
+        }
+    };
 
     let kt_target_addr: String = if let Some(mk) = burner_master_key {
         if let Ok(decoded) = elektrine_core::decode_stateless_burner_alias(mk, email, None) {
@@ -416,10 +598,10 @@ pub fn verify_edge_seal_kt_proof_with_burner(
             let digest_hex = HEXLOWER.encode(&sha256_bytes(&commit_input));
             format!("_burner-acct-{digest_hex}@elektrine.internal")
         } else {
-            email.to_string()
+            canonicalize_kt_non_burner_email(email)
         }
     } else {
-        email.to_string()
+        canonicalize_kt_non_burner_email(email)
     };
 
     let Some(kt_val) = kt_proof_opt else {
@@ -436,6 +618,21 @@ pub fn verify_edge_seal_kt_proof_with_burner(
         .get("proof")
         .and_then(|v| v.as_object())
         .ok_or_else(|| AirlockError::Io(io::Error::other("missing proof in edge_seal kt_proof")))?;
+
+    if let Some(proof_epoch_val) = proof.get("epoch").or_else(|| kt_val.get("epoch")) {
+        let proof_ep = proof_epoch_val
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| {
+                AirlockError::Io(io::Error::other("invalid epoch in edge_seal kt_proof"))
+            })?;
+        if expected_epoch != Some(proof_ep) {
+            return Err(AirlockError::Io(io::Error::other(
+                "edge_seal epoch does not match kt_proof epoch",
+            )));
+        }
+    }
 
     let tree_size = head
         .get("size")
@@ -498,11 +695,13 @@ pub fn verify_edge_seal_kt_proof_with_burner(
         audit_path.push(arr);
     }
 
-    verify_kt_inclusion_proof(
+    let verified_proof = verify_kt_inclusion_proof_checked(
         kt_key,
         &kt_target_addr,
         expected_kind,
         &expected_fp_bytes,
+        expected_epoch,
+        Some(freshness),
         tree_size,
         &head_root,
         head_timestamp,
@@ -515,7 +714,32 @@ pub fn verify_edge_seal_kt_proof_with_burner(
         AirlockError::Io(io::Error::other(
             "edge_seal Key Transparency inclusion proof verification failed",
         ))
-    })
+    })?;
+
+    let authenticated_epoch = verified_proof.authenticated_epoch();
+    if let EdgeSealConfig::HybridPqV4 { epoch, .. } = edge_seal
+        && epoch.as_u8() != authenticated_epoch
+    {
+        return Err(AirlockError::Io(io::Error::other(
+            "edge_seal epoch does not match authenticated KT leaf epoch",
+        )));
+    }
+
+    if let Some(state_lock) = monotonic_state {
+        let mut guard = state_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.check_and_record(
+            &kt_target_addr,
+            tree_size,
+            head_timestamp,
+            head_root,
+            edge_seal,
+            verified_proof.leaf_epoch,
+        )?;
+    }
+
+    Ok(())
 }
 
 pub(crate) fn parse_verify_recipient_response(
@@ -647,11 +871,18 @@ impl PhoenixBridgeConfig {
         if let (Some(kt_key), Some(edge_seal)) =
             (self.kt_verify_pubkey.as_ref(), verified.edge_seal.as_ref())
         {
-            verify_edge_seal_kt_proof_with_burner(
+            let freshness = KtFreshnessWindow {
+                now_ms: current_unix_ms(),
+                max_past_age_ms: self.kt_max_sth_age_ms,
+                max_future_skew_ms: self.kt_max_future_skew_ms,
+            };
+            verify_edge_seal_kt_proof_with_policy(
                 email,
                 edge_seal,
                 kt_key,
                 self.burner_master_key.as_deref().map(|k| &**k),
+                freshness,
+                Some(&self.kt_monotonic_state),
             )?;
         }
         Ok(verified)
@@ -831,7 +1062,7 @@ impl PhoenixBridgeConfig {
         );
         zeroize_with_fence(&mut raw_b64);
 
-        let (status, _) = http_json_request(
+        let (status, _) = http_json_request_with_hmac_mode(
             &self.https_connector,
             url,
             "POST",
@@ -839,6 +1070,7 @@ impl PhoenixBridgeConfig {
             key,
             Some(&body),
             Duration::from_secs(45),
+            HmacBodyMode::Sha256Hex,
         )
         .await?;
 

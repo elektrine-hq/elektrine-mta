@@ -38,6 +38,7 @@ services:
     restart: "no"
     cap_add:
       - IPC_LOCK
+      - CHOWN
       - DAC_OVERRIDE
       - FOWNER
     volumes:
@@ -50,12 +51,15 @@ services:
           echo "FATAL: swap is active on MX host; run swapoff -a first" >&2
           exit 1
         fi
-        chmod 1777 /run/elektrine
+        chown 10001:10001 /run/elektrine
+        chmod 2770 /run/elektrine
 
   rspamd:
     <<: *hardened-ram
     mem_limit: 512m
     pids_limit: 128
+    group_add:
+      - "10001"
     image: rspamd/rspamd:3.14.3@sha256:b2fc96714bc4e376c87c5f2ee405f6edcc7acaa10b1ad04e023c4854ef47c6fc
     depends_on:
       host-swap-guard:
@@ -79,6 +83,8 @@ services:
 
   mta-outbound:
     <<: *hardened-ram
+    # Start as root so CAP_IPC_LOCK is in CapEff for mlockall(MCL_CURRENT|MCL_FUTURE)
+    # and legacy DKIM reads, then permanently drop to 10001:10001 before serving.
     user: "0:0"
     mem_limit: 512m
     pids_limit: 256
@@ -101,14 +107,16 @@ services:
       - DAC_READ_SEARCH
       - SETUID
       - SETGID
-    # Optionally split outbound secrets into /opt/elektrine-mta/mta-outbound.env
-    # via MTA_OUTBOUND_ENV_FILE (MTA_HTTP_API_KEY, MTA_IDENTITY_ED25519_SEED_HEX);
-    # defaults to shared /opt/elektrine-mta/mta.env for backwards compatibility.
+    # HIGH-8: Load split outbound secrets from /opt/elektrine-mta/mta-outbound.env
+    # (fallback to legacy shared /opt/elektrine-mta/mta.env only when present).
     env_file:
-      - ${MTA_OUTBOUND_ENV_FILE:-/opt/elektrine-mta/mta.env}
+      - path: /opt/elektrine-mta/mta.env
+        required: false
+      - path: ${MTA_OUTBOUND_ENV_FILE:-/opt/elektrine-mta/mta-outbound.env}
+        required: false
     environment:
       ELEKTRINE_PRIMARY_DOMAIN: ${ELEKTRINE_PRIMARY_DOMAIN:-elektrine.com}
-      # Append the host mesh/VPN listener (127.0.0.1:18080,<MESH_IP>:18080) in /opt/elektrine-mta/mta.env.
+      # Append the host mesh/VPN listener (127.0.0.1:18080,<MESH_IP>:18080) in mta-outbound.env.
       ELEKTRINE_DKIM_DIR: /var/lib/elektrine/dkim
       ELEKTRINE_LEGACY_DKIM_DIRS: /etc/elektrine/legacy-dkim
       ELEKTRINE_DKIM_SELECTOR: ${ELEKTRINE_DKIM_SELECTOR:-default}
@@ -144,7 +152,12 @@ services:
       context: .
       dockerfile: Dockerfile
       target: mta-inbound
-    network_mode: "host"
+    # HIGH-8: Never attach internet-facing mta-inbound to network_mode: "host",
+    # so it cannot share 127.0.0.1 and bypass monarch's peer_is_loopback gate.
+    ports:
+      - "25:25"
+    networks:
+      - mta_egress
     depends_on:
       host-swap-guard:
         condition: service_completed_successfully
@@ -158,17 +171,19 @@ services:
       - DAC_READ_SEARCH
       - SETUID
       - SETGID
-    # Optionally split inbound secrets into /opt/elektrine-mta/mta-inbound.env
-    # via MTA_INBOUND_ENV_FILE (MTA_INBOUND_API_KEY, ELEKTRINE_FRANKING_KEY,
-    # ELEKTRINE_KT_VERIFY_PUBKEY_HEX); defaults to shared /opt/elektrine-mta/mta.env.
+    # HIGH-8: Load split inbound secrets from /opt/elektrine-mta/mta-inbound.env
+    # (fallback to legacy shared /opt/elektrine-mta/mta.env only when present).
     env_file:
-      - ${MTA_INBOUND_ENV_FILE:-/opt/elektrine-mta/mta.env}
+      - path: /opt/elektrine-mta/mta.env
+        required: false
+      - path: ${MTA_INBOUND_ENV_FILE:-/opt/elektrine-mta/mta-inbound.env}
+        required: false
     environment:
       ELEKTRINE_MX_HOSTNAME: ${ELEKTRINE_MX_HOSTNAME:-mx.elektrine.com}
       ELEKTRINE_MX_ROLE: ${ELEKTRINE_MX_ROLE:-primary}
       ELEKTRINE_MX_COUNTRY: ${ELEKTRINE_MX_COUNTRY:-BG}
       ELEKTRINE_SMTP_LISTEN_V4: ${ELEKTRINE_SMTP_LISTEN_V4:-0.0.0.0:25}
-      ELEKTRINE_OUTBOUND_HTTP_URL: http://127.0.0.1:18080
+      ELEKTRINE_OUTBOUND_HTTP_URL: ${ELEKTRINE_OUTBOUND_HTTP_URL:-}
       ELEKTRINE_TLS_CERT: /etc/elektrine/tls/elektrine.com.fullchain.pem
       ELEKTRINE_TLS_KEY: /etc/elektrine/tls/elektrine.com.key.pem
       ELEKTRINE_RSPAMD_SOCKET: /run/elektrine/rspamd.sock

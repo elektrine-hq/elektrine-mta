@@ -160,6 +160,8 @@ pub(crate) const MAX_MTA_STS_CACHE_ENTRIES: usize = 2_048;
 pub(crate) const MAX_MTA_STS_POLICY_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_MTA_STS_AGE_SECS: u64 = 31_557_600;
 pub(crate) const MTA_STS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const MTA_STS_OVERALL_DEADLINE: Duration = Duration::from_secs(15);
+pub(crate) const MAX_MTA_STS_IPS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MtaStsMode {
@@ -330,18 +332,27 @@ pub fn parse_mta_sts_policy_body(body: &str, policy_id: &str) -> Option<MtaStsPo
 pub(crate) struct CachedMtaStsEntry {
     pub(crate) policy: MtaStsPolicy,
     pub(crate) expires_at: Instant,
+    pub(crate) generation: u64,
 }
 
 pub(crate) struct MtaStsPolicyCache {
     pub(crate) entries: HashMap<String, CachedMtaStsEntry>,
-    pub(crate) order: VecDeque<String>,
+    pub(crate) order: VecDeque<(String, u64)>,
+    pub(crate) next_generation: u64,
+    pub(crate) max_entries: usize,
 }
 
 impl MtaStsPolicyCache {
     pub(crate) fn new() -> Self {
+        Self::with_capacity(MAX_MTA_STS_CACHE_ENTRIES)
+    }
+
+    pub(crate) fn with_capacity(max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            next_generation: 0,
+            max_entries: max_entries.max(1),
         }
     }
 
@@ -361,27 +372,66 @@ impl MtaStsPolicyCache {
             self.entries.remove(&domain);
             return;
         }
-        while self.entries.len() >= MAX_MTA_STS_CACHE_ENTRIES && !self.entries.contains_key(&domain)
-        {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            } else {
+        let now = Instant::now();
+        while self.entries.len() >= self.max_entries && !self.entries.contains_key(&domain) {
+            let Some((oldest, oldest_gen)) = self.order.pop_front() else {
                 break;
+            };
+            // LOW-7: Only evict if the entry's generation matches the queued tag
+            // (or it has already expired), preventing stale queue entries from
+            // evicting freshly updated active policies.
+            if self
+                .entries
+                .get(&oldest)
+                .is_some_and(|e| e.generation == oldest_gen || e.expires_at <= now)
+            {
+                self.entries.remove(&oldest);
             }
         }
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
         let ttl = Duration::from_secs(policy.max_age.min(MAX_MTA_STS_AGE_SECS));
-        let expires_at = Instant::now()
+        let expires_at = now
             .checked_add(ttl)
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400));
-        if !self.entries.contains_key(&domain) {
-            self.order.push_back(domain.clone());
+            .unwrap_or_else(|| now + Duration::from_secs(86_400));
+        self.order.push_back((domain.clone(), generation));
+        self.entries.insert(
+            domain,
+            CachedMtaStsEntry {
+                policy,
+                expires_at,
+                generation,
+            },
+        );
+        // Compact stale generation markers if the queue grows well past capacity.
+        if self.order.len() > self.max_entries.saturating_mul(4) {
+            let entries = &self.entries;
+            self.order.retain(|(d, g)| {
+                entries
+                    .get(d)
+                    .is_some_and(|e| e.generation == *g && e.expires_at > now)
+            });
         }
-        self.entries
-            .insert(domain, CachedMtaStsEntry { policy, expires_at });
     }
 }
 
 pub(crate) async fn fetch_mta_sts_https_policy(
+    resolver: &TokioResolver,
+    bind_ipv4: Option<IpAddr>,
+    bind_ipv6: Option<IpAddr>,
+    domain: &str,
+    policy_id: &str,
+) -> Option<MtaStsPolicy> {
+    tokio::time::timeout(
+        MTA_STS_OVERALL_DEADLINE,
+        fetch_mta_sts_https_policy_inner(resolver, bind_ipv4, bind_ipv6, domain, policy_id),
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn fetch_mta_sts_https_policy_inner(
     resolver: &TokioResolver,
     bind_ipv4: Option<IpAddr>,
     bind_ipv6: Option<IpAddr>,
@@ -397,6 +447,7 @@ pub(crate) async fn fetch_mta_sts_https_policy(
     let public_ips: Vec<IpAddr> = lookup
         .iter()
         .filter(|ip| is_public_routable_smtp_ip(*ip))
+        .take(MAX_MTA_STS_IPS)
         .collect();
     if public_ips.is_empty() {
         return None;

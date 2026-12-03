@@ -237,12 +237,43 @@ pub fn parse_kt_verifying_key_hex(raw_hex: &str) -> Result<VerifyingKey, CoreErr
     VerifyingKey::from_bytes(&decoded).map_err(|_| CoreError::InvalidPublicKeyBundle)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KtFreshnessWindow {
+    pub now_ms: u64,
+    pub max_past_age_ms: u64,
+    pub max_future_skew_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedKtProof {
+    pub tree_size: u64,
+    pub head_timestamp_ms: u64,
+    pub leaf_timestamp_ms: u64,
+    pub leaf_epoch: Option<u8>,
+    pub position: u64,
+}
+
+impl VerifiedKtProof {
+    /// Returns the authenticated key epoch committed by the KT leaf:
+    /// v2 leaves explicitly commit `leaf_epoch`, while legacy v1 leaves
+    /// authenticate only epoch `1`.
+    #[inline]
+    pub const fn authenticated_epoch(&self) -> u8 {
+        match self.leaf_epoch {
+            Some(ep) => ep,
+            None => 1,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn verify_kt_inclusion_proof(
+pub fn verify_kt_inclusion_proof_checked(
     pinned_kt_key: &VerifyingKey,
     email: &str,
     expected_kind: u8,
     expected_fp_bytes: &[u8],
+    expected_epoch: Option<u8>,
+    freshness: Option<KtFreshnessWindow>,
     tree_size: u64,
     head_root: &[u8; 32],
     head_timestamp: u64,
@@ -250,8 +281,16 @@ pub fn verify_kt_inclusion_proof(
     leaf: &[u8],
     position: u64,
     audit_path: &[[u8; 32]],
-) -> Result<(), CoreError> {
+) -> Result<VerifiedKtProof, CoreError> {
     if tree_size == 0 || position >= tree_size {
+        return Err(CoreError::PubkeyMerkleSignatureInvalid);
+    }
+
+    if let Some(window) = freshness
+        && (head_timestamp == 0
+            || window.now_ms.saturating_sub(head_timestamp) > window.max_past_age_ms
+            || head_timestamp.saturating_sub(window.now_ms) > window.max_future_skew_ms)
+    {
         return Err(CoreError::PubkeyMerkleSignatureInvalid);
     }
 
@@ -266,22 +305,80 @@ pub fn verify_kt_inclusion_proof(
         .verify_strict(&msg, &sig)
         .map_err(|_| CoreError::PubkeyMerkleSignatureInvalid)?;
 
-    if leaf.len() < 1 + 32 + 1 + 1 + 8 || leaf[0] != 1 {
+    if leaf.is_empty() {
         return Err(CoreError::PubkeyMerkleSignatureInvalid);
     }
+    let version = leaf[0];
+    let (addr_slice, kind_byte, leaf_epoch, fp_slice, ts_slice) = match version {
+        1 => {
+            if leaf.len() < 1 + 32 + 1 + 1 + 8 {
+                return Err(CoreError::PubkeyMerkleSignatureInvalid);
+            }
+            let fp_len = leaf[34] as usize;
+            if leaf.len() != 35 + fp_len + 8 {
+                return Err(CoreError::PubkeyMerkleSignatureInvalid);
+            }
+            (
+                &leaf[1..33],
+                leaf[33],
+                None,
+                &leaf[35..35 + fp_len],
+                &leaf[35 + fp_len..35 + fp_len + 8],
+            )
+        }
+        2 => {
+            if leaf.len() < 1 + 32 + 1 + 1 + 1 + 8 {
+                return Err(CoreError::PubkeyMerkleSignatureInvalid);
+            }
+            let epoch_byte = leaf[34];
+            if epoch_byte == 0 {
+                return Err(CoreError::PubkeyMerkleSignatureInvalid);
+            }
+            let fp_len = leaf[35] as usize;
+            if leaf.len() != 36 + fp_len + 8 {
+                return Err(CoreError::PubkeyMerkleSignatureInvalid);
+            }
+            (
+                &leaf[1..33],
+                leaf[33],
+                Some(epoch_byte),
+                &leaf[36..36 + fp_len],
+                &leaf[36 + fp_len..36 + fp_len + 8],
+            )
+        }
+        _ => return Err(CoreError::PubkeyMerkleSignatureInvalid),
+    };
+
     let normalized_email = email.trim().to_ascii_lowercase();
     let mut addr_hasher = Sha256::new();
     addr_hasher.update(b"elektrine-kt:");
     addr_hasher.update(normalized_email.as_bytes());
     let expected_addr_hash: [u8; 32] = addr_hasher.finalize().into();
-    if leaf[1..33] != expected_addr_hash {
+    if addr_slice != expected_addr_hash {
         return Err(CoreError::PubkeyMerkleSignatureInvalid);
     }
-    if leaf[33] != expected_kind {
+    if kind_byte != expected_kind {
         return Err(CoreError::PubkeyMerkleSignatureInvalid);
     }
-    let fp_len = leaf[34] as usize;
-    if leaf.len() != 35 + fp_len + 8 || &leaf[35..35 + fp_len] != expected_fp_bytes {
+    if fp_slice != expected_fp_bytes {
+        return Err(CoreError::PubkeyMerkleSignatureInvalid);
+    }
+    let effective_leaf_epoch = leaf_epoch.unwrap_or(1);
+    if let Some(expected_ep) = expected_epoch
+        && effective_leaf_epoch != expected_ep
+    {
+        return Err(CoreError::EpochMismatch {
+            expected: expected_ep,
+            actual: effective_leaf_epoch,
+        });
+    }
+
+    let mut ts_arr = [0u8; 8];
+    ts_arr.copy_from_slice(ts_slice);
+    let leaf_timestamp_ms = u64::from_be_bytes(ts_arr);
+    if let Some(window) = freshness
+        && leaf_timestamp_ms > head_timestamp.saturating_add(window.max_future_skew_ms)
+    {
         return Err(CoreError::PubkeyMerkleSignatureInvalid);
     }
 
@@ -317,7 +414,45 @@ pub fn verify_kt_inclusion_proof(
     if sn_val != 0 || &hash != head_root {
         return Err(CoreError::PubkeyMerkleSignatureInvalid);
     }
-    Ok(())
+    Ok(VerifiedKtProof {
+        tree_size,
+        head_timestamp_ms: head_timestamp,
+        leaf_timestamp_ms,
+        leaf_epoch,
+        position,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_kt_inclusion_proof(
+    pinned_kt_key: &VerifyingKey,
+    email: &str,
+    expected_kind: u8,
+    expected_fp_bytes: &[u8],
+    tree_size: u64,
+    head_root: &[u8; 32],
+    head_timestamp: u64,
+    head_signature: &[u8; 64],
+    leaf: &[u8],
+    position: u64,
+    audit_path: &[[u8; 32]],
+) -> Result<(), CoreError> {
+    verify_kt_inclusion_proof_checked(
+        pinned_kt_key,
+        email,
+        expected_kind,
+        expected_fp_bytes,
+        None,
+        None,
+        tree_size,
+        head_root,
+        head_timestamp,
+        head_signature,
+        leaf,
+        position,
+        audit_path,
+    )
+    .map(|_| ())
 }
 
 pub fn sha256_bytes(input: &[u8]) -> [u8; 32] {

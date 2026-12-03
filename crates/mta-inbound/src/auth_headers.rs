@@ -1,10 +1,32 @@
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 use data_encoding::BASE64;
 use elektrine_core::zeroize_with_fence;
 use zeroize::Zeroizing;
 
-fn skip_leading_cfws(input: &str) -> &str {
+fn skip_comment(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'(') {
+        return Some(start);
+    }
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'(' {
+            depth += 1;
+        } else if bytes[i] == b')' {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    if depth == 0 { Some(i) } else { None }
+}
+
+fn skip_leading_cfws_checked(input: &str) -> Option<&str> {
     let bytes = input.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -13,25 +35,188 @@ fn skip_leading_cfws(input: &str) -> &str {
             continue;
         }
         if bytes[i] == b'(' {
-            let mut depth = 1usize;
-            i += 1;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'(' {
-                    depth += 1;
-                } else if bytes[i] == b')' {
-                    depth -= 1;
-                }
-                i += 1;
-            }
+            i = skip_comment(bytes, i)?;
             continue;
         }
         break;
     }
-    &input[i..]
+    Some(&input[i..])
+}
+
+fn strip_cfws_comments_checked(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            i = skip_comment(bytes, i)?;
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(out)
+}
+
+fn split_arc_instance_prefix(header_val: &str) -> Option<&str> {
+    let bytes = header_val.as_bytes();
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => {
+                in_quotes = true;
+                i += 1;
+            }
+            b'(' => {
+                i = skip_comment(bytes, i)?;
+            }
+            b';' => {
+                let first_seg = &header_val[..i];
+                let rest = &header_val[i + 1..];
+                let clean_first = strip_cfws_comments_checked(first_seg)?;
+                if let Some((lhs, rhs)) = clean_first.split_once('=')
+                    && lhs.trim().eq_ignore_ascii_case("i")
+                {
+                    let rhs_trim = rhs.trim();
+                    if !rhs_trim.is_empty() && rhs_trim.bytes().all(|b| b.is_ascii_digit()) {
+                        return Some(rest);
+                    }
+                }
+                return Some(header_val);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn parse_authserv_id(target_segment: &str) -> Option<String> {
+    let after_cfws = skip_leading_cfws_checked(target_segment)?;
+    if after_cfws.is_empty() {
+        return None;
+    }
+
+    if let Some(quoted) = after_cfws.strip_prefix('"') {
+        let mut unescaped = String::with_capacity(quoted.len());
+        let mut escaped = false;
+        let mut closed = false;
+        for ch in quoted.chars() {
+            if escaped {
+                unescaped.push(ch);
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                _ => unescaped.push(ch),
+            }
+        }
+        if !closed || escaped {
+            return None;
+        }
+        return Some(unescaped);
+    }
+
+    let bytes = after_cfws.as_bytes();
+    let mut out = String::with_capacity(after_cfws.len().min(128));
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b';' | b'/' => break,
+            b'(' => {
+                i = skip_comment(bytes, i)?;
+                let mut look = i;
+                while look < bytes.len() {
+                    if bytes[look].is_ascii_whitespace() {
+                        look += 1;
+                    } else if bytes[look] == b'(' {
+                        look = skip_comment(bytes, look)?;
+                    } else {
+                        break;
+                    }
+                }
+                if look < bytes.len() && bytes[look] != b';' && bytes[look] != b'/' {
+                    let prev_dot = out.ends_with('.');
+                    let next_dot = bytes[look] == b'.';
+                    if prev_dot || next_dot || look == i {
+                        i = look;
+                        continue;
+                    }
+                }
+                break;
+            }
+            b if b.is_ascii_whitespace() => {
+                let mut look = i;
+                while look < bytes.len() {
+                    if bytes[look].is_ascii_whitespace() {
+                        look += 1;
+                    } else if bytes[look] == b'(' {
+                        look = skip_comment(bytes, look)?;
+                    } else {
+                        break;
+                    }
+                }
+                if look < bytes.len() && (out.ends_with('.') || bytes[look] == b'.') {
+                    i = look;
+                    continue;
+                }
+                break;
+            }
+            _ => {
+                if let Some(ch) = after_cfws[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn is_loopback_authserv_id(authserv_id: &str) -> bool {
+    if matches!(
+        authserv_id,
+        "localhost" | "127.0.0.1" | "[127.0.0.1]" | "::1" | "[::1]" | "[ipv6:::1]"
+    ) {
+        return true;
+    }
+    let ip_candidate = authserv_id
+        .strip_prefix("[ipv6:")
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| {
+            authserv_id
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+        })
+        .unwrap_or(authserv_id);
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        return ip.is_loopback()
+            || matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()));
+    }
+    false
 }
 
 fn domain_matches_or_subdomain(candidate: &str, domain: &str) -> bool {
@@ -55,42 +240,29 @@ pub fn is_forged_inbound_auth_results(
     let target_segment = if lower_name == "authentication-results" {
         header_val
     } else if lower_name == "arc-authentication-results" {
-        let trimmed = skip_leading_cfws(header_val);
-        let Some((first_seg, rest)) = trimmed.split_once(';') else {
+        let Some(seg) = split_arc_instance_prefix(header_val) else {
             return true;
         };
-        if !first_seg.trim().to_ascii_lowercase().starts_with("i=") {
-            header_val
-        } else {
-            rest
-        }
+        seg
     } else {
         return false;
     };
 
-    let after_cfws = skip_leading_cfws(target_segment);
-    if after_cfws.is_empty() {
+    let Some(raw_token) = parse_authserv_id(target_segment) else {
         return true;
-    }
-
-    let raw_token = if let Some(quoted) = after_cfws.strip_prefix('"') {
-        let Some(end_q) = quoted.find('"') else {
-            return true;
-        };
-        &quoted[..end_q]
-    } else {
-        let end = after_cfws
-            .find(|c: char| c == ';' || c.is_ascii_whitespace() || c == '(' || c == '/')
-            .unwrap_or(after_cfws.len());
-        &after_cfws[..end]
     };
 
     let authserv_id = raw_token.trim().trim_end_matches('.').to_ascii_lowercase();
-    if authserv_id.is_empty() || authserv_id.contains('=') {
+    if authserv_id.is_empty()
+        || authserv_id.contains('=')
+        || authserv_id
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace() || c == '"')
+    {
         return true;
     }
 
-    if authserv_id == "localhost" || authserv_id == "127.0.0.1" {
+    if is_loopback_authserv_id(&authserv_id) {
         return true;
     }
     if domain_matches_or_subdomain(&authserv_id, mx_hostname)
@@ -323,6 +495,194 @@ pub fn decode_rfc2047_header(input: &str) -> String {
     out
 }
 
+fn find_single_angle_addr(seg: &str) -> Option<(usize, usize)> {
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut lt_pos: Option<usize> = None;
+    let mut gt_pos: Option<usize> = None;
+    let mut lt_count = 0usize;
+    let mut gt_count = 0usize;
+
+    while i < bytes.len() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => {
+                in_quotes = true;
+                i += 1;
+            }
+            b'(' => {
+                i = skip_comment(bytes, i)?;
+            }
+            b'<' => {
+                lt_count += 1;
+                if lt_pos.is_none() {
+                    lt_pos = Some(i);
+                }
+                i += 1;
+            }
+            b'>' => {
+                gt_count += 1;
+                if gt_pos.is_none() {
+                    gt_pos = Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if in_quotes || lt_count != 1 || gt_count != 1 {
+        return None;
+    }
+    let (lt, gt) = (lt_pos?, gt_pos?);
+    if lt < gt { Some((lt, gt)) } else { None }
+}
+
+fn split_address_list_segments(input: &str) -> Vec<&str> {
+    let bytes = input.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut angle_depth = 0usize;
+
+    while i < bytes.len() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => {
+                in_quotes = true;
+                i += 1;
+            }
+            b'(' => {
+                if let Some(next_i) = skip_comment(bytes, i) {
+                    i = next_i;
+                } else {
+                    break;
+                }
+            }
+            b'<' => {
+                angle_depth += 1;
+                i += 1;
+            }
+            b'>' => {
+                angle_depth = angle_depth.saturating_sub(1);
+                i += 1;
+            }
+            b',' if angle_depth == 0 => {
+                segments.push(&input[start..i]);
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    segments.push(&input[start..]);
+    segments
+}
+
+fn quote_display_name_if_needed(decoded: &str) -> String {
+    let sanitized: String = decoded.chars().filter(|c| !c.is_ascii_control()).collect();
+    let needs_quotes = sanitized.chars().any(|c| {
+        matches!(
+            c,
+            '<' | '>' | '@' | ',' | ';' | '"' | '\\' | ':' | '(' | ')' | '[' | ']'
+        )
+    });
+    if !needs_quotes {
+        return sanitized;
+    }
+    let mut quoted = String::with_capacity(sanitized.len() + 4);
+    quoted.push('"');
+    for ch in sanitized.chars() {
+        if ch == '\\' || ch == '"' {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Decodes RFC 2047 encoded-words strictly inside RFC 5322 display-name phrases
+/// (per RFC 2047 §5), leaving `addr-spec` and bare addresses strictly undecoded
+/// and quoting/escaping any RFC 5322 specials produced by decoding.
+pub fn decode_rfc2047_address_header(input: &str) -> String {
+    if !input.contains("=?") || !input.contains("?=") {
+        return input.to_string();
+    }
+
+    let segments = split_address_list_segments(input);
+    let mut out = String::with_capacity(input.len());
+
+    for (idx, seg) in segments.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        if let Some((lt, _gt)) = find_single_angle_addr(seg) {
+            let prefix = &seg[..lt];
+            let angle_and_rest = &seg[lt..];
+            let trimmed_start = prefix.trim_start();
+            let lead_len = prefix.len() - trimmed_start.len();
+            let core = trimmed_start.trim_end();
+            let trail_start = lead_len + core.len();
+
+            if !core.is_empty()
+                && core.contains("=?")
+                && core.contains("?=")
+                && !(core.starts_with('"') && core.ends_with('"'))
+            {
+                let decoded = decode_rfc2047_header(core);
+                let safe_display = quote_display_name_if_needed(&decoded);
+                out.push_str(&prefix[..lead_len]);
+                out.push_str(&safe_display);
+                out.push_str(&prefix[trail_start..]);
+                out.push_str(angle_and_rest);
+            } else {
+                out.push_str(seg);
+            }
+        } else {
+            out.push_str(seg);
+        }
+    }
+
+    out
+}
+
+/// Returns true if an RFC 5322 address header contains an RFC 2047 encoded-word
+/// marker (`=?`) outside a valid display-name phrase before `<addr-spec>`.
+pub fn has_rfc2047_outside_display_name(raw_val: &str) -> bool {
+    if !raw_val.contains("=?") {
+        return false;
+    }
+    let Some((lt, _gt)) = find_single_angle_addr(raw_val) else {
+        return true;
+    };
+    raw_val[lt..].contains("=?")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +743,112 @@ Body line.\r\n";
         assert!(!text.contains("mx.elektrine.com"));
         assert!(text.contains("Authentication-Results: mx.google.com; spf=pass\r\n"));
         assert!(text.contains("Subject: Spoof Attempt\r\n\r\nBody line.\r\n"));
+    }
+
+    #[test]
+    fn strips_forged_auth_results_bypass_variants() {
+        let mut hosted = HashSet::new();
+        hosted.insert("elektrine.com".into());
+
+        // Quoted backslash escapes (including escaped quote inside quoted authserv-id)
+        assert!(is_forged_inbound_auth_results(
+            "Authentication-Results",
+            "\"\\mx.elektrine.com\"; spf=pass",
+            "mx.elektrine.com",
+            &hosted,
+        ));
+        assert!(is_forged_inbound_auth_results(
+            "Authentication-Results",
+            "\"mx\\.elektrine.com\"; spf=pass",
+            "mx.elektrine.com",
+            &hosted,
+        ));
+        assert!(is_forged_inbound_auth_results(
+            "Authentication-Results",
+            "\"mx.elektrine.com\\\"\"; spf=pass",
+            "mx.elektrine.com",
+            &hosted,
+        ));
+
+        // Inline CFWS comments inside authserv-id
+        assert!(is_forged_inbound_auth_results(
+            "Authentication-Results",
+            "mx.(c)elektrine.com; spf=pass",
+            "mx.elektrine.com",
+            &hosted,
+        ));
+        assert!(is_forged_inbound_auth_results(
+            "Authentication-Results",
+            "mx . (c) elektrine . com ; spf=pass",
+            "mx.elektrine.com",
+            &hosted,
+        ));
+
+        // ARC whitespace and comments around `i = 1`
+        assert!(is_forged_inbound_auth_results(
+            "ARC-Authentication-Results",
+            "i = 1; mx.elektrine.com; spf=pass",
+            "mx.elektrine.com",
+            &hosted,
+        ));
+        assert!(is_forged_inbound_auth_results(
+            "ARC-Authentication-Results",
+            "i (c) = 1; mx.elektrine.com; spf=pass",
+            "mx.elektrine.com",
+            &hosted,
+        ));
+        assert!(!is_forged_inbound_auth_results(
+            "ARC-Authentication-Results",
+            "i = 1; mx.google.com; spf=pass",
+            "mx.elektrine.com",
+            &hosted,
+        ));
+
+        // IPv6 and bracketed loopback literals
+        for loopback in [
+            "::1; spf=pass",
+            "[::1]; spf=pass",
+            "[127.0.0.1]; spf=pass",
+            "[IPv6:::1]; spf=pass",
+        ] {
+            assert!(
+                is_forged_inbound_auth_results(
+                    "Authentication-Results",
+                    loopback,
+                    "mx.elektrine.com",
+                    &hosted,
+                ),
+                "loopback authserv-id {loopback:?} must be stripped"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc2047_address_header_decodes_only_display_name_and_quotes_specials() {
+        // Bare encoded-word addr-spec must stay strictly undecoded (RFC 2047 §5)
+        let bare = "=?utf-8?B?c2VjdXJpdHlAZWxla3RyaW5lLmNvbQ==?=";
+        assert_eq!(decode_rfc2047_address_header(bare), bare);
+        assert!(has_rfc2047_outside_display_name(bare));
+
+        // Display-name decoding normal UTF-8 works cleanly
+        assert_eq!(
+            decode_rfc2047_address_header("=?UTF-8?B?R29vZ2xl?= <noreply@google.com>"),
+            "Google <noreply@google.com>"
+        );
+        assert!(!has_rfc2047_outside_display_name(
+            "=?UTF-8?B?R29vZ2xl?= <noreply@google.com>"
+        ));
+
+        // Display-name decoding to RFC 5322 specials gets quoted & escaped
+        let injected = "=?UTF-8?B?Q0VPIDxjZW9AZWxla3RyaW5lLmNvbT4s?= <attacker@evil.example>";
+        assert_eq!(
+            decode_rfc2047_address_header(injected),
+            "\"CEO <ceo@elektrine.com>,\" <attacker@evil.example>"
+        );
+
+        // Encoded-word inside angle-addr stays undecoded and is flagged
+        let inside_angle = "Spoof <=?utf-8?B?c2VjdXJpdHlAZWxla3RyaW5lLmNvbQ==?=>";
+        assert_eq!(decode_rfc2047_address_header(inside_angle), inside_angle);
+        assert!(has_rfc2047_outside_display_name(inside_angle));
     }
 }

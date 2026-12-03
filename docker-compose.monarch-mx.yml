@@ -4,17 +4,25 @@ services:
   monarch:
     container_name: elektrine-monarch-mx
     image: elektrine-monarch:${MONARCH_IMAGE_TAG:-pinned}
+    # Start as root so CAP_IPC_LOCK is in CapEff for mlockall(), then
+    # permanently drop to 65534:65534 before serving requests.
+    user: "0:0"
     read_only: true
+    mem_limit: 256m
+    pids_limit: 128
     cap_drop:
       - ALL
     cap_add:
       - IPC_LOCK
+      - SETUID
+      - SETGID
     security_opt:
       - no-new-privileges:true
+      - seccomp:./seccomp-monarch.json
     ulimits:
       memlock:
-        soft: -1
-        hard: -1
+        soft: 268435456
+        hard: 268435456
       core:
         soft: 0
         hard: 0

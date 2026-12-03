@@ -135,6 +135,65 @@ pub(crate) async fn connect_http_stream(
     }
 }
 
+pub(crate) fn is_idempotent_http_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        || method.eq_ignore_ascii_case("HEAD")
+        || method.eq_ignore_ascii_case("OPTIONS")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HmacBodyMode {
+    /// Raw body bytes appended directly to `{method}\n{full_path}\n{ts}\n{nonce}\n`
+    /// (verified by Phoenix `MtaWebhookAuth`).
+    Raw,
+    /// Lowercase hex SHA-256 of body bytes appended to `{method}\n{full_path}\n{ts}\n{nonce}\n`
+    /// (verified by `monarch::http::HmacReplayVerifier` on `mta-outbound` / `monarch`).
+    Sha256Hex,
+}
+
+pub(crate) fn build_webhook_hmac_headers_with_mode(
+    api_key: &str,
+    method: &str,
+    full_path: &str,
+    body_bytes: &[u8],
+    mode: HmacBodyMode,
+) -> Result<String, AirlockError> {
+    let trimmed_key = api_key.trim();
+    if trimmed_key.is_empty() {
+        return Ok(String::new());
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut nonce_raw = [0u8; 16];
+    getrandom::fill(&mut nonce_raw).map_err(|_| {
+        AirlockError::Io(io::Error::other(
+            "OS CSPRNG unavailable while generating webhook HMAC nonce",
+        ))
+    })?;
+    let nonce_hex = HEXLOWER.encode(&nonce_raw);
+    let method_upper = method.to_ascii_uppercase();
+    let sig = match mode {
+        HmacBodyMode::Raw => {
+            let prefix = format!("{method_upper}\n{full_path}\n{ts}\n{nonce_hex}\n");
+            hmac_sha256_slices(api_key.as_bytes(), &[prefix.as_bytes(), body_bytes])
+        }
+        HmacBodyMode::Sha256Hex => {
+            let body_hash_hex = HEXLOWER.encode(&sha256_bytes(body_bytes));
+            let canonical =
+                format!("{method_upper}\n{full_path}\n{ts}\n{nonce_hex}\n{body_hash_hex}");
+            hmac_sha256_slices(trimmed_key.as_bytes(), &[canonical.as_bytes()])
+        }
+    };
+    let sig_hex = HEXLOWER.encode(&sig);
+    Ok(format!(
+        "X-Elektrine-Timestamp: {ts}\r\n\
+         X-Elektrine-Nonce: {nonce_hex}\r\n\
+         X-Elektrine-Signature: {sig_hex}\r\n"
+    ))
+}
+
 pub(crate) async fn http_json_request(
     https_connector: &TlsConnector,
     base_url: &str,
@@ -143,6 +202,30 @@ pub(crate) async fn http_json_request(
     api_key: &str,
     json_body: Option<&[u8]>,
     timeout_dur: Duration,
+) -> Result<(u16, Zeroizing<Vec<u8>>), AirlockError> {
+    http_json_request_with_hmac_mode(
+        https_connector,
+        base_url,
+        method,
+        path,
+        api_key,
+        json_body,
+        timeout_dur,
+        HmacBodyMode::Raw,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn http_json_request_with_hmac_mode(
+    https_connector: &TlsConnector,
+    base_url: &str,
+    method: &str,
+    path: &str,
+    api_key: &str,
+    json_body: Option<&[u8]>,
+    timeout_dur: Duration,
+    hmac_mode: HmacBodyMode,
 ) -> Result<(u16, Zeroizing<Vec<u8>>), AirlockError> {
     let parsed = parse_http_url(base_url)?;
     let full_path = format!("{}{}", parsed.base_path, path);
@@ -159,33 +242,46 @@ pub(crate) async fn http_json_request(
         connect_target.clone()
     };
 
-    let req_head = if json_body.is_some() {
-        format!(
-            "{method} {full_path} HTTP/1.1\r\n\
-             Host: {host_hdr}\r\n\
-             User-Agent: Elektrine-MTA-Rust/1.0\r\n\
-             X-API-Key: {api_key}\r\n\
-             Content-Type: application/json\r\n\
-             Accept: application/json\r\n\
-             Content-Length: {}\r\n\
-             Connection: keep-alive\r\n\r\n",
-            body_slice.len()
-        )
-    } else {
-        format!(
-            "{method} {full_path} HTTP/1.1\r\n\
-             Host: {host_hdr}\r\n\
-             User-Agent: Elektrine-MTA-Rust/1.0\r\n\
-             X-API-Key: {api_key}\r\n\
-             Accept: application/json\r\n\
-             Connection: keep-alive\r\n\r\n"
-        )
-    };
-    let req_head = Zeroizing::new(req_head);
     let pool_key = (parsed.https, parsed.host.clone(), parsed.port);
+    let idempotent = is_idempotent_http_method(method);
+    let max_attempts = if idempotent { 2 } else { 1 };
+    let conn_hdr = if idempotent { "keep-alive" } else { "close" };
 
-    for attempt in 0..2 {
-        let from_pool = if attempt == 0 {
+    for attempt in 0..max_attempts {
+        let hmac_headers = build_webhook_hmac_headers_with_mode(
+            api_key,
+            method,
+            &full_path,
+            body_slice,
+            hmac_mode,
+        )?;
+        let req_head = if json_body.is_some() {
+            format!(
+                "{method} {full_path} HTTP/1.1\r\n\
+                 Host: {host_hdr}\r\n\
+                 User-Agent: Elektrine-MTA-Rust/1.0\r\n\
+                 X-API-Key: {api_key}\r\n\
+                 {hmac_headers}\
+                 Content-Type: application/json\r\n\
+                 Accept: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: {conn_hdr}\r\n\r\n",
+                body_slice.len()
+            )
+        } else {
+            format!(
+                "{method} {full_path} HTTP/1.1\r\n\
+                 Host: {host_hdr}\r\n\
+                 User-Agent: Elektrine-MTA-Rust/1.0\r\n\
+                 X-API-Key: {api_key}\r\n\
+                 {hmac_headers}\
+                 Accept: application/json\r\n\
+                 Connection: {conn_hdr}\r\n\r\n"
+            )
+        };
+        let req_head = Zeroizing::new(req_head);
+
+        let from_pool = if idempotent && attempt == 0 {
             pop_pooled_http_stream(&pool_key).await
         } else {
             None
@@ -226,12 +322,12 @@ pub(crate) async fn http_json_request(
 
         match io_res {
             Ok((status, resp_body, can_keep_alive)) => {
-                if can_keep_alive {
+                if idempotent && can_keep_alive {
                     push_pooled_http_stream(pool_key, stream).await;
                 }
                 return Ok((status, resp_body));
             }
-            Err(err) if reused && is_retryable_keepalive_error(&err) => {
+            Err(err) if reused && idempotent && is_retryable_keepalive_error(&err) => {
                 drop(stream);
                 continue;
             }
@@ -287,6 +383,15 @@ pub(crate) async fn write_and_read_http_response<S: AsyncRead + AsyncWrite + Unp
     stream: &mut S,
     req_head: &[u8],
     body: &[u8],
+) -> Result<(u16, Zeroizing<Vec<u8>>, bool), AirlockError> {
+    write_and_read_http_response_bounded(stream, req_head, body, MAX_HTTP_RESP_BODY).await
+}
+
+pub(crate) async fn write_and_read_http_response_bounded<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    req_head: &[u8],
+    body: &[u8],
+    max_resp_body: usize,
 ) -> Result<(u16, Zeroizing<Vec<u8>>, bool), AirlockError> {
     stream.write_all(req_head).await?;
     if !body.is_empty() {
@@ -449,8 +554,8 @@ pub(crate) async fn write_and_read_http_response<S: AsyncRead + AsyncWrite + Unp
                 }
                 break;
             }
-            if chunk_len > MAX_HTTP_RESP_BODY
-                || resp_body.len().saturating_add(chunk_len) > MAX_HTTP_RESP_BODY
+            if chunk_len > max_resp_body
+                || resp_body.len().saturating_add(chunk_len) > max_resp_body
             {
                 return Err(AirlockError::MessageTooLarge552);
             }
@@ -471,7 +576,7 @@ pub(crate) async fn write_and_read_http_response<S: AsyncRead + AsyncWrite + Unp
         reader_empty = reader.buffer().is_empty();
         true
     } else if let Some(cl) = content_length {
-        if cl > MAX_HTTP_RESP_BODY {
+        if cl > max_resp_body {
             return Err(AirlockError::MessageTooLarge552);
         }
         if cl > 0 {
@@ -482,10 +587,10 @@ pub(crate) async fn write_and_read_http_response<S: AsyncRead + AsyncWrite + Unp
         true
     } else {
         reader
-            .take((MAX_HTTP_RESP_BODY + 1) as u64)
+            .take((max_resp_body + 1) as u64)
             .read_to_end(&mut resp_body)
             .await?;
-        if resp_body.len() > MAX_HTTP_RESP_BODY {
+        if resp_body.len() > max_resp_body {
             return Err(AirlockError::MessageTooLarge552);
         }
         false

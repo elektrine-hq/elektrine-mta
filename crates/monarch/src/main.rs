@@ -1,11 +1,14 @@
 use std::env;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::Arc;
 
 use monarch::{
     MonarchBlindOracleConfig, MonarchServer, drop_privileges_if_root, first_non_empty_env,
     harden_cli_core_and_dumpable, harden_process_ram,
 };
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UnixListener};
 use zeroize::Zeroizing;
 
 #[tokio::main]
@@ -48,6 +51,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listeners.push(TcpListener::bind(addr).await?);
     }
     drop_privileges_if_root(65534, 65534)?;
+
+    if let Some(sock_path) = first_non_empty_env(&["MONARCH_CONTROL_SOCKET"]) {
+        let p = Path::new(&sock_path);
+        if p.exists() {
+            let _ = fs::remove_file(p);
+        }
+        let unix_listener = UnixListener::bind(p)?;
+        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
+        let srv_unix = Arc::clone(&srv);
+        tokio::spawn(async move {
+            let _ = srv_unix.serve_unix_control(unix_listener).await;
+        });
+    }
 
     let last_listener = listeners.pop().expect("non-empty listeners");
     for extra_listener in listeners {

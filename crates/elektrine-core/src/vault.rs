@@ -310,7 +310,7 @@ impl MasterVaultKey {
             CustodyMode::StandardKms,
             b"client-secret",
         )?;
-        zeroize_with_fence(&mut client_kek);
+        zeroize_with_fence(&mut *client_kek);
 
         let mut kms_kek = derive_hkdf_kek(
             server_ram_kms_key,
@@ -324,7 +324,7 @@ impl MasterVaultKey {
             CustodyMode::StandardKms,
             b"volatile-ram-kms",
         )?;
-        zeroize_with_fence(&mut kms_kek);
+        zeroize_with_fence(&mut *kms_kek);
 
         Ok(WrappedMvkBundle {
             encryption_mode: CustodyMode::StandardKms,
@@ -348,7 +348,7 @@ impl MasterVaultKey {
             CustodyMode::StandardKms,
             b"client-secret",
         );
-        zeroize_with_fence(&mut client_kek);
+        zeroize_with_fence(&mut *client_kek);
         res
     }
 
@@ -369,7 +369,7 @@ impl MasterVaultKey {
             CustodyMode::StandardKms,
             b"volatile-ram-kms",
         );
-        zeroize_with_fence(&mut kms_kek);
+        zeroize_with_fence(&mut *kms_kek);
         res
     }
 
@@ -393,7 +393,7 @@ impl MasterVaultKey {
             CustodyMode::SovereignZeroKnowledge,
             b"webauthn-l3-prf",
         )?;
-        zeroize_with_fence(&mut prf_kek);
+        zeroize_with_fence(&mut *prf_kek);
 
         let mut recovery_kek = derive_argon2id_kek(
             normalized_seed.as_bytes(),
@@ -407,7 +407,7 @@ impl MasterVaultKey {
             CustodyMode::SovereignZeroKnowledge,
             b"argon2id-12word-seed",
         )?;
-        zeroize_with_fence(&mut recovery_kek);
+        zeroize_with_fence(&mut *recovery_kek);
 
         Ok(SovereignCustodyUpgrade {
             encryption_mode: CustodyMode::SovereignZeroKnowledge as i16,
@@ -434,7 +434,7 @@ impl MasterVaultKey {
             CustodyMode::SovereignZeroKnowledge,
             b"webauthn-l3-prf",
         );
-        zeroize_with_fence(&mut prf_kek);
+        zeroize_with_fence(&mut *prf_kek);
         res
     }
 
@@ -456,7 +456,7 @@ impl MasterVaultKey {
             CustodyMode::SovereignZeroKnowledge,
             b"argon2id-12word-seed",
         );
-        zeroize_with_fence(&mut recovery_kek);
+        zeroize_with_fence(&mut *recovery_kek);
         res
     }
 
@@ -500,10 +500,14 @@ const fn some_or_salt() -> &'static [u8] {
     b"elektrine-kem-epoch-salt-v1"
 }
 
-pub(crate) fn derive_hkdf_kek(ikm: &[u8; 32], account_uuid: &[u8; 16], domain: &[u8]) -> [u8; 32] {
+pub(crate) fn derive_hkdf_kek(
+    ikm: &[u8; 32],
+    account_uuid: &[u8; 16],
+    domain: &[u8],
+) -> Zeroizing<[u8; 32]> {
     let hk = Hkdf::<Sha256>::new(Some(account_uuid), ikm);
-    let mut kek = [0u8; 32];
-    hk.expand(domain, &mut kek)
+    let mut kek = Zeroizing::new([0u8; 32]);
+    hk.expand(domain, &mut *kek)
         .expect("32-byte HKDF-SHA256 output is always valid");
     kek
 }
@@ -532,7 +536,7 @@ pub(crate) fn derive_argon2id_kek(
     secret: &[u8],
     account_uuid: &[u8; 16],
     domain: &[u8],
-) -> Result<[u8; 32], CoreError> {
+) -> Result<Zeroizing<[u8; 32]>, CoreError> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
     hasher.update(account_uuid);
@@ -546,23 +550,31 @@ pub(crate) fn derive_argon2id_kek(
     let params =
         Params::new(m_cost_kib, 3, 4, Some(32)).map_err(|_| CoreError::Argon2DerivationFailed)?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(secret, salt.as_bytes(), &mut out)
+        .hash_password_into(secret, salt.as_bytes(), &mut *out)
         .map_err(|_| CoreError::Argon2DerivationFailed)?;
     Ok(out)
 }
 
 pub(crate) fn normalize_twelve_word_seed(seed: &str) -> Result<Zeroizing<String>, CoreError> {
-    let words: Vec<String> = seed
+    let mut words: Vec<String> = seed
         .split_whitespace()
         .map(|w| w.nfkc().collect::<String>().to_lowercase())
         .filter(|w| !w.is_empty())
         .collect();
-    if words.len() != 12 {
-        return Err(CoreError::InvalidRecoverySeedWordCount { found: words.len() });
+    let count = words.len();
+    if count != 12 {
+        for w in &mut words {
+            zeroize_with_fence(w);
+        }
+        return Err(CoreError::InvalidRecoverySeedWordCount { found: count });
     }
-    Ok(Zeroizing::new(words.join(" ")))
+    let joined = Zeroizing::new(words.join(" "));
+    for w in &mut words {
+        zeroize_with_fence(w);
+    }
+    Ok(joined)
 }
 
 pub(crate) fn build_mvk_wrap_aad(

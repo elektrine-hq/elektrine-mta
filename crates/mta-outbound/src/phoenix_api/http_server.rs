@@ -2,9 +2,10 @@ use super::*;
 #[cfg(test)]
 pub(crate) use monarch::http::write_raw_response_with_timeout;
 use monarch::http::{
-    HTTP_REQUEST_READ_TIMEOUT, HttpHeadOutcome, MAX_ORACLE_HTTP_BODY_BYTES, read_http_head,
-    write_json_response, write_raw_response,
+    HTTP_REQUEST_READ_TIMEOUT, HttpHeadOutcome, MAX_ORACLE_HTTP_BODY_BYTES, read_bounded_http_body,
+    read_http_head, write_json_response, write_raw_response,
 };
+use rsa::traits::PublicKeyParts;
 
 pub(crate) async fn handle_http_connection(
     mut stream: TcpStream,
@@ -19,6 +20,7 @@ pub(crate) async fn handle_http_connection(
     let mut req_line_bytes = Vec::with_capacity(512);
     let mut line_bytes = Zeroizing::new(Vec::with_capacity(512));
     let mut head_buf = Zeroizing::new(Vec::with_capacity(2048));
+    let mut conn_authenticated = false;
 
     loop {
         let head = match read_http_head(
@@ -26,6 +28,7 @@ pub(crate) async fn handle_http_connection(
             &mut req_line_bytes,
             &mut line_bytes,
             &mut head_buf,
+            conn_authenticated,
         )
         .await?
         {
@@ -52,27 +55,38 @@ pub(crate) async fn handle_http_connection(
             }
             HttpHeadOutcome::Parsed(p) => p,
         };
-        let method = head.method;
+        let method = head.method.clone();
         let path = head.raw_target.split('?').next().unwrap_or("/").to_string();
         let content_length = head.content_length;
-        let api_key_hdr = head.api_key_hdr;
         let keep_alive = !head.client_wants_close;
 
+        // HIGH-6: Unauthenticated /health always closes the connection so peers
+        // cannot exhaust http_semaphore via persistent keep-alive loops.
         if method == "GET" && path == "/health" {
-            if content_length > 0 {
-                write_json_response(&mut write_half, 200, &json!({"ok": true}), false).await?;
-                return Ok(());
-            }
-            write_json_response(&mut write_half, 200, &json!({"ok": true}), keep_alive).await?;
-            if !keep_alive {
-                return Ok(());
-            }
-            continue;
+            write_json_response(&mut write_half, 200, &json!({"ok": true}), false).await?;
+            return Ok(());
         }
 
         srv.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
-        if !srv.verify_api_key(api_key_hdr.as_deref().map(String::as_str)) {
+        let Some(hmac_verifier) = srv.resolve_hmac_verifier_for_request(
+            &path,
+            head.api_key_hdr.as_deref().map(String::as_str),
+        ) else {
+            srv.metrics
+                .auth_failures_total
+                .fetch_add(1, Ordering::Relaxed);
+            write_json_response(
+                &mut write_half,
+                401,
+                &json!({"success": false, "error": "unauthorized"}),
+                false,
+            )
+            .await?;
+            return Ok(());
+        };
+
+        if hmac_verifier.preflight_headers(&head).is_err() {
             srv.metrics
                 .auth_failures_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -86,13 +100,19 @@ pub(crate) async fn handle_http_connection(
             return Ok(());
         }
 
-        let max_body_bytes = if srv.oracle_only
-            || path.starts_with("/api/v1/oracle/")
-            || path.starts_with("/api/v1/blind/")
-        {
-            MAX_ORACLE_HTTP_BODY_BYTES
-        } else {
-            MAX_HTTP_API_BODY_BYTES
+        // HIGH-5: Route-specific HTTP body caps so only POST /api/v1/send* may
+        // carry up to 35 MiB while GET/DELETE reject any body and control routes
+        // stay capped at 64 KiB.
+        let max_body_bytes = match (method.as_str(), path.as_str()) {
+            ("GET" | "DELETE" | "HEAD", _) => 0,
+            ("POST", "/api/v1/send" | "/api/v1/send-sealed") if !srv.oracle_only => {
+                MAX_HTTP_API_BODY_BYTES
+            }
+            ("PUT", p) if p.starts_with("/api/v1/dkim/domains/") => MAX_ORACLE_HTTP_BODY_BYTES,
+            ("POST", p) if p.starts_with("/api/v1/blind/") || p.starts_with("/api/v1/oracle/") => {
+                MAX_ORACLE_HTTP_BODY_BYTES
+            }
+            _ => MAX_ORACLE_HTTP_BODY_BYTES,
         };
 
         if content_length > max_body_bytes {
@@ -106,16 +126,70 @@ pub(crate) async fn handle_http_connection(
             return Ok(());
         }
 
-        let mut body = Zeroizing::new(vec![0u8; content_length]);
-        if content_length > 0 {
-            match tokio::time::timeout(HTTP_REQUEST_READ_TIMEOUT, reader.read_exact(&mut body))
-                .await
+        // HIGH-5: Enforce a global in-flight HTTP body byte budget across all
+        // concurrent connections before reading into mlockall-pinned RAM.
+        let body_budget_permit = if content_length > 0 {
+            let need = u32::try_from(content_length).unwrap_or(u32::MAX);
+            match srv
+                .http_body_budget_semaphore
+                .clone()
+                .try_acquire_many_owned(need)
             {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => return Err(e),
-                Err(_) => return Ok(()),
+                Ok(p) => Some(p),
+                Err(_) => match tokio::time::timeout(
+                    Duration::from_millis(250),
+                    srv.http_body_budget_semaphore
+                        .clone()
+                        .acquire_many_owned(need),
+                )
+                .await
+                {
+                    Ok(Ok(p)) => Some(p),
+                    _ => {
+                        write_json_response(
+                            &mut write_half,
+                            503,
+                            &json!({"success": false, "error": "memory budget busy"}),
+                            false,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                },
             }
+        } else {
+            None
+        };
+
+        // HIGH-5: Read HTTP bodies incrementally in bounded 64 KiB chunks instead
+        // of eagerly allocating vec![0u8; content_length] before reading a byte.
+        let mut body = match read_bounded_http_body(
+            &mut reader,
+            content_length,
+            HTTP_REQUEST_READ_TIMEOUT,
+        )
+        .await?
+        {
+            Some(buf) => buf,
+            None => return Ok(()),
+        };
+
+        if hmac_verifier.verify_and_record(&head, &body).is_err() {
+            zeroize_with_fence(&mut *body);
+            srv.metrics
+                .auth_failures_total
+                .fetch_add(1, Ordering::Relaxed);
+            write_json_response(
+                &mut write_half,
+                401,
+                &json!({"success": false, "error": "unauthorized"}),
+                false,
+            )
+            .await?;
+            return Ok(());
         }
+
+        conn_authenticated = true;
 
         match (method.as_str(), path.as_str()) {
             ("GET", "/status") => {
@@ -211,6 +285,7 @@ pub(crate) async fn handle_http_connection(
                         "xwing_algorithm": OUTBOUND_XWING_SEAL_KEY_ALG,
                         "xwing_public_key": BASE64.encode(srv.seal_key.xwing_public_key_bytes()),
                         "xwing_signature": BASE64.encode(srv.seal_key.xwing_signature_bytes()),
+                        "bundle_signature": BASE64.encode(srv.seal_key.bundle_signature_bytes()),
                     }),
                     keep_alive,
                 )
@@ -273,6 +348,7 @@ pub(crate) async fn handle_http_connection(
             ("POST", "/api/v1/send" | "/api/v1/send-sealed") => {
                 if srv.oracle_only {
                     zeroize_with_fence(&mut *body);
+                    drop(body_budget_permit);
                     write_json_response(
                         &mut write_half,
                         503,
@@ -281,7 +357,10 @@ pub(crate) async fn handle_http_connection(
                     )
                     .await?;
                 } else {
-                    match srv.handle_send_or_sealed_request(body).await {
+                    match srv
+                        .handle_send_or_sealed_request_with_permit(body, body_budget_permit)
+                        .await
+                    {
                         Ok(SendDispatchOutcome::Delivered { message_id }) => {
                             srv.metrics.sent_ok_total.fetch_add(1, Ordering::Relaxed);
                             write_json_response(
@@ -532,6 +611,14 @@ pub fn parse_loaded_dkim_key(
     let rsa_priv = RsaPrivateKey::from_pkcs1_pem(pem_str)
         .or_else(|_| RsaPrivateKey::from_pkcs8_pem(pem_str))
         .map_err(|e| format!("failed to parse RSA key for public key derivation: {e}"))?;
+
+    // LOW-7: Enforce 2048-bit minimum RSA modulus for DKIM signing keys.
+    if rsa_priv.size() < 256 {
+        return Err(format!(
+            "DKIM RSA private key must be at least 2048 bits (got {} bits)",
+            rsa_priv.size() * 8
+        ));
+    }
 
     let spki_doc = rsa_priv
         .to_public_key()

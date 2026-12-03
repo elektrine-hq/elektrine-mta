@@ -260,6 +260,35 @@ async fn seal_key_multi_rcpt_unseal_410_rotation_and_delay() {
         &ed_pub_arr,
         &xwing_sig_arr,
     ));
+    assert_eq!(
+        st_json["seal_key"]["bundle_signature"],
+        sk_json["bundle_signature"]
+    );
+    let bundle_sig_arr: [u8; 64] = BASE64
+        .decode(sk_json["bundle_signature"].as_str().unwrap().as_bytes())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(elektrine_core::verify_outbound_bundle_seal_key_descriptor(
+        &key_id,
+        "X25519-XChaCha20-Poly1305",
+        &pub_bytes,
+        "X-Wing-XChaCha20-Poly1305",
+        &xwing_pub_arr,
+        &ed_pub_arr,
+        &bundle_sig_arr,
+    ));
+    let mut bad_bundle_sig = bundle_sig_arr;
+    bad_bundle_sig[0] ^= 0xff;
+    assert!(!elektrine_core::verify_outbound_bundle_seal_key_descriptor(
+        &key_id,
+        "X25519-XChaCha20-Poly1305",
+        &pub_bytes,
+        "X-Wing-XChaCha20-Poly1305",
+        &xwing_pub_arr,
+        &ed_pub_arr,
+        &bad_bundle_sig,
+    ));
     let xwing_inner = json!({
         "from": "alice@elektrine.com",
         "to": "bob@remote.example",

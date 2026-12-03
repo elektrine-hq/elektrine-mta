@@ -1,5 +1,27 @@
 use super::*;
 
+pub(crate) fn zeroize_json_value(val: &mut JsonValue) {
+    match val {
+        JsonValue::String(s) => zeroize_with_fence(s),
+        JsonValue::Array(arr) => {
+            for item in arr.iter_mut() {
+                zeroize_json_value(item);
+            }
+            arr.clear();
+        }
+        JsonValue::Object(map) => zeroize_json_map(map),
+        _ => {}
+    }
+}
+
+pub(crate) fn zeroize_json_map(map: &mut JsonMap<String, JsonValue>) {
+    let owned = std::mem::take(map);
+    for (mut k, mut v) in owned {
+        zeroize_with_fence(&mut k);
+        zeroize_json_value(&mut v);
+    }
+}
+
 pub(crate) fn pad_v2_payload_json_bytes(
     mut map: JsonMap<String, JsonValue>,
     kind: &str,
@@ -11,10 +33,15 @@ pub(crate) fn pad_v2_payload_json_bytes(
     });
     map.insert("elektrine".into(), base_elektrine);
 
-    let mut initial_bytes = Zeroizing::new(
-        serde_json::to_vec(&JsonValue::Object(map.clone()))
-            .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?,
-    );
+    let initial_res = serde_json::to_vec(&map)
+        .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())));
+    let mut initial_bytes = match initial_res {
+        Ok(b) => Zeroizing::new(b),
+        Err(err) => {
+            zeroize_json_map(&mut map);
+            return Err(err);
+        }
+    };
     let initial_len = initial_bytes.len();
     zeroize_with_fence(&mut *initial_bytes);
 
@@ -37,11 +64,11 @@ pub(crate) fn pad_v2_payload_json_bytes(
         }),
     );
 
-    let out = Zeroizing::new(
-        serde_json::to_vec(&JsonValue::Object(map))
-            .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?,
-    );
-    Ok(out)
+    let out_res = serde_json::to_vec(&map)
+        .map(Zeroizing::new)
+        .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())));
+    zeroize_json_map(&mut map);
+    out_res
 }
 
 pub(crate) fn seal_json_map_for_edge(
@@ -65,10 +92,10 @@ pub(crate) fn seal_json_map_for_edge(
                     "kind": kind,
                 }),
             );
-            let mut payload_bytes = Zeroizing::new(
-                serde_json::to_vec(&JsonValue::Object(inner))
-                    .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?,
-            );
+            let ser_res = serde_json::to_vec(&inner)
+                .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())));
+            zeroize_json_map(&mut inner);
+            let mut payload_bytes = Zeroizing::new(ser_res?);
             let floor = if kind == "preview" {
                 HEADER_BLOB_LEN
             } else {
@@ -106,9 +133,16 @@ pub(crate) fn seal_json_map_for_edge(
             Ok((env, blob_len))
         }
         EdgeSealConfig::RsaOaepV2 { rsa_spki_pem, .. } => {
-            let rsa_pk = parse_rsa_public_key_pem(rsa_spki_pem).map_err(|e| {
-                AirlockError::Io(io::Error::other(format!("invalid RSA SPKI PEM: {e}")))
-            })?;
+            let mut map = map;
+            let rsa_pk = match parse_rsa_public_key_pem(rsa_spki_pem) {
+                Ok(pk) => pk,
+                Err(e) => {
+                    zeroize_json_map(&mut map);
+                    return Err(AirlockError::Io(io::Error::other(format!(
+                        "invalid RSA SPKI PEM: {e}"
+                    ))));
+                }
+            };
             let mut padded = pad_v2_payload_json_bytes(map, kind)?;
             let caller_aad = format!(
                 "{{\"content_algorithm\":\"AES-256-GCM\",\"key_algorithm\":\"RSA-OAEP-SHA256\",\"kind\":\"{kind}\",\"purpose\":\"elektrine-private-mailbox\",\"version\":2}}"
@@ -413,8 +447,34 @@ pub(crate) fn domains_align_relaxed(candidate_domain: &str, header_or_target_dom
         .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
+fn collect_hosted_domains_from_candidate(
+    candidate: &str,
+    hosted_domains: &HashSet<String>,
+    matched: &mut HashSet<String>,
+) {
+    if let Ok(strict) = extract_strict_raw_addr_spec(candidate)
+        && let Some((_, dom)) = strict.rsplit_once('@')
+    {
+        let clean = dom.trim().trim_end_matches('.').to_ascii_lowercase();
+        if hosted_domains.contains(&clean) {
+            matched.insert(clean);
+        }
+    }
+    for token in candidate.split(|c: char| {
+        c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"' | '(' | ')')
+    }) {
+        if let Some((_, dom)) = token.rsplit_once('@') {
+            let clean = dom.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !clean.is_empty() && hosted_domains.contains(&clean) {
+                matched.insert(clean);
+            }
+        }
+    }
+}
+
 pub(crate) fn collect_matched_hosted_domains(
     all_from_headers: &[String],
+    decoded_from: Option<&str>,
     hosted_domains: &HashSet<String>,
 ) -> HashSet<String> {
     let mut matched = HashSet::new();
@@ -422,24 +482,14 @@ pub(crate) fn collect_matched_hosted_domains(
         return matched;
     }
     for raw in all_from_headers {
-        if let Ok(strict) = extract_strict_raw_addr_spec(raw)
-            && let Some((_, dom)) = strict.rsplit_once('@')
-        {
-            let clean = dom.trim().trim_end_matches('.').to_ascii_lowercase();
-            if hosted_domains.contains(&clean) {
-                matched.insert(clean);
-            }
+        collect_hosted_domains_from_candidate(raw, hosted_domains, &mut matched);
+        if raw.contains("=?") && raw.contains("?=") {
+            let fully_decoded = crate::auth_headers::decode_rfc2047_header(raw);
+            collect_hosted_domains_from_candidate(&fully_decoded, hosted_domains, &mut matched);
         }
-        for token in raw.split(|c: char| {
-            c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"' | '(' | ')')
-        }) {
-            if let Some((_, dom)) = token.rsplit_once('@') {
-                let clean = dom.trim().trim_end_matches('.').to_ascii_lowercase();
-                if !clean.is_empty() && hosted_domains.contains(&clean) {
-                    matched.insert(clean);
-                }
-            }
-        }
+    }
+    if let Some(decoded) = decoded_from {
+        collect_hosted_domains_from_candidate(decoded, hosted_domains, &mut matched);
     }
     matched
 }
@@ -466,6 +516,14 @@ pub(crate) fn compute_from_domain_local_unauthenticated(
         return false;
     }
 
+    if parsed
+        .all_from_headers
+        .iter()
+        .any(|raw| crate::auth_headers::has_rfc2047_outside_display_name(raw))
+    {
+        return true;
+    }
+
     let spf_passed = rspamd
         .spf
         .as_deref()
@@ -480,8 +538,11 @@ pub(crate) fn compute_from_domain_local_unauthenticated(
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("pass"));
 
     let mf_dom_opt = extract_clean_domain_from_addr(mail_from);
-    let header_hosted_matches =
-        collect_matched_hosted_domains(&parsed.all_from_headers, hosted_domains);
+    let header_hosted_matches = collect_matched_hosted_domains(
+        &parsed.all_from_headers,
+        parsed.from.as_deref(),
+        hosted_domains,
+    );
     let mail_from_hosted = mf_dom_opt
         .as_ref()
         .is_some_and(|d| hosted_domains.contains(d));
@@ -492,9 +553,18 @@ pub(crate) fn compute_from_domain_local_unauthenticated(
 
     let strict_single_header_dom =
         if !parsed.has_multiple_from_headers && parsed.all_from_headers.len() == 1 {
-            extract_strict_raw_addr_spec(&parsed.all_from_headers[0])
+            let raw_dom = extract_strict_raw_addr_spec(&parsed.all_from_headers[0])
                 .ok()
-                .and_then(|addr| extract_clean_domain_from_addr(&addr))
+                .and_then(|addr| extract_clean_domain_from_addr(&addr));
+            let decoded_dom = parsed
+                .from
+                .as_deref()
+                .and_then(|d| extract_strict_raw_addr_spec(d).ok())
+                .and_then(|addr| extract_clean_domain_from_addr(&addr));
+            match (raw_dom, decoded_dom) {
+                (Some(r), Some(d)) if r == d => Some(r),
+                _ => None,
+            }
         } else {
             None
         };

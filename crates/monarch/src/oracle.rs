@@ -172,6 +172,14 @@ pub struct MonarchCeremonyOutput {
     pub node_tokens: Vec<(u16, Zeroizing<String>)>,
 }
 
+/// Generates a Monarch MODP-4096 / hybrid ceremony (`mk1s` or `mk1t` tokens).
+///
+/// Security note (MED-11): while the VOPRF secret scalar is threshold-split
+/// across nodes (`threshold`-of-`nodes`), `alias_siv_key` (AES-256-SIV for
+/// stateless burner aliases) is **replicated per node (1-of-N)** so any single
+/// oracle can encode/decode burner addresses without multi-party AES-SIV.
+/// Treat compromise of any single unlocked Monarch node as compromising
+/// `alias_siv_key` and rotate via dual-slot rolling rotation (`monarch unseal --rotate`).
 pub fn generate_monarch_ceremony(
     nodes: u16,
     threshold: u16,
@@ -264,6 +272,12 @@ pub struct MonarchR255CeremonyOutput {
     pub node_tokens: Vec<(u16, Zeroizing<String>)>,
 }
 
+/// Generates a Monarch v2 Ristretto255 ceremony (`mk2t` tokens).
+///
+/// Security note (MED-11): the Ristretto255 VOPRF scalar is threshold-split
+/// (`threshold`-of-`nodes`), whereas `alias_siv_key` is **replicated per node
+/// (1-of-N)** for stateless burner alias encode/decode. Rotate `alias_siv_key`
+/// via dual-slot rolling rotation if any single Monarch node is compromised.
 pub fn generate_monarch_r255_ceremony(
     nodes: u16,
     threshold: u16,
@@ -420,15 +434,21 @@ pub fn reshare_monarch_tokens(
 
     let new_modp_shares = if has_all_modp {
         let mut master_k = if existing_is_shamir {
-            let tuples: Vec<(u16, [u8; VOPRF_ELEMENT_LEN])> =
+            let mut tuples: Vec<(u16, [u8; VOPRF_ELEMENT_LEN])> =
                 modp_keys.iter().map(|(nid, s)| (*nid, **s)).collect();
-            elektrine_core::shamir_reconstruct_scalar_mod_q(&tuples)
-                .map_err(MonarchError::Crypto)?
+            let res = elektrine_core::shamir_reconstruct_scalar_mod_q(&tuples);
+            for (_, s) in &mut tuples {
+                zeroize_with_fence(s);
+            }
+            res.map_err(MonarchError::Crypto)?
         } else {
-            let scalars: Vec<[u8; VOPRF_ELEMENT_LEN]> =
+            let mut scalars: Vec<[u8; VOPRF_ELEMENT_LEN]> =
                 modp_keys.iter().map(|(_, s)| **s).collect();
-            elektrine_core::combine_additive_scalars_mod_q(&scalars)
-                .map_err(MonarchError::Crypto)?
+            let res = elektrine_core::combine_additive_scalars_mod_q(&scalars);
+            for s in &mut scalars {
+                zeroize_with_fence(s);
+            }
+            res.map_err(MonarchError::Crypto)?
         };
         let shares = if new_threshold < new_nodes {
             elektrine_core::shamir_split_scalar_mod_q(&master_k, new_threshold as usize, &new_ids)
@@ -450,12 +470,21 @@ pub fn reshare_monarch_tokens(
 
     let new_r255_shares = if has_all_r255 {
         let mut master_r255 = if existing_is_shamir {
-            let tuples: Vec<(u16, [u8; R255_SCALAR_LEN])> =
+            let mut tuples: Vec<(u16, [u8; R255_SCALAR_LEN])> =
                 r255_keys.iter().map(|(nid, s)| (*nid, **s)).collect();
-            r255_shamir_reconstruct_scalar(&tuples).map_err(MonarchError::Crypto)?
+            let res = r255_shamir_reconstruct_scalar(&tuples);
+            for (_, s) in &mut tuples {
+                zeroize_with_fence(s);
+            }
+            res.map_err(MonarchError::Crypto)?
         } else {
-            let scalars: Vec<[u8; R255_SCALAR_LEN]> = r255_keys.iter().map(|(_, s)| **s).collect();
-            r255_combine_additive_scalars(&scalars).map_err(MonarchError::Crypto)?
+            let mut scalars: Vec<[u8; R255_SCALAR_LEN]> =
+                r255_keys.iter().map(|(_, s)| **s).collect();
+            let res = r255_combine_additive_scalars(&scalars);
+            for s in &mut scalars {
+                zeroize_with_fence(s);
+            }
+            res.map_err(MonarchError::Crypto)?
         };
         let shares = if new_threshold < new_nodes {
             r255_shamir_split_scalar(&master_r255, new_threshold as usize, &new_ids).map_err(
@@ -572,12 +601,20 @@ pub(crate) fn reconstruct_r255_master_from_tokens(
         keys.push((rk.node_id(), rk.to_scalar_le_zeroizing()));
     }
     if is_shamir {
-        let tuples: Vec<(u16, [u8; R255_SCALAR_LEN])> =
+        let mut tuples: Vec<(u16, [u8; R255_SCALAR_LEN])> =
             keys.iter().map(|(nid, s)| (*nid, **s)).collect();
-        r255_shamir_reconstruct_scalar(&tuples).map_err(MonarchError::Crypto)
+        let res = r255_shamir_reconstruct_scalar(&tuples);
+        for (_, s) in &mut tuples {
+            zeroize_with_fence(s);
+        }
+        res.map_err(MonarchError::Crypto)
     } else {
-        let scalars: Vec<[u8; R255_SCALAR_LEN]> = keys.iter().map(|(_, s)| **s).collect();
-        r255_combine_additive_scalars(&scalars).map_err(MonarchError::Crypto)
+        let mut scalars: Vec<[u8; R255_SCALAR_LEN]> = keys.iter().map(|(_, s)| **s).collect();
+        let res = r255_combine_additive_scalars(&scalars);
+        for s in &mut scalars {
+            zeroize_with_fence(s);
+        }
+        res.map_err(MonarchError::Crypto)
     }
 }
 
@@ -1178,6 +1215,11 @@ impl MonarchOracleState {
         if let Some(r255_pubkey) = self.r255_pubkey_hex() {
             status_obj["monarch_r255_pubkey_hex"] = json!(r255_pubkey);
         }
+        // Security note (MED-11): surface explicitly that burner alias_siv_key is
+        // replicated per unlocked node (1-of-N) rather than threshold-split.
+        if self.siv_key_arc().is_some() {
+            status_obj["monarch_alias_siv_model"] = json!("replicated_1_of_n");
+        }
         if let Some(prev_node_id) = self.previous_node_id() {
             status_obj["monarch_previous_node_id"] = json!(prev_node_id);
         }
@@ -1643,6 +1685,22 @@ impl MonarchOracleState {
         if req.alias_index >= 256 {
             req.zeroize();
             return (400, json!({"error": "invalid_alias_index"}));
+        }
+
+        let domain_trimmed = req.domain.trim();
+        if domain_trimmed.is_empty()
+            || domain_trimmed.len() > 253
+            || !domain_trimmed.contains('.')
+            || domain_trimmed.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            req.zeroize();
+            return (400, json!({"error": "invalid_burner_domain"}));
         }
 
         let mut masked_uuid =

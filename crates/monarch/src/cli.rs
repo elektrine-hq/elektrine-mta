@@ -3,20 +3,27 @@ use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use data_encoding::HEXLOWER;
 use elektrine_core::zeroize_with_fence;
 use serde_json::{Value as JsonValue, json};
 use zeroize::Zeroizing;
 
+use crate::http::compute_http_hmac_sha256_hex;
 use crate::oracle::{
     compute_monarch_r255_rekey_delta, generate_monarch_ceremony, generate_monarch_r255_ceremony,
     reshare_monarch_tokens,
 };
 
-const ENV_FILE_PATHS: &[&str] = &["/etc/elektrine-oracle.env", "/opt/elektrine-mta/mta.env"];
+const ENV_FILE_PATHS: &[&str] = &[
+    "/etc/elektrine-oracle.env",
+    "/opt/elektrine-monarch/monarch.env",
+    "/opt/elektrine-mta/mta.env",
+];
 const DEFAULT_LOCAL_HTTP_ADDR: &str = "127.0.0.1:18081";
 
 pub fn maybe_dispatch_cli(args: &[String]) -> Option<Result<(), Box<dyn std::error::Error>>> {
@@ -468,8 +475,8 @@ fn cmd_unseal(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("cannot combine --rotate and --previous".into());
     }
 
-    let api_key = find_configured_api_key().ok_or(
-        "Could not find MONARCH_ORACLE_API_KEY in env, /etc/elektrine-oracle.env, or /opt/elektrine-mta/mta.env (try running with sudo if permissions are 0600)",
+    let api_key = find_configured_control_api_key().ok_or(
+        "Could not find MONARCH_ADMIN_API_KEY or MONARCH_ORACLE_API_KEY in env, /etc/elektrine-oracle.env, /opt/elektrine-monarch/monarch.env, or /opt/elektrine-mta/mta.env (try running with sudo if permissions are 0600)",
     )?;
 
     let prompt = if previous {
@@ -545,8 +552,8 @@ fn cmd_unseal(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_retire_previous() -> Result<(), Box<dyn std::error::Error>> {
-    let api_key = find_configured_api_key().ok_or(
-        "Could not find MONARCH_ORACLE_API_KEY (try `sudo monarch retire-previous` if /etc/elektrine-oracle.env is 0600)",
+    let api_key = find_configured_control_api_key().ok_or(
+        "Could not find MONARCH_ADMIN_API_KEY or MONARCH_ORACLE_API_KEY (try `sudo monarch retire-previous` if /etc/elektrine-oracle.env is 0600)",
     )?;
     let (status, resp_body) = loopback_http_request(
         "POST",
@@ -563,8 +570,8 @@ fn cmd_retire_previous() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_seal() -> Result<(), Box<dyn std::error::Error>> {
-    let api_key = find_configured_api_key().ok_or(
-        "Could not find MONARCH_ORACLE_API_KEY (try `sudo monarch seal` if /etc/elektrine-oracle.env is 0600)",
+    let api_key = find_configured_control_api_key().ok_or(
+        "Could not find MONARCH_ADMIN_API_KEY or MONARCH_ORACLE_API_KEY (try `sudo monarch seal` if /etc/elektrine-oracle.env is 0600)",
     )?;
     let (status, resp_body) =
         loopback_http_request("POST", "/api/v1/blind/seal", &api_key, Some(b"{}"))?;
@@ -577,8 +584,8 @@ fn cmd_seal() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cmd_status() -> Result<(), Box<dyn std::error::Error>> {
-    let api_key = find_configured_api_key().ok_or(
-        "Could not find MONARCH_ORACLE_API_KEY (try `sudo monarch status` if /etc/elektrine-oracle.env is 0600)",
+    let api_key = find_configured_control_api_key().ok_or(
+        "Could not find MONARCH_ADMIN_API_KEY or MONARCH_ORACLE_API_KEY (try `sudo monarch status` if /etc/elektrine-oracle.env is 0600)",
     )?;
     let (status, resp_body) = loopback_http_request("GET", "/status", &api_key, None)?;
     if status != 200 {
@@ -620,14 +627,21 @@ fn cmd_status() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn find_configured_control_api_key() -> Option<Zeroizing<String>> {
+    find_configured_key_from(&["MONARCH_ADMIN_API_KEY"]).or_else(find_configured_api_key)
+}
+
 fn find_configured_api_key() -> Option<Zeroizing<String>> {
-    const KEYS: &[&str] = &[
+    find_configured_key_from(&[
         "MONARCH_ORACLE_API_KEY",
         "MTA_HTTP_API_KEY",
         "MTA_OUTBOUND_API_KEY",
         "MTA_API_KEY",
-    ];
-    for k in KEYS {
+    ])
+}
+
+fn find_configured_key_from(keys: &[&str]) -> Option<Zeroizing<String>> {
+    for k in keys {
         if let Ok(val) = env::var(k) {
             let trimmed = val.trim().to_string();
             if !trimmed.is_empty() {
@@ -643,7 +657,7 @@ fn find_configured_api_key() -> Option<Zeroizing<String>> {
                     continue;
                 }
                 if let Some((k, v)) = t.split_once('=')
-                    && KEYS.contains(&k.trim())
+                    && keys.contains(&k.trim())
                 {
                     let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
                     if !val.is_empty() {
@@ -771,28 +785,84 @@ fn resolve_local_http_addr() -> String {
     DEFAULT_LOCAL_HTTP_ADDR.to_string()
 }
 
-fn loopback_http_request(
+fn resolve_control_socket_path() -> Option<String> {
+    if let Ok(v) = env::var("MONARCH_CONTROL_SOCKET") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    for path in ENV_FILE_PATHS {
+        if let Ok(contents) = fs::read_to_string(path) {
+            for line in contents.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("MONARCH_CONTROL_SOCKET=") {
+                    let cleaned = rest.trim().trim_matches('"').trim_matches('\'');
+                    if !cleaned.is_empty() {
+                        return Some(cleaned.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_signed_loopback_http_head(
+    method: &str,
+    path: &str,
+    api_key: &str,
+    payload: &[u8],
+) -> Result<Zeroizing<String>, Box<dyn std::error::Error>> {
+    let method_upper = method.to_ascii_uppercase();
+    let trimmed_key = api_key.trim();
+    let hmac_hdrs = if trimmed_key.is_empty() {
+        String::new()
+    } else {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .to_string();
+        let mut nonce_raw = [0u8; 16];
+        getrandom::fill(&mut nonce_raw)
+            .map_err(|_| io::Error::other("OS CSPRNG unavailable for CLI HMAC nonce"))?;
+        let nonce_hex = HEXLOWER.encode(&nonce_raw);
+        let sig_hex = compute_http_hmac_sha256_hex(
+            trimmed_key.as_bytes(),
+            &method_upper,
+            path,
+            &ts,
+            &nonce_hex,
+            payload,
+        );
+        format!(
+            "X-Elektrine-Timestamp: {ts}\r\n\
+             X-Elektrine-Nonce: {nonce_hex}\r\n\
+             X-Elektrine-Signature: {sig_hex}\r\n"
+        )
+    };
+    Ok(Zeroizing::new(format!(
+        "{method_upper} {path} HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         X-API-Key: {trimmed_key}\r\n\
+         {hmac_hdrs}\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        payload.len()
+    )))
+}
+
+fn send_and_read_http_over_stream<S: Read + Write>(
+    stream: &mut S,
     method: &str,
     path: &str,
     api_key: &str,
     body: Option<&[u8]>,
 ) -> Result<(u16, String), Box<dyn std::error::Error>> {
-    let addr = resolve_local_http_addr();
-    let mut stream = TcpStream::connect(&addr)
-        .map_err(|e| format!("could not connect to local daemon at {addr}: {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-
     let payload = body.unwrap_or(b"");
-    let mut req_head = Zeroizing::new(format!(
-        "{method} {path} HTTP/1.1\r\n\
-         Host: localhost\r\n\
-         X-API-Key: {api_key}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        payload.len()
-    ));
+    let mut req_head = build_signed_loopback_http_head(method, path, api_key, payload)?;
     stream.write_all(req_head.as_bytes())?;
     zeroize_with_fence(&mut *req_head);
     if !payload.is_empty() {
@@ -814,6 +884,30 @@ fn loopback_http_request(
     };
 
     Ok((status_code, resp_body))
+}
+
+fn loopback_http_request(
+    method: &str,
+    path: &str,
+    api_key: &str,
+    body: Option<&[u8]>,
+) -> Result<(u16, String), Box<dyn std::error::Error>> {
+    if let Some(sock_path) = resolve_control_socket_path()
+        && Path::new(&sock_path).exists()
+    {
+        let mut stream = UnixStream::connect(&sock_path)
+            .map_err(|e| format!("could not connect to control socket {sock_path}: {e}"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        return send_and_read_http_over_stream(&mut stream, method, path, api_key, body);
+    }
+
+    let addr = resolve_local_http_addr();
+    let mut stream = TcpStream::connect(&addr)
+        .map_err(|e| format!("could not connect to local daemon at {addr}: {e}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    send_and_read_http_over_stream(&mut stream, method, path, api_key, body)
 }
 
 fn build_zeroizing_unseal_json_with_extra(
@@ -907,5 +1001,39 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"SECRET=2\n");
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cli_loopback_head_includes_valid_hmac_headers() {
+        use crate::http::{HmacReplayVerifier, HttpHeadOutcome, read_http_head};
+
+        let secret = "cli-hmac-test-secret";
+        let payload = br#"{"role":"active"}"#;
+        let head = build_signed_loopback_http_head("POST", "/api/v1/blind/unseal", secret, payload)
+            .expect("signed head");
+        assert!(head.contains("X-Elektrine-Timestamp:"));
+        assert!(head.contains("X-Elektrine-Nonce:"));
+        assert!(head.contains("X-Elektrine-Signature:"));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut reader = tokio::io::BufReader::new(head.as_bytes());
+            let mut rl = Vec::new();
+            let mut lb = Zeroizing::new(Vec::new());
+            let mut hb = Zeroizing::new(Vec::new());
+            let parsed = match read_http_head(&mut reader, &mut rl, &mut lb, &mut hb, false)
+                .await
+                .unwrap()
+            {
+                HttpHeadOutcome::Parsed(p) => p,
+                _ => panic!("expected parsed HTTP head"),
+            };
+            let verifier = HmacReplayVerifier::new(Zeroizing::new(secret.as_bytes().to_vec()), true);
+            assert!(verifier.verify_and_record(&parsed, payload).is_ok());
+            assert!(verifier.verify_and_record(&parsed, payload).is_err());
+        });
     }
 }

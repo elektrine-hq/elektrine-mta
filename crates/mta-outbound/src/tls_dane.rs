@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use der::{Decode, Header, Reader, SliceReader, Tag, TagNumber};
 use elektrine_core::CoreError;
 use hickory_resolver::net::{DnsError, NetError};
+use hickory_resolver::proto::dnssec::Proof;
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::rdata::TLSA;
 use mail_auth::crypto::{Algorithm, HashOutput, RsaKey, Sha256 as MailSha256, SigningKey};
@@ -19,6 +20,8 @@ use zeroize::Zeroizing;
 pub const MAX_RAM_DEFERRAL_RETRIES: u8 = 4;
 
 pub const MAX_RAM_RING_CAPACITY: usize = 2_048;
+
+pub const MAX_RAM_RING_BYTES: usize = 192 * 1_048_576;
 
 #[derive(Debug)]
 pub enum DispatcherError {
@@ -113,13 +116,37 @@ impl SigningKey for RsaSigningKeyRef<'_> {
     }
 }
 
+pub(crate) fn is_nsec_proof_absent(proof: Proof) -> bool {
+    matches!(proof, Proof::Secure | Proof::Insecure)
+}
+
+pub(crate) fn is_nsec_proof_secure(proof: Proof) -> bool {
+    proof == Proof::Secure
+}
+
 pub(crate) fn is_dns_record_absent(err: &NetError) -> bool {
     match err {
         NetError::Dns(DnsError::NoRecordsFound(no_records)) => matches!(
             no_records.response_code,
             ResponseCode::NoError | ResponseCode::NXDomain
         ),
-        NetError::Dns(DnsError::Nsec { proof, .. }) => !proof.is_bogus(),
+        // MED-2: Only treat NSEC negative answers as record absence when proven
+        // Secure or Insecure. Proof::Indeterminate and Proof::Bogus fail closed.
+        NetError::Dns(DnsError::Nsec { proof, .. }) => is_nsec_proof_absent(*proof),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_dns_record_absent_dnssec_proven(err: &NetError) -> bool {
+    match err {
+        NetError::Dns(DnsError::Nsec { proof, .. }) => is_nsec_proof_secure(*proof),
+        NetError::Dns(DnsError::NoRecordsFound(nr)) => {
+            nr.soa.as_deref().is_some_and(|r| r.proof == Proof::Secure)
+                || nr
+                    .authorities
+                    .as_deref()
+                    .is_some_and(|auths| auths.iter().any(|r| r.proof == Proof::Secure))
+        }
         _ => false,
     }
 }
@@ -408,9 +435,27 @@ pub fn strip_jpeg_exif_in_ram(jpeg: &[u8]) -> Vec<u8> {
             out.extend_from_slice(&jpeg[idx..]);
             break;
         }
+        // ITU-T T.81 §B.1.1.2: any marker may be preceded by 0xFF fill bytes.
+        while idx + 1 < jpeg.len() && jpeg[idx + 1] == 0xFF {
+            idx += 1;
+        }
+        if idx + 1 >= jpeg.len() {
+            break;
+        }
         let marker = jpeg[idx + 1];
+        // Start of Scan (0xDA) or End of Image (0xD9): copy remaining stream verbatim.
         if marker == 0xDA || marker == 0xD9 {
             out.extend_from_slice(&jpeg[idx..]);
+            break;
+        }
+        // Standalone markers with no 2-byte length field: TEM (0x01), RST0..=RST7 (0xD0..=0xD7), SOI (0xD8).
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            out.extend_from_slice(&[0xFF, marker]);
+            idx += 2;
+            continue;
+        }
+        // Stuffed byte 0x00 outside entropy-coded data is invalid; stop safely.
+        if marker == 0x00 {
             break;
         }
         if idx + 4 > jpeg.len() {
@@ -490,37 +535,33 @@ pub fn is_public_routable_smtp_ip(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             let s = v6.segments();
-            if v6.is_unspecified() || v6.is_loopback() || s[0..6] == [0, 0, 0, 0, 0, 0] {
+            // LOW-7: Restrict IPv6 strictly to IANA Global Unicast (2000::/3).
+            if (s[0] & 0xe000) != 0x2000 {
                 return false;
             }
-            if s[0..6] == [0, 0, 0, 0, 0xffff, 0] {
-                return false;
-            }
-            if s[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] || s[0..3] == [0x0064, 0xff9b, 0x0001] {
-                return false;
-            }
-            if s[0..4] == [0x0100, 0, 0, 0] {
-                return false;
-            }
+            // Exclude special-purpose allocations inside 2000::/3:
+            // 2001:0000::/32 (Teredo)
             if s[0] == 0x2001 && s[1] == 0x0000 {
                 return false;
             }
+            // 2001:0002::/48 (Benchmarking)
             if s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000 {
                 return false;
             }
+            // 2001:0010::/28 (ORCHID) and 2001:0020::/28 (ORCHIDv2)
+            if s[0] == 0x2001 && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020) {
+                return false;
+            }
+            // 2001:0db8::/32 (Documentation, RFC 3849)
             if s[0] == 0x2001 && s[1] == 0x0db8 {
                 return false;
             }
+            // 2002::/16 (6to4)
             if s[0] == 0x2002 {
                 return false;
             }
-            if (s[0] & 0xfe00) == 0xfc00 {
-                return false;
-            }
-            if (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 {
-                return false;
-            }
-            if v6.is_multicast() || (s[0] & 0xff00) == 0xff00 {
+            // 3fff::/20 (Documentation, RFC 9637)
+            if s[0] == 0x3fff && (s[1] & 0xf000) == 0x0000 {
                 return false;
             }
             true
@@ -545,6 +586,49 @@ mod tests {
             scrubbed,
             vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x00, 0x10, 0xFF, 0xD9]
         );
+    }
+
+    #[test]
+    fn jpeg_exif_stripper_handles_fill_bytes_and_standalone_markers() {
+        // SOI + standalone RST0 (0xFF 0xD0) + TEM (0xFF 0x01) + fill bytes before APP1 EXIF
+        // + COM (0xFF 0xFE) + DQT (0xFF 0xDB) + EOI
+        let raw_jpeg = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xD0, // RST0 (standalone, no length)
+            0xFF, 0x01, // TEM (standalone, no length)
+            0xFF, 0xFF, 0xFF, 0xE1, 0x00, 0x08, b'E', b'x', b'i', b'f', 0x00, 0x00, // APP1 with fill bytes
+            0xFF, 0xFE, 0x00, 0x05, b'G', b'P', b'S', // COM
+            0xFF, 0xDB, 0x00, 0x04, 0x00, 0x10, // DQT
+            0xFF, 0xD9, // EOI
+        ];
+        let scrubbed = strip_jpeg_exif_in_ram(&raw_jpeg);
+        assert_eq!(
+            scrubbed,
+            vec![
+                0xFF, 0xD8, 0xFF, 0xD0, 0xFF, 0x01, 0xFF, 0xDB, 0x00, 0x04, 0x00, 0x10, 0xFF, 0xD9
+            ]
+        );
+        assert!(!scrubbed.windows(4).any(|w| w == b"Exif"));
+        assert!(!scrubbed.windows(3).any(|w| w == b"GPS"));
+    }
+
+    #[test]
+    fn dane_nsec_indeterminate_fails_closed() {
+        assert!(is_nsec_proof_absent(Proof::Secure));
+        assert!(is_nsec_proof_absent(Proof::Insecure));
+        assert!(
+            !is_nsec_proof_absent(Proof::Indeterminate),
+            "Proof::Indeterminate must fail closed (not treated as absent)"
+        );
+        assert!(
+            !is_nsec_proof_absent(Proof::Bogus),
+            "Proof::Bogus must fail closed"
+        );
+
+        assert!(is_nsec_proof_secure(Proof::Secure));
+        assert!(!is_nsec_proof_secure(Proof::Insecure));
+        assert!(!is_nsec_proof_secure(Proof::Indeterminate));
+        assert!(!is_nsec_proof_secure(Proof::Bogus));
     }
 
     #[test]
@@ -597,6 +681,13 @@ mod tests {
             "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
             "64:ff9b::127.0.0.1",
             "64:ff9b:1::10.0.0.1",
+            "1000::1",
+            "4000::1",
+            "8000::1",
+            "2001:10::1",
+            "2001:20::1",
+            "3fff::1",
+            "3fff:0fff::1",
         ];
         for raw in blocked {
             let ip: IpAddr = raw.parse().unwrap_or_else(|e| panic!("parse {raw}: {e}"));

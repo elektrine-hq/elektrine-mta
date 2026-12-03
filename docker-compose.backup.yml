@@ -38,6 +38,7 @@ services:
     restart: "no"
     cap_add:
       - IPC_LOCK
+      - CHOWN
       - DAC_OVERRIDE
       - FOWNER
     volumes:
@@ -50,12 +51,15 @@ services:
           echo "FATAL: swap is active on backup MTA host; run swapoff -a first" >&2
           exit 1
         fi
-        chmod 1777 /run/elektrine
+        chown 10001:10001 /run/elektrine
+        chmod 2770 /run/elektrine
 
   rspamd:
     <<: *hardened-ram
     mem_limit: 512m
     pids_limit: 128
+    group_add:
+      - "10001"
     image: rspamd/rspamd:3.14.3@sha256:b2fc96714bc4e376c87c5f2ee405f6edcc7acaa10b1ad04e023c4854ef47c6fc
     depends_on:
       host-swap-guard:
@@ -79,6 +83,8 @@ services:
 
   mta-outbound:
     <<: *hardened-ram
+    # Start as root so CAP_IPC_LOCK is in CapEff for mlockall(MCL_CURRENT|MCL_FUTURE)
+    # and legacy DKIM reads, then permanently drop to 10001:10001 before serving.
     user: "0:0"
     mem_limit: 512m
     pids_limit: 256
@@ -100,11 +106,13 @@ services:
       - DAC_READ_SEARCH
       - SETUID
       - SETGID
-    # Optionally split outbound secrets into /opt/elektrine-mta/mta-outbound.env
-    # via MTA_OUTBOUND_ENV_FILE (MTA_HTTP_API_KEY, MTA_IDENTITY_ED25519_SEED_HEX);
-    # defaults to shared /opt/elektrine-mta/mta.env for backwards compatibility.
+    # HIGH-8: Load split outbound secrets from /opt/elektrine-mta/mta-outbound.env
+    # (fallback to legacy shared /opt/elektrine-mta/mta.env only when present).
     env_file:
-      - ${MTA_OUTBOUND_ENV_FILE:-/opt/elektrine-mta/mta.env}
+      - path: /opt/elektrine-mta/mta.env
+        required: false
+      - path: ${MTA_OUTBOUND_ENV_FILE:-/opt/elektrine-mta/mta-outbound.env}
+        required: false
     environment:
       ELEKTRINE_MX_HOSTNAME: ${ELEKTRINE_MX_HOSTNAME:-mail.elektrine.com}
       ELEKTRINE_PRIMARY_DOMAIN: ${ELEKTRINE_PRIMARY_DOMAIN:-elektrine.com}
@@ -163,11 +171,13 @@ services:
       - SETGID
     ports:
       - "25:25"
-    # Optionally split inbound secrets into /opt/elektrine-mta/mta-inbound.env
-    # via MTA_INBOUND_ENV_FILE (MTA_INBOUND_API_KEY, ELEKTRINE_FRANKING_KEY,
-    # ELEKTRINE_KT_VERIFY_PUBKEY_HEX); defaults to shared /opt/elektrine-mta/mta.env.
+    # HIGH-8: Load split inbound secrets from /opt/elektrine-mta/mta-inbound.env
+    # (fallback to legacy shared /opt/elektrine-mta/mta.env only when present).
     env_file:
-      - ${MTA_INBOUND_ENV_FILE:-/opt/elektrine-mta/mta.env}
+      - path: /opt/elektrine-mta/mta.env
+        required: false
+      - path: ${MTA_INBOUND_ENV_FILE:-/opt/elektrine-mta/mta-inbound.env}
+        required: false
     environment:
       ELEKTRINE_MX_HOSTNAME: ${ELEKTRINE_MX_HOSTNAME:-mail.elektrine.com}
       ELEKTRINE_MX_ROLE: ${ELEKTRINE_MX_ROLE:-backup}

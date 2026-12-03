@@ -235,19 +235,46 @@ pub struct CanonicalEmail {
     pub domain: String,
 }
 
+pub(crate) fn is_valid_rfc1035_domain(domain: &str) -> bool {
+    if domain.is_empty()
+        || domain.len() > 253
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return false;
+    }
+    for label in domain.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn normalize_canonical_email(raw: &str) -> Result<CanonicalEmail, CoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 320 {
         return Err(CoreError::InvalidCanonicalEmail);
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '<' | '>' | ' ' | '\t' | '"' | '\\'))
+
+    let normalized: String = trimmed.nfkc().collect::<String>().to_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 320
+        || normalized.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '<' | '>' | ' ' | '\t' | '"' | '\\')
+        })
     {
         return Err(CoreError::InvalidCanonicalEmail);
     }
-
-    let normalized: String = trimmed.nfkc().collect::<String>().to_lowercase();
     let (local_full, domain) = normalized
         .rsplit_once('@')
         .ok_or(CoreError::InvalidCanonicalEmail)?;
@@ -262,24 +289,8 @@ pub fn normalize_canonical_email(raw: &str) -> Result<CanonicalEmail, CoreError>
         return Err(CoreError::InvalidCanonicalEmail);
     }
 
-    if domain.is_empty()
-        || domain.len() > 253
-        || !domain.contains('.')
-        || domain.starts_with('.')
-        || domain.ends_with('.')
-        || domain.contains("..")
-    {
+    if !is_valid_rfc1035_domain(domain) {
         return Err(CoreError::InvalidCanonicalEmail);
-    }
-    for label in domain.split('.') {
-        if label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
-            return Err(CoreError::InvalidCanonicalEmail);
-        }
     }
 
     let (base_local, sub_tag) = match local_full.split_once('+') {
@@ -483,7 +494,7 @@ pub fn encode_stateless_burner_alias(
         .nfkc()
         .collect::<String>()
         .to_lowercase();
-    if canonical_domain.is_empty() || !canonical_domain.contains('.') {
+    if !is_valid_rfc1035_domain(&canonical_domain) {
         return Err(CoreError::BurnerAliasEncodingFailed);
     }
 

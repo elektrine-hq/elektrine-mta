@@ -582,6 +582,257 @@ Please reply to this ticket.\r\n";
     assert_eq!(msg_inner["from"], json!("No Reply <noreply@example.org>"));
 }
 
+#[test]
+fn rfc2047_from_spoof_detected_and_undecoded() {
+    let mut hosted = HashSet::new();
+    hosted.insert("elektrine.com".into());
+
+    // Bare RFC 2047 encoded security@elektrine.com must remain undecoded AND trigger spoof flag
+    let raw_bare_spoof = b"From: =?utf-8?B?c2VjdXJpdHlAZWxla3RyaW5lLmNvbQ==?=\r\n\
+To: victim@elektrine.com\r\n\
+Subject: Spoof\r\n\r\n\
+Body\r\n";
+    let parsed_bare =
+        parse_rfc5322_for_phoenix_with_policy(raw_bare_spoof, true, "mx.elektrine.com", &hosted);
+    assert_eq!(
+        parsed_bare.from.as_deref(),
+        Some("=?utf-8?B?c2VjdXJpdHlAZWxla3RyaW5lLmNvbQ==?="),
+        "addr-spec must never be RFC 2047 decoded"
+    );
+    assert!(compute_from_domain_local_unauthenticated(
+        true,
+        &parsed_bare,
+        "attacker@evil.example",
+        &hosted,
+        &RspamdVerdict::default(),
+    ));
+
+    // Encoded display-name injecting <ceo@elektrine.com>, must be quoted AND trigger spoof flag
+    let raw_display_inject = b"From: =?UTF-8?B?Q0VPIDxjZW9AZWxla3RyaW5lLmNvbT4s?= <attacker@evil.example>\r\n\
+To: victim@elektrine.com\r\n\
+Subject: Spoof 2\r\n\r\n\
+Body\r\n";
+    let parsed_inject = parse_rfc5322_for_phoenix_with_policy(
+        raw_display_inject,
+        true,
+        "mx.elektrine.com",
+        &hosted,
+    );
+    assert_eq!(
+        parsed_inject.from.as_deref(),
+        Some("\"CEO <ceo@elektrine.com>,\" <attacker@evil.example>")
+    );
+    assert!(compute_from_domain_local_unauthenticated(
+        true,
+        &parsed_inject,
+        "attacker@evil.example",
+        &hosted,
+        &RspamdVerdict::default(),
+    ));
+}
+
+#[test]
+fn kt_enforces_freshness_monotonicity_epoch_subaddress_and_default_edge_seal() {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let kt_signing = SigningKey::from_bytes(&[0x43u8; 32]);
+    let kt_verifying = kt_signing.verifying_key();
+
+    // Default require_edge_seal = true when kt_verify_pubkey is configured
+    let cfg = PhoenixBridgeConfig::new(
+        "mx.elektrine.com".into(),
+        "http://127.0.0.1:9".into(),
+        "k".into(),
+        None,
+        None,
+        None,
+        false,
+        HashSet::new(),
+    )
+    .unwrap()
+    .with_kt_verify_pubkey(kt_verifying);
+    assert!(
+        cfg.require_edge_seal,
+        "require_edge_seal must default to true when kt_verify_pubkey is configured"
+    );
+
+    let x25519_pub = [0x11u8; X25519_KEY_LEN];
+    let mlkem768_ek = Box::new([0x22u8; MLKEM768_EK_LEN]);
+    let mut combined = Vec::with_capacity(X25519_KEY_LEN + MLKEM768_EK_LEN);
+    combined.extend_from_slice(&x25519_pub);
+    combined.extend_from_slice(mlkem768_ek.as_slice());
+    let fp_bytes = elektrine_core::sha256_bytes(&combined);
+
+    let base_email = "alice@elektrine.com";
+    let addr_hash = elektrine_core::sha256_bytes(format!("elektrine-kt:{base_email}").as_bytes());
+    let now_ms = current_unix_ms();
+
+    let make_proof = |tree_size: u64, ts_ms: u64, epoch_field: Option<u8>, leaf_ver: u8| {
+        let mut leaf = Vec::new();
+        leaf.push(leaf_ver);
+        leaf.extend_from_slice(&addr_hash);
+        leaf.push(3u8);
+        if leaf_ver == 2 {
+            leaf.push(epoch_field.unwrap_or(1));
+        }
+        leaf.push(fp_bytes.len() as u8);
+        leaf.extend_from_slice(&fp_bytes);
+        leaf.extend_from_slice(&ts_ms.to_be_bytes());
+
+        let mut leaf_in = Vec::with_capacity(1 + leaf.len());
+        leaf_in.push(0x00);
+        leaf_in.extend_from_slice(&leaf);
+        let root = elektrine_core::sha256_bytes(&leaf_in);
+
+        let mut sth_msg = Vec::new();
+        sth_msg.extend_from_slice(b"elektrine-kt-head-v1");
+        sth_msg.extend_from_slice(&tree_size.to_be_bytes());
+        sth_msg.extend_from_slice(&root);
+        sth_msg.extend_from_slice(&ts_ms.to_be_bytes());
+        let sig = kt_signing.sign(&sth_msg);
+
+        let mut proof_obj = json!({
+            "position": 0,
+            "leaf": BASE64.encode(&leaf),
+            "path": [],
+        });
+        if let Some(ep) = epoch_field {
+            proof_obj["epoch"] = json!(ep);
+        }
+        json!({
+            "head": {
+                "size": tree_size,
+                "timestamp": ts_ms,
+                "root": BASE64.encode(&root),
+                "signature": BASE64.encode(&sig.to_bytes()),
+            },
+            "proof": proof_obj,
+        })
+    };
+
+    let freshness = KtFreshnessWindow {
+        now_ms,
+        max_past_age_ms: DEFAULT_KT_MAX_STH_AGE_MS,
+        max_future_skew_ms: DEFAULT_KT_MAX_FUTURE_SKEW_MS,
+    };
+
+    // +subaddress canonicalization: logged under alice@elektrine.com, verifies for alice+news@elektrine.com
+    let fresh_proof = make_proof(1, now_ms - 10_000, Some(3), 2);
+    let seal_ep3 = EdgeSealConfig::HybridPqV4 {
+        epoch: KeyEpoch::new(3).unwrap(),
+        x25519_pub,
+        mlkem768_ek: mlkem768_ek.clone(),
+        kt_proof: Some(fresh_proof.clone()),
+    };
+    verify_edge_seal_kt_proof_with_policy(
+        "Alice+Newsletter@Elektrine.com",
+        &seal_ep3,
+        &kt_verifying,
+        None,
+        freshness,
+        Some(&cfg.kt_monotonic_state),
+    )
+    .expect("+subaddress must canonicalize to base routing address and verify");
+
+    // Epoch mismatch between edge_seal (epoch 2) and proof (epoch 3) must fail
+    let seal_ep2_mismatch = EdgeSealConfig::HybridPqV4 {
+        epoch: KeyEpoch::new(2).unwrap(),
+        x25519_pub,
+        mlkem768_ek: mlkem768_ek.clone(),
+        kt_proof: Some(fresh_proof),
+    };
+    assert!(
+        verify_edge_seal_kt_proof_with_policy(
+            base_email,
+            &seal_ep2_mismatch,
+            &kt_verifying,
+            None,
+            freshness,
+            Some(&cfg.kt_monotonic_state),
+        )
+        .is_err()
+    );
+
+    // Monotonic epoch downgrade (epoch 3 -> epoch 2 even with matching proof) must fail
+    let proof_ep2_newer_ts = make_proof(1, now_ms - 5_000, Some(2), 2);
+    let seal_ep2_downgrade = EdgeSealConfig::HybridPqV4 {
+        epoch: KeyEpoch::new(2).unwrap(),
+        x25519_pub,
+        mlkem768_ek: mlkem768_ek.clone(),
+        kt_proof: Some(proof_ep2_newer_ts),
+    };
+    assert!(
+        verify_edge_seal_kt_proof_with_policy(
+            base_email,
+            &seal_ep2_downgrade,
+            &kt_verifying,
+            None,
+            freshness,
+            Some(&cfg.kt_monotonic_state),
+        )
+        .is_err()
+    );
+
+    // Monotonic timestamp rollback must fail
+    let older_ts_proof = make_proof(1, now_ms - 60_000, Some(3), 2);
+    let seal_older_ts = EdgeSealConfig::HybridPqV4 {
+        epoch: KeyEpoch::new(3).unwrap(),
+        x25519_pub,
+        mlkem768_ek: mlkem768_ek.clone(),
+        kt_proof: Some(older_ts_proof),
+    };
+    assert!(
+        verify_edge_seal_kt_proof_with_policy(
+            base_email,
+            &seal_older_ts,
+            &kt_verifying,
+            None,
+            freshness,
+            Some(&cfg.kt_monotonic_state),
+        )
+        .is_err()
+    );
+
+    // Stale STH (>24h past) and future STH (>5m future) must fail
+    let stale_proof = make_proof(1, now_ms - DEFAULT_KT_MAX_STH_AGE_MS - 1_000, Some(3), 2);
+    let seal_stale = EdgeSealConfig::HybridPqV4 {
+        epoch: KeyEpoch::new(3).unwrap(),
+        x25519_pub,
+        mlkem768_ek: mlkem768_ek.clone(),
+        kt_proof: Some(stale_proof),
+    };
+    assert!(
+        verify_edge_seal_kt_proof_with_policy(
+            base_email,
+            &seal_stale,
+            &kt_verifying,
+            None,
+            freshness,
+            None,
+        )
+        .is_err()
+    );
+
+    let future_proof = make_proof(1, now_ms + DEFAULT_KT_MAX_FUTURE_SKEW_MS + 1_000, Some(3), 2);
+    let seal_future = EdgeSealConfig::HybridPqV4 {
+        epoch: KeyEpoch::new(3).unwrap(),
+        x25519_pub,
+        mlkem768_ek,
+        kt_proof: Some(future_proof),
+    };
+    assert!(
+        verify_edge_seal_kt_proof_with_policy(
+            base_email,
+            &seal_future,
+            &kt_verifying,
+            None,
+            freshness,
+            None,
+        )
+        .is_err()
+    );
+}
+
 #[tokio::test]
 async fn inbound_webhook_emits_verified_franking_stamp() {
     use elektrine_core::{
@@ -969,7 +1220,7 @@ fn verify_edge_seal_kt_proof_valid_and_tampered() {
 
     let email = "alice@elektrine.com";
     let addr_hash = elektrine_core::sha256_bytes(format!("elektrine-kt:{email}").as_bytes());
-    let ts: u64 = 1_760_000_000_000;
+    let ts: u64 = current_unix_ms();
 
     let mut leaf = Vec::with_capacity(1 + 32 + 1 + 1 + 32 + 8);
     leaf.push(0x01);
@@ -1114,6 +1365,65 @@ fn verify_edge_seal_kt_proof_valid_and_tampered() {
 
     let other_verifying = SigningKey::from_bytes(&[0x99u8; 32]).verifying_key();
     assert!(verify_edge_seal_kt_proof(email, &valid_seal, &other_verifying).is_err());
+
+    // Finding 1 regression: v1 leaf cannot forge edge_seal.epoch > 1 or advance KtMonotonicState above 1.
+    let monotonic = StdMutex::new(KtMonotonicState::default());
+    let freshness = KtFreshnessWindow {
+        now_ms: ts,
+        max_past_age_ms: DEFAULT_KT_MAX_STH_AGE_MS,
+        max_future_skew_ms: DEFAULT_KT_MAX_FUTURE_SKEW_MS,
+    };
+    let forged_epoch_v1_seal = EdgeSealConfig::HybridPqV4 {
+        x25519_pub,
+        mlkem768_ek: Box::new([0x22u8; MLKEM768_EK_LEN]),
+        epoch: KeyEpoch::new(255).unwrap(),
+        kt_proof: Some(serde_json::json!({
+            "head": {
+                "size": 1,
+                "timestamp": ts,
+                "root": BASE64.encode(&root),
+                "signature": BASE64.encode(&sig.to_bytes()),
+            },
+            "proof": {
+                "position": 0,
+                "leaf": BASE64.encode(&leaf),
+                "path": [],
+            }
+        })),
+    };
+    assert!(
+        verify_edge_seal_kt_proof_with_policy(
+            email,
+            &forged_epoch_v1_seal,
+            &kt_verifying,
+            None,
+            freshness,
+            Some(&monotonic),
+        )
+        .is_err(),
+        "v1 KT leaf with edge_seal.epoch=255 must be rejected"
+    );
+    // Monotonic state must NOT have been poisoned by the rejected v1 forgery; legitimate epoch=1 still succeeds.
+    assert!(
+        verify_edge_seal_kt_proof_with_policy(
+            email,
+            &valid_seal,
+            &kt_verifying,
+            None,
+            freshness,
+            Some(&monotonic),
+        )
+        .is_ok(),
+        "valid v1 KT leaf at epoch=1 must still verify after rejected forgery"
+    );
+    // Direct KtMonotonicState check: v1 leaf (authenticated_leaf_epoch = None) cannot advance prev_ep > 1.
+    let mut direct_state = KtMonotonicState::default();
+    assert!(
+        direct_state
+            .check_and_record(email, 1, ts, root, &forged_epoch_v1_seal, None)
+            .is_err(),
+        "KtMonotonicState must reject unauthenticated edge_seal.epoch=255 for v1 leaf"
+    );
 }
 
 #[test]

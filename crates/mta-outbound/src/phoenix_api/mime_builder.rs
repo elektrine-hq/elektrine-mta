@@ -422,7 +422,11 @@ pub(crate) fn build_structured_mime(
         } else {
             sanitize_crlf(att.content_type.trim())
         };
-        let scrubbed = if ct.eq_ignore_ascii_case("image/jpeg") {
+        let media_type = ct.split(';').next().unwrap_or(&ct).trim();
+        let is_jpeg = media_type.eq_ignore_ascii_case("image/jpeg")
+            || media_type.eq_ignore_ascii_case("image/jpg")
+            || raw_bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+        let scrubbed = if is_jpeg {
             Zeroizing::new(strip_jpeg_exif_in_ram(&raw_bytes))
         } else {
             raw_bytes
@@ -790,6 +794,84 @@ pub(crate) fn extract_header_value(mime: &[u8], target_lower: &str) -> Option<St
     None
 }
 
+fn dkim_header_value_matches_domain(unfolded_value: &str, target_domain: &str) -> bool {
+    for tag in unfolded_value.split(';') {
+        let Some((tag_name, tag_val)) = tag.split_once('=') else {
+            continue;
+        };
+        if tag_name.trim().eq_ignore_ascii_case("d") {
+            let d_val: String = tag_val
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            if d_val
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(target_domain)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strips any pre-existing (untrusted/client-supplied) `DKIM-Signature` headers
+/// whose `d=` tag matches `domain`, preserving other domains' signatures and
+/// the message body intact.
+pub(crate) fn strip_dkim_signatures_for_domain_in_ram(
+    crlf_mime: &[u8],
+    domain: &str,
+) -> Zeroizing<Vec<u8>> {
+    let target_domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if target_domain.is_empty() || crlf_mime.starts_with(b"\r\n") {
+        return Zeroizing::new(crlf_mime.to_vec());
+    }
+
+    let (header_block, body_tail) = match crlf_mime.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(pos) => (&crlf_mime[..pos + 2], &crlf_mime[pos + 2..]),
+        None => (crlf_mime, &b""[..]),
+    };
+
+    let mut out = Zeroizing::new(Vec::with_capacity(crlf_mime.len()));
+    let mut idx = 0usize;
+    while idx < header_block.len() {
+        let mut hdr_end = match header_block[idx..].windows(2).position(|w| w == b"\r\n") {
+            Some(rel) => idx + rel + 2,
+            None => header_block.len(),
+        };
+        while hdr_end < header_block.len()
+            && matches!(header_block[hdr_end], b' ' | b'\t')
+        {
+            hdr_end = match header_block[hdr_end..].windows(2).position(|w| w == b"\r\n") {
+                Some(rel) => hdr_end + rel + 2,
+                None => header_block.len(),
+            };
+        }
+
+        let raw_hdr = &header_block[idx..hdr_end];
+        let mut drop_hdr = false;
+        let hdr_lossy = String::from_utf8_lossy(raw_hdr);
+        let unfolded = hdr_lossy
+            .replace("\r\n\t", " ")
+            .replace("\r\n ", " ")
+            .replace("\r\n", "");
+        if let Some((name, value)) = unfolded.split_once(':')
+            && name.trim().eq_ignore_ascii_case("dkim-signature")
+            && dkim_header_value_matches_domain(value, &target_domain)
+        {
+            drop_hdr = true;
+        }
+        if !drop_hdr {
+            out.extend_from_slice(raw_hdr);
+        }
+        idx = hdr_end;
+    }
+
+    out.extend_from_slice(body_tail);
+    out
+}
+
+#[cfg(test)]
 pub(crate) fn has_existing_dkim_for_domain(mime: &[u8], domain: &str) -> bool {
     let target_domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     if target_domain.is_empty() {
@@ -826,71 +908,327 @@ pub(crate) fn has_existing_dkim_for_domain(mime: &[u8], domain: &str) -> bool {
         if !name.trim().eq_ignore_ascii_case("dkim-signature") {
             continue;
         }
-        for tag in value.split(';') {
-            let Some((tag_name, tag_val)) = tag.split_once('=') else {
-                continue;
-            };
-            if tag_name.trim().eq_ignore_ascii_case("d") {
-                let d_val: String = tag_val
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect();
-                if d_val
-                    .trim_end_matches('.')
-                    .eq_ignore_ascii_case(&target_domain)
-                {
-                    return true;
-                }
-            }
+        if dkim_header_value_matches_domain(value, &target_domain) {
+            return true;
         }
     }
     false
 }
 
-pub(crate) async fn outbound_rspamd_rejects(
+pub(crate) const OUTBOUND_RSPAMD_TIMEOUT: Duration = Duration::from_secs(12);
+pub(crate) const MAX_OUTBOUND_RSPAMD_RESP_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboundRspamdVerdict {
+    Allow,
+    Reject,
+    Unavailable,
+}
+
+pub(crate) fn parse_outbound_rspamd_fail_open_env(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+pub(crate) fn extract_mime_multipart_boundary(content_type: &str) -> Option<(String, String)> {
+    let mut parts = content_type.split(';');
+    let media_type = parts.next()?.trim().to_ascii_lowercase();
+    if !media_type.starts_with("multipart/") {
+        return None;
+    }
+    for param in parts {
+        let Some((k, v)) = param.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("boundary") {
+            let b = v.trim().trim_matches('"').trim();
+            if !b.is_empty() && b.len() <= 200 {
+                return Some((media_type, b.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn unfold_mime_header_value(header_block: &[u8], target_lower: &str) -> Option<String> {
+    let hdr_str = std::str::from_utf8(header_block).ok()?;
+    let mut current_name: Option<String> = None;
+    let mut current_val = String::new();
+    for raw_line in hdr_str.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if current_name.is_some() {
+                current_val.push(' ');
+                current_val.push_str(line.trim());
+            }
+        } else {
+            if let Some(ref name) = current_name
+                && name.eq_ignore_ascii_case(target_lower)
+            {
+                return Some(current_val);
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                current_name = Some(k.trim().to_string());
+                current_val = v.trim().to_string();
+            } else {
+                current_name = None;
+                current_val.clear();
+            }
+        }
+    }
+    if let Some(ref name) = current_name
+        && name.eq_ignore_ascii_case(target_lower)
+    {
+        return Some(current_val);
+    }
+    None
+}
+
+/// Scrubs EXIF/GPS metadata from base64-encoded JPEG parts inside an unsigned
+/// raw RFC 5322/MIME message (`raw_base64`). Never modifies `multipart/signed`
+/// subtrees so PGP/MIME and S/MIME signatures remain intact.
+pub(crate) fn strip_jpeg_exif_in_raw_mime_parts(crlf_mime: &[u8]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(strip_jpeg_exif_in_mime_entity(crlf_mime, 0))
+}
+
+fn strip_jpeg_exif_in_mime_entity(entity: &[u8], depth: usize) -> Vec<u8> {
+    const MAX_MIME_DEPTH: usize = 8;
+    if depth >= MAX_MIME_DEPTH {
+        return entity.to_vec();
+    }
+    let Some(sep_pos) = entity.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return entity.to_vec();
+    };
+    let header_block = &entity[..sep_pos + 2];
+    let body = &entity[sep_pos + 4..];
+
+    let content_type = unfold_mime_header_value(header_block, "content-type").unwrap_or_default();
+    if let Some((media_type, boundary)) = extract_mime_multipart_boundary(&content_type) {
+        if media_type == "multipart/signed" {
+            return entity.to_vec();
+        }
+        let delim = format!("--{boundary}");
+        let delim_bytes = delim.as_bytes();
+        let mut out = Vec::with_capacity(entity.len());
+        out.extend_from_slice(&entity[..sep_pos + 4]);
+
+        let mut cursor = 0usize;
+        let mut modified = false;
+        while cursor < body.len() {
+            let Some(rel_pos) = body[cursor..]
+                .windows(delim_bytes.len())
+                .position(|w| w == delim_bytes)
+            else {
+                out.extend_from_slice(&body[cursor..]);
+                break;
+            };
+            let abs_pos = cursor + rel_pos;
+            out.extend_from_slice(&body[cursor..abs_pos]);
+            let after_delim = abs_pos + delim_bytes.len();
+            if body.get(after_delim..after_delim + 2) == Some(b"--") {
+                out.extend_from_slice(&body[abs_pos..]);
+                break;
+            }
+            let part_start = if body.get(after_delim..after_delim + 2) == Some(b"\r\n") {
+                after_delim + 2
+            } else {
+                out.extend_from_slice(&body[abs_pos..]);
+                break;
+            };
+            out.extend_from_slice(&body[abs_pos..part_start]);
+
+            // Find next boundary line (`\r\n--boundary`).
+            let next_delim_marker = format!("\r\n--{boundary}");
+            let next_marker_bytes = next_delim_marker.as_bytes();
+            let Some(rel_end) = body[part_start..]
+                .windows(next_marker_bytes.len())
+                .position(|w| w == next_marker_bytes)
+            else {
+                let scrubbed_part = strip_jpeg_exif_in_mime_entity(&body[part_start..], depth + 1);
+                if scrubbed_part != body[part_start..] {
+                    modified = true;
+                }
+                out.extend_from_slice(&scrubbed_part);
+                break;
+            };
+            let part_end = part_start + rel_end;
+            let part_slice = &body[part_start..part_end];
+            let scrubbed_part = strip_jpeg_exif_in_mime_entity(part_slice, depth + 1);
+            if scrubbed_part != part_slice {
+                modified = true;
+            }
+            out.extend_from_slice(&scrubbed_part);
+            // Emit the `\r\n` preceding the next boundary; next iteration consumes `--boundary`.
+            out.extend_from_slice(b"\r\n");
+            cursor = part_end + 2;
+        }
+        return if modified { out } else { entity.to_vec() };
+    }
+
+    let cte = unfold_mime_header_value(header_block, "content-transfer-encoding")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if cte != "base64" {
+        return entity.to_vec();
+    }
+
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or(&content_type)
+        .trim();
+    let compact: Zeroizing<Vec<u8>> = Zeroizing::new(
+        body.iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect(),
+    );
+    let Ok(decoded) = BASE64.decode(&compact).map(Zeroizing::new) else {
+        return entity.to_vec();
+    };
+    let is_jpeg = media_type.eq_ignore_ascii_case("image/jpeg")
+        || media_type.eq_ignore_ascii_case("image/jpg")
+        || decoded.starts_with(&[0xFF, 0xD8, 0xFF]);
+    if !is_jpeg {
+        return entity.to_vec();
+    }
+    let scrubbed = Zeroizing::new(strip_jpeg_exif_in_ram(&decoded));
+    if *scrubbed == *decoded {
+        return entity.to_vec();
+    }
+    let re_encoded = Zeroizing::new(BASE64_MIME.encode(&scrubbed));
+    let mut out = Vec::with_capacity(sep_pos + 4 + re_encoded.len() + 2);
+    out.extend_from_slice(&entity[..sep_pos + 4]);
+    out.extend_from_slice(re_encoded.as_bytes());
+    if !re_encoded.ends_with("\r\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+pub(crate) async fn outbound_rspamd_scan(
     sock_path: &Path,
     mail_from: &str,
     rcpt_to: &str,
-    signed_mime: &[u8],
-) -> bool {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    mime_bytes: &[u8],
+) -> OutboundRspamdVerdict {
+    outbound_rspamd_scan_with_timeout(sock_path, mail_from, rcpt_to, mime_bytes, OUTBOUND_RSPAMD_TIMEOUT).await
+}
+
+pub(crate) async fn outbound_rspamd_scan_with_timeout(
+    sock_path: &Path,
+    mail_from: &str,
+    rcpt_to: &str,
+    mime_bytes: &[u8],
+    timeout: Duration,
+) -> OutboundRspamdVerdict {
+    tokio::time::timeout(timeout, async {
         let Ok(mut stream) = UnixStream::connect(sock_path).await else {
-            return false;
+            return OutboundRspamdVerdict::Unavailable;
         };
         let req = format!(
-            "POST /checkv2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nFrom: {}\r\nRcpt: {}\r\nContent-Length: {}\r\n\r\n",
+            "POST /checkv2 HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Connection: close\r\n\
+             Settings-Id: elektrine_outbound\r\n\
+             From: {}\r\n\
+             Rcpt: {}\r\n\
+             Content-Length: {}\r\n\r\n",
             sanitize_crlf(mail_from),
             sanitize_crlf(rcpt_to),
-            signed_mime.len()
+            mime_bytes.len()
         );
         if stream.write_all(req.as_bytes()).await.is_err() {
-            return false;
+            return OutboundRspamdVerdict::Unavailable;
         }
-        if stream.write_all(signed_mime).await.is_err() {
-            return false;
+        if stream.write_all(mime_bytes).await.is_err() {
+            return OutboundRspamdVerdict::Unavailable;
         }
         if stream.flush().await.is_err() {
-            return false;
+            return OutboundRspamdVerdict::Unavailable;
         }
         let mut resp = Zeroizing::new(Vec::new());
-        if stream.take(256 * 1024).read_to_end(&mut resp).await.is_err() {
-            return false;
-        }
-        if let Some(body_idx) = resp.windows(4).position(|w| w == b"\r\n\r\n")
-            && let Ok(val) = serde_json::from_slice::<JsonValue>(&resp[body_idx + 4..])
+        if stream
+            .take((MAX_OUTBOUND_RSPAMD_RESP_BYTES + 1) as u64)
+            .read_to_end(&mut resp)
+            .await
+            .is_err()
         {
-            let action_reject = val.get("action").and_then(|a| a.as_str()) == Some("reject");
-            let clam_virus = val
-                .get("symbols")
-                .and_then(|s| s.as_object())
-                .is_some_and(|obj| obj.contains_key("CLAM_VIRUS"));
-            return action_reject || clam_virus;
+            return OutboundRspamdVerdict::Unavailable;
         }
-        let text = String::from_utf8_lossy(&resp);
-        text.contains("\"action\":\"reject\"") || text.contains("CLAM_VIRUS")
+        if resp.len() > MAX_OUTBOUND_RSPAMD_RESP_BYTES {
+            return OutboundRspamdVerdict::Unavailable;
+        }
+
+        let mut hdr_slots = [httparse::EMPTY_HEADER; 64];
+        let mut parsed = httparse::Response::new(&mut hdr_slots);
+        let body_offset = match parsed.parse(&resp) {
+            Ok(httparse::Status::Complete(offset)) => offset,
+            _ => return OutboundRspamdVerdict::Unavailable,
+        };
+        if parsed.code != Some(200) {
+            return OutboundRspamdVerdict::Unavailable;
+        }
+
+        let mut is_chunked = false;
+        let mut content_len_opt: Option<usize> = None;
+        for hdr in parsed.headers {
+            let name = hdr.name.trim();
+            let Ok(val_str) = std::str::from_utf8(hdr.value) else {
+                return OutboundRspamdVerdict::Unavailable;
+            };
+            let val = val_str.trim();
+            if name.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if name.eq_ignore_ascii_case("content-length") {
+                let Ok(cl) = val.parse::<usize>() else {
+                    return OutboundRspamdVerdict::Unavailable;
+                };
+                content_len_opt = Some(cl);
+            }
+        }
+
+        let raw_body = &resp[body_offset..];
+        let decoded_body: Zeroizing<Vec<u8>> = if is_chunked {
+            match decode_http_chunked_body(raw_body, MAX_OUTBOUND_RSPAMD_RESP_BYTES) {
+                Some(b) => Zeroizing::new(b),
+                None => return OutboundRspamdVerdict::Unavailable,
+            }
+        } else if let Some(cl) = content_len_opt {
+            if cl > MAX_OUTBOUND_RSPAMD_RESP_BYTES || raw_body.len() < cl {
+                return OutboundRspamdVerdict::Unavailable;
+            }
+            Zeroizing::new(raw_body[..cl].to_vec())
+        } else {
+            Zeroizing::new(raw_body.to_vec())
+        };
+
+        let Ok(val) = serde_json::from_slice::<JsonValue>(&decoded_body) else {
+            return OutboundRspamdVerdict::Unavailable;
+        };
+        let action_reject = val.get("action").and_then(|a| a.as_str()) == Some("reject");
+        let clam_virus = val
+            .get("symbols")
+            .and_then(|s| s.as_object())
+            .is_some_and(|obj| obj.contains_key("CLAM_VIRUS"));
+        if action_reject || clam_virus {
+            OutboundRspamdVerdict::Reject
+        } else {
+            OutboundRspamdVerdict::Allow
+        }
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(OutboundRspamdVerdict::Unavailable)
 }
 
 pub(crate) fn sanitize_crlf(s: &str) -> String {

@@ -1,24 +1,31 @@
+use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use data_encoding::{HEXLOWER, HEXLOWER_PERMISSIVE};
 use elektrine_core::zeroize_with_fence;
 use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::oracle::{MonarchBlindOracleConfig, MonarchOracleState};
 
+pub const HTTP_PRE_AUTH_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HTTP_IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(65);
 pub const HTTP_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;
 pub const MAX_HTTP_HEADERS: usize = 64;
 pub const MAX_ORACLE_HTTP_BODY_BYTES: usize = 64 * 1024;
+pub const HTTP_BODY_CHUNK_BYTES: usize = 64 * 1024;
+pub const MAX_LEADING_EMPTY_LINES: usize = 1;
+pub const HTTP_HMAC_MAX_SKEW_SECS: i64 = 60;
+pub const MAX_HMAC_NONCE_CACHE_ENTRIES: usize = 16_384;
 const MAX_HTTP_CONCURRENT_CONNECTIONS: usize = 256;
 const MAX_HTTP_REJECT_WRITERS: usize = 64;
 
@@ -28,6 +35,9 @@ pub struct ParsedHttpHead {
     pub content_length: usize,
     pub client_wants_close: bool,
     pub api_key_hdr: Option<Zeroizing<String>>,
+    pub hmac_timestamp: Option<String>,
+    pub hmac_nonce: Option<String>,
+    pub hmac_signature: Option<String>,
 }
 
 pub enum HttpHeadOutcome {
@@ -35,6 +45,260 @@ pub enum HttpHeadOutcome {
     HeadTooLargeOrTooMany,
     InvalidFraming,
     Parsed(ParsedHttpHead),
+}
+
+pub fn parse_http_require_hmac_env(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+pub fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    const BLOCK_LEN: usize = 64;
+    let mut k_block = Zeroizing::new([0u8; BLOCK_LEN]);
+    if key.len() > BLOCK_LEN {
+        let hashed = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = Zeroizing::new([0x36u8; BLOCK_LEN]);
+    let mut opad = Zeroizing::new([0x5cu8; BLOCK_LEN]);
+    for i in 0..BLOCK_LEN {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(*ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(*opad);
+    outer.update(inner_hash);
+    let out: [u8; 32] = outer.finalize().into();
+
+    zeroize_with_fence(&mut *k_block);
+    zeroize_with_fence(&mut *ipad);
+    zeroize_with_fence(&mut *opad);
+    out
+}
+
+pub fn compute_http_hmac_sha256_hex(
+    secret: &[u8],
+    method: &str,
+    raw_target: &str,
+    timestamp: &str,
+    nonce: &str,
+    body: &[u8],
+) -> String {
+    let body_hash_hex = HEXLOWER.encode(&Sha256::digest(body));
+    let canonical = format!("{method}\n{raw_target}\n{timestamp}\n{nonce}\n{body_hash_hex}");
+    HEXLOWER.encode(&hmac_sha256_bytes(secret, canonical.as_bytes()))
+}
+
+struct HmacNonceCache {
+    seen: HashMap<String, i64>,
+    order: VecDeque<(String, i64)>,
+}
+
+impl HmacNonceCache {
+    fn new() -> Self {
+        Self {
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn prune_expired(&mut self, now_secs: i64) {
+        let cutoff = now_secs.saturating_sub(HTTP_HMAC_MAX_SKEW_SECS);
+        while let Some((front_nonce, front_ts)) = self.order.front() {
+            if *front_ts < cutoff {
+                let nonce_owned = front_nonce.clone();
+                let ts_owned = *front_ts;
+                self.order.pop_front();
+                if self.seen.get(&nonce_owned).copied() == Some(ts_owned) {
+                    self.seen.remove(&nonce_owned);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn check_and_insert(&mut self, nonce: &str, ts: i64, now_secs: i64) -> bool {
+        self.prune_expired(now_secs);
+        if self.seen.contains_key(nonce) {
+            return false;
+        }
+        while self.seen.len() >= MAX_HMAC_NONCE_CACHE_ENTRIES {
+            let Some((old_nonce, old_ts)) = self.order.pop_front() else {
+                break;
+            };
+            if self.seen.get(&old_nonce).copied() == Some(old_ts) {
+                self.seen.remove(&old_nonce);
+            }
+        }
+        self.seen.insert(nonce.to_string(), ts);
+        self.order.push_back((nonce.to_string(), ts));
+        true
+    }
+}
+
+pub struct HmacReplayVerifier {
+    secret: Zeroizing<Vec<u8>>,
+    require_hmac: bool,
+    nonce_cache: Mutex<HmacNonceCache>,
+}
+
+struct ParsedHmacHeaders<'a> {
+    ts_raw: &'a str,
+    ts: i64,
+    nonce: &'a str,
+    sig_bytes: [u8; 32],
+}
+
+impl HmacReplayVerifier {
+    pub fn from_api_key_and_env(api_key: &str) -> Self {
+        let require_hmac = parse_http_require_hmac_env(
+            std::env::var("ELEKTRINE_HTTP_REQUIRE_HMAC").ok().as_deref(),
+        );
+        let secret_str = std::env::var("ELEKTRINE_HTTP_HMAC_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| api_key.trim().to_string());
+        Self::new(Zeroizing::new(secret_str.into_bytes()), require_hmac)
+    }
+
+    pub fn new(secret: Zeroizing<Vec<u8>>, require_hmac: bool) -> Self {
+        Self {
+            secret,
+            require_hmac,
+            nonce_cache: Mutex::new(HmacNonceCache::new()),
+        }
+    }
+
+    pub fn is_hmac_required(&self) -> bool {
+        self.require_hmac
+    }
+
+    pub fn requires_verification(&self, head: &ParsedHttpHead) -> bool {
+        self.require_hmac
+            || head.hmac_timestamp.is_some()
+            || head.hmac_nonce.is_some()
+            || head.hmac_signature.is_some()
+    }
+
+    fn parse_and_validate_headers<'a>(
+        &self,
+        head: &'a ParsedHttpHead,
+    ) -> Result<Option<ParsedHmacHeaders<'a>>, &'static str> {
+        if !self.requires_verification(head) {
+            return Ok(None);
+        }
+        let ts_raw = head
+            .hmac_timestamp
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing X-Elektrine-Timestamp")?;
+        let nonce = head
+            .hmac_nonce
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing X-Elektrine-Nonce")?;
+        let sig_raw = head
+            .hmac_signature
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing X-Elektrine-Signature")?;
+
+        if nonce.len() < 8
+            || nonce.len() > 128
+            || !nonce.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err("invalid X-Elektrine-Nonce");
+        }
+
+        let ts: i64 = ts_raw
+            .parse()
+            .map_err(|_| "invalid X-Elektrine-Timestamp")?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if (now_secs - ts).abs() > HTTP_HMAC_MAX_SKEW_SECS {
+            return Err("expired X-Elektrine-Timestamp");
+        }
+
+        let sig_hex = sig_raw
+            .strip_prefix("sha256=")
+            .or_else(|| sig_raw.strip_prefix("SHA256="))
+            .unwrap_or(sig_raw);
+        if sig_hex.len() != 64 {
+            return Err("invalid X-Elektrine-Signature length");
+        }
+        let decoded = HEXLOWER_PERMISSIVE
+            .decode(sig_hex.as_bytes())
+            .map_err(|_| "invalid X-Elektrine-Signature hex")?;
+        let sig_bytes: [u8; 32] = decoded
+            .try_into()
+            .map_err(|_| "invalid X-Elektrine-Signature length")?;
+
+        Ok(Some(ParsedHmacHeaders {
+            ts_raw,
+            ts,
+            nonce,
+            sig_bytes,
+        }))
+    }
+
+    pub fn preflight_headers(&self, head: &ParsedHttpHead) -> Result<(), &'static str> {
+        let _ = self.parse_and_validate_headers(head)?;
+        Ok(())
+    }
+
+    pub fn verify_and_record(
+        &self,
+        head: &ParsedHttpHead,
+        body: &[u8],
+    ) -> Result<(), &'static str> {
+        let Some(ParsedHmacHeaders {
+            ts_raw,
+            ts,
+            nonce,
+            sig_bytes: provided_sig,
+        }) = self.parse_and_validate_headers(head)?
+        else {
+            return Ok(());
+        };
+        let body_hash_hex = HEXLOWER.encode(&Sha256::digest(body));
+        let canonical = format!(
+            "{}\n{}\n{ts_raw}\n{nonce}\n{body_hash_hex}",
+            head.method, head.raw_target
+        );
+        let expected_sig = hmac_sha256_bytes(&self.secret, canonical.as_bytes());
+        if !bool::from(expected_sig.ct_eq(&provided_sig)) {
+            return Err("invalid X-Elektrine-Signature");
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut cache = self.nonce_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.check_and_insert(nonce, ts, now_secs) {
+            return Err("replayed X-Elektrine-Nonce");
+        }
+        Ok(())
+    }
 }
 
 pub async fn read_bounded_http_line<R: AsyncBufRead + Unpin>(
@@ -67,16 +331,99 @@ pub async fn read_bounded_http_line<R: AsyncBufRead + Unpin>(
     }
 }
 
+/// Reads an HTTP/1.1 request body incrementally in bounded 64 KiB chunks under a
+/// single non-resetting deadline, avoiding eager upfront allocation of declared
+/// `Content-Length` bytes before data arrives on the wire.
+pub async fn read_bounded_http_body<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    content_length: usize,
+    timeout: Duration,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    if content_length == 0 {
+        return Ok(Some(Zeroizing::new(Vec::new())));
+    }
+    let mut body = Zeroizing::new(Vec::with_capacity(content_length.min(HTTP_BODY_CHUNK_BYTES)));
+    let mut chunk = Zeroizing::new(vec![0u8; HTTP_BODY_CHUNK_BYTES]);
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    while body.len() < content_length {
+        let want = (content_length - body.len()).min(HTTP_BODY_CHUNK_BYTES);
+        match tokio::time::timeout_at(deadline, reader.read(&mut chunk[..want])).await {
+            Ok(Ok(0)) => {
+                zeroize_with_fence(&mut *chunk);
+                zeroize_with_fence(&mut *body);
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated HTTP request body",
+                ));
+            }
+            Ok(Ok(n)) => {
+                body.extend_from_slice(&chunk[..n]);
+            }
+            Ok(Err(e)) => {
+                zeroize_with_fence(&mut *chunk);
+                zeroize_with_fence(&mut *body);
+                return Err(e);
+            }
+            Err(_) => {
+                zeroize_with_fence(&mut *chunk);
+                zeroize_with_fence(&mut *body);
+                return Ok(None);
+            }
+        }
+    }
+
+    zeroize_with_fence(&mut *chunk);
+    Ok(Some(body))
+}
+
 pub async fn read_http_head<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     req_line_bytes: &mut Vec<u8>,
     line_bytes: &mut Zeroizing<Vec<u8>>,
     head_buf: &mut Zeroizing<Vec<u8>>,
+    authenticated_conn: bool,
+) -> io::Result<HttpHeadOutcome> {
+    if authenticated_conn {
+        read_http_head_with_timeouts(
+            reader,
+            req_line_bytes,
+            line_bytes,
+            head_buf,
+            HTTP_IDLE_KEEPALIVE_TIMEOUT,
+            HTTP_REQUEST_READ_TIMEOUT,
+            false,
+        )
+        .await
+    } else {
+        read_http_head_with_timeouts(
+            reader,
+            req_line_bytes,
+            line_bytes,
+            head_buf,
+            HTTP_PRE_AUTH_HEAD_TIMEOUT,
+            HTTP_PRE_AUTH_HEAD_TIMEOUT,
+            true,
+        )
+        .await
+    }
+}
+
+pub async fn read_http_head_with_timeouts<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    req_line_bytes: &mut Vec<u8>,
+    line_bytes: &mut Zeroizing<Vec<u8>>,
+    head_buf: &mut Zeroizing<Vec<u8>>,
+    first_line_timeout: Duration,
+    head_timeout: Duration,
+    single_deadline_pre_auth: bool,
 ) -> io::Result<HttpHeadOutcome> {
     head_buf.clear();
+    let first_line_deadline = tokio::time::Instant::now() + first_line_timeout;
+    let mut leading_empty_lines = 0usize;
     let req_read = loop {
-        match tokio::time::timeout(
-            HTTP_IDLE_KEEPALIVE_TIMEOUT,
+        match tokio::time::timeout_at(
+            first_line_deadline,
             read_bounded_http_line(reader, req_line_bytes, MAX_HTTP_HEAD_BYTES),
         )
         .await
@@ -85,6 +432,10 @@ pub async fn read_http_head<R: AsyncBufRead + Unpin>(
             Ok(Ok(Some(n))) => {
                 if req_line_bytes.as_slice() == b"\r\n" || req_line_bytes.as_slice() == b"\n" {
                     zeroize_with_fence(req_line_bytes);
+                    leading_empty_lines += 1;
+                    if leading_empty_lines > MAX_LEADING_EMPTY_LINES {
+                        return Ok(HttpHeadOutcome::InvalidFraming);
+                    }
                     continue;
                 }
                 break n;
@@ -110,7 +461,13 @@ pub async fn read_http_head<R: AsyncBufRead + Unpin>(
         EofOrTimeout,
     }
 
-    let hdr_status = tokio::time::timeout(HTTP_REQUEST_READ_TIMEOUT, async {
+    let hdr_deadline = if single_deadline_pre_auth {
+        first_line_deadline
+    } else {
+        tokio::time::Instant::now() + head_timeout
+    };
+
+    let hdr_status = tokio::time::timeout_at(hdr_deadline, async {
         loop {
             let remaining_budget = MAX_HTTP_HEAD_BYTES.saturating_sub(total_head_bytes);
             if remaining_budget == 0 {
@@ -168,6 +525,9 @@ pub async fn read_http_head<R: AsyncBufRead + Unpin>(
             let mut saw_content_length = false;
             let mut client_wants_close = req.version == Some(0);
             let mut api_key_hdr: Option<Zeroizing<String>> = None;
+            let mut hmac_timestamp: Option<String> = None;
+            let mut hmac_nonce: Option<String> = None;
+            let mut hmac_signature: Option<String> = None;
             let mut framing_ok = true;
 
             for hdr in req.headers {
@@ -216,6 +576,12 @@ pub async fn read_http_head<R: AsyncBufRead + Unpin>(
                         .or_else(|| val.strip_prefix("bearer "))
                 {
                     api_key_hdr = Some(Zeroizing::new(tok.trim().to_string()));
+                } else if name.eq_ignore_ascii_case("x-elektrine-timestamp") {
+                    hmac_timestamp = Some(val.to_string());
+                } else if name.eq_ignore_ascii_case("x-elektrine-nonce") {
+                    hmac_nonce = Some(val.to_string());
+                } else if name.eq_ignore_ascii_case("x-elektrine-signature") {
+                    hmac_signature = Some(val.to_string());
                 }
             }
 
@@ -226,6 +592,9 @@ pub async fn read_http_head<R: AsyncBufRead + Unpin>(
                     content_length,
                     client_wants_close,
                     api_key_hdr,
+                    hmac_timestamp,
+                    hmac_nonce,
+                    hmac_signature,
                 })
             } else {
                 HttpHeadOutcome::InvalidFraming
@@ -313,8 +682,27 @@ pub async fn write_raw_response_with_timeout<W: AsyncWriteExt + Unpin>(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http response write timed out"))?
 }
 
+pub fn is_monarch_control_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/blind/unseal" | "/api/v1/blind/retire-previous" | "/api/v1/blind/seal"
+    )
+}
+
+pub fn load_monarch_admin_api_key_from_env() -> Option<Zeroizing<String>> {
+    std::env::var("MONARCH_ADMIN_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(Zeroizing::new)
+}
+
 pub struct MonarchServer {
     api_key_sha256: [u8; 32],
+    hmac_verifier: HmacReplayVerifier,
+    admin_api_key_sha256: Option<[u8; 32]>,
+    admin_hmac_verifier: Option<HmacReplayVerifier>,
+    disable_tcp_loopback_control: bool,
     started_at_iso: String,
     started_instant: Instant,
     requests_total: AtomicU64,
@@ -325,9 +713,56 @@ pub struct MonarchServer {
 
 impl MonarchServer {
     pub fn new(api_key: Zeroizing<String>, cfg: MonarchBlindOracleConfig) -> Arc<Self> {
+        let hmac_verifier = HmacReplayVerifier::from_api_key_and_env(&api_key);
+        let admin_key = load_monarch_admin_api_key_from_env();
+        let disable_tcp_loopback_control = parse_http_require_hmac_env(
+            std::env::var("MONARCH_DISABLE_LOOPBACK_CONTROL")
+                .ok()
+                .as_deref(),
+        );
+        Self::new_with_options(
+            api_key,
+            cfg,
+            hmac_verifier,
+            admin_key,
+            disable_tcp_loopback_control,
+        )
+    }
+
+    pub fn new_with_hmac_verifier(
+        api_key: Zeroizing<String>,
+        cfg: MonarchBlindOracleConfig,
+        hmac_verifier: HmacReplayVerifier,
+    ) -> Arc<Self> {
+        Self::new_with_options(api_key, cfg, hmac_verifier, None, false)
+    }
+
+    pub fn new_with_options(
+        api_key: Zeroizing<String>,
+        cfg: MonarchBlindOracleConfig,
+        hmac_verifier: HmacReplayVerifier,
+        admin_api_key: Option<Zeroizing<String>>,
+        disable_tcp_loopback_control: bool,
+    ) -> Arc<Self> {
         let api_key_sha256: [u8; 32] = Sha256::digest(api_key.trim().as_bytes()).into();
+        let require_hmac = hmac_verifier.require_hmac;
+        let (admin_api_key_sha256, admin_hmac_verifier) = match admin_api_key {
+            Some(ak) if !ak.trim().is_empty() => {
+                let hash: [u8; 32] = Sha256::digest(ak.trim().as_bytes()).into();
+                let verifier = HmacReplayVerifier::new(
+                    Zeroizing::new(ak.trim().as_bytes().to_vec()),
+                    require_hmac,
+                );
+                (Some(hash), Some(verifier))
+            }
+            _ => (None, None),
+        };
         Arc::new(Self {
             api_key_sha256,
+            hmac_verifier,
+            admin_api_key_sha256,
+            admin_hmac_verifier,
+            disable_tcp_loopback_control,
             started_at_iso: format_iso8601_utc_now(),
             started_instant: Instant::now(),
             requests_total: AtomicU64::new(0),
@@ -347,6 +782,71 @@ impl MonarchServer {
         }
         let digest: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
         bool::from(digest.ct_eq(&self.api_key_sha256))
+    }
+
+    pub fn verify_admin_api_key(&self, candidate: Option<&str>) -> bool {
+        let Some(expected_hash) = self.admin_api_key_sha256 else {
+            return false;
+        };
+        let Some(raw) = candidate else {
+            return false;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let digest: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
+        bool::from(digest.ct_eq(&expected_hash))
+    }
+
+    fn resolve_hmac_verifier_for_request<'a>(
+        &'a self,
+        path: &str,
+        candidate_api_key: Option<&str>,
+    ) -> Option<&'a HmacReplayVerifier> {
+        if is_monarch_control_path(path) {
+            if let Some(ref admin_verifier) = self.admin_hmac_verifier {
+                if self.verify_admin_api_key(candidate_api_key) {
+                    return Some(admin_verifier);
+                }
+                return None;
+            }
+            if self.verify_api_key(candidate_api_key) {
+                return Some(&self.hmac_verifier);
+            }
+            return None;
+        }
+        if self.verify_api_key(candidate_api_key) {
+            return Some(&self.hmac_verifier);
+        }
+        if path == "/status"
+            && let Some(ref admin_verifier) = self.admin_hmac_verifier
+            && self.verify_admin_api_key(candidate_api_key)
+        {
+            return Some(admin_verifier);
+        }
+        None
+    }
+
+    pub async fn serve_unix_control(self: Arc<Self>, listener: UnixListener) -> io::Result<()> {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let Ok(permit) = self.http_semaphore.clone().try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            let srv = Arc::clone(&self);
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = handle_http_stream(stream, true, srv).await;
+            });
+        }
     }
 
     pub async fn serve_http(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
@@ -396,24 +896,30 @@ impl MonarchServer {
                 }
             };
             let srv = Arc::clone(&self);
+            let peer_is_control = !srv.disable_tcp_loopback_control
+                && stream
+                    .peer_addr()
+                    .map(|a| a.ip().is_loopback())
+                    .unwrap_or(false);
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = handle_http_connection(stream, srv).await;
+                let _ = handle_http_stream(stream, peer_is_control, srv).await;
             });
         }
     }
 }
 
-async fn handle_http_connection(mut stream: TcpStream, srv: Arc<MonarchServer>) -> io::Result<()> {
-    let peer_is_loopback = stream
-        .peer_addr()
-        .map(|a| a.ip().is_loopback())
-        .unwrap_or(false);
-    let (read_half, mut write_half) = stream.split();
+async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    peer_is_control: bool,
+    srv: Arc<MonarchServer>,
+) -> io::Result<()> {
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let mut req_line_bytes = Vec::with_capacity(512);
     let mut line_bytes = Zeroizing::new(Vec::with_capacity(512));
     let mut head_buf = Zeroizing::new(Vec::with_capacity(2048));
+    let mut conn_authenticated = false;
 
     loop {
         let head = match read_http_head(
@@ -421,6 +927,7 @@ async fn handle_http_connection(mut stream: TcpStream, srv: Arc<MonarchServer>) 
             &mut req_line_bytes,
             &mut line_bytes,
             &mut head_buf,
+            conn_authenticated,
         )
         .await?
         {
@@ -451,21 +958,31 @@ async fn handle_http_connection(mut stream: TcpStream, srv: Arc<MonarchServer>) 
         let path = head.raw_target.split('?').next().unwrap_or("/");
         let keep_alive = !head.client_wants_close;
 
+        // HIGH-6: Unauthenticated /health always closes the connection so peers
+        // cannot pin http_semaphore permits via keep-alive loops.
         if head.method == "GET" && path == "/health" {
-            if head.content_length > 0 {
-                write_json_response(&mut write_half, 200, &json!({"ok": true}), false).await?;
-                return Ok(());
-            }
-            write_json_response(&mut write_half, 200, &json!({"ok": true}), keep_alive).await?;
-            if !keep_alive {
-                return Ok(());
-            }
-            continue;
+            write_json_response(&mut write_half, 200, &json!({"ok": true}), false).await?;
+            return Ok(());
         }
 
         srv.requests_total.fetch_add(1, Ordering::Relaxed);
 
-        if !srv.verify_api_key(head.api_key_hdr.as_deref().map(String::as_str)) {
+        let Some(hmac_verifier) = srv.resolve_hmac_verifier_for_request(
+            path,
+            head.api_key_hdr.as_deref().map(String::as_str),
+        ) else {
+            srv.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+            write_json_response(
+                &mut write_half,
+                401,
+                &json!({"success": false, "error": "unauthorized"}),
+                false,
+            )
+            .await?;
+            return Ok(());
+        };
+
+        if hmac_verifier.preflight_headers(&head).is_err() {
             srv.auth_failures_total.fetch_add(1, Ordering::Relaxed);
             write_json_response(
                 &mut write_half,
@@ -477,7 +994,12 @@ async fn handle_http_connection(mut stream: TcpStream, srv: Arc<MonarchServer>) 
             return Ok(());
         }
 
-        if head.content_length > MAX_ORACLE_HTTP_BODY_BYTES {
+        let max_body_bytes = match head.method.as_str() {
+            "GET" | "DELETE" | "HEAD" => 0,
+            _ => MAX_ORACLE_HTTP_BODY_BYTES,
+        };
+
+        if head.content_length > max_body_bytes {
             write_json_response(
                 &mut write_half,
                 413,
@@ -488,16 +1010,31 @@ async fn handle_http_connection(mut stream: TcpStream, srv: Arc<MonarchServer>) 
             return Ok(());
         }
 
-        let mut body = Zeroizing::new(vec![0u8; head.content_length]);
-        if head.content_length > 0 {
-            match tokio::time::timeout(HTTP_REQUEST_READ_TIMEOUT, reader.read_exact(&mut body))
-                .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => return Err(e),
-                Err(_) => return Ok(()),
-            }
+        let mut body = match read_bounded_http_body(
+            &mut reader,
+            head.content_length,
+            HTTP_REQUEST_READ_TIMEOUT,
+        )
+        .await?
+        {
+            Some(buf) => buf,
+            None => return Ok(()),
+        };
+
+        if hmac_verifier.verify_and_record(&head, &body).is_err() {
+            zeroize_with_fence(&mut *body);
+            srv.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+            write_json_response(
+                &mut write_half,
+                401,
+                &json!({"success": false, "error": "unauthorized"}),
+                false,
+            )
+            .await?;
+            return Ok(());
         }
+
+        conn_authenticated = true;
 
         match (head.method.as_str(), path) {
             ("GET", "/status") => {
@@ -527,15 +1064,15 @@ async fn handle_http_connection(mut stream: TcpStream, srv: Arc<MonarchServer>) 
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/unseal") => {
-                let (status, resp_json) = srv.oracle.handle_unseal(body, peer_is_loopback);
+                let (status, resp_json) = srv.oracle.handle_unseal(body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/retire-previous") => {
-                let (status, resp_json) = srv.oracle.handle_retire_previous(body, peer_is_loopback);
+                let (status, resp_json) = srv.oracle.handle_retire_previous(body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/seal") => {
-                let (status, resp_json) = srv.oracle.handle_seal(body, peer_is_loopback);
+                let (status, resp_json) = srv.oracle.handle_seal(body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             (
@@ -632,6 +1169,7 @@ mod tests {
     use elektrine_core::{
         R255_ELEMENT_HEX_LEN, R255DleqProof, r255_hash_to_point, r255_verify_dleq_batch,
     };
+    use tokio::net::TcpStream;
 
     async fn raw_call(
         addr: std::net::SocketAddr,
@@ -761,5 +1299,273 @@ mod tests {
         assert_eq!(st, 200);
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn read_http_head_caps_leading_empty_lines_and_enforces_single_deadline() {
+        // 1 leading empty line (RFC 9112 §2.2) is accepted.
+        let one_blank = b"\r\nGET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let mut r1 = BufReader::new(&one_blank[..]);
+        let mut rl = Vec::new();
+        let mut lb = Zeroizing::new(Vec::new());
+        let mut hb = Zeroizing::new(Vec::new());
+        let out1 = read_http_head(&mut r1, &mut rl, &mut lb, &mut hb, false)
+            .await
+            .unwrap();
+        assert!(matches!(out1, HttpHeadOutcome::Parsed(ref p) if p.raw_target == "/health"));
+
+        // 2 leading empty lines must be rejected as InvalidFraming.
+        let two_blanks = b"\r\n\r\nGET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let mut r2 = BufReader::new(&two_blanks[..]);
+        let out2 = read_http_head(&mut r2, &mut rl, &mut lb, &mut hb, false)
+            .await
+            .unwrap();
+        assert!(matches!(out2, HttpHeadOutcome::InvalidFraming));
+
+        // Non-resetting pre-auth single deadline across request line + headers.
+        let (client, mut peer) = tokio::io::duplex(256);
+        tokio::spawn(async move {
+            let _ = peer.write_all(b"GET /status HTTP/1.1\r\n").await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = peer.write_all(b"Host: localhost\r\n").await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = peer.write_all(b"\r\n").await;
+        });
+        let mut slow_reader = BufReader::new(client);
+        let out_timeout = read_http_head_with_timeouts(
+            &mut slow_reader,
+            &mut rl,
+            &mut lb,
+            &mut hb,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out_timeout, HttpHeadOutcome::EofOrTimeout));
+    }
+
+    #[tokio::test]
+    async fn monarch_health_forces_connection_close_and_hmac_replay_guard() {
+        let secret = "monarch-hmac-secret-key";
+        let srv = MonarchServer::new_with_hmac_verifier(
+            Zeroizing::new(secret.into()),
+            MonarchBlindOracleConfig::default(),
+            HmacReplayVerifier::new(Zeroizing::new(secret.as_bytes().to_vec()), true),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn({
+            let srv = Arc::clone(&srv);
+            async move {
+                let _ = srv.serve_http(listener).await;
+            }
+        });
+
+        // Unauthenticated GET /health with explicit keep-alive must still close.
+        {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(
+                    b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut resp))
+                .await
+                .expect("/health must close socket instead of keeping connection alive")
+                .unwrap();
+            let s = String::from_utf8_lossy(&resp);
+            assert!(s.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(
+                s.to_ascii_lowercase().contains("connection: close"),
+                "expected Connection: close on /health, got: {s}"
+            );
+        }
+
+        // Unsigned request rejected when require_hmac = true.
+        let (st, _) = raw_call(addr, "GET", "/status", Some(secret), None).await;
+        assert_eq!(st, 401);
+
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let nonce = "nonce-monarch-0001";
+        let sig = compute_http_hmac_sha256_hex(
+            secret.as_bytes(),
+            "GET",
+            "/status",
+            &now_ts,
+            nonce,
+            b"",
+        );
+
+        let send_signed = |ts: &str, n: &str, signature: &str| {
+            let req = format!(
+                "GET /status HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {secret}\r\n\
+                 X-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {n}\r\n\
+                 X-Elektrine-Signature: {signature}\r\nConnection: close\r\n\r\n"
+            );
+            async move {
+                let mut stream = TcpStream::connect(addr).await.unwrap();
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                let s = String::from_utf8_lossy(&buf);
+                s.lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<u16>()
+                    .unwrap()
+            }
+        };
+
+        // Valid signed request succeeds.
+        assert_eq!(send_signed(&now_ts, nonce, &sig).await, 200);
+        // Replayed nonce fails 401.
+        assert_eq!(send_signed(&now_ts, nonce, &sig).await, 401);
+        // Bad signature fails 401.
+        assert_eq!(send_signed(&now_ts, "nonce-monarch-0002", &"0".repeat(64)).await, 401);
+        // Stale timestamp fails 401.
+        let stale_ts = (now_ts.parse::<i64>().unwrap() - 300).to_string();
+        let stale_sig = compute_http_hmac_sha256_hex(
+            secret.as_bytes(),
+            "GET",
+            "/status",
+            &stale_ts,
+            "nonce-monarch-0003",
+            b"",
+        );
+        assert_eq!(send_signed(&stale_ts, "nonce-monarch-0003", &stale_sig).await, 401);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn monarch_admin_api_key_and_unix_control_socket_isolate_control_endpoints() {
+        let oracle_key = "oracle-data-plane-key";
+        let admin_key = "monarch-admin-control-key";
+        let srv = MonarchServer::new_with_options(
+            Zeroizing::new(oracle_key.into()),
+            MonarchBlindOracleConfig::default(),
+            HmacReplayVerifier::new(Zeroizing::new(oracle_key.as_bytes().to_vec()), true),
+            Some(Zeroizing::new(admin_key.into())),
+            true,
+        );
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        let tcp_handle = tokio::spawn({
+            let srv = Arc::clone(&srv);
+            async move {
+                let _ = srv.serve_http(tcp_listener).await;
+            }
+        });
+
+        let sock_path = std::path::PathBuf::from(format!(
+            "/tmp/mc-{}-{:08x}.sock",
+            std::process::id(),
+            uuid::Uuid::new_v4().as_u128() as u32
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+        let unix_handle = tokio::spawn({
+            let srv = Arc::clone(&srv);
+            async move {
+                let _ = srv.serve_unix_control(unix_listener).await;
+            }
+        });
+
+        let build_req = |method: &str, path: &str, key: &str, nonce: &str, body: &str| {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .to_string();
+            let sig = compute_http_hmac_sha256_hex(
+                key.as_bytes(),
+                method,
+                path,
+                &ts,
+                nonce,
+                body.as_bytes(),
+            );
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {key}\r\n\
+                 X-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+                 X-Elektrine-Signature: {sig}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+
+        let send_tcp = |req: String| async move {
+            let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            let s = String::from_utf8_lossy(&buf);
+            s.lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap()
+        };
+
+        // 1. Regular oracle key can read /status over TCP.
+        assert_eq!(
+            send_tcp(build_req("GET", "/status", oracle_key, "ctrl-nonce-0001", "")).await,
+            200
+        );
+
+        // 2. Regular oracle key is REJECTED (401) on control endpoint /api/v1/blind/seal.
+        assert_eq!(
+            send_tcp(build_req("POST", "/api/v1/blind/seal", oracle_key, "ctrl-nonce-0002", "{}")).await,
+            401
+        );
+
+        // 3. Even with admin key, TCP loopback control is blocked (403) when disable_tcp_loopback_control = true.
+        assert_eq!(
+            send_tcp(build_req("POST", "/api/v1/blind/seal", admin_key, "ctrl-nonce-0003", "{}")).await,
+            403
+        );
+
+        // 4. Over the host-only Unix control socket, admin key succeeds (200) while oracle key is rejected (401).
+        {
+            let mut us = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+            us.write_all(
+                build_req("POST", "/api/v1/blind/seal", oracle_key, "ctrl-nonce-0004", "{}").as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut buf = Vec::new();
+            us.read_to_end(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 401 "));
+        }
+        {
+            let mut us = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+            us.write_all(
+                build_req("POST", "/api/v1/blind/seal", admin_key, "ctrl-nonce-0005", "{}").as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut buf = Vec::new();
+            us.read_to_end(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200 "));
+        }
+
+        tcp_handle.abort();
+        unix_handle.abort();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

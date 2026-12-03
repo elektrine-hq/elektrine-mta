@@ -263,7 +263,7 @@ async fn rspamd_clamav_forced_reject_at_zero_score_returns_554() {
         "198.51.100.42".parse().unwrap(),
         "mail.example.org",
         "attacker@example.org",
-        "valid@elektrine.com",
+        &["valid@elektrine.com"],
         b"Subject: EICAR\r\n\r\nX5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*\r\n",
     )
     .await
@@ -976,7 +976,7 @@ async fn rspamd_unreachable_returns_451_and_rejects_bare_cr() {
         "198.51.100.10".parse().unwrap(),
         "mail.example.org",
         "sender@example.org",
-        "valid@elektrine.com",
+        &["valid@elektrine.com"],
         b"Subject: Test\r\n\r\nhello\r\n",
     )
     .await
@@ -1140,4 +1140,321 @@ async fn rspamd_unreachable_returns_451_and_rejects_bare_cr() {
         line.starts_with("500 5.5.1 Bare CR"),
         "expected 500 bare CR rejection, got: {line}"
     );
+}
+
+#[tokio::test]
+async fn rcpt_dedup_multi_rcpt_rspamd_chunked_and_caps() {
+    assert_eq!(
+        smtp_command_prefix("AUTH PLAIN dXNlcjpzZWNyZXRwYXNz"),
+        "AUTH "
+    );
+    assert_eq!(smtp_command_prefix("mail from:<a@b>"), "MAIL FROM:");
+    assert_eq!(smtp_command_prefix("rcpt to:<a@b>"), "RCPT TO:");
+
+    let rspamd_sock = PathBuf::from(format!(
+        "/tmp/mta_med4_{}.sock",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    let _ = std::fs::remove_file(&rspamd_sock);
+    let rspamd_listener = tokio::net::UnixListener::bind(&rspamd_sock).unwrap();
+    let seen_rspamd_rcpts = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let seen_rspamd_rcpts_srv = Arc::clone(&seen_rspamd_rcpts);
+    tokio::spawn(async move {
+        while let Ok((mut usock, _)) = rspamd_listener.accept().await {
+            let rcpts_cap = Arc::clone(&seen_rspamd_rcpts_srv);
+            tokio::spawn(async move {
+                let (ur, mut uw) = usock.split();
+                let mut br = BufReader::new(ur);
+                let mut clen = 0usize;
+                let mut rcpts = Vec::new();
+                loop {
+                    let mut l = String::new();
+                    let n = br.read_line(&mut l).await.unwrap_or(0);
+                    if n == 0 || l == "\r\n" || l == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = l.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            clen = v.trim().parse().unwrap_or(0);
+                        } else if k.trim().eq_ignore_ascii_case("rcpt") {
+                            rcpts.push(v.trim().to_string());
+                        }
+                    }
+                }
+                if clen > 0 {
+                    let mut discard = vec![0u8; clen];
+                    let _ = br.read_exact(&mut discard).await;
+                }
+                *rcpts_cap.lock().await = rcpts;
+                // >64 KiB chunked JSON response (tests MED-4 raised cap + chunked decoder)
+                let pad = "x".repeat(80_000);
+                let body = format!(
+                    r#"{{"action":"no action","score":0.5,"pad":"{pad}","symbols":{{"R_SPF_ALLOW":{{}}}}}}"#
+                );
+                let chunk = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}"
+                );
+                let _ = uw.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let phoenix_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let phoenix_addr = phoenix_listener.local_addr().unwrap();
+    let delivered_rcpts = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let delivered_rcpts_srv = Arc::clone(&delivered_rcpts);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = phoenix_listener.accept().await {
+            let deliv = Arc::clone(&delivered_rcpts_srv);
+            tokio::spawn(async move {
+                let (rh, mut wh) = sock.split();
+                let mut reader = BufReader::new(rh);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    let n = reader.read_line(&mut h).await.unwrap_or(0);
+                    if n == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        clen = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body).await;
+                }
+                let j: JsonValue = serde_json::from_slice(&body).unwrap_or_default();
+                if req_line.starts_with("POST /api/mta/verify-recipient") {
+                    let email = j["email"].as_str().unwrap_or("");
+                    let exists = matches!(email, "a@elektrine.com" | "b@elektrine.com");
+                    let resp = if exists {
+                        r#"{"exists":true}"#
+                    } else {
+                        r#"{"exists":false}"#
+                    };
+                    let _ = wh
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                                resp.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                } else if req_line.starts_with("POST /api/mta/inbound") {
+                    if let Some(r) = j["rcpt_to"].as_str() {
+                        deliv.lock().await.push(r.to_string());
+                    }
+                    let resp = r#"{"ok":true}"#;
+                    let _ = wh
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                                resp.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                } else if req_line.starts_with("GET /api/mta/domains") {
+                    let resp = r#"{"domains":["elektrine.com"]}"#;
+                    let _ = wh
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                                resp.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let mut primary = HashSet::new();
+    primary.insert("elektrine.com".into());
+    let cfg = Arc::new(
+        PhoenixBridgeConfig::new(
+            "mx.elektrine.com".into(),
+            format!("http://{phoenix_addr}"),
+            "k".into(),
+            None,
+            None,
+            Some(rspamd_sock.clone()),
+            false,
+            primary,
+        )
+        .unwrap(),
+    );
+
+    let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_addr = smtp_listener.local_addr().unwrap();
+    let cfg_srv = Arc::clone(&cfg);
+    tokio::spawn(async move {
+        while let Ok((mut sock, peer)) = smtp_listener.accept().await {
+            let cfg_c = Arc::clone(&cfg_srv);
+            tokio::spawn(async move {
+                let _ = sock
+                    .write_all(b"220 mx.elektrine.com ESMTP Elektrine-MTA\r\n")
+                    .await;
+                let (r, mut w) = sock.split();
+                let mut reader = BufReader::new(r);
+                let mut st = SmtpTxState::new();
+                let _ = run_smtp_command_loop(
+                    &mut reader,
+                    &mut w,
+                    peer.ip(),
+                    false,
+                    ListenerMode::InboundMx25,
+                    &cfg_c,
+                    &mut st,
+                )
+                .await;
+            });
+        }
+    });
+
+    // Session 1: Control-char rejection + duplicate RCPT dedup + multi-Rcpt Rspamd + >64 KiB chunked Rspamd
+    {
+        let mut client = TcpStream::connect(smtp_addr).await.unwrap();
+        let (cr, mut cw) = client.split();
+        let mut creader = BufReader::new(cr);
+        let mut line = String::new();
+        creader.read_line(&mut line).await.unwrap();
+
+        // NUL byte in EHLO must be rejected with 501
+        cw.write_all(b"EHLO bad\x00host.example\r\n").await.unwrap();
+        line.clear();
+        creader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("501 "), "expected 501 on NUL in EHLO, got {line}");
+
+        cw.write_all(b"EHLO good.example\r\n").await.unwrap();
+        loop {
+            line.clear();
+            creader.read_line(&mut line).await.unwrap();
+            if line.starts_with("250 ") {
+                break;
+            }
+        }
+
+        // NUL byte in MAIL FROM must be rejected with 501
+        cw.write_all(b"MAIL FROM:<bad\x00@example.org>\r\n")
+            .await
+            .unwrap();
+        line.clear();
+        creader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("501 "), "expected 501 on NUL in MAIL FROM, got {line}");
+
+        cw.write_all(b"MAIL FROM:<sender@example.org>\r\n")
+            .await
+            .unwrap();
+        line.clear();
+        creader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("250 "));
+
+        // Duplicate RCPT TO (with case variation) must dedup
+        for rcpt in [
+            "RCPT TO:<a@elektrine.com>\r\n",
+            "RCPT TO:<A@Elektrine.COM>\r\n",
+            "RCPT TO:<a@elektrine.com>\r\n",
+            "RCPT TO:<b@elektrine.com>\r\n",
+        ] {
+            cw.write_all(rcpt.as_bytes()).await.unwrap();
+            line.clear();
+            creader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("250 "), "unexpected reply for {rcpt}: {line}");
+        }
+
+        cw.write_all(b"DATA\r\n").await.unwrap();
+        line.clear();
+        creader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("354 "));
+        cw.write_all(b"From: sender@example.org\r\nTo: a@elektrine.com\r\nSubject: Multi\r\n\r\nHi\r\n.\r\n")
+            .await
+            .unwrap();
+        line.clear();
+        creader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("250 "), "expected 250 with >64KiB chunked Rspamd, got {line}");
+
+        assert_eq!(
+            *seen_rspamd_rcpts.lock().await,
+            vec!["a@elektrine.com".to_string(), "b@elektrine.com".to_string()],
+            "Rspamd must receive Rcpt header for every deduplicated recipient"
+        );
+        assert_eq!(
+            *delivered_rcpts.lock().await,
+            vec!["a@elektrine.com".to_string(), "b@elektrine.com".to_string()],
+            "duplicate RCPT TO must only deliver once per unique recipient"
+        );
+    }
+
+    // Session 2: Header block > 256 KiB returns 552
+    {
+        let mut client = TcpStream::connect(smtp_addr).await.unwrap();
+        let (cr, mut cw) = client.split();
+        let mut creader = BufReader::new(cr);
+        let mut line = String::new();
+        creader.read_line(&mut line).await.unwrap();
+        cw.write_all(b"MAIL FROM:<s@example.org>\r\n").await.unwrap();
+        line.clear();
+        creader.read_line(&mut line).await.unwrap();
+        cw.write_all(b"RCPT TO:<a@elektrine.com>\r\n").await.unwrap();
+        line.clear();
+        creader.read_line(&mut line).await.unwrap();
+        cw.write_all(b"DATA\r\n").await.unwrap();
+        line.clear();
+        creader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("354 "));
+
+        let hdr_line = format!("X-Pad: {}\r\n", "A".repeat(900));
+        for _ in 0..320 {
+            if cw.write_all(hdr_line.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+        let _ = cw.write_all(b"\r\nBody\r\n.\r\n").await;
+        line.clear();
+        creader.read_line(&mut line).await.unwrap();
+        assert!(
+            line.starts_with("552 "),
+            "oversized >256 KiB header block must return 552, got {line}"
+        );
+    }
+
+    // Session 3: >20 failed RCPT TO attempts disconnects with 421
+    {
+        let mut client = TcpStream::connect(smtp_addr).await.unwrap();
+        let (cr, mut cw) = client.split();
+        let mut creader = BufReader::new(cr);
+        let mut line = String::new();
+        creader.read_line(&mut line).await.unwrap();
+        cw.write_all(b"MAIL FROM:<s@example.org>\r\n").await.unwrap();
+        line.clear();
+        creader.read_line(&mut line).await.unwrap();
+        for i in 1..=MAX_SMTP_FAILED_RCPTS {
+            cw.write_all(format!("RCPT TO:<missing{i}@elektrine.com>\r\n").as_bytes())
+                .await
+                .unwrap();
+            line.clear();
+            creader.read_line(&mut line).await.unwrap();
+            if i < MAX_SMTP_FAILED_RCPTS {
+                assert!(line.starts_with("550 "), "attempt {i} expected 550, got {line}");
+            } else {
+                assert!(
+                    line.starts_with("421 4.7.0 Too many failed recipient attempts"),
+                    "attempt {i} expected 421 lockout, got {line}"
+                );
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&rspamd_sock);
 }

@@ -233,6 +233,28 @@ pub fn zeroize_with_fence<Z: Zeroize + ?Sized>(secret: &mut Z) {
     compiler_fence(Ordering::SeqCst);
 }
 
+pub fn hmac_sha256_slices(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    use hmac::{KeyInit, Mac};
+
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts any key length");
+    for part in parts {
+        mac.update(part);
+    }
+    mac.finalize().into_bytes().into()
+}
+
+pub fn hkdf_sha256_derive_32(
+    salt: Option<&[u8]>,
+    ikm: &[u8],
+    info: &[u8],
+) -> Zeroizing<[u8; 32]> {
+    let hk = hkdf::Hkdf::<Sha256>::new(salt, ikm);
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(info, &mut *out)
+        .expect("32-byte HKDF-SHA256 output is always valid");
+    out
+}
+
 pub(crate) struct CoreRng;
 
 impl rand_core::TryRng for CoreRng {
@@ -256,6 +278,58 @@ impl rand_core::TryRng for CoreRng {
 }
 
 impl rand_core::TryCryptoRng for CoreRng {}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub(crate) struct SeededCoreRng {
+    key: [u8; 32],
+    counter: u64,
+}
+
+impl SeededCoreRng {
+    pub(crate) fn new() -> Result<Self, CoreError> {
+        let mut key = [0u8; 32];
+        fill_random(&mut key)?;
+        Ok(Self { key, counter: 0 })
+    }
+
+    fn fill_infallible(&mut self, dst: &mut [u8]) {
+        let mut offset = 0usize;
+        while offset < dst.len() {
+            let mut hasher = blake3::Hasher::new_keyed(&self.key);
+            hasher.update(b"elektrine-seeded-rng-v1|");
+            hasher.update(&self.counter.to_le_bytes());
+            self.counter = self.counter.wrapping_add(1);
+            let mut block = *hasher.finalize().as_bytes();
+            let take = (dst.len() - offset).min(block.len());
+            dst[offset..offset + take].copy_from_slice(&block[..take]);
+            zeroize_with_fence(&mut block);
+            offset += take;
+        }
+    }
+}
+
+impl rand_core::TryRng for SeededCoreRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        self.fill_infallible(&mut buf);
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        self.fill_infallible(&mut buf);
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.fill_infallible(dst);
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for SeededCoreRng {}
 
 #[cfg(test)]
 mod tests;

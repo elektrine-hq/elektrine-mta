@@ -375,3 +375,198 @@ async fn http_json_reuses_keepalive_and_recovers_stale_eof() {
 
     srv_handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn http_json_signs_webhook_hmac_headers_and_does_not_retry_post() {
+    use std::sync::atomic::AtomicUsize;
+
+    let api_key = "super-secret-webhook-key";
+    let body_bytes = br#"{"email":"alice@elektrine.com"}"#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_headers = Arc::new(tokio::sync::Mutex::new(HashMap::<String, String>::new()));
+    let seen_headers_srv = Arc::clone(&seen_headers);
+    let post_accepts = Arc::new(AtomicUsize::new(0));
+    let post_accepts_srv = Arc::clone(&post_accepts);
+
+    let srv = tokio::spawn(async move {
+        // 1st connection: capture headers and return 200 OK
+        let (mut sock1, _) = listener.accept().await.unwrap();
+        let (r1, mut w1) = sock1.split();
+        let mut br1 = BufReader::new(r1);
+        let mut req_line = String::new();
+        br1.read_line(&mut req_line).await.unwrap();
+        let mut clen = 0usize;
+        let mut hdrs = HashMap::new();
+        loop {
+            let mut l = String::new();
+            let n = br1.read_line(&mut l).await.unwrap();
+            if n == 0 || l == "\r\n" || l == "\n" {
+                break;
+            }
+            if let Some((k, v)) = l.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                if kl == "content-length" {
+                    clen = v.trim().parse().unwrap_or(0);
+                }
+                hdrs.insert(kl, v.trim().to_string());
+            }
+        }
+        let mut body = vec![0u8; clen];
+        br1.read_exact(&mut body).await.unwrap();
+        *seen_headers_srv.lock().await = hdrs;
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+        w1.write_all(resp).await.unwrap();
+
+        // 2nd connection: abruptly close after reading POST to verify POST is never retried
+        if let Ok((mut sock2, _)) = listener.accept().await {
+            post_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut drain = [0u8; 1024];
+            let _ = sock2.read(&mut drain).await;
+            drop(sock2);
+        }
+    });
+
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let cfg = PhoenixBridgeConfig::new(
+        "mx.elektrine.com".into(),
+        base_url.clone(),
+        api_key.into(),
+        None,
+        None,
+        None,
+        false,
+        HashSet::new(),
+    )
+    .unwrap();
+
+    let (status, _) = http_json_request(
+        &cfg.https_connector,
+        &base_url,
+        "POST",
+        "/api/mta/inbound?v=1",
+        api_key,
+        Some(body_bytes),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+
+    let hdrs = seen_headers.lock().await.clone();
+    let ts = hdrs
+        .get("x-elektrine-timestamp")
+        .expect("X-Elektrine-Timestamp must be sent");
+    let nonce = hdrs
+        .get("x-elektrine-nonce")
+        .expect("X-Elektrine-Nonce must be sent");
+    let sig = hdrs
+        .get("x-elektrine-signature")
+        .expect("X-Elektrine-Signature must be sent");
+    assert_eq!(nonce.len(), 32);
+    assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    assert_eq!(sig.len(), 64);
+
+    let prefix = format!("POST\n/api/mta/inbound?v=1\n{ts}\n{nonce}\n");
+    let expected_sig = HEXLOWER.encode(&hmac_sha256_slices(
+        api_key.as_bytes(),
+        &[prefix.as_bytes(), body_bytes],
+    ));
+    assert_eq!(sig, &expected_sig);
+
+    let err = http_json_request(
+        &cfg.https_connector,
+        &base_url,
+        "POST",
+        "/api/mta/inbound",
+        api_key,
+        Some(body_bytes),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect_err("POST hitting EOF must fail instead of retrying");
+    assert!(matches!(err, AirlockError::Io(_)));
+    assert_eq!(post_accepts.load(Ordering::SeqCst), 1);
+
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_authenticated_outbound_signs_hmac_with_sha256_hex_body() {
+    let outbound_key = "outbound-relay-hmac-key";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(tokio::sync::Mutex::new(
+        Option::<(String, HashMap<String, String>, Vec<u8>)>::None,
+    ));
+    let captured_srv = Arc::clone(&captured);
+
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (r, mut w) = sock.split();
+        let mut br = BufReader::new(r);
+        let mut req_line = String::new();
+        br.read_line(&mut req_line).await.unwrap();
+        let mut clen = 0usize;
+        let mut hdrs = HashMap::new();
+        loop {
+            let mut l = String::new();
+            let n = br.read_line(&mut l).await.unwrap();
+            if n == 0 || l == "\r\n" || l == "\n" {
+                break;
+            }
+            if let Some((k, v)) = l.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                if kl == "content-length" {
+                    clen = v.trim().parse().unwrap_or(0);
+                }
+                hdrs.insert(kl, v.trim().to_string());
+            }
+        }
+        let mut body = vec![0u8; clen];
+        br.read_exact(&mut body).await.unwrap();
+        *captured_srv.lock().await = Some((req_line, hdrs, body));
+        w.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"success\":true}",
+        )
+        .await
+        .unwrap();
+    });
+
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let cfg = PhoenixBridgeConfig::new(
+        "mx.elektrine.com".into(),
+        "http://127.0.0.1:1".into(),
+        "phoenix-key".into(),
+        Some(base_url),
+        Some(outbound_key.into()),
+        None,
+        false,
+        HashSet::new(),
+    )
+    .unwrap();
+
+    cfg.relay_authenticated_outbound(
+        "alice@elektrine.com",
+        &["bob@external.example".into()],
+        b"From: alice@elektrine.com\r\nTo: bob@external.example\r\nSubject: Hi\r\n\r\nHello\r\n",
+    )
+    .await
+    .expect("outbound relay should succeed");
+    srv.await.unwrap();
+
+    let (req_line, hdrs, body) = captured.lock().await.clone().expect("request captured");
+    assert!(req_line.starts_with("POST /api/v1/send HTTP/1.1"));
+    let ts = hdrs.get("x-elektrine-timestamp").unwrap();
+    let nonce = hdrs.get("x-elektrine-nonce").unwrap();
+    let sig = hdrs.get("x-elektrine-signature").unwrap();
+
+    let body_hash_hex = HEXLOWER.encode(&sha256_bytes(&body));
+    let canonical = format!("POST\n/api/v1/send\n{ts}\n{nonce}\n{body_hash_hex}");
+    let expected = HEXLOWER.encode(&hmac_sha256_slices(
+        outbound_key.as_bytes(),
+        &[canonical.as_bytes()],
+    ));
+    assert_eq!(sig, &expected);
+}

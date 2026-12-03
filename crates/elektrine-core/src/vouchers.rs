@@ -15,7 +15,7 @@ use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    CoreError, CoreRng, HmacSha256, edge_seal::mgf1_sha256, fill_random,
+    CoreError, CoreRng, HmacSha256, SeededCoreRng, edge_seal::mgf1_sha256, fill_random,
     mail_format::normalize_canonical_email, zeroize_with_fence,
 };
 
@@ -106,7 +106,7 @@ pub fn blind_privacy_pass_voucher(
         blind_rsa_signatures::Randomized,
     >::new(issuer_pk.clone());
 
-    let mut rng = rand_core::UnwrapErr(CoreRng);
+    let mut rng = SeededCoreRng::new()?;
     let res = blind_pk
         .blind(&mut rng, challenge.canonical_bytes())
         .map_err(|_| CoreError::BlindSignatureMathError)?;

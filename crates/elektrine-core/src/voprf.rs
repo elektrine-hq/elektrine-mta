@@ -431,20 +431,47 @@ pub fn compute_monarch_siv_canary_hex(siv_key: &[u8; 64]) -> String {
     HEXLOWER.encode(&digest[..8])
 }
 
+#[inline]
+fn reduce_wide_bytes_mod_p(wide_be: &[u8; VOPRF_WIDE_SCALAR_SAMPLE_LEN]) -> ModP {
+    const TWO_POW_64_UINT: U4096 = U4096::ONE.shl_vartime(64);
+    let two_pow_64 = ModP::new(&TWO_POW_64_UINT);
+    let mut acc = ModP::ZERO;
+
+    for &limb_bytes in wide_be.as_chunks::<8>().0 {
+        let mut limb_copy = limb_bytes;
+        let mut limb = u64::from_be_bytes(limb_copy);
+        zeroize_with_fence(&mut limb_copy);
+
+        let mut limb_uint = U4096::from_u64(limb);
+        zeroize_with_fence(&mut limb);
+
+        let mut limb_mont = ModP::new(&limb_uint);
+        zeroize_with_fence(&mut limb_uint);
+
+        acc = acc.mul(&two_pow_64).add(&limb_mont);
+        zeroize_with_fence(&mut limb_mont);
+    }
+
+    acc
+}
+
 pub fn hash_to_group_qp(input: &[u8]) -> [u8; VOPRF_ELEMENT_LEN] {
-    let hk = Hkdf::<Sha256>::new(Some(b"elektrine-monarch-voprf-h1-salt-v1"), input);
-    let mut okm64 = Zeroizing::new([0u8; 64]);
-    hk.expand(b"elektrine-monarch-voprf-h1-expand-v1", &mut *okm64)
-        .expect("64-byte HKDF-SHA256 expansion is always valid");
+    let hk = Hkdf::<Sha256>::new(Some(b"elektrine-monarch-voprf-h1-salt-v2"), input);
+    let mut okm528 = Zeroizing::new([0u8; VOPRF_WIDE_SCALAR_SAMPLE_LEN]);
+    hk.expand(b"elektrine-monarch-voprf-h1-expand-v2", &mut *okm528)
+        .expect("528-byte HKDF-SHA256 expansion is always valid");
 
-    let mut wide_be = Zeroizing::new([0u8; VOPRF_ELEMENT_LEN]);
-    wide_be[VOPRF_ELEMENT_LEN - 64..].copy_from_slice(&*okm64);
-    zeroize_with_fence(&mut *okm64);
+    let mut reduced_mont = reduce_wide_bytes_mod_p(&okm528);
+    zeroize_with_fence(&mut *okm528);
 
-    let mut u_val = U4096::from_be_slice(&*wide_be);
-    zeroize_with_fence(&mut *wide_be);
+    let mut u_val = reduced_mont.retrieve();
+    zeroize_with_fence(&mut reduced_mont);
 
-    let mut base = u_val.wrapping_add(&U4096::from_u8(2));
+    let mut base = if u_val <= U4096::ONE || u_val >= MODP_4096_P_MINUS_1 {
+        U4096::from_u8(2)
+    } else {
+        u_val
+    };
     zeroize_with_fence(&mut u_val);
 
     let base_mont = ModP::new(&base);
@@ -935,6 +962,26 @@ mod tests {
 
         let q_minus_1_512 = uint4096_to_be_512(&MODP_4096_Q_MINUS_1);
         assert!(MonarchOracleNodeKey::from_raw_scalar_be(&q_minus_1_512, 7).is_ok());
+    }
+
+    #[test]
+    fn hash_to_group_qp_is_full_width_uniform_in_qp() {
+        let h1 = hash_to_group_qp(b"alice@elektrine.com");
+        let h2 = hash_to_group_qp(b"bob@elektrine.com");
+        let h3 = hash_to_group_qp(b"");
+
+        assert_ne!(h1, h2);
+        assert_ne!(h1, h3);
+
+        for h in [&h1, &h2, &h3] {
+            parse_and_validate_qp_element(h).expect("hashed point must be valid QR subgroup elem");
+            for (idx, chunk) in h.as_chunks::<64>().0.iter().enumerate() {
+                assert!(
+                    chunk.iter().any(|&b| b != 0),
+                    "64-byte chunk #{idx} of hash_to_group_qp output was all zero (non-uniform leading zeros!)"
+                );
+            }
+        }
     }
 
     #[test]

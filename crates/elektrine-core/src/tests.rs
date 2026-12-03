@@ -1048,3 +1048,287 @@ fn rsa_2048_bit_floor_rejects_1024_bit_keys() {
         CoreError::BlindSignatureMathError
     );
 }
+
+#[test]
+fn nfkc_email_delimiter_bypass_and_burner_domain_validation() {
+    for malicious in [
+        "alice\u{FF1C}bob@elektrine.com",
+        "alice\u{FF1E}bob@elektrine.com",
+        "alice\u{FF02}bob@elektrine.com",
+        "alice\u{FF3C}bob@elektrine.com",
+        "alice\u{00A0}bob@elektrine.com",
+        "alice\r\nbob@elektrine.com",
+    ] {
+        assert_eq!(
+            normalize_canonical_email(malicious).unwrap_err(),
+            CoreError::InvalidCanonicalEmail,
+            "NFKC-normalized delimiter/whitespace {malicious:?} must be rejected"
+        );
+    }
+
+    let mk = [0x33u8; 64];
+    let acct = [0x44u8; 16];
+    for bad_domain in [
+        "elektrine.com\r\nBcc: evil@attacker.org",
+        "elektrine.com evil.org",
+        "user@elektrine.com",
+        "-bad.elektrine.com",
+        "bad-.elektrine.com",
+        "a..elektrine.com",
+        ".elektrine.com",
+        "elektrine.com.",
+        "nodot",
+    ] {
+        assert_eq!(
+            encode_stateless_burner_alias(&mk, &acct, 0, bad_domain).unwrap_err(),
+            CoreError::BurnerAliasEncodingFailed,
+            "invalid burner domain {bad_domain:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn padme_length_handles_usize_max_without_overflow() {
+    assert_eq!(padme_length(usize::MAX, 512), usize::MAX);
+    assert_eq!(padme_length(usize::MAX - 10, 512), usize::MAX);
+}
+
+#[test]
+fn kt_checked_enforces_freshness_and_v2_epoch() {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let signing = SigningKey::from_bytes(&[0x77u8; 32]);
+    let verifying = signing.verifying_key();
+    let email = "alice@elektrine.com";
+    let fp = [0xABu8; 32];
+    let addr_hash = sha256_bytes(b"elektrine-kt:alice@elektrine.com");
+    let now_ms: u64 = 1_780_000_000_000;
+
+    let mut leaf_v2 = Vec::with_capacity(1 + 32 + 1 + 1 + 1 + 32 + 8);
+    leaf_v2.push(2u8);
+    leaf_v2.extend_from_slice(&addr_hash);
+    leaf_v2.push(3u8);
+    leaf_v2.push(4u8); // epoch = 4
+    leaf_v2.push(32u8);
+    leaf_v2.extend_from_slice(&fp);
+    leaf_v2.extend_from_slice(&now_ms.to_be_bytes());
+
+    let mut leaf_in = Vec::with_capacity(1 + leaf_v2.len());
+    leaf_in.push(0x00);
+    leaf_in.extend_from_slice(&leaf_v2);
+    let root = sha256_bytes(&leaf_in);
+
+    let sign_sth = |ts: u64| -> [u8; 64] {
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"elektrine-kt-head-v1");
+        msg.extend_from_slice(&1u64.to_be_bytes());
+        msg.extend_from_slice(&root);
+        msg.extend_from_slice(&ts.to_be_bytes());
+        signing.sign(&msg).to_bytes()
+    };
+
+    let window = KtFreshnessWindow {
+        now_ms,
+        max_past_age_ms: 86_400_000,
+        max_future_skew_ms: 300_000,
+    };
+
+    let sig_ok = sign_sth(now_ms);
+    let verified = verify_kt_inclusion_proof_checked(
+        &verifying,
+        email,
+        3,
+        &fp,
+        Some(4),
+        Some(window),
+        1,
+        &root,
+        now_ms,
+        &sig_ok,
+        &leaf_v2,
+        0,
+        &[],
+    )
+    .expect("fresh v2 leaf with matching epoch must verify");
+    assert_eq!(verified.leaf_epoch, Some(4));
+
+    assert_eq!(
+        verify_kt_inclusion_proof_checked(
+            &verifying,
+            email,
+            3,
+            &fp,
+            Some(3),
+            Some(window),
+            1,
+            &root,
+            now_ms,
+            &sig_ok,
+            &leaf_v2,
+            0,
+            &[],
+        )
+        .unwrap_err(),
+        CoreError::EpochMismatch {
+            expected: 3,
+            actual: 4
+        }
+    );
+
+    let stale_ts = now_ms - 86_400_001;
+    let sig_stale = sign_sth(stale_ts);
+    assert!(
+        verify_kt_inclusion_proof_checked(
+            &verifying,
+            email,
+            3,
+            &fp,
+            Some(4),
+            Some(window),
+            1,
+            &root,
+            stale_ts,
+            &sig_stale,
+            &leaf_v2,
+            0,
+            &[],
+        )
+        .is_err()
+    );
+
+    let future_ts = now_ms + 300_001;
+    let sig_future = sign_sth(future_ts);
+    assert!(
+        verify_kt_inclusion_proof_checked(
+            &verifying,
+            email,
+            3,
+            &fp,
+            Some(4),
+            Some(window),
+            1,
+            &root,
+            future_ts,
+            &sig_future,
+            &leaf_v2,
+            0,
+            &[],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn kt_v1_leaf_enforces_epoch_1_binding() {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let signing = SigningKey::from_bytes(&[0x66u8; 32]);
+    let verifying = signing.verifying_key();
+    let email = "bob@elektrine.com";
+    let fp = [0xCDu8; 32];
+    let addr_hash = sha256_bytes(b"elektrine-kt:bob@elektrine.com");
+    let now_ms: u64 = 1_780_000_000_000;
+
+    let mut leaf_v1 = Vec::with_capacity(1 + 32 + 1 + 1 + 32 + 8);
+    leaf_v1.push(1u8);
+    leaf_v1.extend_from_slice(&addr_hash);
+    leaf_v1.push(3u8);
+    leaf_v1.push(32u8);
+    leaf_v1.extend_from_slice(&fp);
+    leaf_v1.extend_from_slice(&now_ms.to_be_bytes());
+
+    let mut leaf_in = Vec::with_capacity(1 + leaf_v1.len());
+    leaf_in.push(0x00);
+    leaf_in.extend_from_slice(&leaf_v1);
+    let root = sha256_bytes(&leaf_in);
+
+    let mut msg = Vec::new();
+    msg.extend_from_slice(b"elektrine-kt-head-v1");
+    msg.extend_from_slice(&1u64.to_be_bytes());
+    msg.extend_from_slice(&root);
+    msg.extend_from_slice(&now_ms.to_be_bytes());
+    let sig = signing.sign(&msg).to_bytes();
+
+    let ok = verify_kt_inclusion_proof_checked(
+        &verifying,
+        email,
+        3,
+        &fp,
+        Some(1),
+        None,
+        1,
+        &root,
+        now_ms,
+        &sig,
+        &leaf_v1,
+        0,
+        &[],
+    )
+    .expect("v1 leaf must verify when expected_epoch is Some(1)");
+    assert_eq!(ok.leaf_epoch, None);
+    assert_eq!(ok.authenticated_epoch(), 1);
+
+    for forged_epoch in [2u8, 5u8, 255u8] {
+        let err = verify_kt_inclusion_proof_checked(
+            &verifying,
+            email,
+            3,
+            &fp,
+            Some(forged_epoch),
+            None,
+            1,
+            &root,
+            now_ms,
+            &sig,
+            &leaf_v1,
+            0,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::EpochMismatch {
+                expected: forged_epoch,
+                actual: 1,
+            }
+        );
+    }
+}
+
+#[test]
+fn outbound_seal_key_bundle_signature_binds_classical_and_xwing_keys() {
+    let key = OutboundEphemeralSealKey::generate().unwrap();
+    assert!(verify_outbound_bundle_seal_key_descriptor(
+        key.key_id(),
+        "X25519-XChaCha20-Poly1305",
+        key.public_key_bytes(),
+        OUTBOUND_XWING_SEAL_KEY_ALG,
+        key.xwing_public_key_bytes(),
+        key.ed25519_public_key_bytes(),
+        key.bundle_signature_bytes(),
+    ));
+
+    let mut tampered_xwing = *key.xwing_public_key_bytes();
+    tampered_xwing[0] ^= 0xFF;
+    assert!(!verify_outbound_bundle_seal_key_descriptor(
+        key.key_id(),
+        "X25519-XChaCha20-Poly1305",
+        key.public_key_bytes(),
+        OUTBOUND_XWING_SEAL_KEY_ALG,
+        &tampered_xwing,
+        key.ed25519_public_key_bytes(),
+        key.bundle_signature_bytes(),
+    ));
+
+    let mut tampered_sig = *key.bundle_signature_bytes();
+    tampered_sig[0] ^= 0x01;
+    assert!(!verify_outbound_bundle_seal_key_descriptor(
+        key.key_id(),
+        "X25519-XChaCha20-Poly1305",
+        key.public_key_bytes(),
+        OUTBOUND_XWING_SEAL_KEY_ALG,
+        key.xwing_public_key_bytes(),
+        key.ed25519_public_key_bytes(),
+        &tampered_sig,
+    ));
+}

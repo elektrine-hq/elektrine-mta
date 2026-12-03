@@ -76,7 +76,7 @@ FROM runtime-base AS mta-outbound
 
 RUN mkdir -p /run/elektrine /etc/elektrine/dkim /var/lib/elektrine/dkim \
  && chown -R elektrine:elektrine /run/elektrine /etc/elektrine /var/lib/elektrine \
- && chmod 0777 /run/elektrine \
+ && chmod 2770 /run/elektrine \
  && chmod 0750 /etc/elektrine/dkim /var/lib/elektrine/dkim
 
 COPY --from=builder /build/target/release/mta-outbound /usr/local/bin/mta-outbound
@@ -93,7 +93,7 @@ FROM runtime-base AS mta-inbound
 
 RUN mkdir -p /run/elektrine /etc/elektrine/tls \
  && chown -R elektrine:elektrine /run/elektrine /etc/elektrine \
- && chmod 0777 /run/elektrine \
+ && chmod 2770 /run/elektrine \
  && chmod 0750 /etc/elektrine/tls
 
 COPY --from=builder /build/target/release/mta-inbound /usr/local/bin/mta-inbound
