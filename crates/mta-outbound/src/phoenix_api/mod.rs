@@ -665,8 +665,14 @@ pub const MAX_OUTBOUND_MIN_DELAY_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendDispatchOutcome {
-    Delivered { message_id: String },
-    DeferredInRam { message_id: String },
+    Delivered {
+        message_id: String,
+        content_sha256: Option<String>,
+    },
+    DeferredInRam {
+        message_id: String,
+        content_sha256: Option<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -818,10 +824,18 @@ impl PhoenixOutboundServer {
 
         let seed_env = std::env::var("MTA_IDENTITY_ED25519_SEED_HEX").ok();
         let seal_key = resolve_seal_key_from_seed_env(seed_env.as_deref())?;
-        let attestation_identity = crate::attestation::OutboundAttestationIdentity::capture(
-            cfg.mx_hostname.clone(),
-            std::env::var("ELEKTRINE_MX_ROLE").ok(),
-        )?;
+        let seal_key_sha256 = crate::attestation::seal_key_bundle_sha256_hex(
+            seal_key.key_id(),
+            &BASE64.encode(seal_key.public_key_bytes()),
+            &BASE64.encode(seal_key.xwing_public_key_bytes()),
+            &BASE64.encode(seal_key.ed25519_public_key_bytes()),
+        );
+        let attestation_identity =
+            crate::attestation::OutboundAttestationIdentity::capture_with_seal_key(
+                cfg.mx_hostname.clone(),
+                std::env::var("ELEKTRINE_MX_ROLE").ok(),
+                Some(seal_key_sha256),
+            )?;
 
         let effective_dkim_dir = if monarch.oracle_only {
             None
@@ -1402,6 +1416,7 @@ impl PhoenixOutboundServer {
             .map_err(|e| SendHttpError::Status(400, format!("invalid send JSON payload: {e}")))?;
 
         if let Some(env_val) = parsed_val.get("sealed_envelope").filter(|v| !v.is_null()) {
+            let content_sha256 = crate::attestation::canonical_sealed_envelope_digest_hex(env_val);
             zeroize_with_fence(&mut *body_bytes);
             drop(body_bytes);
             let env_owned = env_val.clone();
@@ -1419,16 +1434,21 @@ impl PhoenixOutboundServer {
                     inner_plain,
                     body_budget_permit,
                     self.http_send_delivery_deadline,
+                    content_sha256,
                 )
                 .await
                 .map_err(|(code, msg)| SendHttpError::Status(code, msg));
         }
 
+        let content_sha256 = Some(crate::attestation::canonical_send_body_digest_hex(
+            &body_bytes,
+        ));
         drop(parsed_val);
         self.handle_send_payload_outcome_inner(
             body_bytes,
             body_budget_permit,
             self.http_send_delivery_deadline,
+            content_sha256,
         )
         .await
         .map_err(|(code, msg)| SendHttpError::Status(code, msg))
@@ -1525,8 +1545,16 @@ impl PhoenixOutboundServer {
         &self,
         body_bytes: Zeroizing<Vec<u8>>,
     ) -> Result<SendDispatchOutcome, (u16, String)> {
-        self.handle_send_payload_outcome_inner(body_bytes, None, self.http_send_delivery_deadline)
-            .await
+        let content_sha256 = Some(crate::attestation::canonical_send_body_digest_hex(
+            &body_bytes,
+        ));
+        self.handle_send_payload_outcome_inner(
+            body_bytes,
+            None,
+            self.http_send_delivery_deadline,
+            content_sha256,
+        )
+        .await
     }
 
     pub(crate) async fn handle_send_payload_outcome_inner(
@@ -1534,6 +1562,7 @@ impl PhoenixOutboundServer {
         mut body_bytes: Zeroizing<Vec<u8>>,
         body_budget_permit: Option<tokio::sync::OwnedSemaphorePermit>,
         send_delivery_deadline: Duration,
+        content_sha256: Option<String>,
     ) -> Result<SendDispatchOutcome, (u16, String)> {
         let mut req: SendApiRequest = serde_json::from_slice(&body_bytes)
             .map_err(|e| (400, format!("invalid send JSON payload: {e}")))?;
@@ -1692,7 +1721,10 @@ impl PhoenixOutboundServer {
                     last_err.unwrap_or_else(|| "RAM deferral ring unavailable".into()),
                 ));
             }
-            return Ok(SendDispatchOutcome::DeferredInRam { message_id });
+            return Ok(SendDispatchOutcome::DeferredInRam {
+                message_id,
+                content_sha256,
+            });
         }
 
         let mut last_hard_err: Option<String> = None;
@@ -1864,10 +1896,16 @@ impl PhoenixOutboundServer {
         }
 
         if delivered_now == 0 || (deadline_exceeded && deferred_now > 0) {
-            return Ok(SendDispatchOutcome::DeferredInRam { message_id });
+            return Ok(SendDispatchOutcome::DeferredInRam {
+                message_id,
+                content_sha256,
+            });
         }
 
-        Ok(SendDispatchOutcome::Delivered { message_id })
+        Ok(SendDispatchOutcome::Delivered {
+            message_id,
+            content_sha256,
+        })
     }
 
     pub(crate) async fn maybe_sign_dkim_in_ram(

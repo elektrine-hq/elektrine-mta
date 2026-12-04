@@ -9,6 +9,7 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use data_encoding::{BASE64, HEXLOWER};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -23,6 +24,8 @@ pub const MAX_VAULT_BYTES: usize = 16 * 1024 * 1024;
 
 const KDF_CONTEXT: &[u8] = b"elektrine-uki-seal-v1:aead-key\0";
 const BOOTSTRAP_MARKER_FILE: &str = "elektrine-uki-seal-bootstrap";
+const BOOTSTRAP_MANIFEST_FILE: &str = "elektrine-uki-bootstrap.sig.json";
+pub const BOOTSTRAP_MANIFEST_VERSION: &str = "elektrine-uki-bootstrap-v1";
 const LEGACY_DOCKER_DKIM_SUBTREE: &str =
     "var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data";
 
@@ -485,6 +488,135 @@ fn write_atomic_file_0600(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct SignedBootstrapFile {
+    pub path: String,
+    pub blake3: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SignedBootstrapManifest {
+    pub version: String,
+    pub files: Vec<SignedBootstrapFile>,
+    pub signature: String,
+}
+
+pub fn bootstrap_manifest_canonical_payload(files: &[(String, String)]) -> String {
+    let mut sorted = files.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::with_capacity(256);
+    out.push_str(BOOTSTRAP_MANIFEST_VERSION);
+    out.push('\n');
+    for (path, digest) in sorted {
+        out.push_str(&path);
+        out.push('=');
+        out.push_str(&digest);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn parse_ed25519_pubkey_file(pubkey_path: &Path) -> Result<VerifyingKey, String> {
+    let raw = fs::read_to_string(pubkey_path).map_err(|e| {
+        format!(
+            "failed reading bootstrap pubkey {}: {e}",
+            pubkey_path.display()
+        )
+    })?;
+    let trimmed = raw.trim();
+    let bytes = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        HEXLOWER
+            .decode(trimmed.to_ascii_lowercase().as_bytes())
+            .map_err(|_| "invalid hex Ed25519 bootstrap public key".to_string())?
+    } else {
+        BASE64
+            .decode(trimmed.as_bytes())
+            .map_err(|_| "invalid base64/hex Ed25519 bootstrap public key".to_string())?
+    };
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "Ed25519 bootstrap public key must be 32 bytes".to_string())?;
+    VerifyingKey::from_bytes(&arr)
+        .map_err(|_| "invalid Ed25519 bootstrap public key point".to_string())
+}
+
+/// Verifies that every allowlisted file in `src_dir` matches the offline-signed
+/// `elektrine-uki-bootstrap-v1` manifest under `pubkey_path` (no tampered,
+/// missing, or extra unsigned files).
+pub fn verify_signed_bootstrap_manifest(
+    src_dir: &Path,
+    manifest_path: &Path,
+    pubkey_path: &Path,
+) -> Result<usize, String> {
+    let vk = parse_ed25519_pubkey_file(pubkey_path)?;
+    let (raw_manifest, _) = read_regular_file_bounded(manifest_path)?;
+    let manifest: SignedBootstrapManifest = serde_json::from_slice(&raw_manifest)
+        .map_err(|e| format!("invalid bootstrap manifest JSON: {e}"))?;
+    if manifest.version != BOOTSTRAP_MANIFEST_VERSION {
+        return Err(format!(
+            "unsupported bootstrap manifest version: {}",
+            manifest.version
+        ));
+    }
+    if manifest.files.is_empty() {
+        return Err("signed bootstrap manifest contains no files".to_string());
+    }
+
+    let mut manifest_pairs: Vec<(String, String)> = Vec::with_capacity(manifest.files.len());
+    let mut seen_paths = BTreeSet::new();
+    for entry in &manifest.files {
+        if !is_allowed_secret_path(&entry.path) {
+            return Err(format!(
+                "signed bootstrap manifest references disallowed path: {}",
+                entry.path
+            ));
+        }
+        if !seen_paths.insert(entry.path.clone()) {
+            return Err(format!(
+                "duplicate path in signed bootstrap manifest: {}",
+                entry.path
+            ));
+        }
+        let digest = entry.blake3.trim().to_ascii_lowercase();
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid blake3 digest for {}", entry.path));
+        }
+        manifest_pairs.push((entry.path.clone(), digest));
+    }
+
+    let sig_bytes = BASE64
+        .decode(manifest.signature.trim().as_bytes())
+        .map_err(|_| "invalid base64 bootstrap manifest signature".to_string())?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "bootstrap manifest Ed25519 signature must be 64 bytes".to_string())?;
+    let sig = Signature::from_bytes(&sig_arr);
+    let canonical = bootstrap_manifest_canonical_payload(&manifest_pairs);
+    vk.verify(canonical.as_bytes(), &sig)
+        .map_err(|_| "bootstrap manifest Ed25519 signature verification failed".to_string())?;
+
+    let payload = collect_allowlisted_files(src_dir)?;
+    let mut actual_pairs: Vec<(String, String)> = Vec::with_capacity(payload.files.len());
+    for file in &payload.files {
+        let mut raw = BASE64
+            .decode(file.data_b64.as_bytes())
+            .map_err(|_| format!("invalid base64 staged file {}", file.path))?;
+        let digest = HEXLOWER.encode(blake3::hash(&raw).as_bytes());
+        raw.zeroize();
+        actual_pairs.push((file.path.clone(), digest));
+    }
+    manifest_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    actual_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if actual_pairs != manifest_pairs {
+        return Err(
+            "staged bootstrap secrets do not match offline-signed bootstrap manifest".to_string(),
+        );
+    }
+
+    Ok(actual_pairs.len())
+}
+
 pub fn seal_directory_with_key(
     src_dir: &Path,
     out_path: &Path,
@@ -685,6 +817,9 @@ pub fn shred_plaintext_secrets(root_dir: &Path) -> Result<usize, String> {
     if shred_regular_file(&root_dir.join(BOOTSTRAP_MARKER_FILE))? {
         shredded += 1;
     }
+    if shred_regular_file(&root_dir.join(BOOTSTRAP_MANIFEST_FILE))? {
+        shredded += 1;
+    }
 
     Ok(shredded)
 }
@@ -842,6 +977,96 @@ mod tests {
         let hw = fake_hw_key(0x33, 0xCC);
         let vault_path = root.join("elektrine-sealed-secrets.bin");
         assert!(seal_directory_with_key(&src, &vault_path, &hw).is_err());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn signed_bootstrap_manifest_verifies_exact_files_and_rejects_tampering() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let root = temp_dir("signed_bootstrap");
+        let src = root.join("src");
+        fs::create_dir_all(src.join("opt/elektrine-mta")).unwrap();
+        fs::create_dir_all(src.join("etc/wireguard")).unwrap();
+        let mta_bytes = b"MONARCH_ORACLE_API_KEY=real\n";
+        let wg_bytes = b"[Interface]\nPrivateKey=abc\n";
+        fs::write(src.join("opt/elektrine-mta/mta.env"), mta_bytes).unwrap();
+        fs::write(src.join("etc/wireguard/wg-mesh.conf"), wg_bytes).unwrap();
+
+        let signing_key = SigningKey::from_bytes(&[0x42u8; 32]);
+        let pubkey_path = root.join("uki-bootstrap-pubkey.ed25519");
+        fs::write(
+            &pubkey_path,
+            format!(
+                "{}\n",
+                BASE64.encode(signing_key.verifying_key().as_bytes())
+            ),
+        )
+        .unwrap();
+
+        let pairs = vec![
+            (
+                "opt/elektrine-mta/mta.env".to_string(),
+                HEXLOWER.encode(blake3::hash(mta_bytes).as_bytes()),
+            ),
+            (
+                "etc/wireguard/wg-mesh.conf".to_string(),
+                HEXLOWER.encode(blake3::hash(wg_bytes).as_bytes()),
+            ),
+        ];
+        let canonical = bootstrap_manifest_canonical_payload(&pairs);
+        let sig = signing_key.sign(canonical.as_bytes());
+        let manifest = SignedBootstrapManifest {
+            version: BOOTSTRAP_MANIFEST_VERSION.to_string(),
+            files: pairs
+                .into_iter()
+                .map(|(path, blake3)| SignedBootstrapFile { path, blake3 })
+                .collect(),
+            signature: BASE64.encode(&sig.to_bytes()),
+        };
+        let manifest_path = src.join(BOOTSTRAP_MANIFEST_FILE);
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let count = verify_signed_bootstrap_manifest(&src, &manifest_path, &pubkey_path)
+            .expect("valid signed bootstrap manifest verifies");
+        assert_eq!(count, 2);
+
+        // Tampering with a secret file must fail closed.
+        fs::write(
+            src.join("opt/elektrine-mta/mta.env"),
+            b"MONARCH_ORACLE_API_KEY=rogue\n",
+        )
+        .unwrap();
+        assert!(verify_signed_bootstrap_manifest(&src, &manifest_path, &pubkey_path).is_err());
+
+        // Restore original file, add an extra unsigned secret -> must fail closed.
+        fs::write(src.join("opt/elektrine-mta/mta.env"), mta_bytes).unwrap();
+        fs::create_dir_all(src.join("opt/elektrine/certs")).unwrap();
+        fs::write(
+            src.join("opt/elektrine/certs/elektrine.com.key.pem"),
+            b"EXTRA",
+        )
+        .unwrap();
+        assert!(verify_signed_bootstrap_manifest(&src, &manifest_path, &pubkey_path).is_err());
+        fs::remove_file(src.join("opt/elektrine/certs/elektrine.com.key.pem")).unwrap();
+
+        // Wrong pubkey must fail closed.
+        let other_key = SigningKey::from_bytes(&[0x99u8; 32]);
+        let wrong_pubkey_path = root.join("wrong-pubkey.ed25519");
+        fs::write(
+            &wrong_pubkey_path,
+            BASE64.encode(other_key.verifying_key().as_bytes()),
+        )
+        .unwrap();
+        assert!(
+            verify_signed_bootstrap_manifest(&src, &manifest_path, &wrong_pubkey_path).is_err()
+        );
+
+        // Shredding plaintext secrets also removes the bootstrap signature manifest.
+        let shredded = shred_plaintext_secrets(&src).expect("shred ok");
+        assert_eq!(shredded, 3);
+        assert!(!manifest_path.exists());
 
         fs::remove_dir_all(&root).unwrap();
     }

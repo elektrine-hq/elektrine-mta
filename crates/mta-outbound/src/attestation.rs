@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::env;
 use std::fs;
 use std::io;
@@ -8,11 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use data_encoding::{BASE64, HEXLOWER};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 use zeroize::Zeroizing;
 
 pub const OUTBOUND_ATTESTATION_VERSION: &str = "mta-outbound-attest-v1";
 pub const SEND_RECEIPT_VERSION: &str = "mta-send-receipt-v1";
+pub const OUTBOUND_SEV_SNP_REPORT_DATA_VERSION: &str = "v2";
 
 #[derive(Clone)]
 pub struct OutboundAttestationIdentity {
@@ -21,11 +23,20 @@ pub struct OutboundAttestationIdentity {
     boot_id: String,
     hostname: String,
     role: String,
+    seal_key_sha256: Option<String>,
     cached_sev_snp_report: Option<String>,
 }
 
 impl OutboundAttestationIdentity {
     pub fn capture(hostname: String, role: Option<String>) -> Result<Self, io::Error> {
+        Self::capture_with_seal_key(hostname, role, None)
+    }
+
+    pub fn capture_with_seal_key(
+        hostname: String,
+        role: Option<String>,
+        seal_key_sha256: Option<String>,
+    ) -> Result<Self, io::Error> {
         let mut seed = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *seed)
             .map_err(|_| io::Error::other("OS CSPRNG unavailable for outbound attestation key"))?;
@@ -35,7 +46,20 @@ impl OutboundAttestationIdentity {
         let normalized_host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
         let normalized_role = normalize_role(role.as_deref(), &normalized_host);
         let boot_id = read_boot_id()?;
-        let cached_sev_snp_report = capture_sev_snp_report(&public_key_b64);
+        let normalized_seal_key = seal_key_sha256
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        let user_data = match normalized_seal_key.as_deref() {
+            Some(seal_digest) => sev_snp_report_user_data_v2(
+                &public_key_b64,
+                &normalized_host,
+                &normalized_role,
+                &boot_id,
+                seal_digest,
+            ),
+            None => sev_snp_report_user_data(&public_key_b64),
+        };
+        let cached_sev_snp_report = capture_sev_snp_report(user_data);
 
         Ok(Self {
             signing_seed: Arc::new(seed),
@@ -43,8 +67,13 @@ impl OutboundAttestationIdentity {
             boot_id,
             hostname: normalized_host,
             role: normalized_role,
+            seal_key_sha256: normalized_seal_key,
             cached_sev_snp_report,
         })
+    }
+
+    pub fn seal_key_sha256(&self) -> Option<&str> {
+        self.seal_key_sha256.as_deref()
     }
 
     pub fn public_key_b64(&self) -> &str {
@@ -69,6 +98,13 @@ impl OutboundAttestationIdentity {
         fields.insert("hostname".to_string(), self.hostname.clone());
         fields.insert("public_key".to_string(), self.public_key_b64.clone());
         fields.insert("role".to_string(), self.role.clone());
+        if let Some(ref seal_digest) = self.seal_key_sha256 {
+            fields.insert("seal_key_sha256".to_string(), seal_digest.clone());
+            fields.insert(
+                "sev_snp_report_data_version".to_string(),
+                OUTBOUND_SEV_SNP_REPORT_DATA_VERSION.to_string(),
+            );
+        }
         if let Some(ref report) = self.cached_sev_snp_report {
             fields.insert("sev_snp_report".to_string(), report.clone());
         }
@@ -84,6 +120,13 @@ impl OutboundAttestationIdentity {
         out.insert("role".into(), json!(self.role));
         out.insert("boot_id".into(), json!(self.boot_id));
         out.insert("public_key".into(), json!(self.public_key_b64));
+        if let Some(ref seal_digest) = self.seal_key_sha256 {
+            out.insert("seal_key_sha256".into(), json!(seal_digest));
+            out.insert(
+                "sev_snp_report_data_version".into(),
+                json!(OUTBOUND_SEV_SNP_REPORT_DATA_VERSION),
+            );
+        }
         if let Some(ref report) = self.cached_sev_snp_report {
             out.insert("sev_snp_report".into(), json!(report));
         }
@@ -92,13 +135,33 @@ impl OutboundAttestationIdentity {
     }
 
     pub fn sign_send_receipt(&self, message_id: &str) -> JsonValue {
+        self.sign_send_receipt_with_content(message_id, None)
+    }
+
+    pub fn sign_send_receipt_with_content(
+        &self,
+        message_id: &str,
+        content_sha256: Option<&str>,
+    ) -> JsonValue {
         let sent_at = format_utc_iso8601(SystemTime::now());
-        self.sign_send_receipt_at(message_id, &sent_at)
+        self.sign_send_receipt_at_with_content(message_id, &sent_at, content_sha256)
     }
 
     pub fn sign_send_receipt_at(&self, message_id: &str, sent_at: &str) -> JsonValue {
+        self.sign_send_receipt_at_with_content(message_id, sent_at, None)
+    }
+
+    pub fn sign_send_receipt_at_with_content(
+        &self,
+        message_id: &str,
+        sent_at: &str,
+        content_sha256: Option<&str>,
+    ) -> JsonValue {
         let mut fields = BTreeMap::new();
         fields.insert("boot_id".to_string(), self.boot_id.clone());
+        if let Some(digest) = content_sha256.filter(|s| !s.is_empty()) {
+            fields.insert("content_sha256".to_string(), digest.to_string());
+        }
         fields.insert("hostname".to_string(), self.hostname.clone());
         fields.insert("message_id".to_string(), message_id.to_string());
         fields.insert("public_key".to_string(), self.public_key_b64.clone());
@@ -110,16 +173,19 @@ impl OutboundAttestationIdentity {
         let sig = signing_key.sign(canonical.as_bytes());
         let sig_b64 = BASE64.encode(&sig.to_bytes());
 
-        json!({
-            "version": SEND_RECEIPT_VERSION,
-            "hostname": self.hostname,
-            "role": self.role,
-            "boot_id": self.boot_id,
-            "public_key": self.public_key_b64,
-            "message_id": message_id,
-            "sent_at": sent_at,
-            "signature": sig_b64,
-        })
+        let mut out = JsonMap::new();
+        out.insert("version".into(), json!(SEND_RECEIPT_VERSION));
+        out.insert("hostname".into(), json!(self.hostname));
+        out.insert("role".into(), json!(self.role));
+        out.insert("boot_id".into(), json!(self.boot_id));
+        out.insert("public_key".into(), json!(self.public_key_b64));
+        out.insert("message_id".into(), json!(message_id));
+        if let Some(digest) = content_sha256.filter(|s| !s.is_empty()) {
+            out.insert("content_sha256".into(), json!(digest));
+        }
+        out.insert("sent_at".into(), json!(sent_at));
+        out.insert("signature".into(), json!(sig_b64));
+        JsonValue::Object(out)
     }
 }
 
@@ -190,8 +256,72 @@ struct SnpReportResp {
     data: [u8; 4000],
 }
 
+pub fn seal_key_bundle_sha256_hex(
+    key_id: &str,
+    x25519_pub_b64: &str,
+    xwing_pub_b64: &str,
+    ed25519_pub_b64: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"mta-outbound-seal-key-v1\0");
+    hasher.update(key_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(x25519_pub_b64.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(xwing_pub_b64.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(ed25519_pub_b64.as_bytes());
+    HEXLOWER.encode(&hasher.finalize())
+}
+
+pub fn canonical_sealed_envelope_digest_hex(env_val: &JsonValue) -> Option<String> {
+    let obj = env_val.as_object()?;
+    let payload_nonce = obj.get("payload_nonce")?.as_str()?.trim();
+    let tag = obj.get("tag")?.as_str()?.trim();
+    let ciphertext = obj.get("ciphertext")?.as_str()?.trim();
+    if payload_nonce.is_empty() || tag.is_empty() || ciphertext.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"sealed_envelope:");
+    hasher.update(payload_nonce.as_bytes());
+    hasher.update(b":");
+    hasher.update(tag.as_bytes());
+    hasher.update(b":");
+    hasher.update(ciphertext.as_bytes());
+    Some(HEXLOWER.encode(&hasher.finalize()))
+}
+
+pub fn canonical_send_body_digest_hex(body_bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"send_body:");
+    hasher.update(body_bytes);
+    HEXLOWER.encode(&hasher.finalize())
+}
+
 pub fn sev_snp_report_user_data(public_key_b64: &str) -> [u8; 64] {
     Sha512::digest(public_key_b64.as_bytes()).into()
+}
+
+pub fn sev_snp_report_user_data_v2(
+    public_key_b64: &str,
+    hostname: &str,
+    role: &str,
+    boot_id: &str,
+    seal_key_sha256: &str,
+) -> [u8; 64] {
+    let mut hasher = Sha512::new();
+    hasher.update(b"mta-outbound-sev-snp-v2\0");
+    hasher.update(public_key_b64.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(hostname.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(role.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(boot_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(seal_key_sha256.as_bytes());
+    hasher.finalize().into()
 }
 
 pub fn encode_sev_guest_response(raw_resp: &[u8]) -> Option<String> {
@@ -207,6 +337,7 @@ pub fn encode_sev_guest_response(raw_resp: &[u8]) -> Option<String> {
     Some(BASE64.encode(&raw_resp[SEV_SNP_RESP_HEADER_BYTES..end]))
 }
 
+#[cfg(test)]
 fn read_sev_snp_report_env() -> Option<String> {
     for var in ["ELEKTRINE_SEV_SNP_REPORT_B64", "ELEKTRINE_SEV_SNP_REPORT"] {
         if let Ok(raw) = env::var(var) {
@@ -220,25 +351,30 @@ fn read_sev_snp_report_env() -> Option<String> {
     None
 }
 
-fn capture_sev_snp_report(public_key_b64: &str) -> Option<String> {
+#[cfg(not(test))]
+fn read_sev_snp_report_env() -> Option<String> {
+    None
+}
+
+fn capture_sev_snp_report(user_data: [u8; 64]) -> Option<String> {
     if let Some(explicit) = read_sev_snp_report_env() {
         return Some(explicit);
     }
 
     #[cfg(target_os = "linux")]
     {
-        open_and_ioctl_sev_guest(public_key_b64)
+        open_and_ioctl_sev_guest(user_data)
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = public_key_b64;
+        let _ = user_data;
         None
     }
 }
 
 #[cfg(target_os = "linux")]
-fn open_and_ioctl_sev_guest(public_key_b64: &str) -> Option<String> {
+fn open_and_ioctl_sev_guest(user_data: [u8; 64]) -> Option<String> {
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
     use std::path::Path;
@@ -259,7 +395,7 @@ fn open_and_ioctl_sev_guest(public_key_b64: &str) -> Option<String> {
     };
 
     let req = SnpReportReq {
-        user_data: sev_snp_report_user_data(public_key_b64),
+        user_data,
         vmpl: 0,
         rsvd: [0u8; 28],
     };
@@ -423,5 +559,80 @@ mod tests {
                 .is_err(),
             "tampered hostname must fail verification"
         );
+    }
+
+    #[test]
+    fn outbound_attestation_binds_seal_key_and_content_sha256_in_receipt() {
+        let seal_hash = seal_key_bundle_sha256_hex("key-1", "x25519pub", "xwingpub", "ed25519pub");
+        assert_eq!(seal_hash.len(), 64);
+        assert_ne!(
+            seal_hash,
+            seal_key_bundle_sha256_hex("key-1", "x25519pub", "xwingpub", "other-ed25519")
+        );
+
+        let rd1 = sev_snp_report_user_data_v2(
+            "pubA",
+            "mx.elektrine.com",
+            "primary",
+            "boot-1",
+            &seal_hash,
+        );
+        let rd2 = sev_snp_report_user_data_v2("pubA", "mx.elektrine.com", "primary", "boot-1", "");
+        assert_ne!(rd1, rd2, "seal_key_sha256 must alter v2 REPORT_DATA");
+
+        let identity = OutboundAttestationIdentity::capture_with_seal_key(
+            "mx.elektrine.com".to_string(),
+            Some("primary".to_string()),
+            Some(seal_hash.clone()),
+        )
+        .expect("capture identity with seal key");
+
+        let att = identity.build_signed_attestation();
+        assert_eq!(att["seal_key_sha256"], seal_hash);
+
+        let env_val = json!({
+            "payload_nonce": "nonce123",
+            "tag": "tag456",
+            "ciphertext": "cipher789"
+        });
+        let content_digest = canonical_sealed_envelope_digest_hex(&env_val).expect("digest");
+        assert_eq!(content_digest.len(), 64);
+
+        let body_digest = canonical_send_body_digest_hex(b"hello world");
+        assert_eq!(body_digest.len(), 64);
+        assert_ne!(content_digest, body_digest);
+
+        let receipt = identity.sign_send_receipt_at_with_content(
+            "<bound@elektrine.com>",
+            "2026-12-04T12:00:00Z",
+            Some(&content_digest),
+        );
+        assert_eq!(receipt["content_sha256"], content_digest);
+
+        let pub_raw = BASE64.decode(identity.public_key_b64().as_bytes()).unwrap();
+        let vk = VerifyingKey::from_bytes(&pub_raw.try_into().unwrap()).unwrap();
+        let mut fields = BTreeMap::new();
+        for k in [
+            "boot_id",
+            "content_sha256",
+            "hostname",
+            "message_id",
+            "public_key",
+            "role",
+            "sent_at",
+        ] {
+            fields.insert(k.to_string(), receipt[k].as_str().unwrap().to_string());
+        }
+        let canonical = build_canonical_payload(SEND_RECEIPT_VERSION, &fields);
+        let sig_raw = BASE64
+            .decode(receipt["signature"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let sig = Signature::from_slice(&sig_raw).unwrap();
+        vk.verify(canonical.as_bytes(), &sig)
+            .expect("content-bound receipt signature verifies");
+
+        fields.insert("content_sha256".into(), "0".repeat(64));
+        let tampered = build_canonical_payload(SEND_RECEIPT_VERSION, &fields);
+        assert!(vk.verify(tampered.as_bytes(), &sig).is_err());
     }
 }

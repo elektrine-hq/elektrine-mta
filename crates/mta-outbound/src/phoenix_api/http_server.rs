@@ -290,24 +290,30 @@ where
                 .await?;
             }
             ("GET", "/api/v1/seal-key") => {
-                write_json_response(
-                    &mut write_half,
-                    200,
-                    &json!({
-                        "ok": true,
-                        "key_id": srv.seal_key_id(),
-                        "algorithm": "X25519-XChaCha20-Poly1305",
-                        "public_key": BASE64.encode(srv.seal_public_key_bytes()),
-                        "ed25519_pub": BASE64.encode(srv.seal_key.ed25519_public_key_bytes()),
-                        "signature": BASE64.encode(srv.seal_key.signature_bytes()),
-                        "xwing_algorithm": OUTBOUND_XWING_SEAL_KEY_ALG,
-                        "xwing_public_key": BASE64.encode(srv.seal_key.xwing_public_key_bytes()),
-                        "xwing_signature": BASE64.encode(srv.seal_key.xwing_signature_bytes()),
-                        "bundle_signature": BASE64.encode(srv.seal_key.bundle_signature_bytes()),
-                    }),
-                    keep_alive,
-                )
-                .await?;
+                let mut payload = json!({
+                    "ok": true,
+                    "key_id": srv.seal_key_id(),
+                    "algorithm": "X25519-XChaCha20-Poly1305",
+                    "public_key": BASE64.encode(srv.seal_public_key_bytes()),
+                    "ed25519_pub": BASE64.encode(srv.seal_key.ed25519_public_key_bytes()),
+                    "signature": BASE64.encode(srv.seal_key.signature_bytes()),
+                    "xwing_algorithm": OUTBOUND_XWING_SEAL_KEY_ALG,
+                    "xwing_public_key": BASE64.encode(srv.seal_key.xwing_public_key_bytes()),
+                    "xwing_signature": BASE64.encode(srv.seal_key.xwing_signature_bytes()),
+                    "bundle_signature": BASE64.encode(srv.seal_key.bundle_signature_bytes()),
+                });
+                if !srv.oracle_only
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    if let Some(digest) = srv.attestation_identity.seal_key_sha256() {
+                        obj.insert("seal_key_sha256".into(), json!(digest));
+                    }
+                    obj.insert(
+                        "outbound_attestation".into(),
+                        srv.attestation_identity.build_signed_attestation(),
+                    );
+                }
+                write_json_response(&mut write_half, 200, &payload, keep_alive).await?;
             }
             ("GET", "/metrics") => {
                 let uptime = srv.started_instant.elapsed().as_secs();
@@ -379,10 +385,16 @@ where
                         .handle_send_or_sealed_request_with_permit(body, body_budget_permit)
                         .await
                     {
-                        Ok(SendDispatchOutcome::Delivered { message_id }) => {
+                        Ok(SendDispatchOutcome::Delivered {
+                            message_id,
+                            content_sha256,
+                        }) => {
                             srv.metrics.sent_ok_total.fetch_add(1, Ordering::Relaxed);
                             let send_receipt =
-                                srv.attestation_identity.sign_send_receipt(&message_id);
+                                srv.attestation_identity.sign_send_receipt_with_content(
+                                    &message_id,
+                                    content_sha256.as_deref(),
+                                );
                             write_json_response(
                                 &mut write_half,
                                 200,
@@ -396,10 +408,16 @@ where
                             )
                             .await?;
                         }
-                        Ok(SendDispatchOutcome::DeferredInRam { message_id }) => {
+                        Ok(SendDispatchOutcome::DeferredInRam {
+                            message_id,
+                            content_sha256,
+                        }) => {
                             srv.metrics.sent_ok_total.fetch_add(1, Ordering::Relaxed);
                             let send_receipt =
-                                srv.attestation_identity.sign_send_receipt(&message_id);
+                                srv.attestation_identity.sign_send_receipt_with_content(
+                                    &message_id,
+                                    content_sha256.as_deref(),
+                                );
                             write_json_response(
                                 &mut write_half,
                                 202,

@@ -18,6 +18,7 @@ use elektrine_core::CoreError;
 
 pub const ATTESTATION_VERSION: &str = "mta-ram-attest-v1";
 pub const SEAL_RECEIPT_VERSION: &str = "mta-seal-receipt-v1";
+pub const INBOUND_SEV_SNP_REPORT_DATA_VERSION: &str = "v2";
 pub const ATTESTATION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -57,7 +58,13 @@ impl AttestationIdentity {
         let normalized_host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
         let normalized_role = normalize_role(&role, &normalized_host);
         let normalized_country = normalize_country(country_code);
-        let cached_sev_snp_report = capture_sev_snp_report(&public_key_b64);
+        let user_data = sev_snp_report_user_data_v2(
+            &public_key_b64,
+            &normalized_host,
+            &normalized_role,
+            &boot_id,
+        );
+        let cached_sev_snp_report = capture_sev_snp_report(user_data);
 
         Ok(Self {
             signing_seed: Arc::new(seed),
@@ -155,6 +162,10 @@ impl AttestationIdentity {
         canonical_fields.insert("role".to_string(), self.role.clone());
         if let Some(ref report) = live.sev_snp_report {
             canonical_fields.insert("sev_snp_report".to_string(), report.clone());
+            canonical_fields.insert(
+                "sev_snp_report_data_version".to_string(),
+                INBOUND_SEV_SNP_REPORT_DATA_VERSION.to_string(),
+            );
         }
         canonical_fields.insert("swap_bytes".to_string(), live.swap_bytes.to_string());
 
@@ -185,6 +196,10 @@ impl AttestationIdentity {
         measurements.insert("attested_at".into(), json!(live.attested_at));
         if let Some(report) = live.sev_snp_report {
             measurements.insert("sev_snp_report".into(), json!(report));
+            measurements.insert(
+                "sev_snp_report_data_version".into(),
+                json!(INBOUND_SEV_SNP_REPORT_DATA_VERSION),
+            );
         }
 
         json!({
@@ -487,6 +502,24 @@ pub fn sev_snp_report_user_data(public_key_b64: &str) -> [u8; 64] {
     Sha512::digest(public_key_b64.as_bytes()).into()
 }
 
+pub fn sev_snp_report_user_data_v2(
+    public_key_b64: &str,
+    hostname: &str,
+    role: &str,
+    boot_id: &str,
+) -> [u8; 64] {
+    let mut hasher = Sha512::new();
+    hasher.update(b"mta-inbound-sev-snp-v2\0");
+    hasher.update(public_key_b64.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(hostname.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(role.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(boot_id.as_bytes());
+    hasher.finalize().into()
+}
+
 pub fn encode_sev_guest_response(raw_resp: &[u8]) -> Option<String> {
     if raw_resp.len() < SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES {
         return None;
@@ -500,25 +533,25 @@ pub fn encode_sev_guest_response(raw_resp: &[u8]) -> Option<String> {
     Some(BASE64.encode(&raw_resp[SEV_SNP_RESP_HEADER_BYTES..end]))
 }
 
-fn capture_sev_snp_report(public_key_b64: &str) -> Option<String> {
+fn capture_sev_snp_report(user_data: [u8; 64]) -> Option<String> {
     if let Some(explicit) = read_sev_snp_report() {
         return Some(explicit);
     }
 
     #[cfg(target_os = "linux")]
     {
-        open_and_ioctl_sev_guest(public_key_b64)
+        open_and_ioctl_sev_guest(user_data)
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = public_key_b64;
+        let _ = user_data;
         None
     }
 }
 
 #[cfg(target_os = "linux")]
-fn open_and_ioctl_sev_guest(public_key_b64: &str) -> Option<String> {
+fn open_and_ioctl_sev_guest(user_data: [u8; 64]) -> Option<String> {
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
     use std::path::Path;
@@ -539,7 +572,7 @@ fn open_and_ioctl_sev_guest(public_key_b64: &str) -> Option<String> {
     };
 
     let req = SnpReportReq {
-        user_data: sev_snp_report_user_data(public_key_b64),
+        user_data,
         vmpl: 0,
         rsvd: [0u8; 28],
     };
@@ -580,6 +613,7 @@ fn open_and_ioctl_sev_guest(public_key_b64: &str) -> Option<String> {
     encoded
 }
 
+#[cfg(test)]
 fn read_sev_snp_report() -> Option<String> {
     if let Ok(raw) = env::var("ELEKTRINE_SEV_SNP_REPORT") {
         let trimmed = raw.trim();
@@ -601,6 +635,11 @@ fn read_sev_snp_report() -> Option<String> {
         }
     }
 
+    None
+}
+
+#[cfg(not(test))]
+fn read_sev_snp_report() -> Option<String> {
     None
 }
 
@@ -844,5 +883,16 @@ mod tests {
         fields.insert("hostname".to_string(), "mail.elektrine.com".to_string());
         let tampered = build_seal_receipt_canonical_payload(&fields);
         assert!(vk.verify(tampered.as_bytes(), &sig).is_err());
+    }
+
+    #[test]
+    fn sev_snp_report_user_data_v2_binds_identity_fields() {
+        let a = sev_snp_report_user_data_v2("pubA", "mx.elektrine.com", "primary", "boot-1");
+        let b = sev_snp_report_user_data_v2("pubA", "mail.elektrine.com", "primary", "boot-1");
+        let c = sev_snp_report_user_data_v2("pubA", "mx.elektrine.com", "backup", "boot-1");
+        let d = sev_snp_report_user_data_v2("pubA", "mx.elektrine.com", "primary", "boot-2");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
     }
 }

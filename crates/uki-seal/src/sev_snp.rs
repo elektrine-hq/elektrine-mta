@@ -7,13 +7,110 @@ pub const ROOT_KEY_SELECT_VCEK: u32 = 0;
 pub const GUEST_FIELD_GUEST_POLICY: u64 = 1 << 0;
 pub const GUEST_FIELD_MEASUREMENT: u64 = 1 << 3;
 pub const SEALING_FIELD_SELECT: u64 = GUEST_FIELD_GUEST_POLICY | GUEST_FIELD_MEASUREMENT;
+pub const POLICY_MIGRATE_MA_BIT: u64 = 1 << 18;
 pub const POLICY_DEBUG_BIT: u64 = 1 << 19;
 
 pub const SEV_SNP_REPORT_BYTES: usize = 1184;
 pub const SEV_SNP_RESP_HEADER_BYTES: usize = 32;
 
 const REPORT_POLICY_OFFSET: usize = 8;
+const REPORT_VMPL_OFFSET: usize = 48;
 const REPORT_MEASUREMENT_OFFSET: usize = 144;
+const REPORT_REPORTED_TCB_OFFSET: usize = 384;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmdCpuGeneration {
+    Milan,
+    Genoa,
+    Turin,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportedTcb {
+    pub bl_spl: u8,
+    pub tee_spl: u8,
+    pub snp_spl: u8,
+    pub ucode_spl: u8,
+}
+
+impl ReportedTcb {
+    pub fn from_report_bytes(report: &[u8]) -> Result<Self, String> {
+        if report.len() < REPORT_REPORTED_TCB_OFFSET + 8 {
+            return Err("SEV-SNP report truncated before reported_tcb".to_string());
+        }
+        let slice = &report[REPORT_REPORTED_TCB_OFFSET..REPORT_REPORTED_TCB_OFFSET + 8];
+        Ok(Self {
+            bl_spl: slice[0],
+            tee_spl: slice[1],
+            snp_spl: slice[6],
+            ucode_spl: slice[7],
+        })
+    }
+
+    /// CVE-2024-56161 safe minimum TCB floors matching `Elektrine.Security.SevSnp`.
+    pub fn check_min_floor(self, generation: AmdCpuGeneration) -> Result<(), String> {
+        let (min_bl, min_tee, min_snp, min_ucode, label) = match generation {
+            AmdCpuGeneration::Milan => (4, 0, 24, 213, "Milan"),
+            AmdCpuGeneration::Genoa => (10, 0, 24, 84, "Genoa"),
+            AmdCpuGeneration::Turin => (4, 0, 4, 16, "Turin"),
+            // Conservative baseline when CPU generation cannot be determined from /proc/cpuinfo
+            AmdCpuGeneration::Unknown => (4, 0, 4, 16, "Unknown"),
+        };
+
+        if self.bl_spl >= min_bl
+            && self.tee_spl >= min_tee
+            && self.snp_spl >= min_snp
+            && self.ucode_spl >= min_ucode
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "refusing SEV-SNP key derivation: reported TCB ({label}: bl={}, tee={}, snp={}, ucode={}) is below minimum safe floor (bl>={}, tee>={}, snp>={}, ucode>={})",
+                self.bl_spl,
+                self.tee_spl,
+                self.snp_spl,
+                self.ucode_spl,
+                min_bl,
+                min_tee,
+                min_snp,
+                min_ucode,
+            ))
+        }
+    }
+}
+
+pub fn detect_amd_generation_from_cpuinfo(cpuinfo: &str) -> AmdCpuGeneration {
+    let mut family: Option<u32> = None;
+    let mut model: Option<u32> = None;
+    for line in cpuinfo.lines() {
+        let trimmed = line.trim();
+        if family.is_none()
+            && let Some(rest) = trimmed.strip_prefix("cpu family")
+            && let Some((_, val)) = rest.split_once(':')
+        {
+            family = val.trim().parse::<u32>().ok();
+        } else if model.is_none()
+            && let Some(rest) = trimmed.strip_prefix("model")
+            && !rest.starts_with(" name")
+            && let Some((_, val)) = rest.split_once(':')
+        {
+            model = val.trim().parse::<u32>().ok();
+        }
+        if family.is_some() && model.is_some() {
+            break;
+        }
+    }
+
+    match (family, model) {
+        (Some(25), Some(m)) if m <= 0x0f => AmdCpuGeneration::Milan,
+        (Some(25), Some(m)) if (0x10..=0x1f).contains(&m) || (0xa0..=0xaf).contains(&m) => {
+            AmdCpuGeneration::Genoa
+        }
+        (Some(26), Some(_)) => AmdCpuGeneration::Turin,
+        _ => AmdCpuGeneration::Unknown,
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -69,9 +166,26 @@ impl Zeroize for HardwareSealingKey {
 }
 
 /// Validates a raw `/dev/sev-guest` `SNP_GET_REPORT` response buffer, failing
-/// closed if status is non-zero, size is invalid, `POLICY.DEBUG != 0`, or the
-/// launch measurement is all zeros.
+/// closed if status is non-zero, size is invalid, `POLICY.DEBUG != 0`,
+/// `POLICY.MIGRATE_MA != 0`, `VMPL != 0`, or the launch measurement is all zeros.
 pub fn parse_report_policy_and_measurement(raw_resp: &[u8]) -> Result<(u64, [u8; 48]), String> {
+    let (policy, measurement, _tcb) = parse_report_security_fields(raw_resp)?;
+    Ok((policy, measurement))
+}
+
+/// Validates a raw `/dev/sev-guest` `SNP_GET_REPORT` response buffer AND
+/// enforces the minimum safe TCB floor for `generation` before allowing
+/// `SNP_GET_DERIVED_KEY` to run.
+pub fn parse_report_and_verify_tcb(
+    raw_resp: &[u8],
+    generation: AmdCpuGeneration,
+) -> Result<(u64, [u8; 48], ReportedTcb), String> {
+    let (policy, measurement, tcb) = parse_report_security_fields(raw_resp)?;
+    tcb.check_min_floor(generation)?;
+    Ok((policy, measurement, tcb))
+}
+
+fn parse_report_security_fields(raw_resp: &[u8]) -> Result<(u64, [u8; 48], ReportedTcb), String> {
     if raw_resp.len() < SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES {
         return Err(format!(
             "SNP_GET_REPORT response buffer too small ({} bytes)",
@@ -107,6 +221,22 @@ pub fn parse_report_policy_and_measurement(raw_resp: &[u8]) -> Result<(u64, [u8;
     if (policy & POLICY_DEBUG_BIT) != 0 {
         return Err("refusing SEV-SNP key derivation: guest POLICY.DEBUG bit is set".to_string());
     }
+    if (policy & POLICY_MIGRATE_MA_BIT) != 0 {
+        return Err(
+            "refusing SEV-SNP key derivation: guest POLICY.MIGRATE_MA bit is set".to_string(),
+        );
+    }
+
+    let vmpl = u32::from_le_bytes(
+        report[REPORT_VMPL_OFFSET..REPORT_VMPL_OFFSET + 4]
+            .try_into()
+            .map_err(|_| "invalid report vmpl slice".to_string())?,
+    );
+    if vmpl != 0 {
+        return Err(format!(
+            "refusing SEV-SNP key derivation: guest report VMPL={vmpl} (expected 0)"
+        ));
+    }
 
     let mut measurement = [0u8; 48];
     measurement.copy_from_slice(&report[REPORT_MEASUREMENT_OFFSET..REPORT_MEASUREMENT_OFFSET + 48]);
@@ -114,7 +244,9 @@ pub fn parse_report_policy_and_measurement(raw_resp: &[u8]) -> Result<(u64, [u8;
         return Err("refusing SEV-SNP key derivation: launch measurement is all zeros".to_string());
     }
 
-    Ok((policy, measurement))
+    let tcb = ReportedTcb::from_report_bytes(report)?;
+
+    Ok((policy, measurement, tcb))
 }
 
 /// Validates a 64-byte `MSG_KEY_RSP` buffer returned by `SNP_GET_DERIVED_KEY`.
@@ -187,7 +319,10 @@ pub fn derive_hardware_sealing_key() -> Result<HardwareSealingKey, String> {
         ));
     }
 
-    let (_policy, measurement) = parse_report_policy_and_measurement(&report_resp.data)?;
+    let generation = std::fs::read_to_string("/proc/cpuinfo")
+        .map(|s| detect_amd_generation_from_cpuinfo(&s))
+        .unwrap_or(AmdCpuGeneration::Unknown);
+    let (_policy, measurement, _tcb) = parse_report_and_verify_tcb(&report_resp.data, generation)?;
     report_resp.data.zeroize();
 
     let key_req = SnpDerivedKeyReq {
@@ -295,6 +430,64 @@ mod tests {
 
         let bad_status = make_fake_report_resp(0x30000, meas, 0x16, SEV_SNP_REPORT_BYTES as u32);
         assert!(parse_report_policy_and_measurement(&bad_status).is_err());
+
+        let migrate_rep = make_fake_report_resp(
+            0x30000 | POLICY_MIGRATE_MA_BIT,
+            meas,
+            0,
+            SEV_SNP_REPORT_BYTES as u32,
+        );
+        assert!(parse_report_policy_and_measurement(&migrate_rep).is_err());
+    }
+
+    #[test]
+    fn tcb_floor_rejects_downgraded_microcode_and_accepts_safe_tcb() {
+        let meas = [0xCDu8; 48];
+        let mut resp = make_fake_report_resp(0x30000, meas, 0, SEV_SNP_REPORT_BYTES as u32);
+
+        // Milan safe TCB: bl=4, tee=0, snp=24, ucode=213
+        {
+            let rep = &mut resp[SEV_SNP_RESP_HEADER_BYTES..];
+            rep[REPORT_REPORTED_TCB_OFFSET] = 4;
+            rep[REPORT_REPORTED_TCB_OFFSET + 1] = 0;
+            rep[REPORT_REPORTED_TCB_OFFSET + 6] = 24;
+            rep[REPORT_REPORTED_TCB_OFFSET + 7] = 213;
+        }
+        assert!(parse_report_and_verify_tcb(&resp, AmdCpuGeneration::Milan).is_ok());
+
+        // Downgraded ucode (CVE-2024-56161 vulnerable)
+        resp[SEV_SNP_RESP_HEADER_BYTES + REPORT_REPORTED_TCB_OFFSET + 7] = 209;
+        assert!(parse_report_and_verify_tcb(&resp, AmdCpuGeneration::Milan).is_err());
+
+        // Genoa safe TCB: bl=10, tee=0, snp=24, ucode=84
+        {
+            let rep = &mut resp[SEV_SNP_RESP_HEADER_BYTES..];
+            rep[REPORT_REPORTED_TCB_OFFSET] = 10;
+            rep[REPORT_REPORTED_TCB_OFFSET + 6] = 24;
+            rep[REPORT_REPORTED_TCB_OFFSET + 7] = 84;
+        }
+        assert!(parse_report_and_verify_tcb(&resp, AmdCpuGeneration::Genoa).is_ok());
+        resp[SEV_SNP_RESP_HEADER_BYTES + REPORT_REPORTED_TCB_OFFSET + 7] = 72;
+        assert!(parse_report_and_verify_tcb(&resp, AmdCpuGeneration::Genoa).is_err());
+
+        assert_eq!(
+            detect_amd_generation_from_cpuinfo(
+                "cpu family\t: 25\nmodel\t\t: 1\nmodel name\t: AMD EPYC 7763"
+            ),
+            AmdCpuGeneration::Milan
+        );
+        assert_eq!(
+            detect_amd_generation_from_cpuinfo(
+                "cpu family\t: 25\nmodel\t\t: 17\nmodel name\t: AMD EPYC 9654"
+            ),
+            AmdCpuGeneration::Genoa
+        );
+        assert_eq!(
+            detect_amd_generation_from_cpuinfo(
+                "cpu family\t: 26\nmodel\t\t: 2\nmodel name\t: AMD EPYC 9755"
+            ),
+            AmdCpuGeneration::Turin
+        );
     }
 
     #[test]

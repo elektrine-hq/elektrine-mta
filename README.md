@@ -8,7 +8,7 @@ Zero-disk Rust MTA and cryptographic core powering Elektrine's inbound MX, outbo
 - `crates/monarch`: Standalone RAM-locked Monarch threshold VOPRF and AES-SIV blind oracle daemon and CLI (`monarch`).
 - `crates/mta-inbound`: Port 25 / 587 / 465 SMTP bridge (`SecretRamBuffer` backed by `memfd_secret`, Rspamd IPC scanning, RFC 2047 decoding, forged `Authentication-Results` stripping, edge sealing, and `mta-ram-attest-v1` + AMD SEV-SNP `/dev/sev-guest` attestation).
 - `crates/mta-outbound`: Outbound HTTP relay API, RSA-SHA256 DKIM signing, DNSSEC/DANE TLSA and MTA-STS verification, SSRF filtering, encrypted RAM 4xx deferral ring, and embedded Monarch oracle endpoints.
-- `crates/uki-seal`: AMD SEV-SNP `/dev/sev-guest` `SNP_GET_DERIVED_KEY` (`VCEK` + `GUEST_POLICY | MEASUREMENT`) secret vault sealer, unsealer, and plaintext shredder for Measured Boot UKIs (`deploy/uki/`).
+- `crates/uki-seal`: AMD SEV-SNP `/dev/sev-guest` `SNP_GET_DERIVED_KEY` (`VCEK` + `GUEST_POLICY | MEASUREMENT`) secret vault sealer, unsealer, and plaintext shredder for Measured Boot UKIs ([elektrine-hq/elektrine-uki](https://github.com/elektrine-hq/elektrine-uki)).
 
 ## Build and Test
 

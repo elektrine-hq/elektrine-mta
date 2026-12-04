@@ -7,14 +7,30 @@ use zeroize::Zeroize;
 use uki_seal::sev_snp::derive_hardware_sealing_key;
 use uki_seal::vault::{
     seal_directory_with_key, shred_plaintext_secrets, unseal_to_directory_with_key,
+    verify_signed_bootstrap_manifest,
 };
 
 fn usage() -> &'static str {
     "Usage:
   uki-seal check-hardware
-  uki-seal seal --src-dir <dir> --out <vault_path>
+  uki-seal seal --src-dir <dir> --out <vault_path> [--bootstrap-pubkey <path> --bootstrap-manifest <path>]
+  uki-seal verify-bootstrap --src-dir <dir> --bootstrap-pubkey <path> --bootstrap-manifest <path>
   uki-seal unseal --vault <vault_path> --dest-dir <dir>
   uki-seal shred --root <mount_dir>"
+}
+
+fn take_optional_flag(args: &[String], flag: &str) -> Result<Option<PathBuf>, String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            return Ok(Some(PathBuf::from(val)));
+        }
+        i += 1;
+    }
+    Ok(None)
 }
 
 fn take_flag(args: &[String], flag: &str) -> Result<PathBuf, String> {
@@ -52,12 +68,34 @@ fn run() -> Result<(), String> {
         "seal" => {
             let src_dir = take_flag(rest, "--src-dir")?;
             let out_path = take_flag(rest, "--out")?;
+            let pubkey = take_optional_flag(rest, "--bootstrap-pubkey")?;
+            let manifest = take_optional_flag(rest, "--bootstrap-manifest")?;
+            match (pubkey, manifest) {
+                (Some(pk), Some(mf)) => {
+                    verify_signed_bootstrap_manifest(&src_dir, &mf, &pk)?;
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(
+                        "--bootstrap-pubkey and --bootstrap-manifest must be provided together"
+                            .to_string(),
+                    );
+                }
+                (None, None) => {}
+            }
             let mut hw = derive_hardware_sealing_key()?;
             let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
             let res = seal_directory_with_key(&src_dir, &out_path, &hw);
             hw.zeroize();
             let count = res?;
             println!("sealed_files={count} measurement_prefix={prefix}");
+            Ok(())
+        }
+        "verify-bootstrap" => {
+            let src_dir = take_flag(rest, "--src-dir")?;
+            let pk = take_flag(rest, "--bootstrap-pubkey")?;
+            let mf = take_flag(rest, "--bootstrap-manifest")?;
+            let count = verify_signed_bootstrap_manifest(&src_dir, &mf, &pk)?;
+            println!("verified_bootstrap_files={count}");
             Ok(())
         }
         "unseal" => {

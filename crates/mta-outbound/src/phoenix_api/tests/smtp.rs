@@ -2089,7 +2089,12 @@ async fn http_body_budget_permit_released_during_smtp_and_deadline_defers_remain
     let srv_run = Arc::clone(&srv);
     let send_task = tokio::spawn(async move {
         srv_run
-            .handle_send_payload_outcome_inner(payload, Some(permit), Duration::from_millis(120))
+            .handle_send_payload_outcome_inner(
+                payload,
+                Some(permit),
+                Duration::from_millis(120),
+                None,
+            )
             .await
     });
 
@@ -2258,8 +2263,18 @@ async fn status_returns_verifiable_outbound_attestation_matching_mx_hostname() {
         att["public_key"].as_str().unwrap().into(),
     );
     fields.insert("role".into(), att["role"].as_str().unwrap().into());
+    if let Some(seal_key_sha256) = att.get("seal_key_sha256").and_then(|v| v.as_str()) {
+        assert_eq!(seal_key_sha256.len(), 64);
+        fields.insert("seal_key_sha256".into(), seal_key_sha256.into());
+    }
     if let Some(report) = att.get("sev_snp_report").and_then(|v| v.as_str()) {
         fields.insert("sev_snp_report".into(), report.into());
+    }
+    if let Some(ver) = att
+        .get("sev_snp_report_data_version")
+        .and_then(|v| v.as_str())
+    {
+        fields.insert("sev_snp_report_data_version".into(), ver.into());
     }
     let canonical = crate::attestation::build_canonical_payload(
         crate::attestation::OUTBOUND_ATTESTATION_VERSION,
