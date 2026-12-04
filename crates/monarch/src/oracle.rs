@@ -128,7 +128,15 @@ pub(crate) fn read_ram_secret_file(
 
     let mut raw = match fs::read(trimmed_path) {
         Ok(bytes) => Zeroizing::new(bytes),
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !required => return Ok(None),
+        Err(e)
+            if !required
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+        {
+            return Ok(None);
+        }
         Err(e) => {
             return Err(MonarchError::Io(io::Error::new(
                 e.kind(),
