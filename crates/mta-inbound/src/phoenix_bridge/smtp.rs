@@ -1550,6 +1550,11 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
                 "from_domain_local_unauthenticated".into(),
                 JsonValue::Bool(from_domain_local_unauthenticated),
             );
+            if let Some(ref att_id) = cfg.attestation_identity
+                && let Some(receipt) = att_id.sign_seal_receipt(&sealed.client_encrypted_payload)
+            {
+                payload.insert("seal_receipt".into(), receipt);
+            }
             payload.insert(
                 "client_encrypted_payload".into(),
                 sealed.client_encrypted_payload,

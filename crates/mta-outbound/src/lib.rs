@@ -1,3 +1,4 @@
+pub mod attestation;
 pub mod phoenix_api;
 pub mod tls_dane;
 

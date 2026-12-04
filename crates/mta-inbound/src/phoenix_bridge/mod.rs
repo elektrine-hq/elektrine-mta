@@ -173,6 +173,7 @@ pub struct PhoenixBridgeConfig {
     pub burner_master_key: Option<Arc<Zeroizing<[u8; 64]>>>,
     pub require_edge_seal: bool,
     pub flood_guard: Arc<SmtpFloodGuard>,
+    pub attestation_identity: Option<Arc<crate::attestation::AttestationIdentity>>,
 }
 
 pub(crate) fn parse_hex_64(hex_str: &str) -> Result<[u8; 64], ()> {
@@ -299,7 +300,16 @@ impl PhoenixBridgeConfig {
             burner_master_key,
             require_edge_seal,
             flood_guard: Arc::new(SmtpFloodGuard::from_env()),
+            attestation_identity: None,
         })
+    }
+
+    pub fn with_attestation_identity(
+        mut self,
+        identity: Arc<crate::attestation::AttestationIdentity>,
+    ) -> Self {
+        self.attestation_identity = Some(identity);
+        self
     }
 
     pub fn with_kt_verify_pubkey(mut self, key: KtVerifyingKey) -> Self {

@@ -117,6 +117,7 @@ services:
         required: false
     environment:
       ELEKTRINE_MX_HOSTNAME: ${ELEKTRINE_MX_HOSTNAME:-mail.elektrine.com}
+      ELEKTRINE_MX_ROLE: ${ELEKTRINE_MX_ROLE:-backup}
       ELEKTRINE_PRIMARY_DOMAIN: ${ELEKTRINE_PRIMARY_DOMAIN:-elektrine.com}
       ELEKTRINE_HTTP_API_LISTEN: 0.0.0.0:18080
       ELEKTRINE_DKIM_DIR: /var/lib/elektrine/dkim

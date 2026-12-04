@@ -20,6 +20,7 @@ monarch.workspace = true
 chacha20poly1305 = { workspace = true, features = ["getrandom"] }
 data-encoding = { workspace = true, features = ["std"] }
 der.workspace = true
+ed25519-dalek.workspace = true
 elektrine-core = { workspace = true, features = ["std"] }
 getrandom = { workspace = true, features = ["std"] }
 hickory-resolver.workspace = true
@@ -39,5 +40,4 @@ webpki-roots.workspace = true
 zeroize = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-ed25519-dalek.workspace = true
 uuid = { workspace = true, features = ["std"] }

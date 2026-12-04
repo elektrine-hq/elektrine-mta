@@ -210,6 +210,15 @@ where
                     "seal_key": srv.seal_key_descriptor_json(),
                     "oracle_only": srv.oracle_only,
                 });
+                if !srv.oracle_only
+                    && let Some(obj) = status_obj.as_object_mut()
+                {
+                    obj.insert("relay_hostname".into(), json!(srv.mx_hostname));
+                    obj.insert(
+                        "outbound_attestation".into(),
+                        srv.attestation_identity.build_signed_attestation(),
+                    );
+                }
                 srv.monarch.populate_status_fields(&mut status_obj);
                 write_json_response(&mut write_half, 200, &status_obj, keep_alive).await?;
             }
@@ -372,16 +381,25 @@ where
                     {
                         Ok(SendDispatchOutcome::Delivered { message_id }) => {
                             srv.metrics.sent_ok_total.fetch_add(1, Ordering::Relaxed);
+                            let send_receipt =
+                                srv.attestation_identity.sign_send_receipt(&message_id);
                             write_json_response(
                                 &mut write_half,
                                 200,
-                                &json!({"success": true, "message_id": message_id}),
+                                &json!({
+                                    "success": true,
+                                    "message_id": message_id,
+                                    "relay_hostname": srv.mx_hostname,
+                                    "send_receipt": send_receipt,
+                                }),
                                 keep_alive,
                             )
                             .await?;
                         }
                         Ok(SendDispatchOutcome::DeferredInRam { message_id }) => {
                             srv.metrics.sent_ok_total.fetch_add(1, Ordering::Relaxed);
+                            let send_receipt =
+                                srv.attestation_identity.sign_send_receipt(&message_id);
                             write_json_response(
                                 &mut write_half,
                                 202,
@@ -391,6 +409,8 @@ where
                                     "deferred_in_ram": true,
                                     "success": true,
                                     "message_id": message_id,
+                                    "relay_hostname": srv.mx_hostname,
+                                    "send_receipt": send_receipt,
                                 }),
                                 keep_alive,
                             )

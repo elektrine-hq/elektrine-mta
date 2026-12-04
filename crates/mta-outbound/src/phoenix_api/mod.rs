@@ -522,6 +522,7 @@ pub struct PhoenixOutboundServer {
     http_semaphore: Arc<Semaphore>,
     http_body_budget_semaphore: Arc<Semaphore>,
     seal_key: Arc<OutboundEphemeralSealKey>,
+    pub attestation_identity: Arc<crate::attestation::OutboundAttestationIdentity>,
     pub monarch: MonarchOracleState,
     pub oracle_only: bool,
 }
@@ -817,6 +818,10 @@ impl PhoenixOutboundServer {
 
         let seed_env = std::env::var("MTA_IDENTITY_ED25519_SEED_HEX").ok();
         let seal_key = resolve_seal_key_from_seed_env(seed_env.as_deref())?;
+        let attestation_identity = crate::attestation::OutboundAttestationIdentity::capture(
+            cfg.mx_hostname.clone(),
+            std::env::var("ELEKTRINE_MX_ROLE").ok(),
+        )?;
 
         let effective_dkim_dir = if monarch.oracle_only {
             None
@@ -895,6 +900,7 @@ impl PhoenixOutboundServer {
             http_semaphore: Arc::new(Semaphore::new(MAX_HTTP_API_CONCURRENT_CONNECTIONS)),
             http_body_budget_semaphore: Arc::new(Semaphore::new(MAX_INFLIGHT_HTTP_BODY_BYTES)),
             seal_key: Arc::new(seal_key),
+            attestation_identity: Arc::new(attestation_identity),
             monarch: MonarchOracleState::new(&monarch),
             oracle_only: monarch.oracle_only,
         });

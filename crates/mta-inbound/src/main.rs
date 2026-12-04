@@ -145,16 +145,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(false);
 
     let tls_acceptor = build_mx_tls_acceptor(certs, priv_key)?;
-    let bridge_cfg = Arc::new(PhoenixBridgeConfig::new(
-        mx_hostname,
-        phoenix_url,
-        phoenix_api_key,
-        outbound_http_url,
-        outbound_api_key,
-        rspamd_socket_path,
-        require_starttls_port25,
-        primary_domains,
-    )?);
+    let bridge_cfg = Arc::new(
+        PhoenixBridgeConfig::new(
+            mx_hostname,
+            phoenix_url,
+            phoenix_api_key,
+            outbound_http_url,
+            outbound_api_key,
+            rspamd_socket_path,
+            require_starttls_port25,
+            primary_domains,
+        )?
+        .with_attestation_identity(Arc::clone(&attestation_identity)),
+    );
 
     let l587 = match first_non_empty_env(&["ELEKTRINE_SUBMISSION_LISTEN_587"]) {
         Some(sub_587) => Some(TcpListener::bind(&sub_587).await?),

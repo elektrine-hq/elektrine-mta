@@ -17,7 +17,8 @@ use crate::secret_ram::SecretRamBuffer;
 use elektrine_core::CoreError;
 
 pub const ATTESTATION_VERSION: &str = "mta-ram-attest-v1";
-pub const ATTESTATION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(300);
+pub const SEAL_RECEIPT_VERSION: &str = "mta-seal-receipt-v1";
+pub const ATTESTATION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct AttestationIdentity {
@@ -76,6 +77,38 @@ impl AttestationIdentity {
 
     pub fn public_key_b64(&self) -> &str {
         &self.public_key_b64
+    }
+
+    pub fn sign_seal_receipt(&self, sealed_payload: &JsonValue) -> Option<JsonValue> {
+        let payload_sha256 = canonical_sealed_payload_digest_hex(sealed_payload)?;
+        let sealed_at = format_utc_iso8601(SystemTime::now());
+        Some(self.sign_seal_receipt_at(&payload_sha256, &sealed_at))
+    }
+
+    pub fn sign_seal_receipt_at(&self, payload_sha256: &str, sealed_at: &str) -> JsonValue {
+        let mut fields = BTreeMap::new();
+        fields.insert("boot_id".to_string(), self.boot_id.clone());
+        fields.insert("hostname".to_string(), self.hostname.clone());
+        fields.insert("payload_sha256".to_string(), payload_sha256.to_string());
+        fields.insert("public_key".to_string(), self.public_key_b64.clone());
+        fields.insert("role".to_string(), self.role.clone());
+        fields.insert("sealed_at".to_string(), sealed_at.to_string());
+
+        let canonical = build_seal_receipt_canonical_payload(&fields);
+        let signing_key = SigningKey::from_bytes(&self.signing_seed);
+        let sig = signing_key.sign(canonical.as_bytes());
+        let sig_b64 = BASE64.encode(&sig.to_bytes());
+
+        json!({
+            "version": SEAL_RECEIPT_VERSION,
+            "hostname": self.hostname,
+            "role": self.role,
+            "boot_id": self.boot_id,
+            "public_key": self.public_key_b64,
+            "payload_sha256": payload_sha256,
+            "sealed_at": sealed_at,
+            "signature": sig_b64,
+        })
     }
 
     pub fn build_signed_payload(&self) -> JsonValue {
@@ -169,6 +202,43 @@ struct LiveMeasurements {
     readonly_root: bool,
     rlimit_core_zero: bool,
     sev_snp_report: Option<String>,
+}
+
+pub fn canonical_sealed_payload_digest_hex(payload: &JsonValue) -> Option<String> {
+    if let Some(blob) = payload
+        .get("blob")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let mut hasher = Sha256::new();
+        hasher.update(b"blob:");
+        hasher.update(blob.as_bytes());
+        return Some(HEXLOWER.encode(&hasher.finalize()));
+    }
+    if let Some(ct) = payload
+        .get("ciphertext")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let mut hasher = Sha256::new();
+        hasher.update(b"ciphertext:");
+        hasher.update(ct.as_bytes());
+        return Some(HEXLOWER.encode(&hasher.finalize()));
+    }
+    None
+}
+
+pub fn build_seal_receipt_canonical_payload(fields: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str(SEAL_RECEIPT_VERSION);
+    out.push('\n');
+    for (k, v) in fields {
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+        out.push('\n');
+    }
+    out
 }
 
 pub fn build_canonical_payload(fields: &BTreeMap<String, String>) -> String {
@@ -720,5 +790,59 @@ mod tests {
                 assert!(b2.starts_with(&prefix));
             }
         }
+    }
+
+    #[test]
+    fn seal_receipt_signs_blob_and_ciphertext_digests_and_detects_tamper() {
+        let identity = AttestationIdentity::capture(
+            "mx.elektrine.com".to_string(),
+            "primary".to_string(),
+            Some("BG".to_string()),
+            false,
+        )
+        .expect("capture attestation identity");
+
+        let blob_payload = json!({ "v": 4, "blob": "YWJjMTIz" });
+        let blob_digest = canonical_sealed_payload_digest_hex(&blob_payload).unwrap();
+        assert_eq!(blob_digest.len(), 64);
+
+        let ct_payload = json!({ "v": 2, "ciphertext": "ZW5jcnlwdGVk" });
+        let ct_digest = canonical_sealed_payload_digest_hex(&ct_payload).unwrap();
+        assert_eq!(ct_digest.len(), 64);
+        assert_ne!(blob_digest, ct_digest);
+        assert!(canonical_sealed_payload_digest_hex(&json!({})).is_none());
+
+        let receipt = identity.sign_seal_receipt(&blob_payload).expect("receipt");
+        assert_eq!(receipt["version"], SEAL_RECEIPT_VERSION);
+        assert_eq!(receipt["hostname"], "mx.elektrine.com");
+        assert_eq!(receipt["role"], "primary");
+        assert_eq!(receipt["payload_sha256"], blob_digest);
+
+        let pub_bytes = BASE64
+            .decode(receipt["public_key"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let sig_bytes = BASE64
+            .decode(receipt["signature"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let vk = VerifyingKey::from_bytes(&pub_bytes.try_into().unwrap()).unwrap();
+        let sig = Signature::from_bytes(&sig_bytes.try_into().unwrap());
+
+        let mut fields = BTreeMap::new();
+        for key in [
+            "boot_id",
+            "hostname",
+            "payload_sha256",
+            "public_key",
+            "role",
+            "sealed_at",
+        ] {
+            fields.insert(key.to_string(), receipt[key].as_str().unwrap().to_string());
+        }
+        let canonical = build_seal_receipt_canonical_payload(&fields);
+        assert!(vk.verify(canonical.as_bytes(), &sig).is_ok());
+
+        fields.insert("hostname".to_string(), "mail.elektrine.com".to_string());
+        let tampered = build_seal_receipt_canonical_payload(&fields);
+        assert!(vk.verify(tampered.as_bytes(), &sig).is_err());
     }
 }

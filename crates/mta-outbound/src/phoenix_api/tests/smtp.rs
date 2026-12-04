@@ -2190,3 +2190,85 @@ fn ram_deferral_ring_hkdf_subkey_separation_aad_and_popped_zeroize() {
     assert!(popped_item.sign_domain.is_empty());
     assert!(popped_item.mime_bytes.is_empty());
 }
+
+#[tokio::test]
+async fn status_returns_verifiable_outbound_attestation_matching_mx_hostname() {
+    use ::monarch::http::compute_http_hmac_sha256_hex;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    use std::collections::BTreeMap;
+
+    let secret = "status-attestation-test-key";
+    let mut cfg = base_test_outbound_cfg(secret);
+    cfg.mx_hostname = "mx.elektrine.com".to_string();
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = srv.serve_http(listener).await;
+    });
+
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    let nonce = "status-attest-nonce-0001";
+    let sig =
+        compute_http_hmac_sha256_hex(secret.as_bytes(), "GET", "/status", &now_ts, nonce, b"");
+    let req = format!(
+        "GET /status HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {secret}\r\n\
+         X-Elektrine-Timestamp: {now_ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+         X-Elektrine-Signature: {sig}\r\nConnection: close\r\n\r\n"
+    );
+
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    sock.read_to_end(&mut resp).await.unwrap();
+    handle.abort();
+
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 200 "),
+        "expected 200 OK from /status, got: {resp_str}"
+    );
+    let body_str = resp_str.split("\r\n\r\n").nth(1).unwrap();
+    let parsed: JsonValue = serde_json::from_str(body_str).unwrap();
+    assert_eq!(parsed["relay_hostname"], "mx.elektrine.com");
+
+    let att = &parsed["outbound_attestation"];
+    assert_eq!(
+        att["version"],
+        crate::attestation::OUTBOUND_ATTESTATION_VERSION
+    );
+    assert_eq!(att["hostname"], "mx.elektrine.com");
+    assert_eq!(att["role"], "primary");
+
+    let pub_raw = BASE64
+        .decode(att["public_key"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let pub_arr: [u8; 32] = pub_raw.try_into().unwrap();
+    let vk = VerifyingKey::from_bytes(&pub_arr).unwrap();
+
+    let mut fields = BTreeMap::new();
+    fields.insert("boot_id".into(), att["boot_id"].as_str().unwrap().into());
+    fields.insert("hostname".into(), att["hostname"].as_str().unwrap().into());
+    fields.insert(
+        "public_key".into(),
+        att["public_key"].as_str().unwrap().into(),
+    );
+    fields.insert("role".into(), att["role"].as_str().unwrap().into());
+    if let Some(report) = att.get("sev_snp_report").and_then(|v| v.as_str()) {
+        fields.insert("sev_snp_report".into(), report.into());
+    }
+    let canonical = crate::attestation::build_canonical_payload(
+        crate::attestation::OUTBOUND_ATTESTATION_VERSION,
+        &fields,
+    );
+    let sig_raw = BASE64
+        .decode(att["signature"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let sig = Signature::from_slice(&sig_raw).unwrap();
+    vk.verify(canonical.as_bytes(), &sig)
+        .expect("status outbound attestation signature must verify");
+}
