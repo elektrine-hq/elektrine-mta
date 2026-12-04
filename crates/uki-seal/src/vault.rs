@@ -23,7 +23,8 @@ pub const MAX_VAULT_BYTES: usize = 16 * 1024 * 1024;
 
 const KDF_CONTEXT: &[u8] = b"elektrine-uki-seal-v1:aead-key\0";
 const BOOTSTRAP_MARKER_FILE: &str = "elektrine-uki-seal-bootstrap";
-const LEGACY_DOCKER_DKIM_SUBTREE: &str = "var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data";
+const LEGACY_DOCKER_DKIM_SUBTREE: &str =
+    "var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data";
 
 pub const EXACT_ALLOWLIST: &[&str] = &[
     "etc/elektrine-maid-agent.env",
@@ -244,10 +245,16 @@ pub fn decrypt_payload_with_key(
     let mut seen_paths = BTreeSet::new();
     for entry in &payload.files {
         if !is_allowed_secret_path(&entry.path) {
-            return Err(format!("unsealed vault contains disallowed path: {}", entry.path));
+            return Err(format!(
+                "unsealed vault contains disallowed path: {}",
+                entry.path
+            ));
         }
         if !seen_paths.insert(entry.path.as_str()) {
-            return Err(format!("unsealed vault contains duplicate path: {}", entry.path));
+            return Err(format!(
+                "unsealed vault contains duplicate path: {}",
+                entry.path
+            ));
         }
         let decoded = Zeroizing::new(
             BASE64
@@ -275,14 +282,14 @@ fn ensure_no_symlink_components(base: &Path, rel: &Path) -> Result<(), String> {
                 if let Ok(meta) = fs::symlink_metadata(&cur)
                     && meta.file_type().is_symlink()
                 {
-                    return Err(format!("refusing symlink path component: {}", cur.display()));
+                    return Err(format!(
+                        "refusing symlink path component: {}",
+                        cur.display()
+                    ));
                 }
             }
             _ => {
-                return Err(format!(
-                    "invalid path component in {}",
-                    rel.display()
-                ));
+                return Err(format!("invalid path component in {}", rel.display()));
             }
         }
     }
@@ -516,8 +523,7 @@ fn create_dir_all_0700_no_symlinks(dest_dir: &Path, rel_dir: &Path) -> Result<()
         if let Component::Normal(part) = comp {
             cur.push(part);
             if !cur.exists() {
-                fs::create_dir(&cur)
-                    .map_err(|e| format!("mkdir {} failed: {e}", cur.display()))?;
+                fs::create_dir(&cur).map_err(|e| format!("mkdir {} failed: {e}", cur.display()))?;
                 fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))
                     .map_err(|e| format!("chmod 0700 {} failed: {e}", cur.display()))?;
             }
@@ -694,11 +700,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "uki_seal_{label}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("uki_seal_{label}_{}_{}", std::process::id(), nanos));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -714,13 +717,19 @@ mod tests {
     fn path_allowlist_accepts_only_expected_secrets_and_blocks_traversal() {
         assert!(is_allowed_secret_path("opt/elektrine-mta/mta.env"));
         assert!(is_allowed_secret_path("etc/wireguard/wg-mesh.conf"));
-        assert!(is_allowed_secret_path("opt/elektrine/certs/elektrine.com.key.pem"));
-        assert!(is_allowed_secret_path("var/lib/elektrine/dkim/example.org/dkim.json"));
+        assert!(is_allowed_secret_path(
+            "opt/elektrine/certs/elektrine.com.key.pem"
+        ));
+        assert!(is_allowed_secret_path(
+            "var/lib/elektrine/dkim/example.org/dkim.json"
+        ));
 
         assert!(!is_allowed_secret_path("/etc/wireguard/wg-mesh.conf"));
         assert!(!is_allowed_secret_path("etc/../root/.ssh/authorized_keys"));
         assert!(!is_allowed_secret_path("opt/elektrine/certs/.hidden"));
-        assert!(!is_allowed_secret_path("etc/systemd/network/10-eth0.network"));
+        assert!(!is_allowed_secret_path(
+            "etc/systemd/network/10-eth0.network"
+        ));
         assert!(!is_allowed_secret_path("usr/bin/evil"));
     }
 
@@ -732,15 +741,28 @@ mod tests {
         fs::create_dir_all(src.join("opt/elektrine-mta")).unwrap();
         fs::create_dir_all(src.join("opt/elektrine/certs")).unwrap();
         fs::create_dir_all(src.join("etc/systemd/network")).unwrap();
-        fs::write(src.join("opt/elektrine-mta/mta.env"), b"MONARCH_ORACLE_API_KEY=secret1\n")
-            .unwrap();
+        fs::write(
+            src.join("opt/elektrine-mta/mta.env"),
+            b"MONARCH_ORACLE_API_KEY=secret1\n",
+        )
+        .unwrap();
         fs::create_dir_all(src.join("etc/wireguard")).unwrap();
-        fs::write(src.join("etc/wireguard/wg-mesh.conf"), b"[Interface]\nPrivateKey=test\n")
-            .unwrap();
-        fs::write(src.join("opt/elektrine/certs/elektrine.com.key.pem"), b"PRIVATE KEY").unwrap();
+        fs::write(
+            src.join("etc/wireguard/wg-mesh.conf"),
+            b"[Interface]\nPrivateKey=test\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("opt/elektrine/certs/elektrine.com.key.pem"),
+            b"PRIVATE KEY",
+        )
+        .unwrap();
         // Public network config and unknown paths must NOT be included in sealed secret vault.
-        fs::write(src.join("etc/systemd/network/10-wan.network"), b"[Match]\nName=eth0\n")
-            .unwrap();
+        fs::write(
+            src.join("etc/systemd/network/10-wan.network"),
+            b"[Match]\nName=eth0\n",
+        )
+        .unwrap();
 
         let hw = fake_hw_key(0x11, 0xAA);
         let vault_path = root.join("elektrine-sealed-secrets.bin");
@@ -787,13 +809,20 @@ mod tests {
         .unwrap();
         fs::write(root.join("elektrine-uki-seal-bootstrap"), b"").unwrap();
         fs::write(root.join("elektrine-sealed-secrets.bin"), b"vault-data").unwrap();
-        fs::write(root.join("etc/systemd/network/10-wan.network"), b"[Network]\nDHCP=yes\n")
-            .unwrap();
+        fs::write(
+            root.join("etc/systemd/network/10-wan.network"),
+            b"[Network]\nDHCP=yes\n",
+        )
+        .unwrap();
 
         let shredded = shred_plaintext_secrets(&root).expect("shred ok");
         assert_eq!(shredded, 3);
         assert!(!root.join("opt/elektrine-mta/mta.env").exists());
-        assert!(!root.join("var/lib/elektrine/dkim/example.com/dkim.json").exists());
+        assert!(
+            !root
+                .join("var/lib/elektrine/dkim/example.com/dkim.json")
+                .exists()
+        );
         assert!(!root.join("elektrine-uki-seal-bootstrap").exists());
         assert!(root.join("elektrine-sealed-secrets.bin").exists());
         assert!(root.join("etc/systemd/network/10-wan.network").exists());

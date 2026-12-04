@@ -249,11 +249,7 @@ pub(crate) async fn http_json_request_with_hmac_mode(
 
     for attempt in 0..max_attempts {
         let hmac_headers = build_webhook_hmac_headers_with_mode(
-            api_key,
-            method,
-            &full_path,
-            body_slice,
-            hmac_mode,
+            api_key, method, &full_path, body_slice, hmac_mode,
         )?;
         let req_head = if json_body.is_some() {
             format!(

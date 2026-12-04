@@ -142,7 +142,8 @@ impl KtMonotonicState {
             {
                 self.recipient_pins.remove(&oldest);
             }
-            self.recipient_pin_order.push_back(kt_target_addr.to_string());
+            self.recipient_pin_order
+                .push_back(kt_target_addr.to_string());
         }
         self.recipient_pins
             .insert(kt_target_addr.to_string(), next_pin);

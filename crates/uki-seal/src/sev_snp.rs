@@ -97,7 +97,8 @@ pub fn parse_report_policy_and_measurement(raw_resp: &[u8]) -> Result<(u64, [u8;
         ));
     }
 
-    let report = &raw_resp[SEV_SNP_RESP_HEADER_BYTES..SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES];
+    let report =
+        &raw_resp[SEV_SNP_RESP_HEADER_BYTES..SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES];
     let policy = u64::from_le_bytes(
         report[REPORT_POLICY_OFFSET..REPORT_POLICY_OFFSET + 8]
             .try_into()
@@ -257,13 +258,19 @@ mod tests {
         assert_eq!(SEALING_FIELD_SELECT, 0x09);
     }
 
-    fn make_fake_report_resp(policy: u64, measurement: [u8; 48], status: u32, size: u32) -> Vec<u8> {
+    fn make_fake_report_resp(
+        policy: u64,
+        measurement: [u8; 48],
+        status: u32,
+        size: u32,
+    ) -> Vec<u8> {
         let mut buf = vec![0u8; SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES];
         buf[0..4].copy_from_slice(&status.to_le_bytes());
         buf[4..8].copy_from_slice(&size.to_le_bytes());
         let rep = &mut buf[SEV_SNP_RESP_HEADER_BYTES..];
         rep[REPORT_POLICY_OFFSET..REPORT_POLICY_OFFSET + 8].copy_from_slice(&policy.to_le_bytes());
-        rep[REPORT_MEASUREMENT_OFFSET..REPORT_MEASUREMENT_OFFSET + 48].copy_from_slice(&measurement);
+        rep[REPORT_MEASUREMENT_OFFSET..REPORT_MEASUREMENT_OFFSET + 48]
+            .copy_from_slice(&measurement);
         buf
     }
 
@@ -275,8 +282,12 @@ mod tests {
         assert_eq!(pol, 0x30000);
         assert_eq!(parsed_meas, meas);
 
-        let debug_rep =
-            make_fake_report_resp(0x30000 | POLICY_DEBUG_BIT, meas, 0, SEV_SNP_REPORT_BYTES as u32);
+        let debug_rep = make_fake_report_resp(
+            0x30000 | POLICY_DEBUG_BIT,
+            meas,
+            0,
+            SEV_SNP_REPORT_BYTES as u32,
+        );
         assert!(parse_report_policy_and_measurement(&debug_rep).is_err());
 
         let zero_meas = make_fake_report_resp(0x30000, [0u8; 48], 0, SEV_SNP_REPORT_BYTES as u32);

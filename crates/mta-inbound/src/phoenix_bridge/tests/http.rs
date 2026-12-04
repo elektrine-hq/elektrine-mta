@@ -416,7 +416,8 @@ async fn http_json_signs_webhook_hmac_headers_and_does_not_retry_post() {
         let mut body = vec![0u8; clen];
         br1.read_exact(&mut body).await.unwrap();
         *seen_headers_srv.lock().await = hdrs;
-        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+        let resp =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
         w1.write_all(resp).await.unwrap();
 
         // 2nd connection: abruptly close after reading POST to verify POST is never retried
@@ -465,7 +466,11 @@ async fn http_json_signs_webhook_hmac_headers_and_does_not_retry_post() {
         .get("x-elektrine-signature")
         .expect("X-Elektrine-Signature must be sent");
     assert_eq!(nonce.len(), 32);
-    assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    assert!(
+        nonce
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
     assert_eq!(sig.len(), 64);
 
     let prefix = format!("POST\n/api/mta/inbound?v=1\n{ts}\n{nonce}\n");

@@ -268,9 +268,7 @@ pub fn normalize_canonical_email(raw: &str) -> Result<CanonicalEmail, CoreError>
     if normalized.is_empty()
         || normalized.len() > 320
         || normalized.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || matches!(c, '<' | '>' | ' ' | '\t' | '"' | '\\')
+            c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | ' ' | '\t' | '"' | '\\')
         })
     {
         return Err(CoreError::InvalidCanonicalEmail);

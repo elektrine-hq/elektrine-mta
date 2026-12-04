@@ -1334,7 +1334,10 @@ async fn rcpt_dedup_multi_rcpt_rspamd_chunked_and_caps() {
         cw.write_all(b"EHLO bad\x00host.example\r\n").await.unwrap();
         line.clear();
         creader.read_line(&mut line).await.unwrap();
-        assert!(line.starts_with("501 "), "expected 501 on NUL in EHLO, got {line}");
+        assert!(
+            line.starts_with("501 "),
+            "expected 501 on NUL in EHLO, got {line}"
+        );
 
         cw.write_all(b"EHLO good.example\r\n").await.unwrap();
         loop {
@@ -1351,7 +1354,10 @@ async fn rcpt_dedup_multi_rcpt_rspamd_chunked_and_caps() {
             .unwrap();
         line.clear();
         creader.read_line(&mut line).await.unwrap();
-        assert!(line.starts_with("501 "), "expected 501 on NUL in MAIL FROM, got {line}");
+        assert!(
+            line.starts_with("501 "),
+            "expected 501 on NUL in MAIL FROM, got {line}"
+        );
 
         cw.write_all(b"MAIL FROM:<sender@example.org>\r\n")
             .await
@@ -1370,19 +1376,27 @@ async fn rcpt_dedup_multi_rcpt_rspamd_chunked_and_caps() {
             cw.write_all(rcpt.as_bytes()).await.unwrap();
             line.clear();
             creader.read_line(&mut line).await.unwrap();
-            assert!(line.starts_with("250 "), "unexpected reply for {rcpt}: {line}");
+            assert!(
+                line.starts_with("250 "),
+                "unexpected reply for {rcpt}: {line}"
+            );
         }
 
         cw.write_all(b"DATA\r\n").await.unwrap();
         line.clear();
         creader.read_line(&mut line).await.unwrap();
         assert!(line.starts_with("354 "));
-        cw.write_all(b"From: sender@example.org\r\nTo: a@elektrine.com\r\nSubject: Multi\r\n\r\nHi\r\n.\r\n")
-            .await
-            .unwrap();
+        cw.write_all(
+            b"From: sender@example.org\r\nTo: a@elektrine.com\r\nSubject: Multi\r\n\r\nHi\r\n.\r\n",
+        )
+        .await
+        .unwrap();
         line.clear();
         creader.read_line(&mut line).await.unwrap();
-        assert!(line.starts_with("250 "), "expected 250 with >64KiB chunked Rspamd, got {line}");
+        assert!(
+            line.starts_with("250 "),
+            "expected 250 with >64KiB chunked Rspamd, got {line}"
+        );
 
         assert_eq!(
             *seen_rspamd_rcpts.lock().await,
@@ -1403,10 +1417,14 @@ async fn rcpt_dedup_multi_rcpt_rspamd_chunked_and_caps() {
         let mut creader = BufReader::new(cr);
         let mut line = String::new();
         creader.read_line(&mut line).await.unwrap();
-        cw.write_all(b"MAIL FROM:<s@example.org>\r\n").await.unwrap();
+        cw.write_all(b"MAIL FROM:<s@example.org>\r\n")
+            .await
+            .unwrap();
         line.clear();
         creader.read_line(&mut line).await.unwrap();
-        cw.write_all(b"RCPT TO:<a@elektrine.com>\r\n").await.unwrap();
+        cw.write_all(b"RCPT TO:<a@elektrine.com>\r\n")
+            .await
+            .unwrap();
         line.clear();
         creader.read_line(&mut line).await.unwrap();
         cw.write_all(b"DATA\r\n").await.unwrap();
@@ -1436,7 +1454,9 @@ async fn rcpt_dedup_multi_rcpt_rspamd_chunked_and_caps() {
         let mut creader = BufReader::new(cr);
         let mut line = String::new();
         creader.read_line(&mut line).await.unwrap();
-        cw.write_all(b"MAIL FROM:<s@example.org>\r\n").await.unwrap();
+        cw.write_all(b"MAIL FROM:<s@example.org>\r\n")
+            .await
+            .unwrap();
         line.clear();
         creader.read_line(&mut line).await.unwrap();
         for i in 1..=MAX_SMTP_FAILED_RCPTS {
@@ -1446,7 +1466,10 @@ async fn rcpt_dedup_multi_rcpt_rspamd_chunked_and_caps() {
             line.clear();
             creader.read_line(&mut line).await.unwrap();
             if i < MAX_SMTP_FAILED_RCPTS {
-                assert!(line.starts_with("550 "), "attempt {i} expected 550, got {line}");
+                assert!(
+                    line.starts_with("550 "),
+                    "attempt {i} expected 550, got {line}"
+                );
             } else {
                 assert!(
                     line.starts_with("421 4.7.0 Too many failed recipient attempts"),

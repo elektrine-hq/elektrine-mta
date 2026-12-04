@@ -284,8 +284,8 @@ async fn high7_dkim_oversigns_critical_headers_and_rejects_prepended_duplicates(
     use mail_auth::dkim::DomainKey;
     use mail_auth::dns::TxtRecordParser;
     use mail_auth::{
-        AuthenticatedMessage, DkimResult, DnsCache, MessageAuthenticator, Mx, Negative,
-        Parameters, RecordSet, ResolverCache, TxtRecord,
+        AuthenticatedMessage, DkimResult, DnsCache, MessageAuthenticator, Mx, Negative, Parameters,
+        RecordSet, ResolverCache, TxtRecord,
     };
     use std::borrow::Borrow;
     use std::hash::Hash;
@@ -461,7 +461,9 @@ async fn med1_min_delay_ms_defers_dkim_signing_until_post_hold_release() {
         let (sock, _) = smtp_listener.accept().await.unwrap();
         let (rh, mut wh) = sock.into_split();
         let mut reader = BufReader::new(rh);
-        wh.write_all(b"220 mock-mx.example ESMTP\r\n").await.unwrap();
+        wh.write_all(b"220 mock-mx.example ESMTP\r\n")
+            .await
+            .unwrap();
         wh.flush().await.unwrap();
         let mut line = String::new();
         loop {
@@ -470,7 +472,10 @@ async fn med1_min_delay_ms_defers_dkim_signing_until_post_hold_release() {
                 break;
             }
             let upper = line.trim().to_ascii_uppercase();
-            if upper.starts_with("EHLO") || upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+            if upper.starts_with("EHLO")
+                || upper.starts_with("MAIL FROM")
+                || upper.starts_with("RCPT TO")
+            {
                 wh.write_all(b"250 OK\r\n").await.unwrap();
             } else if upper == "DATA" {
                 wh.write_all(b"354 Go ahead\r\n").await.unwrap();

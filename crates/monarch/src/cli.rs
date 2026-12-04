@@ -1042,7 +1042,8 @@ mod tests {
                 HttpHeadOutcome::Parsed(p) => p,
                 _ => panic!("expected parsed HTTP head"),
             };
-            let verifier = HmacReplayVerifier::new(Zeroizing::new(secret.as_bytes().to_vec()), true);
+            let verifier =
+                HmacReplayVerifier::new(Zeroizing::new(secret.as_bytes().to_vec()), true);
             assert!(verifier.verify_and_record(&parsed, payload).is_ok());
             assert!(verifier.verify_and_record(&parsed, payload).is_err());
         });

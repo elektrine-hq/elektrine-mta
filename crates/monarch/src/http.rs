@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::{HEXLOWER, HEXLOWER_PERMISSIVE};
@@ -9,7 +9,9 @@ use elektrine_core::zeroize_with_fence;
 use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
@@ -221,10 +223,7 @@ impl HmacReplayVerifier {
             .filter(|s| !s.is_empty())
             .ok_or("missing X-Elektrine-Signature")?;
 
-        if nonce.len() < 8
-            || nonce.len() > 128
-            || !nonce.bytes().all(|b| b.is_ascii_graphic())
-        {
+        if nonce.len() < 8 || nonce.len() > 128 || !nonce.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("invalid X-Elektrine-Nonce");
         }
 
@@ -342,7 +341,9 @@ pub async fn read_bounded_http_body<R: AsyncBufRead + Unpin>(
     if content_length == 0 {
         return Ok(Some(Zeroizing::new(Vec::new())));
     }
-    let mut body = Zeroizing::new(Vec::with_capacity(content_length.min(HTTP_BODY_CHUNK_BYTES)));
+    let mut body = Zeroizing::new(Vec::with_capacity(
+        content_length.min(HTTP_BODY_CHUNK_BYTES),
+    ));
     let mut chunk = Zeroizing::new(vec![0u8; HTTP_BODY_CHUNK_BYTES]);
     let deadline = tokio::time::Instant::now() + timeout;
 
@@ -825,10 +826,8 @@ impl MonarchServer {
                     require_hmac,
                 );
                 // Mesh admin control ALWAYS enforces HMAC-SHA256 + single-use nonce replay protection.
-                let mesh_verifier = HmacReplayVerifier::new(
-                    Zeroizing::new(ak.trim().as_bytes().to_vec()),
-                    true,
-                );
+                let mesh_verifier =
+                    HmacReplayVerifier::new(Zeroizing::new(ak.trim().as_bytes().to_vec()), true);
                 (Some(hash), Some(verifier), Some(mesh_verifier), distinct)
             }
             _ => (None, None, None, false),
@@ -1489,14 +1488,8 @@ mod tests {
             .as_secs()
             .to_string();
         let nonce = "nonce-monarch-0001";
-        let sig = compute_http_hmac_sha256_hex(
-            secret.as_bytes(),
-            "GET",
-            "/status",
-            &now_ts,
-            nonce,
-            b"",
-        );
+        let sig =
+            compute_http_hmac_sha256_hex(secret.as_bytes(), "GET", "/status", &now_ts, nonce, b"");
 
         let send_signed = |ts: &str, n: &str, signature: &str| {
             let req = format!(
@@ -1526,7 +1519,10 @@ mod tests {
         // Replayed nonce fails 401.
         assert_eq!(send_signed(&now_ts, nonce, &sig).await, 401);
         // Bad signature fails 401.
-        assert_eq!(send_signed(&now_ts, "nonce-monarch-0002", &"0".repeat(64)).await, 401);
+        assert_eq!(
+            send_signed(&now_ts, "nonce-monarch-0002", &"0".repeat(64)).await,
+            401
+        );
         // Stale timestamp fails 401.
         let stale_ts = (now_ts.parse::<i64>().unwrap() - 300).to_string();
         let stale_sig = compute_http_hmac_sha256_hex(
@@ -1537,7 +1533,10 @@ mod tests {
             "nonce-monarch-0003",
             b"",
         );
-        assert_eq!(send_signed(&stale_ts, "nonce-monarch-0003", &stale_sig).await, 401);
+        assert_eq!(
+            send_signed(&stale_ts, "nonce-monarch-0003", &stale_sig).await,
+            401
+        );
 
         handle.abort();
     }
@@ -1618,19 +1617,40 @@ mod tests {
 
         // 1. Regular oracle key can read /status over TCP.
         assert_eq!(
-            send_tcp(build_req("GET", "/status", oracle_key, "ctrl-nonce-0001", "")).await,
+            send_tcp(build_req(
+                "GET",
+                "/status",
+                oracle_key,
+                "ctrl-nonce-0001",
+                ""
+            ))
+            .await,
             200
         );
 
         // 2. Regular oracle key is REJECTED (401) on control endpoint /api/v1/blind/seal.
         assert_eq!(
-            send_tcp(build_req("POST", "/api/v1/blind/seal", oracle_key, "ctrl-nonce-0002", "{}")).await,
+            send_tcp(build_req(
+                "POST",
+                "/api/v1/blind/seal",
+                oracle_key,
+                "ctrl-nonce-0002",
+                "{}"
+            ))
+            .await,
             401
         );
 
         // 3. Even with admin key, TCP loopback control is blocked (403) when disable_tcp_loopback_control = true.
         assert_eq!(
-            send_tcp(build_req("POST", "/api/v1/blind/seal", admin_key, "ctrl-nonce-0003", "{}")).await,
+            send_tcp(build_req(
+                "POST",
+                "/api/v1/blind/seal",
+                admin_key,
+                "ctrl-nonce-0003",
+                "{}"
+            ))
+            .await,
             403
         );
 
@@ -1638,7 +1658,14 @@ mod tests {
         {
             let mut us = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
             us.write_all(
-                build_req("POST", "/api/v1/blind/seal", oracle_key, "ctrl-nonce-0004", "{}").as_bytes(),
+                build_req(
+                    "POST",
+                    "/api/v1/blind/seal",
+                    oracle_key,
+                    "ctrl-nonce-0004",
+                    "{}",
+                )
+                .as_bytes(),
             )
             .await
             .unwrap();
@@ -1649,7 +1676,14 @@ mod tests {
         {
             let mut us = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
             us.write_all(
-                build_req("POST", "/api/v1/blind/seal", admin_key, "ctrl-nonce-0005", "{}").as_bytes(),
+                build_req(
+                    "POST",
+                    "/api/v1/blind/seal",
+                    admin_key,
+                    "ctrl-nonce-0005",
+                    "{}",
+                )
+                .as_bytes(),
             )
             .await
             .unwrap();
@@ -1668,15 +1702,27 @@ mod tests {
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        assert!(peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
-        assert!(peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254))));
+        assert!(peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(
+            100, 64, 0, 1
+        ))));
+        assert!(peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(
+            100, 127, 255, 254
+        ))));
         assert!(peer_is_netbird_cgnat(IpAddr::V6(
             Ipv4Addr::new(100, 99, 1, 2).to_ipv6_mapped()
         )));
-        assert!(!peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255))));
-        assert!(!peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));
-        assert!(!peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
-        assert!(!peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(94, 156, 77, 162))));
+        assert!(!peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(
+            100, 63, 255, 255
+        ))));
+        assert!(!peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(
+            100, 128, 0, 1
+        ))));
+        assert!(!peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 1, 10
+        ))));
+        assert!(!peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(
+            94, 156, 77, 162
+        ))));
         assert!(!peer_is_netbird_cgnat(IpAddr::V6(Ipv6Addr::LOCALHOST)));
 
         let oracle_key = "oracle-key-mesh-test";

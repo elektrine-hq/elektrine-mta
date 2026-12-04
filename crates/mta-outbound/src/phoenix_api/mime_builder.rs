@@ -839,10 +839,11 @@ pub(crate) fn strip_dkim_signatures_for_domain_in_ram(
             Some(rel) => idx + rel + 2,
             None => header_block.len(),
         };
-        while hdr_end < header_block.len()
-            && matches!(header_block[hdr_end], b' ' | b'\t')
-        {
-            hdr_end = match header_block[hdr_end..].windows(2).position(|w| w == b"\r\n") {
+        while hdr_end < header_block.len() && matches!(header_block[hdr_end], b' ' | b'\t') {
+            hdr_end = match header_block[hdr_end..]
+                .windows(2)
+                .position(|w| w == b"\r\n")
+            {
                 Some(rel) => hdr_end + rel + 2,
                 None => header_block.len(),
             };
@@ -1120,7 +1121,14 @@ pub(crate) async fn outbound_rspamd_scan(
     rcpt_to: &str,
     mime_bytes: &[u8],
 ) -> OutboundRspamdVerdict {
-    outbound_rspamd_scan_with_timeout(sock_path, mail_from, rcpt_to, mime_bytes, OUTBOUND_RSPAMD_TIMEOUT).await
+    outbound_rspamd_scan_with_timeout(
+        sock_path,
+        mail_from,
+        rcpt_to,
+        mime_bytes,
+        OUTBOUND_RSPAMD_TIMEOUT,
+    )
+    .await
 }
 
 pub(crate) async fn outbound_rspamd_scan_with_timeout(

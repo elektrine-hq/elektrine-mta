@@ -204,8 +204,11 @@ impl HttpRamDeferralRing {
         let mut root_key = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *root_key)
             .map_err(|_| io::Error::other("OS CSPRNG unavailable for RAM deferral ring"))?;
-        let mime_key =
-            hkdf_sha256_derive_32(Some(RAM_RING_HKDF_SALT), &*root_key, b"ram-ring:mime-key:v1");
+        let mime_key = hkdf_sha256_derive_32(
+            Some(RAM_RING_HKDF_SALT),
+            &*root_key,
+            b"ram-ring:mime-key:v1",
+        );
         let envelope_key = hkdf_sha256_derive_32(
             Some(RAM_RING_HKDF_SALT),
             &*root_key,
@@ -422,11 +425,7 @@ impl HttpRamDeferralRing {
         let now = Instant::now();
         let idx = self.items.iter().position(|item| {
             item.due_at <= now
-                && domain_inflight
-                    .get(&item.domain_tag)
-                    .copied()
-                    .unwrap_or(0)
-                    < max_per_domain
+                && domain_inflight.get(&item.domain_tag).copied().unwrap_or(0) < max_per_domain
         })?;
         let mut entry = self.items.remove(idx)?;
         self.total_envelope_bytes = self
@@ -856,10 +855,8 @@ impl PhoenixOutboundServer {
                     Zeroizing::new(ak.trim().as_bytes().to_vec()),
                     require_hmac,
                 );
-                let mesh_verifier = HmacReplayVerifier::new(
-                    Zeroizing::new(ak.trim().as_bytes().to_vec()),
-                    true,
-                );
+                let mesh_verifier =
+                    HmacReplayVerifier::new(Zeroizing::new(ak.trim().as_bytes().to_vec()), true);
                 (Some(hash), Some(verifier), Some(mesh_verifier), distinct)
             }
             _ => (None, None, None, false),
@@ -1052,7 +1049,8 @@ impl PhoenixOutboundServer {
             Some(ak) if !ak.is_empty() => {
                 let h: [u8; 32] = Sha256::digest(ak.as_bytes()).into();
                 let d = !bool::from(h.ct_eq(&inner.api_key_sha256));
-                let v = HmacReplayVerifier::new(Zeroizing::new(ak.as_bytes().to_vec()), require_hmac);
+                let v =
+                    HmacReplayVerifier::new(Zeroizing::new(ak.as_bytes().to_vec()), require_hmac);
                 let mv = HmacReplayVerifier::new(Zeroizing::new(ak.as_bytes().to_vec()), true);
                 (Some(h), Some(v), Some(mv), d)
             }
@@ -1253,8 +1251,7 @@ impl PhoenixOutboundServer {
                     .deferral_domain_inflight
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let popped =
-                    ring.pop_due_eligible(&inflight, MAX_DEFERRAL_PER_DOMAIN_CONCURRENCY);
+                let popped = ring.pop_due_eligible(&inflight, MAX_DEFERRAL_PER_DOMAIN_CONCURRENCY);
                 if let Some(ref item) = popped {
                     *inflight.entry(item.domain_tag).or_insert(0) += 1;
                 }
@@ -2039,64 +2036,58 @@ impl PhoenixOutboundServer {
             Some(dane) => (dane, true),
             None => (&self.resolver, false),
         };
-        let (mut mx_hosts, mx_dnssec_ad): (Vec<(u16, String)>, bool) =
-            match mx_resolver.mx_lookup(rcpt_domain).await {
-                Ok(lookup) => match extract_mx_lookup_outcome(
-                    lookup.answers(),
-                    lookup.message().metadata.authentic_data,
-                    mx_local_dnssec,
-                    self.trust_dnssec_ad,
-                ) {
-                    MxLookupOutcome::NullMx => {
-                        // MED-2: RFC 7505 Null MX (`0 .`) explicitly refuses mail
-                        // with a permanent 5xx hard bounce instead of falling back to A/AAAA.
-                        let err = DispatcherError::RemoteHardBounce5xx(format!(
-                            "domain {rcpt_domain} publishes RFC 7505 Null MX (accepts no mail)"
-                        ));
-                        return finalize_domain_rcpt_outcomes(
-                            rcpts,
-                            outcomes,
-                            per_idx_err,
-                            Some(err),
-                        );
-                    }
-                    MxLookupOutcome::Hosts {
-                        hosts,
-                        authenticated,
-                    } => {
-                        let implicit_ad = if hosts.is_empty() {
-                            if mx_local_dnssec {
-                                lookup
-                                    .answers()
-                                    .iter()
-                                    .all(|r| r.proof == Proof::Secure)
-                                    && lookup.message().metadata.authentic_data
-                            } else {
-                                self.trust_dnssec_ad && lookup.message().metadata.authentic_data
-                            }
-                        } else {
-                            authenticated
-                        };
-                        (hosts, implicit_ad)
-                    }
-                },
-                Err(e) if is_dns_record_absent(&e) => {
-                    // MED-2 (RFC 7672 §2.2.1): When MX absence is DNSSEC-proven,
-                    // enforce `_25._tcp.<rcpt_domain>` TLSA records on the implicit MX.
-                    let implicit_ad = if mx_local_dnssec {
-                        is_dns_record_absent_dnssec_proven(&e)
-                    } else {
-                        self.trust_dnssec_ad
-                    };
-                    (Vec::new(), implicit_ad)
-                }
-                Err(e) => {
-                    let err = DispatcherError::RemoteTempDeferral4xx(format!(
-                        "MX lookup for {rcpt_domain} failed (fail-closed): {e}"
+        let (mut mx_hosts, mx_dnssec_ad): (Vec<(u16, String)>, bool) = match mx_resolver
+            .mx_lookup(rcpt_domain)
+            .await
+        {
+            Ok(lookup) => match extract_mx_lookup_outcome(
+                lookup.answers(),
+                lookup.message().metadata.authentic_data,
+                mx_local_dnssec,
+                self.trust_dnssec_ad,
+            ) {
+                MxLookupOutcome::NullMx => {
+                    // MED-2: RFC 7505 Null MX (`0 .`) explicitly refuses mail
+                    // with a permanent 5xx hard bounce instead of falling back to A/AAAA.
+                    let err = DispatcherError::RemoteHardBounce5xx(format!(
+                        "domain {rcpt_domain} publishes RFC 7505 Null MX (accepts no mail)"
                     ));
                     return finalize_domain_rcpt_outcomes(rcpts, outcomes, per_idx_err, Some(err));
                 }
-            };
+                MxLookupOutcome::Hosts {
+                    hosts,
+                    authenticated,
+                } => {
+                    let implicit_ad = if hosts.is_empty() {
+                        if mx_local_dnssec {
+                            lookup.answers().iter().all(|r| r.proof == Proof::Secure)
+                                && lookup.message().metadata.authentic_data
+                        } else {
+                            self.trust_dnssec_ad && lookup.message().metadata.authentic_data
+                        }
+                    } else {
+                        authenticated
+                    };
+                    (hosts, implicit_ad)
+                }
+            },
+            Err(e) if is_dns_record_absent(&e) => {
+                // MED-2 (RFC 7672 §2.2.1): When MX absence is DNSSEC-proven,
+                // enforce `_25._tcp.<rcpt_domain>` TLSA records on the implicit MX.
+                let implicit_ad = if mx_local_dnssec {
+                    is_dns_record_absent_dnssec_proven(&e)
+                } else {
+                    self.trust_dnssec_ad
+                };
+                (Vec::new(), implicit_ad)
+            }
+            Err(e) => {
+                let err = DispatcherError::RemoteTempDeferral4xx(format!(
+                    "MX lookup for {rcpt_domain} failed (fail-closed): {e}"
+                ));
+                return finalize_domain_rcpt_outcomes(rcpts, outcomes, per_idx_err, Some(err));
+            }
+        };
 
         if mx_hosts.is_empty() {
             mx_hosts.push((0, rcpt_domain.to_string()));

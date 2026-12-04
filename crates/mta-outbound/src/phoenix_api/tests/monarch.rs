@@ -1338,14 +1338,8 @@ async fn mta_outbound_netbird_mesh_admin_unseal_requires_opt_in_distinct_key_and
             .unwrap()
             .as_secs()
             .to_string();
-        let sig = compute_http_hmac_sha256_hex(
-            key.as_bytes(),
-            "POST",
-            path,
-            &ts,
-            nonce,
-            body.as_bytes(),
-        );
+        let sig =
+            compute_http_hmac_sha256_hex(key.as_bytes(), "POST", path, &ts, nonce, body.as_bytes());
         format!(
             "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {key}\r\n\
              X-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
@@ -1372,7 +1366,12 @@ async fn mta_outbound_netbird_mesh_admin_unseal_requires_opt_in_distinct_key_and
         run_stream(
             srv_default,
             ControlPeerKind::NetbirdMesh,
-            signed_req("/api/v1/blind/unseal", admin_key, "mta-mesh-0001", &unseal_body)
+            signed_req(
+                "/api/v1/blind/unseal",
+                admin_key,
+                "mta-mesh-0001",
+                &unseal_body
+            )
         )
         .await,
         401
@@ -1384,7 +1383,12 @@ async fn mta_outbound_netbird_mesh_admin_unseal_requires_opt_in_distinct_key_and
         run_stream(
             srv_same,
             ControlPeerKind::NetbirdMesh,
-            signed_req("/api/v1/blind/unseal", oracle_key, "mta-mesh-0002", &unseal_body)
+            signed_req(
+                "/api/v1/blind/unseal",
+                oracle_key,
+                "mta-mesh-0002",
+                &unseal_body
+            )
         )
         .await,
         401
@@ -1407,22 +1411,41 @@ async fn mta_outbound_netbird_mesh_admin_unseal_requires_opt_in_distinct_key_and
         run_stream(
             Arc::clone(&srv_mesh),
             ControlPeerKind::Remote,
-            signed_req("/api/v1/blind/unseal", admin_key, "mta-mesh-0003", &unseal_body)
+            signed_req(
+                "/api/v1/blind/unseal",
+                admin_key,
+                "mta-mesh-0003",
+                &unseal_body
+            )
         )
         .await,
         403
     );
     // Signed NetBird mesh unseal succeeds (200) and unseals the embedded oracle.
-    let valid_unseal =
-        signed_req("/api/v1/blind/unseal", admin_key, "mta-mesh-0004", &unseal_body);
+    let valid_unseal = signed_req(
+        "/api/v1/blind/unseal",
+        admin_key,
+        "mta-mesh-0004",
+        &unseal_body,
+    );
     assert_eq!(
-        run_stream(Arc::clone(&srv_mesh), ControlPeerKind::NetbirdMesh, valid_unseal.clone()).await,
+        run_stream(
+            Arc::clone(&srv_mesh),
+            ControlPeerKind::NetbirdMesh,
+            valid_unseal.clone()
+        )
+        .await,
         200
     );
     assert!(srv_mesh.is_monarch_r255_configured());
     // Replaying the same signed mesh request is rejected (401).
     assert_eq!(
-        run_stream(Arc::clone(&srv_mesh), ControlPeerKind::NetbirdMesh, valid_unseal).await,
+        run_stream(
+            Arc::clone(&srv_mesh),
+            ControlPeerKind::NetbirdMesh,
+            valid_unseal
+        )
+        .await,
         401
     );
     // Signed NetBird mesh seal succeeds (200) and wipes RAM state.

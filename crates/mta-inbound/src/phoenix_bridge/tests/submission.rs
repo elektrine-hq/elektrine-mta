@@ -770,8 +770,7 @@ async fn submission_blocks_rfc2047_display_injection_strips_outbound_ip_and_rest
         "RFC 2047 display-name decoding to <addr>, must be rejected"
     );
     assert_eq!(
-        extract_strict_raw_addr_spec("=?UTF-8?B?QWxpY2UgU21pdGg=?= <alice@elektrine.com>")
-            .unwrap(),
+        extract_strict_raw_addr_spec("=?UTF-8?B?QWxpY2UgU21pdGg=?= <alice@elektrine.com>").unwrap(),
         "alice@elektrine.com"
     );
 
@@ -835,7 +834,8 @@ async fn submission_blocks_rfc2047_display_injection_strips_outbound_ip_and_rest
                     let _ = reader.read_exact(&mut body).await;
                 }
                 if req_line.starts_with("POST /api/mta/auth") {
-                    let resp = r#"{"authenticated":true,"allowed_senders":["alice@elektrine.com"]}"#;
+                    let resp =
+                        r#"{"authenticated":true,"allowed_senders":["alice@elektrine.com"]}"#;
                     let _ = wh
                         .write_all(
                             format!(

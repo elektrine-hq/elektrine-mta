@@ -176,16 +176,13 @@ where
 
         // HIGH-5: Read HTTP bodies incrementally in bounded 64 KiB chunks instead
         // of eagerly allocating vec![0u8; content_length] before reading a byte.
-        let mut body = match read_bounded_http_body(
-            &mut reader,
-            content_length,
-            HTTP_REQUEST_READ_TIMEOUT,
-        )
-        .await?
-        {
-            Some(buf) => buf,
-            None => return Ok(()),
-        };
+        let mut body =
+            match read_bounded_http_body(&mut reader, content_length, HTTP_REQUEST_READ_TIMEOUT)
+                .await?
+            {
+                Some(buf) => buf,
+                None => return Ok(()),
+            };
 
         if hmac_verifier.verify_and_record(&head, &body).is_err() {
             zeroize_with_fence(&mut *body);
@@ -257,8 +254,7 @@ where
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/retire-previous") => {
-                let (status, resp_json) =
-                    srv.monarch.handle_retire_previous(body, peer_is_control);
+                let (status, resp_json) = srv.monarch.handle_retire_previous(body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/seal") => {

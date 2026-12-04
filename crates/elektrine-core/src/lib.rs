@@ -243,11 +243,7 @@ pub fn hmac_sha256_slices(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-pub fn hkdf_sha256_derive_32(
-    salt: Option<&[u8]>,
-    ikm: &[u8],
-    info: &[u8],
-) -> Zeroizing<[u8; 32]> {
+pub fn hkdf_sha256_derive_32(salt: Option<&[u8]>, ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
     let hk = hkdf::Hkdf::<Sha256>::new(salt, ikm);
     let mut out = Zeroizing::new([0u8; 32]);
     hk.expand(info, &mut *out)

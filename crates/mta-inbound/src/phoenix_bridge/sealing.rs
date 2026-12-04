@@ -33,8 +33,8 @@ pub(crate) fn pad_v2_payload_json_bytes(
     });
     map.insert("elektrine".into(), base_elektrine);
 
-    let initial_res = serde_json::to_vec(&map)
-        .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())));
+    let initial_res =
+        serde_json::to_vec(&map).map_err(|e| AirlockError::Io(io::Error::other(e.to_string())));
     let mut initial_bytes = match initial_res {
         Ok(b) => Zeroizing::new(b),
         Err(err) => {
@@ -460,9 +460,9 @@ fn collect_hosted_domains_from_candidate(
             matched.insert(clean);
         }
     }
-    for token in candidate.split(|c: char| {
-        c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"' | '(' | ')')
-    }) {
+    for token in candidate
+        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"' | '(' | ')'))
+    {
         if let Some((_, dom)) = token.rsplit_once('@') {
             let clean = dom.trim().trim_end_matches('.').to_ascii_lowercase();
             if !clean.is_empty() && hosted_domains.contains(&clean) {

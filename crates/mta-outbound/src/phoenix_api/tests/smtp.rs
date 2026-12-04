@@ -1407,7 +1407,8 @@ async fn high4_deferral_drainer_is_concurrent_respects_per_domain_cap_and_deadli
                         let _ = wh.flush().await;
                         loop {
                             line.clear();
-                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == ".\r\n"
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                                || line == ".\r\n"
                             {
                                 break;
                             }
@@ -1470,7 +1471,10 @@ async fn high4_deferral_drainer_is_concurrent_respects_per_domain_cap_and_deadli
     tokio::time::sleep(Duration::from_millis(100)).await;
     // At most MAX_DEFERRAL_PER_DOMAIN_CONCURRENCY (2) slow.tarpit tasks may run concurrently;
     // the 3rd slow.tarpit item must still be waiting in the ring.
-    assert_eq!(slow_started.load(Ordering::SeqCst), MAX_DEFERRAL_PER_DOMAIN_CONCURRENCY);
+    assert_eq!(
+        slow_started.load(Ordering::SeqCst),
+        MAX_DEFERRAL_PER_DOMAIN_CONCURRENCY
+    );
     assert_eq!(srv.deferral_ring.lock().await.items.len(), 1);
 
     // Overall wall-clock deadline on deliver_domain_recipients_with_deadline cancels stalled peer.
@@ -1614,7 +1618,8 @@ async fn high5_high6_and_med12_http_route_caps_health_close_newlines_and_hmac() 
         .to_string();
 
     let signed_request = |method: &str, path: &str, nonce: &str, body: &[u8]| {
-        let sig = compute_http_hmac_sha256_hex(secret.as_bytes(), method, path, &now_ts, nonce, body);
+        let sig =
+            compute_http_hmac_sha256_hex(secret.as_bytes(), method, path, &now_ts, nonce, body);
         let head = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {secret}\r\n\
              X-Elektrine-Timestamp: {now_ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
@@ -1644,13 +1649,28 @@ async fn high5_high6_and_med12_http_route_caps_health_close_newlines_and_hmac() 
     };
 
     // Valid signed GET /status succeeds, replayed nonce fails 401.
-    assert_eq!(signed_request("GET", "/status", "out-nonce-0001", b"").await, 200);
-    assert_eq!(signed_request("GET", "/status", "out-nonce-0001", b"").await, 401);
+    assert_eq!(
+        signed_request("GET", "/status", "out-nonce-0001", b"").await,
+        200
+    );
+    assert_eq!(
+        signed_request("GET", "/status", "out-nonce-0001", b"").await,
+        401
+    );
 
     // HIGH-5: Route-specific body caps: GET with Content-Length > 0 -> 413; DKIM PUT > 64 KiB -> 413.
-    assert_eq!(signed_request("GET", "/status", "out-nonce-0002", b"hello").await, 413);
     assert_eq!(
-        signed_request("DELETE", "/api/v1/dkim/domains/custom.example", "out-nonce-0003", b"x").await,
+        signed_request("GET", "/status", "out-nonce-0002", b"hello").await,
+        413
+    );
+    assert_eq!(
+        signed_request(
+            "DELETE",
+            "/api/v1/dkim/domains/custom.example",
+            "out-nonce-0003",
+            b"x"
+        )
+        .await,
         413
     );
     let oversized_dkim = vec![b'A'; 70_000];
@@ -1800,7 +1820,13 @@ async fn med12_outbound_rspamd_chunked_response_and_fail_closed() {
 
     // 1. Missing socket fails closed (Unavailable -> 503).
     assert_eq!(
-        outbound_rspamd_scan(&sock_path, "a@elektrine.com", "b@ext.org", b"Subject: Hi\r\n\r\nBody\r\n").await,
+        outbound_rspamd_scan(
+            &sock_path,
+            "a@elektrine.com",
+            "b@ext.org",
+            b"Subject: Hi\r\n\r\nBody\r\n"
+        )
+        .await,
         OutboundRspamdVerdict::Unavailable
     );
     let mut cfg_missing = base_test_outbound_cfg("med12-rspamd-key");
@@ -1857,7 +1883,13 @@ async fn med12_outbound_rspamd_chunked_response_and_fail_closed() {
     });
 
     assert_eq!(
-        outbound_rspamd_scan(&sock_path, "a@elektrine.com", "b@ext.org", b"Subject: Spam\r\n\r\nBad\r\n").await,
+        outbound_rspamd_scan(
+            &sock_path,
+            "a@elektrine.com",
+            "b@ext.org",
+            b"Subject: Spam\r\n\r\nBad\r\n"
+        )
+        .await,
         OutboundRspamdVerdict::Reject
     );
     assert!(
@@ -1865,7 +1897,13 @@ async fn med12_outbound_rspamd_chunked_response_and_fail_closed() {
         "mta-outbound must send Settings-Id: elektrine_outbound to Rspamd"
     );
     assert_eq!(
-        outbound_rspamd_scan(&sock_path, "a@elektrine.com", "b@ext.org", b"Subject: Clean\r\n\r\nOk\r\n").await,
+        outbound_rspamd_scan(
+            &sock_path,
+            "a@elektrine.com",
+            "b@ext.org",
+            b"Subject: Clean\r\n\r\nOk\r\n"
+        )
+        .await,
         OutboundRspamdVerdict::Allow
     );
 
@@ -1907,7 +1945,9 @@ fn low6_and_low7_jpeg_mime_variants_raw_base64_and_mta_sts_cache_gen() {
             "EXIF must be stripped for content_type={ct}"
         );
         // Extract base64 block of the attachment and decode to verify EXIF is gone.
-        let att_pos = mime_str.find("Content-Transfer-Encoding: base64\r\n\r\n").unwrap();
+        let att_pos = mime_str
+            .find("Content-Transfer-Encoding: base64\r\n\r\n")
+            .unwrap();
         let after = &mime_str[att_pos + "Content-Transfer-Encoding: base64\r\n\r\n".len()..];
         let end = after.find("\r\n--").unwrap();
         let clean_b64: String = after[..end]
@@ -2044,9 +2084,7 @@ async fn http_body_budget_permit_released_during_smtp_and_deadline_defers_remain
         .clone()
         .try_acquire_many_owned(payload.len() as u32)
         .expect("acquire permit");
-    assert!(
-        srv.http_body_budget_semaphore.available_permits() < MAX_INFLIGHT_HTTP_BODY_BYTES
-    );
+    assert!(srv.http_body_budget_semaphore.available_permits() < MAX_INFLIGHT_HTTP_BODY_BYTES);
 
     let srv_run = Arc::clone(&srv);
     let send_task = tokio::spawn(async move {
@@ -2068,7 +2106,10 @@ async fn http_body_budget_permit_released_during_smtp_and_deadline_defers_remain
 
     // Because overall deadline (120ms) expires before the 220ms mock MX finishes,
     // all remaining unsent domains must be deferred in RAM (DeferredInRam -> 202).
-    let outcome = send_task.await.unwrap().expect("must defer cleanly on deadline");
+    let outcome = send_task
+        .await
+        .unwrap()
+        .expect("must defer cleanly on deadline");
     assert!(
         matches!(outcome, SendDispatchOutcome::DeferredInRam { .. }),
         "expected DeferredInRam when wall-clock deadline exceeded, got: {outcome:?}"
@@ -2083,8 +2124,8 @@ async fn http_body_budget_permit_released_during_smtp_and_deadline_defers_remain
 
 #[test]
 fn ram_deferral_ring_hkdf_subkey_separation_aad_and_popped_zeroize() {
-    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::XChaCha20Poly1305;
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use zeroize::Zeroize;
 
     let mut ring = HttpRamDeferralRing::new().expect("create RAM deferral ring");
@@ -2093,7 +2134,9 @@ fn ram_deferral_ring_hkdf_subkey_separation_aad_and_popped_zeroize() {
     assert_ne!(*ring.envelope_key, *ring.tag_key);
 
     let mime = Zeroizing::new(b"From: a@elektrine.com\r\nSubject: Secret\r\n\r\nBody\r\n".to_vec());
-    let shared_mime = ring.encrypt_shared_mime(&mime).expect("encrypt shared mime");
+    let shared_mime = ring
+        .encrypt_shared_mime(&mime)
+        .expect("encrypt shared mime");
     ring.push_with_shared_mime(
         "a@elektrine.com".to_string(),
         "b@external.org".to_string(),

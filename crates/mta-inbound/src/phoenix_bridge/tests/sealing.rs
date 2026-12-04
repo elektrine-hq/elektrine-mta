@@ -608,7 +608,8 @@ Body\r\n";
     ));
 
     // Encoded display-name injecting <ceo@elektrine.com>, must be quoted AND trigger spoof flag
-    let raw_display_inject = b"From: =?UTF-8?B?Q0VPIDxjZW9AZWxla3RyaW5lLmNvbT4s?= <attacker@evil.example>\r\n\
+    let raw_display_inject =
+        b"From: =?UTF-8?B?Q0VPIDxjZW9AZWxla3RyaW5lLmNvbT4s?= <attacker@evil.example>\r\n\
 To: victim@elektrine.com\r\n\
 Subject: Spoof 2\r\n\r\n\
 Body\r\n";
@@ -813,7 +814,12 @@ fn kt_enforces_freshness_monotonicity_epoch_subaddress_and_default_edge_seal() {
         .is_err()
     );
 
-    let future_proof = make_proof(1, now_ms + DEFAULT_KT_MAX_FUTURE_SKEW_MS + 1_000, Some(3), 2);
+    let future_proof = make_proof(
+        1,
+        now_ms + DEFAULT_KT_MAX_FUTURE_SKEW_MS + 1_000,
+        Some(3),
+        2,
+    );
     let seal_future = EdgeSealConfig::HybridPqV4 {
         epoch: KeyEpoch::new(3).unwrap(),
         x25519_pub,
