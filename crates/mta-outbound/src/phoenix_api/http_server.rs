@@ -8,14 +8,26 @@ use monarch::http::{
 use rsa::traits::PublicKeyParts;
 
 pub(crate) async fn handle_http_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     srv: Arc<PhoenixOutboundServer>,
 ) -> io::Result<()> {
-    let peer_is_loopback = stream
-        .peer_addr()
-        .map(|a| a.ip().is_loopback())
-        .unwrap_or(false);
-    let (read_half, mut write_half) = stream.split();
+    let peer_kind = match stream.peer_addr().map(|a| a.ip()) {
+        Ok(ip) if ip.is_loopback() => ControlPeerKind::LoopbackOrUnix,
+        Ok(ip) if peer_is_netbird_cgnat(ip) => ControlPeerKind::NetbirdMesh,
+        _ => ControlPeerKind::Remote,
+    };
+    handle_http_stream(stream, peer_kind, srv).await
+}
+
+pub(crate) async fn handle_http_stream<S>(
+    stream: S,
+    peer_kind: ControlPeerKind,
+    srv: Arc<PhoenixOutboundServer>,
+) -> io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let mut req_line_bytes = Vec::with_capacity(512);
     let mut line_bytes = Zeroizing::new(Vec::with_capacity(512));
@@ -69,8 +81,9 @@ pub(crate) async fn handle_http_connection(
 
         srv.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
-        let Some(hmac_verifier) = srv.resolve_hmac_verifier_for_request(
+        let Some((hmac_verifier, peer_is_control)) = srv.resolve_hmac_verifier_for_request(
             &path,
+            peer_kind,
             head.api_key_hdr.as_deref().map(String::as_str),
         ) else {
             srv.metrics
@@ -240,16 +253,16 @@ pub(crate) async fn handle_http_connection(
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/unseal") => {
-                let (status, resp_json) = srv.monarch.handle_unseal(body, peer_is_loopback);
+                let (status, resp_json) = srv.monarch.handle_unseal(body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/retire-previous") => {
                 let (status, resp_json) =
-                    srv.monarch.handle_retire_previous(body, peer_is_loopback);
+                    srv.monarch.handle_retire_previous(body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/seal") => {
-                let (status, resp_json) = srv.monarch.handle_seal(body, peer_is_loopback);
+                let (status, resp_json) = srv.monarch.handle_seal(body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             (

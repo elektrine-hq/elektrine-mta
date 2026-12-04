@@ -689,6 +689,27 @@ pub fn is_monarch_control_path(path: &str) -> bool {
     )
 }
 
+/// Returns `true` iff `ip` is in RFC 6598 CGNAT (`100.64.0.0/10`, used by NetBird/WireGuard meshes),
+/// including IPv4-mapped IPv6 addresses (`::ffff:100.64.0.0/10`). Public and LAN IPs return `false`.
+pub fn peer_is_netbird_cgnat(ip: std::net::IpAddr) -> bool {
+    let v4 = match ip {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4,
+            None => return false,
+        },
+    };
+    let octets = v4.octets();
+    octets[0] == 100 && (octets[1] & 0xc0) == 64
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlPeerKind {
+    LoopbackOrUnix,
+    NetbirdMesh,
+    Remote,
+}
+
 pub fn load_monarch_admin_api_key_from_env() -> Option<Zeroizing<String>> {
     std::env::var("MONARCH_ADMIN_API_KEY")
         .ok()
@@ -697,12 +718,23 @@ pub fn load_monarch_admin_api_key_from_env() -> Option<Zeroizing<String>> {
         .map(Zeroizing::new)
 }
 
+pub fn load_monarch_admin_allow_netbird_mesh_from_env() -> bool {
+    parse_http_require_hmac_env(
+        std::env::var("MONARCH_ADMIN_ALLOW_NETBIRD_MESH")
+            .ok()
+            .as_deref(),
+    )
+}
+
 pub struct MonarchServer {
     api_key_sha256: [u8; 32],
     hmac_verifier: HmacReplayVerifier,
     admin_api_key_sha256: Option<[u8; 32]>,
     admin_hmac_verifier: Option<HmacReplayVerifier>,
+    admin_mesh_hmac_verifier: Option<HmacReplayVerifier>,
+    admin_key_distinct_from_oracle: bool,
     disable_tcp_loopback_control: bool,
+    allow_netbird_mesh_admin: bool,
     started_at_iso: String,
     started_instant: Instant,
     requests_total: AtomicU64,
@@ -720,12 +752,14 @@ impl MonarchServer {
                 .ok()
                 .as_deref(),
         );
-        Self::new_with_options(
+        let allow_netbird_mesh_admin = load_monarch_admin_allow_netbird_mesh_from_env();
+        Self::new_with_full_options(
             api_key,
             cfg,
             hmac_verifier,
             admin_key,
             disable_tcp_loopback_control,
+            allow_netbird_mesh_admin,
         )
     }
 
@@ -744,25 +778,57 @@ impl MonarchServer {
         admin_api_key: Option<Zeroizing<String>>,
         disable_tcp_loopback_control: bool,
     ) -> Arc<Self> {
+        Self::new_with_full_options(
+            api_key,
+            cfg,
+            hmac_verifier,
+            admin_api_key,
+            disable_tcp_loopback_control,
+            false,
+        )
+    }
+
+    pub fn new_with_full_options(
+        api_key: Zeroizing<String>,
+        cfg: MonarchBlindOracleConfig,
+        hmac_verifier: HmacReplayVerifier,
+        admin_api_key: Option<Zeroizing<String>>,
+        disable_tcp_loopback_control: bool,
+        allow_netbird_mesh_admin: bool,
+    ) -> Arc<Self> {
         let api_key_sha256: [u8; 32] = Sha256::digest(api_key.trim().as_bytes()).into();
         let require_hmac = hmac_verifier.require_hmac;
-        let (admin_api_key_sha256, admin_hmac_verifier) = match admin_api_key {
+        let (
+            admin_api_key_sha256,
+            admin_hmac_verifier,
+            admin_mesh_hmac_verifier,
+            admin_key_distinct_from_oracle,
+        ) = match admin_api_key {
             Some(ak) if !ak.trim().is_empty() => {
                 let hash: [u8; 32] = Sha256::digest(ak.trim().as_bytes()).into();
+                let distinct = !bool::from(hash.ct_eq(&api_key_sha256));
                 let verifier = HmacReplayVerifier::new(
                     Zeroizing::new(ak.trim().as_bytes().to_vec()),
                     require_hmac,
                 );
-                (Some(hash), Some(verifier))
+                // Mesh admin control ALWAYS enforces HMAC-SHA256 + single-use nonce replay protection.
+                let mesh_verifier = HmacReplayVerifier::new(
+                    Zeroizing::new(ak.trim().as_bytes().to_vec()),
+                    true,
+                );
+                (Some(hash), Some(verifier), Some(mesh_verifier), distinct)
             }
-            _ => (None, None),
+            _ => (None, None, None, false),
         };
         Arc::new(Self {
             api_key_sha256,
             hmac_verifier,
             admin_api_key_sha256,
             admin_hmac_verifier,
+            admin_mesh_hmac_verifier,
+            admin_key_distinct_from_oracle,
             disable_tcp_loopback_control,
+            allow_netbird_mesh_admin,
             started_at_iso: format_iso8601_utc_now(),
             started_instant: Instant::now(),
             requests_total: AtomicU64::new(0),
@@ -803,27 +869,39 @@ impl MonarchServer {
         &'a self,
         path: &str,
         candidate_api_key: Option<&str>,
-    ) -> Option<&'a HmacReplayVerifier> {
+        peer_kind: ControlPeerKind,
+    ) -> Option<(&'a HmacReplayVerifier, bool)> {
         if is_monarch_control_path(path) {
+            if peer_kind == ControlPeerKind::NetbirdMesh {
+                if self.allow_netbird_mesh_admin
+                    && self.admin_key_distinct_from_oracle
+                    && let Some(ref mesh_verifier) = self.admin_mesh_hmac_verifier
+                    && self.verify_admin_api_key(candidate_api_key)
+                {
+                    return Some((mesh_verifier, true));
+                }
+                return None;
+            }
+            let allow_control = peer_kind == ControlPeerKind::LoopbackOrUnix;
             if let Some(ref admin_verifier) = self.admin_hmac_verifier {
                 if self.verify_admin_api_key(candidate_api_key) {
-                    return Some(admin_verifier);
+                    return Some((admin_verifier, allow_control));
                 }
                 return None;
             }
             if self.verify_api_key(candidate_api_key) {
-                return Some(&self.hmac_verifier);
+                return Some((&self.hmac_verifier, allow_control));
             }
             return None;
         }
         if self.verify_api_key(candidate_api_key) {
-            return Some(&self.hmac_verifier);
+            return Some((&self.hmac_verifier, false));
         }
         if path == "/status"
             && let Some(ref admin_verifier) = self.admin_hmac_verifier
             && self.verify_admin_api_key(candidate_api_key)
         {
-            return Some(admin_verifier);
+            return Some((admin_verifier, false));
         }
         None
     }
@@ -844,7 +922,7 @@ impl MonarchServer {
             let srv = Arc::clone(&self);
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = handle_http_stream(stream, true, srv).await;
+                let _ = handle_http_stream(stream, ControlPeerKind::LoopbackOrUnix, srv).await;
             });
         }
     }
@@ -896,14 +974,16 @@ impl MonarchServer {
                 }
             };
             let srv = Arc::clone(&self);
-            let peer_is_control = !srv.disable_tcp_loopback_control
-                && stream
-                    .peer_addr()
-                    .map(|a| a.ip().is_loopback())
-                    .unwrap_or(false);
+            let peer_kind = match stream.peer_addr().map(|a| a.ip()) {
+                Ok(ip) if ip.is_loopback() && !srv.disable_tcp_loopback_control => {
+                    ControlPeerKind::LoopbackOrUnix
+                }
+                Ok(ip) if peer_is_netbird_cgnat(ip) => ControlPeerKind::NetbirdMesh,
+                _ => ControlPeerKind::Remote,
+            };
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = handle_http_stream(stream, peer_is_control, srv).await;
+                let _ = handle_http_stream(stream, peer_kind, srv).await;
             });
         }
     }
@@ -911,7 +991,7 @@ impl MonarchServer {
 
 async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
-    peer_is_control: bool,
+    peer_kind: ControlPeerKind,
     srv: Arc<MonarchServer>,
 ) -> io::Result<()> {
     let (read_half, mut write_half) = tokio::io::split(stream);
@@ -967,9 +1047,10 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
 
         srv.requests_total.fetch_add(1, Ordering::Relaxed);
 
-        let Some(hmac_verifier) = srv.resolve_hmac_verifier_for_request(
+        let Some((hmac_verifier, peer_is_control)) = srv.resolve_hmac_verifier_for_request(
             path,
             head.api_key_hdr.as_deref().map(String::as_str),
+            peer_kind,
         ) else {
             srv.auth_failures_total.fetch_add(1, Ordering::Relaxed);
             write_json_response(
@@ -1567,5 +1648,163 @@ mod tests {
         tcp_handle.abort();
         unix_handle.abort();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn netbird_mesh_admin_control_requires_opt_in_distinct_admin_key_and_hmac() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254))));
+        assert!(peer_is_netbird_cgnat(IpAddr::V6(
+            Ipv4Addr::new(100, 99, 1, 2).to_ipv6_mapped()
+        )));
+        assert!(!peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255))));
+        assert!(!peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));
+        assert!(!peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
+        assert!(!peer_is_netbird_cgnat(IpAddr::V4(Ipv4Addr::new(94, 156, 77, 162))));
+        assert!(!peer_is_netbird_cgnat(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+
+        let oracle_key = "oracle-key-mesh-test";
+        let admin_key = "admin-key-distinct-mesh-test";
+
+        let run_stream = |srv: Arc<MonarchServer>, peer_kind: ControlPeerKind, req: String| async move {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let h = tokio::spawn(async move {
+                let _ = handle_http_stream(server, peer_kind, srv).await;
+            });
+            client.write_all(req.as_bytes()).await.unwrap();
+            let _ = client.shutdown().await;
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let _ = h.await;
+            String::from_utf8_lossy(&resp)
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap()
+        };
+
+        let signed_seal = |key: &str, nonce: &str| {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .to_string();
+            let body = "{}";
+            let sig = compute_http_hmac_sha256_hex(
+                key.as_bytes(),
+                "POST",
+                "/api/v1/blind/seal",
+                &ts,
+                nonce,
+                body.as_bytes(),
+            );
+            format!(
+                "POST /api/v1/blind/seal HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {key}\r\n\
+                 X-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+                 X-Elektrine-Signature: {sig}\r\nContent-Type: application/json\r\n\
+                 Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+        };
+        let unsigned_seal = |key: &str| {
+            format!(
+                "POST /api/v1/blind/seal HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {key}\r\n\
+                 Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+        };
+
+        // 1. Disabled by default: NetbirdMesh control request is rejected (401).
+        let srv_default = MonarchServer::new_with_full_options(
+            Zeroizing::new(oracle_key.to_string()),
+            MonarchBlindOracleConfig::default(),
+            HmacReplayVerifier::new(Zeroizing::new(oracle_key.as_bytes().to_vec()), false),
+            Some(Zeroizing::new(admin_key.to_string())),
+            false,
+            false,
+        );
+        assert_eq!(
+            run_stream(
+                srv_default,
+                ControlPeerKind::NetbirdMesh,
+                signed_seal(admin_key, "mesh-nonce-0001")
+            )
+            .await,
+            401
+        );
+
+        // 2. Enabled, but admin_key == oracle_key: rejected (401) because keys must be distinct.
+        let srv_same_key = MonarchServer::new_with_full_options(
+            Zeroizing::new(oracle_key.to_string()),
+            MonarchBlindOracleConfig::default(),
+            HmacReplayVerifier::new(Zeroizing::new(oracle_key.as_bytes().to_vec()), false),
+            Some(Zeroizing::new(oracle_key.to_string())),
+            false,
+            true,
+        );
+        assert_eq!(
+            run_stream(
+                srv_same_key,
+                ControlPeerKind::NetbirdMesh,
+                signed_seal(oracle_key, "mesh-nonce-0002")
+            )
+            .await,
+            401
+        );
+
+        // 3. Enabled with distinct admin_key (even with global require_hmac = false):
+        let srv_mesh = MonarchServer::new_with_full_options(
+            Zeroizing::new(oracle_key.to_string()),
+            MonarchBlindOracleConfig::default(),
+            HmacReplayVerifier::new(Zeroizing::new(oracle_key.as_bytes().to_vec()), false),
+            Some(Zeroizing::new(admin_key.to_string())),
+            false,
+            true,
+        );
+        // Unsigned mesh admin request is REJECTED (401) — HMAC is mandatory on mesh control.
+        assert_eq!(
+            run_stream(
+                Arc::clone(&srv_mesh),
+                ControlPeerKind::NetbirdMesh,
+                unsigned_seal(admin_key)
+            )
+            .await,
+            401
+        );
+        // Public/Remote IP is REJECTED (403) even with valid signed admin_key.
+        assert_eq!(
+            run_stream(
+                Arc::clone(&srv_mesh),
+                ControlPeerKind::Remote,
+                signed_seal(admin_key, "mesh-nonce-0003")
+            )
+            .await,
+            403
+        );
+        // NetBird mesh IP with distinct admin_key + valid HMAC SUCCEEDS (200).
+        assert_eq!(
+            run_stream(
+                Arc::clone(&srv_mesh),
+                ControlPeerKind::NetbirdMesh,
+                signed_seal(admin_key, "mesh-nonce-0004")
+            )
+            .await,
+            200
+        );
+        // Replay of the exact same nonce is REJECTED (401).
+        assert_eq!(
+            run_stream(
+                srv_mesh,
+                ControlPeerKind::NetbirdMesh,
+                signed_seal(admin_key, "mesh-nonce-0004")
+            )
+            .await,
+            401
+        );
     }
 }

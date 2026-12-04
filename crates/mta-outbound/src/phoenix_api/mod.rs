@@ -27,8 +27,9 @@ use mail_auth::crypto::{RsaKey, Sha256 as MailSha256};
 use mail_auth::dkim::DkimSigner;
 use mail_auth::headers::HeaderWriter;
 use monarch::http::{
-    HmacReplayVerifier, hmac_sha256_bytes, is_monarch_control_path,
-    load_monarch_admin_api_key_from_env,
+    ControlPeerKind, HmacReplayVerifier, hmac_sha256_bytes, is_monarch_control_path,
+    load_monarch_admin_allow_netbird_mesh_from_env, load_monarch_admin_api_key_from_env,
+    peer_is_netbird_cgnat,
 };
 use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs1::DecodeRsaPrivateKey;
@@ -495,6 +496,9 @@ pub struct PhoenixOutboundServer {
     hmac_verifier: HmacReplayVerifier,
     admin_api_key_sha256: Option<[u8; 32]>,
     admin_hmac_verifier: Option<HmacReplayVerifier>,
+    admin_mesh_hmac_verifier: Option<HmacReplayVerifier>,
+    admin_key_distinct_from_oracle: bool,
+    allow_netbird_mesh_admin: bool,
     started_at_iso: String,
     started_instant: Instant,
     pub metrics: HttpApiMetrics,
@@ -838,17 +842,27 @@ impl PhoenixOutboundServer {
                 .unwrap_or(DEFAULT_HTTP_SEND_DELIVERY_DEADLINE_SECS),
         );
         let require_hmac = hmac_verifier.is_hmac_required();
-        let (admin_api_key_sha256, admin_hmac_verifier) = match load_monarch_admin_api_key_from_env()
-        {
+        let allow_netbird_mesh_admin = load_monarch_admin_allow_netbird_mesh_from_env();
+        let (
+            admin_api_key_sha256,
+            admin_hmac_verifier,
+            admin_mesh_hmac_verifier,
+            admin_key_distinct_from_oracle,
+        ) = match load_monarch_admin_api_key_from_env() {
             Some(ak) if !ak.trim().is_empty() => {
                 let hash: [u8; 32] = Sha256::digest(ak.trim().as_bytes()).into();
+                let distinct = !bool::from(hash.ct_eq(&api_key_sha256));
                 let verifier = HmacReplayVerifier::new(
                     Zeroizing::new(ak.trim().as_bytes().to_vec()),
                     require_hmac,
                 );
-                (Some(hash), Some(verifier))
+                let mesh_verifier = HmacReplayVerifier::new(
+                    Zeroizing::new(ak.trim().as_bytes().to_vec()),
+                    true,
+                );
+                (Some(hash), Some(verifier), Some(mesh_verifier), distinct)
             }
-            _ => (None, None),
+            _ => (None, None, None, false),
         };
 
         let srv = Arc::new(Self {
@@ -858,6 +872,9 @@ impl PhoenixOutboundServer {
             hmac_verifier,
             admin_api_key_sha256,
             admin_hmac_verifier,
+            admin_mesh_hmac_verifier,
+            admin_key_distinct_from_oracle,
+            allow_netbird_mesh_admin,
             started_at_iso: format_iso8601_utc_now(),
             started_instant: Instant::now(),
             metrics: HttpApiMetrics::default(),
@@ -984,30 +1001,69 @@ impl PhoenixOutboundServer {
     pub(crate) fn resolve_hmac_verifier_for_request<'a>(
         &'a self,
         path: &str,
+        peer_kind: ControlPeerKind,
         candidate_api_key: Option<&str>,
-    ) -> Option<&'a HmacReplayVerifier> {
+    ) -> Option<(&'a HmacReplayVerifier, bool)> {
         if is_monarch_control_path(path) {
+            if peer_kind == ControlPeerKind::NetbirdMesh {
+                if self.allow_netbird_mesh_admin
+                    && self.admin_key_distinct_from_oracle
+                    && let Some(ref mesh_verifier) = self.admin_mesh_hmac_verifier
+                    && self.verify_admin_api_key(candidate_api_key)
+                {
+                    return Some((mesh_verifier, true));
+                }
+                return None;
+            }
+            let allow_control = peer_kind == ControlPeerKind::LoopbackOrUnix;
             if let Some(ref admin_verifier) = self.admin_hmac_verifier {
                 if self.verify_admin_api_key(candidate_api_key) {
-                    return Some(admin_verifier);
+                    return Some((admin_verifier, allow_control));
                 }
                 return None;
             }
             if self.verify_api_key(candidate_api_key) {
-                return Some(&self.hmac_verifier);
+                return Some((&self.hmac_verifier, allow_control));
             }
             return None;
         }
         if self.verify_api_key(candidate_api_key) {
-            return Some(&self.hmac_verifier);
+            return Some((&self.hmac_verifier, false));
         }
         if path == "/status"
             && let Some(ref admin_verifier) = self.admin_hmac_verifier
             && self.verify_admin_api_key(candidate_api_key)
         {
-            return Some(admin_verifier);
+            return Some((admin_verifier, false));
         }
         None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_monarch_admin_options_for_test(
+        self: Arc<Self>,
+        admin_key: Option<&str>,
+        allow_netbird_mesh_admin: bool,
+    ) -> Arc<Self> {
+        let mut inner = Arc::try_unwrap(self)
+            .unwrap_or_else(|_| panic!("with_monarch_admin_options_for_test requires unique Arc"));
+        let require_hmac = inner.hmac_verifier.is_hmac_required();
+        let (hash, verifier, mesh_verifier, distinct) = match admin_key.map(str::trim) {
+            Some(ak) if !ak.is_empty() => {
+                let h: [u8; 32] = Sha256::digest(ak.as_bytes()).into();
+                let d = !bool::from(h.ct_eq(&inner.api_key_sha256));
+                let v = HmacReplayVerifier::new(Zeroizing::new(ak.as_bytes().to_vec()), require_hmac);
+                let mv = HmacReplayVerifier::new(Zeroizing::new(ak.as_bytes().to_vec()), true);
+                (Some(h), Some(v), Some(mv), d)
+            }
+            _ => (None, None, None, false),
+        };
+        inner.admin_api_key_sha256 = hash;
+        inner.admin_hmac_verifier = verifier;
+        inner.admin_mesh_hmac_verifier = mesh_verifier;
+        inner.admin_key_distinct_from_oracle = distinct;
+        inner.allow_netbird_mesh_admin = allow_netbird_mesh_admin;
+        Arc::new(inner)
     }
 
     pub async fn upsert_dkim_domain(

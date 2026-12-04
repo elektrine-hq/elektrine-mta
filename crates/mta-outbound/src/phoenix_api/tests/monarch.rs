@@ -1289,3 +1289,151 @@ async fn monarch_r255_eval_dleq_rotation_and_rekey_delta_http() {
     let ep: JsonValue = serde_json::from_str(&eval_prev_body).unwrap();
     assert_eq!(ep["evaluated_hex"], e1["evaluated_hex"]);
 }
+
+#[tokio::test]
+async fn mta_outbound_netbird_mesh_admin_unseal_requires_opt_in_distinct_key_and_hmac() {
+    use ::monarch::http::{ControlPeerKind, compute_http_hmac_sha256_hex};
+
+    let oracle_key = "mta-outbound-oracle-key";
+    let admin_key = "mta-outbound-distinct-admin-key";
+
+    let make_srv = |ak: Option<&str>, allow_mesh: bool| {
+        PhoenixOutboundServer::new_with_monarch(
+            base_test_outbound_cfg(oracle_key),
+            MonarchBlindOracleConfig {
+                oracle_only: true,
+                blind_rps: 500.0,
+                blind_burst: 1000.0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_monarch_admin_options_for_test(ak, allow_mesh)
+    };
+
+    let run_stream = |srv: Arc<PhoenixOutboundServer>, peer_kind: ControlPeerKind, req: String| async move {
+        let (mut client, server) = tokio::io::duplex(8192);
+        let h = tokio::spawn(async move {
+            let _ = http_server::handle_http_stream(server, peer_kind, srv).await;
+        });
+        client.write_all(req.as_bytes()).await.unwrap();
+        let _ = client.shutdown().await;
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let _ = h.await;
+        String::from_utf8_lossy(&resp)
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap()
+    };
+
+    let signed_req = |path: &str, key: &str, nonce: &str, body: &str| {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let sig = compute_http_hmac_sha256_hex(
+            key.as_bytes(),
+            "POST",
+            path,
+            &ts,
+            nonce,
+            body.as_bytes(),
+        );
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {key}\r\n\
+             X-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+             X-Elektrine-Signature: {sig}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let unsigned_req = |path: &str, key: &str, body: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {key}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+
+    let ceremony = generate_monarch_r255_ceremony(1, 1).unwrap();
+    let unseal_body = json!({"share_token": &*ceremony.node_tokens[0].1}).to_string();
+
+    // 1. Disabled by default: NetbirdMesh control request is rejected (401).
+    let srv_default = make_srv(Some(admin_key), false);
+    assert_eq!(
+        run_stream(
+            srv_default,
+            ControlPeerKind::NetbirdMesh,
+            signed_req("/api/v1/blind/unseal", admin_key, "mta-mesh-0001", &unseal_body)
+        )
+        .await,
+        401
+    );
+
+    // 2. Enabled, but admin_key == oracle_key: rejected (401).
+    let srv_same = make_srv(Some(oracle_key), true);
+    assert_eq!(
+        run_stream(
+            srv_same,
+            ControlPeerKind::NetbirdMesh,
+            signed_req("/api/v1/blind/unseal", oracle_key, "mta-mesh-0002", &unseal_body)
+        )
+        .await,
+        401
+    );
+
+    // 3. Enabled with distinct admin_key (even when global require_hmac = false):
+    let srv_mesh = make_srv(Some(admin_key), true);
+    // Unsigned NetBird mesh unseal is rejected (401) because HMAC is mandatory.
+    assert_eq!(
+        run_stream(
+            Arc::clone(&srv_mesh),
+            ControlPeerKind::NetbirdMesh,
+            unsigned_req("/api/v1/blind/unseal", admin_key, &unseal_body)
+        )
+        .await,
+        401
+    );
+    // Public/Remote IP is always rejected (403) even with valid signed admin_key.
+    assert_eq!(
+        run_stream(
+            Arc::clone(&srv_mesh),
+            ControlPeerKind::Remote,
+            signed_req("/api/v1/blind/unseal", admin_key, "mta-mesh-0003", &unseal_body)
+        )
+        .await,
+        403
+    );
+    // Signed NetBird mesh unseal succeeds (200) and unseals the embedded oracle.
+    let valid_unseal =
+        signed_req("/api/v1/blind/unseal", admin_key, "mta-mesh-0004", &unseal_body);
+    assert_eq!(
+        run_stream(Arc::clone(&srv_mesh), ControlPeerKind::NetbirdMesh, valid_unseal.clone()).await,
+        200
+    );
+    assert!(srv_mesh.is_monarch_r255_configured());
+    // Replaying the same signed mesh request is rejected (401).
+    assert_eq!(
+        run_stream(Arc::clone(&srv_mesh), ControlPeerKind::NetbirdMesh, valid_unseal).await,
+        401
+    );
+    // Signed NetBird mesh seal succeeds (200) and wipes RAM state.
+    assert_eq!(
+        run_stream(
+            Arc::clone(&srv_mesh),
+            ControlPeerKind::NetbirdMesh,
+            signed_req("/api/v1/blind/seal", admin_key, "mta-mesh-0005", "{}")
+        )
+        .await,
+        200
+    );
+    assert!(!srv_mesh.is_monarch_r255_configured());
+}

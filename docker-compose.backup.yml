@@ -56,9 +56,11 @@ services:
 
   rspamd:
     <<: *hardened-ram
+    user: "11333:10001"
     mem_limit: 512m
     pids_limit: 128
     group_add:
+      - "11333"
       - "10001"
     image: rspamd/rspamd:3.14.3@sha256:b2fc96714bc4e376c87c5f2ee405f6edcc7acaa10b1ad04e023c4854ef47c6fc
     depends_on:
