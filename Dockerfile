@@ -22,27 +22,32 @@ COPY crates/elektrine-core/Cargo.toml crates/elektrine-core/
 COPY crates/monarch/Cargo.toml crates/monarch/
 COPY crates/mta-inbound/Cargo.toml crates/mta-inbound/
 COPY crates/mta-outbound/Cargo.toml crates/mta-outbound/
+COPY crates/uki-seal/Cargo.toml crates/uki-seal/
 
 RUN mkdir -p crates/elektrine-core/src \
              crates/monarch/src \
              crates/mta-inbound/src \
              crates/mta-outbound/src \
+             crates/uki-seal/src \
  && touch crates/elektrine-core/src/lib.rs \
  && echo "pub fn dummy() {}" > crates/monarch/src/lib.rs \
  && echo "fn main() {}" > crates/monarch/src/main.rs \
  && echo "pub fn dummy() {}" > crates/mta-inbound/src/lib.rs \
  && echo "fn main() {}" > crates/mta-inbound/src/main.rs \
  && echo "pub fn dummy() {}" > crates/mta-outbound/src/lib.rs \
- && echo "fn main() {}" > crates/mta-outbound/src/main.rs
+ && echo "fn main() {}" > crates/mta-outbound/src/main.rs \
+ && echo "pub fn dummy() {}" > crates/uki-seal/src/lib.rs \
+ && echo "fn main() {}" > crates/uki-seal/src/main.rs
 
 FROM deps-stub AS builder
 
 RUN cargo build --locked --release --bin mta-inbound --bin mta-outbound --bin monarch \
- && cargo clean --release -p elektrine-core -p monarch -p mta-inbound -p mta-outbound \
+ && cargo clean --release -p elektrine-core -p monarch -p mta-inbound -p mta-outbound -p uki-seal \
  && rm -rf crates/elektrine-core/src \
            crates/monarch/src \
            crates/mta-inbound/src \
-           crates/mta-outbound/src
+           crates/mta-outbound/src \
+           crates/uki-seal/src
 
 COPY crates/ ./crates/
 
@@ -52,11 +57,12 @@ RUN find crates -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
 FROM deps-stub AS tester
 
 RUN cargo test --locked --workspace --no-run \
- && cargo clean -p elektrine-core -p monarch -p mta-inbound -p mta-outbound \
+ && cargo clean -p elektrine-core -p monarch -p mta-inbound -p mta-outbound -p uki-seal \
  && rm -rf crates/elektrine-core/src \
            crates/monarch/src \
            crates/mta-inbound/src \
-           crates/mta-outbound/src
+           crates/mta-outbound/src \
+           crates/uki-seal/src
 
 COPY crates/ ./crates/
 

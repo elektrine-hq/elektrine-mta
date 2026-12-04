@@ -5,6 +5,7 @@ members = [
     "crates/monarch",
     "crates/mta-inbound",
     "crates/mta-outbound",
+    "crates/uki-seal",
 ]
 
 [workspace.package]

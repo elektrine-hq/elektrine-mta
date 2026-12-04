@@ -1,0 +1,819 @@
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+use chacha20poly1305::{
+    KeyInit, XChaCha20Poly1305,
+    aead::{Aead, Payload},
+};
+use data_encoding::{BASE64, HEXLOWER};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::sev_snp::HardwareSealingKey;
+
+pub const VAULT_MAGIC: &[u8; 8] = b"ELKUKI01";
+pub const VAULT_VERSION: u8 = 1;
+pub const BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT: u8 = 1;
+pub const VAULT_HEADER_LEN: usize = 76;
+pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_VAULT_BYTES: usize = 16 * 1024 * 1024;
+
+const KDF_CONTEXT: &[u8] = b"elektrine-uki-seal-v1:aead-key\0";
+const BOOTSTRAP_MARKER_FILE: &str = "elektrine-uki-seal-bootstrap";
+const LEGACY_DOCKER_DKIM_SUBTREE: &str = "var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data";
+
+pub const EXACT_ALLOWLIST: &[&str] = &[
+    "etc/elektrine-maid-agent.env",
+    "etc/elektrine-maid-credentials.env",
+    "etc/elektrine-kt-witness.env",
+    "etc/wireguard/wg-mesh.conf",
+    "opt/elektrine-mta/mta.env",
+    "opt/elektrine-monarch/monarch.env",
+];
+
+pub const SUBTREE_ALLOWLIST: &[&str] = &[
+    "opt/elektrine/certs/",
+    "opt/elektrine-mta/dkim/",
+    "var/lib/elektrine/dkim/",
+    "var/lib/kt-witness/",
+];
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct VaultFile {
+    pub path: String,
+    pub mode: u32,
+    pub data_b64: String,
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct VaultPayload {
+    pub version: u8,
+    pub files: Vec<VaultFile>,
+}
+
+fn is_valid_segment_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '@' | '-')
+}
+
+/// Validates that a relative path belongs strictly to the boot-secret allowlist
+/// with no traversal, control bytes, hidden dotfiles, or deep nesting.
+pub fn is_allowed_secret_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || rel.contains("..")
+    {
+        return false;
+    }
+    if rel.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if EXACT_ALLOWLIST.contains(&rel) {
+        return true;
+    }
+
+    for prefix in SUBTREE_ALLOWLIST {
+        if let Some(rest) = rel.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return false;
+            }
+            let segments: Vec<&str> = rest.split('/').collect();
+            if !(1..=4).contains(&segments.len()) {
+                return false;
+            }
+            if segments.iter().all(|seg| {
+                !seg.is_empty()
+                    && *seg != "."
+                    && *seg != ".."
+                    && !seg.starts_with('.')
+                    && seg.chars().all(is_valid_segment_char)
+            }) {
+                return true;
+            }
+            return false;
+        }
+    }
+
+    false
+}
+
+pub fn derive_aead_key(
+    hw_key: &[u8; 32],
+    kdf_salt: &[u8; 32],
+    header_prefix: &[u8; 20],
+) -> Zeroizing<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new_keyed(hw_key);
+    hasher.update(KDF_CONTEXT);
+    hasher.update(kdf_salt);
+    hasher.update(header_prefix);
+    let out = hasher.finalize();
+    Zeroizing::new(*out.as_bytes())
+}
+
+pub fn encrypt_payload_with_key(
+    payload: &VaultPayload,
+    hw: &HardwareSealingKey,
+) -> Result<Vec<u8>, String> {
+    let plaintext =
+        Zeroizing::new(serde_json::to_vec(payload).map_err(|e| format!("JSON encode error: {e}"))?);
+    if plaintext.len() > MAX_VAULT_BYTES {
+        return Err(format!(
+            "vault plaintext ({} bytes) exceeds MAX_VAULT_BYTES ({MAX_VAULT_BYTES})",
+            plaintext.len()
+        ));
+    }
+
+    let mut kdf_salt = [0u8; 32];
+    getrandom::fill(&mut kdf_salt).map_err(|e| format!("getrandom salt failed: {e}"))?;
+    let mut nonce = [0u8; 24];
+    getrandom::fill(&mut nonce).map_err(|e| format!("getrandom nonce failed: {e}"))?;
+
+    let mut header = [0u8; VAULT_HEADER_LEN];
+    header[0..8].copy_from_slice(VAULT_MAGIC);
+    header[8] = VAULT_VERSION;
+    header[9] = BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT;
+    header[10..12].copy_from_slice(&[0u8; 2]);
+    header[12..20].copy_from_slice(&hw.measurement[0..8]);
+    header[20..52].copy_from_slice(&kdf_salt);
+    header[52..76].copy_from_slice(&nonce);
+
+    let header_prefix: [u8; 20] = header[0..20]
+        .try_into()
+        .map_err(|_| "header prefix slice error".to_string())?;
+    let aead_key = derive_aead_key(&hw.key, &kdf_salt, &header_prefix);
+    let cipher = XChaCha20Poly1305::new((&*aead_key).into());
+    let ciphertext = cipher
+        .encrypt(
+            (&nonce).into(),
+            Payload {
+                msg: plaintext.as_slice(),
+                aad: &header,
+            },
+        )
+        .map_err(|_| "vault AEAD encryption failed".to_string())?;
+
+    let total_len = VAULT_HEADER_LEN + ciphertext.len();
+    if total_len > MAX_VAULT_BYTES {
+        return Err(format!(
+            "sealed vault ({total_len} bytes) exceeds MAX_VAULT_BYTES ({MAX_VAULT_BYTES})"
+        ));
+    }
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+pub fn decrypt_payload_with_key(
+    vault_bytes: &[u8],
+    hw: &HardwareSealingKey,
+) -> Result<VaultPayload, String> {
+    if vault_bytes.len() > MAX_VAULT_BYTES {
+        return Err(format!(
+            "vault size ({} bytes) exceeds MAX_VAULT_BYTES ({MAX_VAULT_BYTES})",
+            vault_bytes.len()
+        ));
+    }
+    if vault_bytes.len() <= VAULT_HEADER_LEN {
+        return Err("sealed vault truncated or missing header".to_string());
+    }
+
+    let header: [u8; VAULT_HEADER_LEN] = vault_bytes[..VAULT_HEADER_LEN]
+        .try_into()
+        .map_err(|_| "invalid vault header slice".to_string())?;
+    if &header[0..8] != VAULT_MAGIC {
+        return Err("invalid sealed vault magic".to_string());
+    }
+    if header[8] != VAULT_VERSION {
+        return Err(format!("unsupported vault version {}", header[8]));
+    }
+    if header[9] != BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT {
+        return Err(format!("unsupported vault binding mode {}", header[9]));
+    }
+
+    let header_prefix: [u8; 20] = header[0..20]
+        .try_into()
+        .map_err(|_| "header prefix slice error".to_string())?;
+    let kdf_salt: [u8; 32] = header[20..52]
+        .try_into()
+        .map_err(|_| "salt slice error".to_string())?;
+    let nonce: [u8; 24] = header[52..76]
+        .try_into()
+        .map_err(|_| "nonce slice error".to_string())?;
+
+    let aead_key = derive_aead_key(&hw.key, &kdf_salt, &header_prefix);
+    let cipher = XChaCha20Poly1305::new((&*aead_key).into());
+    let vault_meas_prefix = &header[12..20];
+    let cur_meas_prefix = &hw.measurement[0..8];
+
+    let plaintext = match cipher.decrypt(
+        (&nonce).into(),
+        Payload {
+            msg: &vault_bytes[VAULT_HEADER_LEN..],
+            aad: &header,
+        },
+    ) {
+        Ok(pt) => Zeroizing::new(pt),
+        Err(_) => {
+            if vault_meas_prefix != cur_meas_prefix {
+                return Err(format!(
+                    "AEAD decryption failed: vault was sealed for measurement prefix {}, current guest is {}; re-seal required for UKI upgrade",
+                    HEXLOWER.encode(vault_meas_prefix),
+                    HEXLOWER.encode(cur_meas_prefix),
+                ));
+            }
+            return Err(
+                "AEAD decryption failed: ciphertext tampered or wrong SEV-SNP chip/policy/measurement"
+                    .to_string(),
+            );
+        }
+    };
+
+    let payload: VaultPayload = serde_json::from_slice(&plaintext)
+        .map_err(|e| format!("failed to parse unsealed vault payload: {e}"))?;
+    if payload.version != VAULT_VERSION {
+        return Err(format!("unsupported payload version {}", payload.version));
+    }
+
+    let mut seen_paths = BTreeSet::new();
+    for entry in &payload.files {
+        if !is_allowed_secret_path(&entry.path) {
+            return Err(format!("unsealed vault contains disallowed path: {}", entry.path));
+        }
+        if !seen_paths.insert(entry.path.as_str()) {
+            return Err(format!("unsealed vault contains duplicate path: {}", entry.path));
+        }
+        let decoded = Zeroizing::new(
+            BASE64
+                .decode(entry.data_b64.as_bytes())
+                .map_err(|e| format!("invalid base64 for {}: {e}", entry.path))?,
+        );
+        if decoded.len() > MAX_FILE_BYTES {
+            return Err(format!(
+                "unsealed file {} ({} bytes) exceeds MAX_FILE_BYTES",
+                entry.path,
+                decoded.len()
+            ));
+        }
+    }
+
+    Ok(payload)
+}
+
+fn ensure_no_symlink_components(base: &Path, rel: &Path) -> Result<(), String> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(format!("refusing symlink path component: {}", cur.display()));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "invalid path component in {}",
+                    rel.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_regular_file_bounded(path: &Path) -> Result<(Vec<u8>, u32), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("stat failed for {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    let len = meta.len() as usize;
+    if len > MAX_FILE_BYTES {
+        return Err(format!(
+            "file {} ({len} bytes) exceeds MAX_FILE_BYTES ({MAX_FILE_BYTES})",
+            path.display()
+        ));
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(len));
+    let f = File::open(path).map_err(|e| format!("open failed for {}: {e}", path.display()))?;
+    f.take((MAX_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed for {}: {e}", path.display()))?;
+    if buf.len() > MAX_FILE_BYTES {
+        return Err(format!("file {} grew past MAX_FILE_BYTES", path.display()));
+    }
+    let mode = meta.permissions().mode() & 0o644;
+    Ok((buf.to_vec(), mode))
+}
+
+fn collect_subtree_files(
+    src_root: &Path,
+    subtree_rel: &str,
+    out: &mut Vec<VaultFile>,
+    total_bytes: &mut usize,
+) -> Result<(), String> {
+    let base_rel = subtree_rel.trim_end_matches('/');
+    let base_path = src_root.join(base_rel);
+    let Ok(base_meta) = fs::symlink_metadata(&base_path) else {
+        return Ok(());
+    };
+    if base_meta.file_type().is_symlink() || !base_meta.file_type().is_dir() {
+        return Ok(());
+    }
+
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(base_path, subtree_rel.to_string(), 0)];
+    while let Some((dir_path, rel_prefix, depth)) = stack.pop() {
+        if depth >= 4 {
+            continue;
+        }
+        let entries = fs::read_dir(&dir_path)
+            .map_err(|e| format!("read_dir failed for {}: {e}", dir_path.display()))?;
+        let mut sorted: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                sorted.push((name.to_string(), entry.path()));
+            }
+        }
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, child_path) in sorted {
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let child_rel = format!("{rel_prefix}{name}");
+            if meta.file_type().is_dir() {
+                if name.chars().all(is_valid_segment_char) {
+                    stack.push((child_path, format!("{child_rel}/"), depth + 1));
+                }
+            } else if meta.file_type().is_file() {
+                if !is_allowed_secret_path(&child_rel) {
+                    continue;
+                }
+                let (mut data, mode) = read_regular_file_bounded(&child_path)?;
+                *total_bytes = total_bytes.saturating_add(data.len());
+                if *total_bytes > MAX_VAULT_BYTES {
+                    data.zeroize();
+                    return Err("total boot secret size exceeds MAX_VAULT_BYTES".to_string());
+                }
+                let data_b64 = BASE64.encode(&data);
+                data.zeroize();
+                out.push(VaultFile {
+                    path: child_rel,
+                    mode,
+                    data_b64,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn collect_allowlisted_files(src_dir: &Path) -> Result<VaultPayload, String> {
+    let mut files = Vec::new();
+    let mut total_bytes = 0usize;
+
+    for exact in EXACT_ALLOWLIST {
+        let p = src_dir.join(exact);
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let (mut data, mode) = read_regular_file_bounded(&p)?;
+        total_bytes = total_bytes.saturating_add(data.len());
+        if total_bytes > MAX_VAULT_BYTES {
+            data.zeroize();
+            return Err("total boot secret size exceeds MAX_VAULT_BYTES".to_string());
+        }
+        let data_b64 = BASE64.encode(&data);
+        data.zeroize();
+        files.push(VaultFile {
+            path: (*exact).to_string(),
+            mode,
+            data_b64,
+        });
+    }
+
+    for subtree in SUBTREE_ALLOWLIST {
+        collect_subtree_files(src_dir, subtree, &mut files, &mut total_bytes)?;
+    }
+
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    if files.is_empty() {
+        return Err(format!(
+            "no allowlisted Elektrine boot secrets found in {}",
+            src_dir.display()
+        ));
+    }
+
+    Ok(VaultPayload {
+        version: VAULT_VERSION,
+        files,
+    })
+}
+
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+fn write_atomic_file_0600(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing to overwrite symlink {}", dest.display()));
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("invalid path without parent: {}", dest.display()))?;
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid filename: {}", dest.display()))?;
+    let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    if let Ok(meta) = fs::symlink_metadata(&tmp)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing symlink temp path {}", tmp.display()));
+    }
+
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("failed creating {}: {e}", tmp.display()))?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod failed on {}: {e}", tmp.display()))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("write failed on {}: {e}", tmp.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("sync failed on {}: {e}", tmp.display()))?;
+    drop(f);
+
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {} failed: {e}", tmp.display(), dest.display())
+    })?;
+    sync_parent_dir(dest);
+    Ok(())
+}
+
+pub fn seal_directory_with_key(
+    src_dir: &Path,
+    out_path: &Path,
+    hw: &HardwareSealingKey,
+) -> Result<usize, String> {
+    if let Ok(meta) = fs::symlink_metadata(out_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing symlink vault output path: {}",
+            out_path.display()
+        ));
+    }
+    let payload = collect_allowlisted_files(src_dir)?;
+    let count = payload.files.len();
+    let sealed_bytes = encrypt_payload_with_key(&payload, hw)?;
+    write_atomic_file_0600(out_path, &sealed_bytes)?;
+
+    // Read back from disk and verify AEAD decryption + file count before declaring success.
+    let read_back = fs::read(out_path)
+        .map_err(|e| format!("verification read of {} failed: {e}", out_path.display()))?;
+    let verified = decrypt_payload_with_key(&read_back, hw)?;
+    if verified.files.len() != count {
+        return Err(format!(
+            "verification mismatch: sealed {count} files, read back {}",
+            verified.files.len()
+        ));
+    }
+    Ok(count)
+}
+
+fn create_dir_all_0700_no_symlinks(dest_dir: &Path, rel_dir: &Path) -> Result<(), String> {
+    ensure_no_symlink_components(dest_dir, rel_dir)?;
+    let mut cur = dest_dir.to_path_buf();
+    for comp in rel_dir.components() {
+        if let Component::Normal(part) = comp {
+            cur.push(part);
+            if !cur.exists() {
+                fs::create_dir(&cur)
+                    .map_err(|e| format!("mkdir {} failed: {e}", cur.display()))?;
+                fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("chmod 0700 {} failed: {e}", cur.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn unseal_to_directory_with_key(
+    vault_path: &Path,
+    dest_dir: &Path,
+    hw: &HardwareSealingKey,
+) -> Result<usize, String> {
+    let meta = fs::symlink_metadata(vault_path)
+        .map_err(|e| format!("failed to stat {}: {e}", vault_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "vault path is not a regular file: {}",
+            vault_path.display()
+        ));
+    }
+    if meta.len() as usize > MAX_VAULT_BYTES {
+        return Err(format!(
+            "vault {} ({} bytes) exceeds MAX_VAULT_BYTES",
+            vault_path.display(),
+            meta.len()
+        ));
+    }
+
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    File::open(vault_path)
+        .map_err(|e| format!("failed to open {}: {e}", vault_path.display()))?
+        .take((MAX_VAULT_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed reading {}: {e}", vault_path.display()))?;
+
+    let payload = decrypt_payload_with_key(&raw, hw)?;
+
+    if !dest_dir.exists() {
+        fs::create_dir_all(dest_dir)
+            .map_err(|e| format!("failed creating dest dir {}: {e}", dest_dir.display()))?;
+    }
+    fs::set_permissions(dest_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod 0700 {} failed: {e}", dest_dir.display()))?;
+
+    let mut count = 0usize;
+    for entry in &payload.files {
+        let rel = Path::new(&entry.path);
+        ensure_no_symlink_components(dest_dir, rel)?;
+        if let Some(rel_parent) = rel.parent()
+            && !rel_parent.as_os_str().is_empty()
+        {
+            create_dir_all_0700_no_symlinks(dest_dir, rel_parent)?;
+        }
+        let data = Zeroizing::new(
+            BASE64
+                .decode(entry.data_b64.as_bytes())
+                .map_err(|e| format!("invalid base64 for {}: {e}", entry.path))?,
+        );
+        let out_path = dest_dir.join(rel);
+        write_atomic_file_0600(&out_path, &data)?;
+        count += 1;
+    }
+
+    Ok(count)
+}
+
+fn shred_regular_file(path: &Path) -> Result<bool, String> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(false);
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let len = meta.len() as usize;
+    if len > 0 {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("open for shred {} failed: {e}", path.display()))?;
+
+        // Pass 1: random bytes; Pass 2: zeros.
+        let mut buf = vec![0u8; len.min(64 * 1024)];
+        for pass in 0..2 {
+            f.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("seek failed on {}: {e}", path.display()))?;
+            let mut rem = len;
+            while rem > 0 {
+                let n = rem.min(buf.len());
+                if pass == 0 {
+                    getrandom::fill(&mut buf[..n])
+                        .map_err(|e| format!("getrandom shred failed: {e}"))?;
+                } else {
+                    buf[..n].fill(0);
+                }
+                f.write_all(&buf[..n])
+                    .map_err(|e| format!("shred write failed on {}: {e}", path.display()))?;
+                rem -= n;
+            }
+            f.sync_all()
+                .map_err(|e| format!("shred sync failed on {}: {e}", path.display()))?;
+        }
+    }
+    fs::remove_file(path).map_err(|e| format!("remove failed for {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+fn shred_subtree_regular_files(root_dir: &Path, subtree_rel: &str) -> Result<usize, String> {
+    let base_path = root_dir.join(subtree_rel.trim_end_matches('/'));
+    let Ok(base_meta) = fs::symlink_metadata(&base_path) else {
+        return Ok(0);
+    };
+    if base_meta.file_type().is_symlink() || !base_meta.file_type().is_dir() {
+        return Ok(0);
+    }
+
+    let mut count = 0usize;
+    let mut stack = vec![(base_path, 0usize)];
+    while let Some((dir_path, depth)) = stack.pop() {
+        if depth >= 5 {
+            continue;
+        }
+        let entries = fs::read_dir(&dir_path)
+            .map_err(|e| format!("read_dir failed for {}: {e}", dir_path.display()))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                stack.push((p, depth + 1));
+            } else if meta.file_type().is_file() && shred_regular_file(&p)? {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Overwrites (random + zero passes + sync) and unlinks all plaintext boot
+/// secrets and the one-time bootstrap marker under `root_dir`, leaving
+/// `elektrine-sealed-secrets.bin` and public network unit files untouched.
+pub fn shred_plaintext_secrets(root_dir: &Path) -> Result<usize, String> {
+    let mut shredded = 0usize;
+
+    for exact in EXACT_ALLOWLIST {
+        if shred_regular_file(&root_dir.join(exact))? {
+            shredded += 1;
+        }
+    }
+    for subtree in SUBTREE_ALLOWLIST {
+        shredded += shred_subtree_regular_files(root_dir, subtree)?;
+    }
+    shredded += shred_subtree_regular_files(root_dir, LEGACY_DOCKER_DKIM_SUBTREE)?;
+
+    if shred_regular_file(&root_dir.join(BOOTSTRAP_MARKER_FILE))? {
+        shredded += 1;
+    }
+
+    Ok(shredded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "uki_seal_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_hw_key(seed: u8, meas_byte: u8) -> HardwareSealingKey {
+        HardwareSealingKey {
+            key: Zeroizing::new([seed; 32]),
+            measurement: [meas_byte; 48],
+        }
+    }
+
+    #[test]
+    fn path_allowlist_accepts_only_expected_secrets_and_blocks_traversal() {
+        assert!(is_allowed_secret_path("opt/elektrine-mta/mta.env"));
+        assert!(is_allowed_secret_path("etc/wireguard/wg-mesh.conf"));
+        assert!(is_allowed_secret_path("opt/elektrine/certs/elektrine.com.key.pem"));
+        assert!(is_allowed_secret_path("var/lib/elektrine/dkim/example.org/dkim.json"));
+
+        assert!(!is_allowed_secret_path("/etc/wireguard/wg-mesh.conf"));
+        assert!(!is_allowed_secret_path("etc/../root/.ssh/authorized_keys"));
+        assert!(!is_allowed_secret_path("opt/elektrine/certs/.hidden"));
+        assert!(!is_allowed_secret_path("etc/systemd/network/10-eth0.network"));
+        assert!(!is_allowed_secret_path("usr/bin/evil"));
+    }
+
+    #[test]
+    fn seal_unseal_roundtrip_and_tamper_or_wrong_measurement_detection() {
+        let root = temp_dir("roundtrip");
+        let src = root.join("src");
+        let dest = root.join("dest");
+        fs::create_dir_all(src.join("opt/elektrine-mta")).unwrap();
+        fs::create_dir_all(src.join("opt/elektrine/certs")).unwrap();
+        fs::create_dir_all(src.join("etc/systemd/network")).unwrap();
+        fs::write(src.join("opt/elektrine-mta/mta.env"), b"MONARCH_ORACLE_API_KEY=secret1\n")
+            .unwrap();
+        fs::create_dir_all(src.join("etc/wireguard")).unwrap();
+        fs::write(src.join("etc/wireguard/wg-mesh.conf"), b"[Interface]\nPrivateKey=test\n")
+            .unwrap();
+        fs::write(src.join("opt/elektrine/certs/elektrine.com.key.pem"), b"PRIVATE KEY").unwrap();
+        // Public network config and unknown paths must NOT be included in sealed secret vault.
+        fs::write(src.join("etc/systemd/network/10-wan.network"), b"[Match]\nName=eth0\n")
+            .unwrap();
+
+        let hw = fake_hw_key(0x11, 0xAA);
+        let vault_path = root.join("elektrine-sealed-secrets.bin");
+        let count = seal_directory_with_key(&src, &vault_path, &hw).expect("seal succeeds");
+        assert_eq!(count, 3);
+
+        let vault_bytes = fs::read(&vault_path).unwrap();
+        assert!(!vault_bytes.windows(7).any(|w| w == b"secret1"));
+
+        let unsealed = unseal_to_directory_with_key(&vault_path, &dest, &hw).expect("unseal ok");
+        assert_eq!(unsealed, 3);
+        assert_eq!(
+            fs::read(dest.join("opt/elektrine-mta/mta.env")).unwrap(),
+            b"MONARCH_ORACLE_API_KEY=secret1\n"
+        );
+        assert!(!dest.join("etc/systemd/network/10-wan.network").exists());
+
+        // Wrong measurement yields actionable measurement prefix mismatch diagnostic.
+        let wrong_hw = fake_hw_key(0x22, 0xBB);
+        let err = unseal_to_directory_with_key(&vault_path, &dest, &wrong_hw).unwrap_err();
+        assert!(err.contains("measurement prefix aaaaaaaaaaaaaaaa"));
+        assert!(err.contains("current guest is bbbbbbbbbbbbbbbb"));
+
+        // Tampered ciphertext is rejected.
+        let mut tampered = vault_bytes;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(decrypt_payload_with_key(&tampered, &hw).is_err());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn shred_removes_plaintext_secrets_while_preserving_vault_and_network() {
+        let root = temp_dir("shred");
+        fs::create_dir_all(root.join("opt/elektrine-mta")).unwrap();
+        fs::create_dir_all(root.join("var/lib/elektrine/dkim/example.com")).unwrap();
+        fs::create_dir_all(root.join("etc/systemd/network")).unwrap();
+        fs::write(root.join("opt/elektrine-mta/mta.env"), b"SECRET=1\n").unwrap();
+        fs::write(
+            root.join("var/lib/elektrine/dkim/example.com/dkim.json"),
+            b"{}",
+        )
+        .unwrap();
+        fs::write(root.join("elektrine-uki-seal-bootstrap"), b"").unwrap();
+        fs::write(root.join("elektrine-sealed-secrets.bin"), b"vault-data").unwrap();
+        fs::write(root.join("etc/systemd/network/10-wan.network"), b"[Network]\nDHCP=yes\n")
+            .unwrap();
+
+        let shredded = shred_plaintext_secrets(&root).expect("shred ok");
+        assert_eq!(shredded, 3);
+        assert!(!root.join("opt/elektrine-mta/mta.env").exists());
+        assert!(!root.join("var/lib/elektrine/dkim/example.com/dkim.json").exists());
+        assert!(!root.join("elektrine-uki-seal-bootstrap").exists());
+        assert!(root.join("elektrine-sealed-secrets.bin").exists());
+        assert!(root.join("etc/systemd/network/10-wan.network").exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn refuses_symlinks_for_vault_and_secret_inputs() {
+        let root = temp_dir("symlinks");
+        let src = root.join("src");
+        let secret = root.join("outside.txt");
+        fs::create_dir_all(src.join("etc")).unwrap();
+        fs::write(&secret, b"outside").unwrap();
+        symlink(&secret, src.join("etc/elektrine-maid-agent.env")).unwrap();
+
+        let hw = fake_hw_key(0x33, 0xCC);
+        let vault_path = root.join("elektrine-sealed-secrets.bin");
+        assert!(seal_directory_with_key(&src, &vault_path, &hw).is_err());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

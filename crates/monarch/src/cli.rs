@@ -905,12 +905,12 @@ fn loopback_http_request(
     let addr = resolve_local_http_addr();
     let parsed_addr: std::net::SocketAddr = addr.parse().map_err(|_| {
         format!(
-            "MONARCH_LOCAL_ADDR must be a numeric loopback or NetBird CGNAT (100.64.0.0/10) socket address, got {addr:?}"
+            "MONARCH_LOCAL_ADDR must be a numeric loopback or WireGuard/mesh CGNAT (100.64.0.0/10) socket address, got {addr:?}"
         )
     })?;
-    if !parsed_addr.ip().is_loopback() && !crate::http::peer_is_netbird_cgnat(parsed_addr.ip()) {
+    if !parsed_addr.ip().is_loopback() && !crate::http::peer_is_mesh_cgnat(parsed_addr.ip()) {
         return Err(format!(
-            "refusing to send Monarch control request to non-loopback / non-NetBird address {parsed_addr}"
+            "refusing to send Monarch control request to non-loopback / non-mesh address {parsed_addr}"
         )
         .into());
     }

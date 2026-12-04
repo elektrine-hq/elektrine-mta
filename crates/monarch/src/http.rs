@@ -689,9 +689,9 @@ pub fn is_monarch_control_path(path: &str) -> bool {
     )
 }
 
-/// Returns `true` iff `ip` is in RFC 6598 CGNAT (`100.64.0.0/10`, used by NetBird/WireGuard meshes),
+/// Returns `true` iff `ip` is in RFC 6598 CGNAT (`100.64.0.0/10`, used by WireGuard/NetBird meshes),
 /// including IPv4-mapped IPv6 addresses (`::ffff:100.64.0.0/10`). Public and LAN IPs return `false`.
-pub fn peer_is_netbird_cgnat(ip: std::net::IpAddr) -> bool {
+pub fn peer_is_mesh_cgnat(ip: std::net::IpAddr) -> bool {
     let v4 = match ip {
         std::net::IpAddr::V4(v4) => v4,
         std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -701,6 +701,10 @@ pub fn peer_is_netbird_cgnat(ip: std::net::IpAddr) -> bool {
     };
     let octets = v4.octets();
     octets[0] == 100 && (octets[1] & 0xc0) == 64
+}
+
+pub fn peer_is_netbird_cgnat(ip: std::net::IpAddr) -> bool {
+    peer_is_mesh_cgnat(ip)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -718,12 +722,21 @@ pub fn load_monarch_admin_api_key_from_env() -> Option<Zeroizing<String>> {
         .map(Zeroizing::new)
 }
 
+pub fn resolve_allow_mesh_admin(wg_mesh: Option<&str>, netbird_mesh: Option<&str>) -> bool {
+    if let Some(val) = wg_mesh.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_http_require_hmac_env(Some(val));
+    }
+    parse_http_require_hmac_env(netbird_mesh)
+}
+
+pub fn load_monarch_admin_allow_mesh_from_env() -> bool {
+    let wg_mesh = std::env::var("MONARCH_ADMIN_ALLOW_WG_MESH").ok();
+    let netbird_mesh = std::env::var("MONARCH_ADMIN_ALLOW_NETBIRD_MESH").ok();
+    resolve_allow_mesh_admin(wg_mesh.as_deref(), netbird_mesh.as_deref())
+}
+
 pub fn load_monarch_admin_allow_netbird_mesh_from_env() -> bool {
-    parse_http_require_hmac_env(
-        std::env::var("MONARCH_ADMIN_ALLOW_NETBIRD_MESH")
-            .ok()
-            .as_deref(),
-    )
+    load_monarch_admin_allow_mesh_from_env()
 }
 
 pub struct MonarchServer {
@@ -752,7 +765,7 @@ impl MonarchServer {
                 .ok()
                 .as_deref(),
         );
-        let allow_netbird_mesh_admin = load_monarch_admin_allow_netbird_mesh_from_env();
+        let allow_netbird_mesh_admin = load_monarch_admin_allow_mesh_from_env();
         Self::new_with_full_options(
             api_key,
             cfg,
@@ -978,7 +991,7 @@ impl MonarchServer {
                 Ok(ip) if ip.is_loopback() && !srv.disable_tcp_loopback_control => {
                     ControlPeerKind::LoopbackOrUnix
                 }
-                Ok(ip) if peer_is_netbird_cgnat(ip) => ControlPeerKind::NetbirdMesh,
+                Ok(ip) if peer_is_mesh_cgnat(ip) => ControlPeerKind::NetbirdMesh,
                 _ => ControlPeerKind::Remote,
             };
             tokio::spawn(async move {
@@ -1806,5 +1819,15 @@ mod tests {
             .await,
             401
         );
+    }
+
+    #[test]
+    fn wg_mesh_env_takes_precedence_over_legacy_netbird_env() {
+        assert!(!resolve_allow_mesh_admin(None, None));
+        assert!(resolve_allow_mesh_admin(Some("1"), None));
+        assert!(resolve_allow_mesh_admin(None, Some("true")));
+        assert!(!resolve_allow_mesh_admin(Some("0"), Some("1")));
+        assert!(resolve_allow_mesh_admin(Some(""), Some("1")));
+        assert!(resolve_allow_mesh_admin(Some("1"), Some("0")));
     }
 }

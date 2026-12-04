@@ -1,0 +1,26 @@
+[package]
+name = "uki-seal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "AMD SEV-SNP hardware-bound secret vault sealer, unsealer, and shredder for Measured Boot UKIs"
+
+[lib]
+name = "uki_seal"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uki-seal"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = { workspace = true, features = ["std"] }
+chacha20poly1305.workspace = true
+data-encoding = { workspace = true, features = ["std"] }
+getrandom = { workspace = true, features = ["std"] }
+libc.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+zeroize = { workspace = true, features = ["std"] }

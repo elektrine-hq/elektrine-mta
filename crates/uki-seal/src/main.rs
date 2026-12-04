@@ -1,0 +1,96 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use data_encoding::HEXLOWER;
+use zeroize::Zeroize;
+
+use uki_seal::sev_snp::derive_hardware_sealing_key;
+use uki_seal::vault::{
+    seal_directory_with_key, shred_plaintext_secrets, unseal_to_directory_with_key,
+};
+
+fn usage() -> &'static str {
+    "Usage:
+  uki-seal check-hardware
+  uki-seal seal --src-dir <dir> --out <vault_path>
+  uki-seal unseal --vault <vault_path> --dest-dir <dir>
+  uki-seal shred --root <mount_dir>"
+}
+
+fn take_flag(args: &[String], flag: &str) -> Result<PathBuf, String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            return Ok(PathBuf::from(val));
+        }
+        i += 1;
+    }
+    Err(format!("missing required flag {flag}"))
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(cmd) = args.get(1).map(String::as_str) else {
+        return Err(usage().to_string());
+    };
+    let rest = &args[2..];
+
+    match cmd {
+        "check-hardware" => {
+            if !rest.is_empty() {
+                return Err(usage().to_string());
+            }
+            let mut hw = derive_hardware_sealing_key()?;
+            let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
+            hw.zeroize();
+            println!("sev_snp_vault_ready=true measurement_prefix={prefix}");
+            Ok(())
+        }
+        "seal" => {
+            let src_dir = take_flag(rest, "--src-dir")?;
+            let out_path = take_flag(rest, "--out")?;
+            let mut hw = derive_hardware_sealing_key()?;
+            let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
+            let res = seal_directory_with_key(&src_dir, &out_path, &hw);
+            hw.zeroize();
+            let count = res?;
+            println!("sealed_files={count} measurement_prefix={prefix}");
+            Ok(())
+        }
+        "unseal" => {
+            let vault_path = take_flag(rest, "--vault")?;
+            let dest_dir = take_flag(rest, "--dest-dir")?;
+            let mut hw = derive_hardware_sealing_key()?;
+            let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
+            let res = unseal_to_directory_with_key(&vault_path, &dest_dir, &hw);
+            hw.zeroize();
+            let count = res?;
+            println!("unsealed_files={count} measurement_prefix={prefix}");
+            Ok(())
+        }
+        "shred" => {
+            let root = take_flag(rest, "--root")?;
+            let count = shred_plaintext_secrets(&root)?;
+            println!("shredded_files={count}");
+            Ok(())
+        }
+        "-h" | "--help" | "help" => {
+            println!("{}", usage());
+            Ok(())
+        }
+        other => Err(format!("unknown subcommand: {other}\n{}", usage())),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("uki-seal: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
