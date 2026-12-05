@@ -18,6 +18,7 @@ use elektrine_core::CoreError;
 
 pub const ATTESTATION_VERSION: &str = "mta-ram-attest-v1";
 pub const SEAL_RECEIPT_VERSION: &str = "mta-seal-receipt-v1";
+pub const RECEIVE_RECEIPT_VERSION: &str = "mta-receive-receipt-v1";
 pub const INBOUND_SEV_SNP_REPORT_DATA_VERSION: &str = "v2";
 pub const ATTESTATION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -116,6 +117,52 @@ impl AttestationIdentity {
             "sealed_at": sealed_at,
             "signature": sig_b64,
         })
+    }
+
+    pub fn sign_receive_receipt(&self, raw_sha256: &str, message_id: Option<&str>) -> JsonValue {
+        let received_at = format_utc_iso8601(SystemTime::now());
+        self.sign_receive_receipt_at(raw_sha256, message_id, &received_at)
+    }
+
+    pub fn sign_receive_receipt_at(
+        &self,
+        raw_sha256: &str,
+        message_id: Option<&str>,
+        received_at: &str,
+    ) -> JsonValue {
+        let clean_msg_id = message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256);
+
+        let mut fields = BTreeMap::new();
+        fields.insert("boot_id".to_string(), self.boot_id.clone());
+        fields.insert("hostname".to_string(), self.hostname.clone());
+        if let Some(mid) = clean_msg_id {
+            fields.insert("message_id".to_string(), mid.to_string());
+        }
+        fields.insert("public_key".to_string(), self.public_key_b64.clone());
+        fields.insert("raw_sha256".to_string(), raw_sha256.to_string());
+        fields.insert("received_at".to_string(), received_at.to_string());
+        fields.insert("role".to_string(), self.role.clone());
+
+        let canonical = build_receive_receipt_canonical_payload(&fields);
+        let signing_key = SigningKey::from_bytes(&self.signing_seed);
+        let sig = signing_key.sign(canonical.as_bytes());
+        let sig_b64 = BASE64.encode(&sig.to_bytes());
+
+        let mut receipt = serde_json::Map::new();
+        receipt.insert("version".to_string(), json!(RECEIVE_RECEIPT_VERSION));
+        receipt.insert("hostname".to_string(), json!(self.hostname));
+        receipt.insert("role".to_string(), json!(self.role));
+        receipt.insert("boot_id".to_string(), json!(self.boot_id));
+        receipt.insert("public_key".to_string(), json!(self.public_key_b64));
+        receipt.insert("raw_sha256".to_string(), json!(raw_sha256));
+        receipt.insert("received_at".to_string(), json!(received_at));
+        if let Some(mid) = clean_msg_id {
+            receipt.insert("message_id".to_string(), json!(mid));
+        }
+        receipt.insert("signature".to_string(), json!(sig_b64));
+        JsonValue::Object(receipt)
     }
 
     pub fn build_signed_payload(&self) -> JsonValue {
@@ -243,9 +290,29 @@ pub fn canonical_sealed_payload_digest_hex(payload: &JsonValue) -> Option<String
     None
 }
 
+pub fn canonical_raw_payload_digest_hex(raw_bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"raw:");
+    hasher.update(raw_bytes);
+    HEXLOWER.encode(&hasher.finalize())
+}
+
 pub fn build_seal_receipt_canonical_payload(fields: &BTreeMap<String, String>) -> String {
     let mut out = String::with_capacity(256);
     out.push_str(SEAL_RECEIPT_VERSION);
+    out.push('\n');
+    for (k, v) in fields {
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn build_receive_receipt_canonical_payload(fields: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str(RECEIVE_RECEIPT_VERSION);
     out.push('\n');
     for (k, v) in fields {
         out.push_str(k);
@@ -883,6 +950,65 @@ mod tests {
         fields.insert("hostname".to_string(), "mail.elektrine.com".to_string());
         let tampered = build_seal_receipt_canonical_payload(&fields);
         assert!(vk.verify(tampered.as_bytes(), &sig).is_err());
+    }
+
+    #[test]
+    fn receive_receipt_signs_raw_digest_and_detects_tamper() {
+        let identity = AttestationIdentity::capture(
+            "mx.elektrine.com".to_string(),
+            "primary".to_string(),
+            Some("BG".to_string()),
+            false,
+        )
+        .expect("capture attestation identity");
+
+        let raw_digest = canonical_raw_payload_digest_hex(b"From: a@example.org\r\n\r\nhi\r\n");
+        assert_eq!(raw_digest.len(), 64);
+
+        let verify_receipt = |receipt: &JsonValue, expected_msg_id: Option<&str>| {
+            let pub_bytes = BASE64
+                .decode(receipt["public_key"].as_str().unwrap().as_bytes())
+                .unwrap();
+            let sig_bytes = BASE64
+                .decode(receipt["signature"].as_str().unwrap().as_bytes())
+                .unwrap();
+            let vk = VerifyingKey::from_bytes(&pub_bytes.try_into().unwrap()).unwrap();
+            let sig = Signature::from_bytes(&sig_bytes.try_into().unwrap());
+
+            let mut fields = BTreeMap::new();
+            for key in [
+                "boot_id",
+                "hostname",
+                "public_key",
+                "raw_sha256",
+                "received_at",
+                "role",
+            ] {
+                fields.insert(key.to_string(), receipt[key].as_str().unwrap().to_string());
+            }
+            if let Some(mid) = expected_msg_id {
+                assert_eq!(receipt["message_id"], mid);
+                fields.insert("message_id".to_string(), mid.to_string());
+            } else {
+                assert!(receipt.get("message_id").is_none());
+            }
+            let canonical = build_receive_receipt_canonical_payload(&fields);
+            assert!(vk.verify(canonical.as_bytes(), &sig).is_ok());
+
+            fields.insert("raw_sha256".to_string(), "0".repeat(64));
+            let tampered = build_receive_receipt_canonical_payload(&fields);
+            assert!(vk.verify(tampered.as_bytes(), &sig).is_err());
+        };
+
+        let with_id = identity.sign_receive_receipt(&raw_digest, Some("<msg-1@example.org>"));
+        assert_eq!(with_id["version"], RECEIVE_RECEIPT_VERSION);
+        assert_eq!(with_id["hostname"], "mx.elektrine.com");
+        assert_eq!(with_id["role"], "primary");
+        assert_eq!(with_id["raw_sha256"], raw_digest);
+        verify_receipt(&with_id, Some("<msg-1@example.org>"));
+
+        let without_id = identity.sign_receive_receipt(&raw_digest, Some("   "));
+        verify_receipt(&without_id, None);
     }
 
     #[test]

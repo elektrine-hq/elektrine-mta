@@ -1431,19 +1431,20 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
     };
     zeroize_with_fence(&mut sender_origin_hash_bytes);
 
-    let raw_b64 = Arc::new({
+    let (raw_b64, raw_sha256) = {
         let src_slice = sanitized_inbound_raw
             .as_deref()
             .map(Vec::as_slice)
             .unwrap_or(raw_buf.as_slice());
         let mut ip_scrubbed = strip_ip_headers_from_raw_bytes(src_slice);
+        let raw_sha256 = crate::attestation::canonical_raw_payload_digest_hex(&ip_scrubbed);
         let encoded = Zeroizing::new(BASE64.encode(&ip_scrubbed));
         zeroize_with_fence(&mut *ip_scrubbed);
         if let Some(mut scrubbed) = sanitized_inbound_raw {
             zeroize_with_fence(&mut *scrubbed);
         }
-        encoded
-    });
+        (Arc::new(encoded), raw_sha256)
+    };
     let parsed = Arc::new(parsed);
     raw_buf.clear_and_zeroize();
     drop(raw_buf);
@@ -1638,6 +1639,11 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
                 && let Ok(att_val) = serde_json::to_value(&parsed.attachments)
             {
                 payload.insert("attachments".into(), att_val);
+            }
+            if let Some(ref att_id) = cfg.attestation_identity {
+                let receipt =
+                    att_id.sign_receive_receipt(&raw_sha256, parsed.message_id.as_deref());
+                payload.insert("receive_receipt".into(), receipt);
             }
             payload.insert(
                 "raw_base64".into(),
