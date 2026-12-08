@@ -281,12 +281,12 @@ pub fn discovery_document(host: &str) -> WebTransportDiscovery {
     };
     WebTransportDiscovery {
         version: "elektrine-wt-v1",
-        enabled: true,
+        enabled: false,
         url: format!("https://{effective_host}/wt/world"),
         fallback_websocket_path: "/live/websocket",
         max_datagram_size: MAX_WEBTRANSPORT_DATAGRAM_BYTES,
         protocols: vec!["elektrine.world.v1", "elektrine.rally.v1"],
-        front_padding: true,
+        front_padding: false,
         front_cell_bytes: DEFAULT_CELL_BYTES,
     }
 }
@@ -343,12 +343,13 @@ mod tests {
     }
 
     #[test]
-    fn discovery_document_includes_fallback_mtu_and_front_padding() {
+    fn discovery_document_reports_disabled_until_quic_listener_is_wired() {
         let doc = discovery_document("elektrine.com:443");
+        assert!(!doc.enabled);
         assert_eq!(doc.url, "https://elektrine.com/wt/world");
         assert_eq!(doc.max_datagram_size, 1200);
         assert!(doc.protocols.contains(&"elektrine.world.v1"));
-        assert!(doc.front_padding);
+        assert!(!doc.front_padding);
         assert_eq!(doc.front_cell_bytes, DEFAULT_CELL_BYTES);
     }
 

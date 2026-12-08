@@ -105,23 +105,31 @@ impl PrivacyPassVerifier {
     }
 
     /// Parses an RFC 9577 `Authorization: PrivateToken token="<base64url>"`
-    /// header, verifies the RSASSA-PSS-SHA384 signature against `key_set`, and
-    /// enforces single-use redemption in bounded RAM.
+    /// header, verifies the challenge digest for `expected_host` and the
+    /// RSASSA-PSS-SHA384 signature against `key_set`, and enforces single-use
+    /// redemption in bounded RAM.
     pub fn verify_authorization_header(
         &self,
         auth_header: &str,
+        expected_host: &str,
         key_set: &PrivacyPassKeySet,
     ) -> bool {
-        if key_set.is_empty() {
+        if key_set.is_empty() || expected_host.trim().is_empty() {
             return false;
         }
         let Some(token_bytes) = parse_private_token_header(auth_header) else {
             return false;
         };
-        self.verify_token_bytes(&token_bytes, key_set)
+        let expected_digest = expected_challenge_digest(expected_host);
+        self.verify_token_bytes(&token_bytes, &expected_digest, key_set)
     }
 
-    pub fn verify_token_bytes(&self, token: &[u8], key_set: &PrivacyPassKeySet) -> bool {
+    pub fn verify_token_bytes(
+        &self,
+        token: &[u8],
+        expected_challenge_digest: &[u8; CHALLENGE_DIGEST_LEN],
+        key_set: &PrivacyPassKeySet,
+    ) -> bool {
         if token.len() != TOKEN_LEN {
             return false;
         }
@@ -130,6 +138,14 @@ impl PrivacyPassVerifier {
             return false;
         }
         let nonce = &token[2..2 + NONCE_LEN];
+        let challenge_digest = &token[2 + NONCE_LEN..2 + NONCE_LEN + CHALLENGE_DIGEST_LEN];
+        let mut diff = 0u8;
+        for (&a, &b) in challenge_digest.iter().zip(expected_challenge_digest.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return false;
+        }
         let mut kid = [0u8; KEY_ID_LEN];
         kid.copy_from_slice(&token[2 + NONCE_LEN + CHALLENGE_DIGEST_LEN..TOKEN_INPUT_LEN]);
 
@@ -160,16 +176,28 @@ impl PrivacyPassVerifier {
     }
 }
 
-/// Builds an RFC 9577 `WWW-Authenticate: PrivateToken challenge="<b64url>", token-key="<b64url>"`
-/// header value for edge PoW challenge responses.
-pub fn build_www_authenticate_header(issuer_host: &str, token_key_b64url: &str) -> String {
-    let mut challenge = Vec::with_capacity(4 + issuer_host.len() + 3);
+/// Builds the canonical RFC 9578 `TokenChallenge` bytes for `issuer_host`.
+pub fn build_token_challenge_bytes(issuer_host: &str) -> Vec<u8> {
+    let host_clean = issuer_host.trim().to_ascii_lowercase();
+    let host_bytes = host_clean.as_bytes();
+    let mut challenge = Vec::with_capacity(4 + host_bytes.len() + 3);
     challenge.extend_from_slice(&TOKEN_TYPE_BLIND_RSA.to_be_bytes());
-    let host_bytes = issuer_host.as_bytes();
     challenge.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
     challenge.extend_from_slice(host_bytes);
     challenge.push(0); // empty redemption_context
     challenge.extend_from_slice(&0u16.to_be_bytes()); // empty origin_info
+    challenge
+}
+
+/// Computes `SHA-256(TokenChallenge)` bound into RFC 9578 `Token.challenge_digest`.
+pub fn expected_challenge_digest(issuer_host: &str) -> [u8; CHALLENGE_DIGEST_LEN] {
+    Sha256::digest(build_token_challenge_bytes(issuer_host)).into()
+}
+
+/// Builds an RFC 9577 `WWW-Authenticate: PrivateToken challenge="<b64url>", token-key="<b64url>"`
+/// header value for edge PoW challenge responses.
+pub fn build_www_authenticate_header(issuer_host: &str, token_key_b64url: &str) -> String {
+    let challenge = build_token_challenge_bytes(issuer_host);
     let chal_b64 = BASE64URL_NOPAD.encode(&challenge);
     format!("PrivateToken challenge=\"{chal_b64}\", token-key=\"{token_key_b64url}\"")
 }
@@ -243,7 +271,7 @@ mod tests {
         assert_eq!(key_set.len(), 1);
 
         let nonce = [0x42u8; 32];
-        let challenge_digest = [0x11u8; 32];
+        let challenge_digest = expected_challenge_digest("elektrine.com");
         let mut token_input = Vec::with_capacity(TOKEN_INPUT_LEN);
         token_input.extend_from_slice(&TOKEN_TYPE_BLIND_RSA.to_be_bytes());
         token_input.extend_from_slice(&nonce);
@@ -259,16 +287,19 @@ mod tests {
         let auth_hdr = format!("PrivateToken token=\"{}\"", BASE64URL_NOPAD.encode(&token));
         let verifier = PrivacyPassVerifier::new();
 
-        // First redemption passes.
-        assert!(verifier.verify_authorization_header(&auth_hdr, &key_set));
+        // Cross-origin challenge_digest mismatch is rejected BEFORE consuming replay slot.
+        assert!(!verifier.verify_authorization_header(&auth_hdr, "other.example", &key_set));
+
+        // First redemption for the bound host passes.
+        assert!(verifier.verify_authorization_header(&auth_hdr, "elektrine.com", &key_set));
         // Second redemption of exact same token is blocked as replay.
-        assert!(!verifier.verify_authorization_header(&auth_hdr, &key_set));
+        assert!(!verifier.verify_authorization_header(&auth_hdr, "elektrine.com", &key_set));
 
         // Tampered token fails signature check.
         let mut forged = token.clone();
         forged[10] ^= 0xff;
         let forged_hdr = format!("PrivateToken token=\"{}\"", BASE64URL_NOPAD.encode(&forged));
-        assert!(!verifier.verify_authorization_header(&forged_hdr, &key_set));
+        assert!(!verifier.verify_authorization_header(&forged_hdr, "elektrine.com", &key_set));
 
         // WWW-Authenticate header format check.
         let www = build_www_authenticate_header("elektrine.com", &spki_b64);

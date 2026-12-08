@@ -159,7 +159,7 @@ async fn main() {
     ));
     let conn_sources = Arc::new(ConnSourceMap::default());
 
-    if let (Some(cp_url), Some(token)) = (control_plane_url, site_token) {
+    if let (Some(cp_url), Some(token)) = (control_plane_url.clone(), site_token) {
         let id_store = shared_identity.clone();
         let origins_cloned = origins.clone();
         let metrics_cloned = metrics.clone();
@@ -371,6 +371,7 @@ async fn main() {
         .expect("failed to bind EDGE_LISTEN_ADDR");
     let state =
         EdgeProxyState::with_shared_identity(shared_identity, origins, metrics, default_ohttp_upstream)
+            .with_control_plane_url(control_plane_url)
             .with_atomine_gate(atomine_gate_enabled, atomine_gate)
             .with_source_tracking(source_hasher, conn_sources)
             .with_extra_tls_domains(extra_tls_domains)

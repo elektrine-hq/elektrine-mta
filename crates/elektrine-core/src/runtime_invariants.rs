@@ -267,6 +267,23 @@ fn overlay_upper_is_volatile(options: &str, mounts: &[MountEntry<'_>]) -> bool {
         return false;
     };
 
+    if path_backed_by_volatile_fs(upper_path, mounts) {
+        return true;
+    }
+
+    // After initramfs `switch_root /newroot /sbin/init`, `/proc/mounts` retains
+    // the pre-switch_root `upperdir=/newroot/...` path string even though the
+    // backing tmpfs mount now appears at `/...`.
+    if let Some(stripped) = upper_path.strip_prefix("/newroot")
+        && stripped.starts_with('/')
+    {
+        return path_backed_by_volatile_fs(stripped, mounts);
+    }
+
+    false
+}
+
+fn path_backed_by_volatile_fs(path: &str, mounts: &[MountEntry<'_>]) -> bool {
     let mut best_len = 0usize;
     let mut best_fs: Option<&str> = None;
     for entry in mounts {
@@ -275,8 +292,8 @@ fn overlay_upper_is_volatile(options: &str, mounts: &[MountEntry<'_>]) -> bool {
         }
         let mp = entry.mount_point;
         let matches = mp == "/"
-            || upper_path == mp
-            || upper_path
+            || path == mp
+            || path
                 .strip_prefix(mp)
                 .is_some_and(|rest| rest.starts_with('/'));
         if matches && mp.len() >= best_len {
@@ -389,7 +406,14 @@ pub fn collect_live_runtime_invariants() -> RuntimeInvariants {
 
 #[cfg(all(feature = "std", not(target_os = "linux")))]
 pub fn collect_live_runtime_invariants() -> RuntimeInvariants {
-    RuntimeInvariants::from_inputs("", "SwapTotal: 0 kB\n", &[], &[])
+    // Non-Linux hosts cannot inspect `/proc/mounts` or `/proc/meminfo`; fail
+    // closed instead of fabricating `all_passed = true`.
+    RuntimeInvariants::from_inputs(
+        "/dev/unknown / unknown rw 0 0\n",
+        &format!("SwapTotal: {} kB\n", u64::MAX),
+        &[],
+        &[],
+    )
 }
 
 #[cfg(test)]
@@ -493,6 +517,16 @@ overlay /merged-ok overlay rw,lowerdir=/ro-disk,upperdir=/run/upper 0 0
                 "/var/log"
             ]
         );
+
+        // Pre-switch_root UKI overlay (`upperdir=/newroot/.uki/upper` backed by `tmpfs /.uki`)
+        let switch_root_uki = "\
+rootfs / rootfs rw 0 0
+tmpfs /.uki tmpfs rw,nosuid,nodev 0 0
+overlay / overlay rw,relatime,lowerdir=/newroot/.uki/ro,upperdir=/newroot/.uki/upper,workdir=/newroot/.uki/work 0 0
+";
+        let (uki_ok, uki_bad) = audit_proc_mounts(switch_root_uki);
+        assert!(uki_ok);
+        assert!(uki_bad.is_empty());
     }
 
     #[test]

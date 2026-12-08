@@ -197,7 +197,7 @@ pub fn is_probable_prime_128(n: u128) -> bool {
         if n == p {
             return true;
         }
-        if n % p == 0 {
+        if n.is_multiple_of(p) {
             return false;
         }
     }
@@ -338,10 +338,11 @@ pub fn verify_vdf(x: &U2048, y: &U2048, pi: &U2048, t: u64, modulus: &U2048) -> 
     if !valid_base_element(x, modulus) {
         return false;
     }
-    if *y == U2048::ZERO || *y >= *modulus {
+    let n_minus_1 = modulus.wrapping_sub(&U2048::ONE);
+    if *y <= U2048::ONE || *y >= n_minus_1 {
         return false;
     }
-    if *pi == U2048::ZERO || *pi >= *modulus {
+    if *pi == U2048::ZERO || *pi >= n_minus_1 {
         return false;
     }
 

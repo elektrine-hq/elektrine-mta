@@ -205,6 +205,7 @@ pub struct EdgeProxyState {
     pub origins: SharedOriginTable,
     pub metrics: Arc<EdgeMetrics>,
     pub default_ohttp_upstream: Option<String>,
+    pub control_plane_url: Option<String>,
     pub atomine_gate: Arc<AtomineEdgeGate>,
     pub privacy_pass: Arc<PrivacyPassVerifier>,
     pub attested_rln: Arc<AttestedRlnVerifier>,
@@ -287,6 +288,7 @@ impl EdgeProxyState {
             origins,
             metrics,
             default_ohttp_upstream,
+            control_plane_url: None,
             atomine_gate: Arc::new(AtomineEdgeGate::generate(18)),
             privacy_pass: Arc::new(PrivacyPassVerifier::new()),
             attested_rln: Arc::new(AttestedRlnVerifier::new()),
@@ -327,6 +329,11 @@ impl EdgeProxyState {
     pub fn with_atomine_gate(mut self, enabled: bool, gate: Arc<AtomineEdgeGate>) -> Self {
         self.atomine_gate_enabled = enabled;
         self.atomine_gate = gate;
+        self
+    }
+
+    pub fn with_control_plane_url(mut self, url: Option<String>) -> Self {
+        self.control_plane_url = url.filter(|s| !s.trim().is_empty());
         self
     }
 
@@ -1070,16 +1077,75 @@ async fn proxy_http_stream(
         let privacy_pass_ok = !auth_hdr.is_empty()
             && state
                 .privacy_pass
-                .verify_authorization_header(auth_hdr, &pp_keys);
-        let attested_rln_ok = !privacy_pass_ok
-            && !auth_hdr.is_empty()
-            && !rln_keys.is_empty()
-            && matches!(
-                state
-                    .attested_rln
-                    .verify_authorization_header(auth_hdr, host, &rln_keys, now),
-                EdgeRlnOutcome::Allowed { .. }
-            );
+                .verify_authorization_header(auth_hdr, host, &pp_keys);
+        let attested_rln_ok = if !privacy_pass_ok && !auth_hdr.is_empty() && !rln_keys.is_empty() {
+            match state
+                .attested_rln
+                .verify_authorization_header(auth_hdr, host, &rln_keys, now)
+            {
+                EdgeRlnOutcome::Allowed { .. } => true,
+                EdgeRlnOutcome::Slashed {
+                    recovered_secret_hex,
+                    slashed_commitment_hex,
+                    ..
+                } => {
+                    if let Some(cp_url) = state.control_plane_url.clone() {
+                        let tls = state.tls_connector.clone();
+                        let secret_hex = recovered_secret_hex;
+                        let commitment_hex = slashed_commitment_hex.clone();
+                        tokio::spawn(async move {
+                            let host_header = cp_url
+                                .split_once("://")
+                                .map(|(_, r)| r.split('/').next().unwrap_or("elektrine.com"))
+                                .unwrap_or("elektrine.com")
+                                .to_string();
+                            let payload = serde_json::json!({
+                                "secret_hex": secret_hex,
+                                "commitment_hex": commitment_hex,
+                            });
+                            let body = serde_json::to_vec(&payload).unwrap_or_default();
+                            let headers = vec![(
+                                "content-type".to_string(),
+                                "application/json".to_string(),
+                            )];
+                            let _ = timeout(
+                                Duration::from_secs(5),
+                                forward_http(
+                                    &tls,
+                                    cp_url.trim_end_matches('/'),
+                                    "POST",
+                                    "/api/atomine/rln/slash",
+                                    &host_header,
+                                    &headers,
+                                    &body,
+                                ),
+                            )
+                            .await;
+                        });
+                    }
+                    state
+                        .metrics
+                        .atomine_blocked
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let resp_body = serde_json::json!({
+                        "error": "rln_slashed",
+                        "slashed_commitment_hex": slashed_commitment_hex,
+                    })
+                    .to_string();
+                    state.metrics.record_response(403, resp_body.len());
+                    return write_http_response(
+                        client,
+                        403,
+                        "application/json",
+                        resp_body.as_bytes(),
+                    )
+                    .await;
+                }
+                EdgeRlnOutcome::Rejected(_) => false,
+            }
+        } else {
+            false
+        };
         if privacy_pass_ok
             || attested_rln_ok
             || state.atomine_gate.verify_clearance_cookie_with_key(

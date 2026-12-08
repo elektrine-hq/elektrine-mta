@@ -275,7 +275,7 @@ fn validate_prekey_id(prekey_id: &str) -> Result<(), CoreError> {
     if bytes.is_empty() || bytes.len() > PQ_X3DH_MAX_PREKEY_ID_LEN {
         return Err(CoreError::MalformedEnvelope);
     }
-    if bytes.iter().any(|&b| b < 0x21 || b > 0x7e) {
+    if bytes.iter().any(|&b| !(0x21..=0x7e).contains(&b)) {
         return Err(CoreError::MalformedEnvelope);
     }
     Ok(())
@@ -361,6 +361,8 @@ fn unpad_frame_padme(framed: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     Ok(Zeroizing::new(framed[4..4 + pt_len].to_vec()))
 }
 
+pub type DerivedKeyPair = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
+
 fn derive_initial_keys(
     ikm: &[u8; 64],
     epk_x25519: &[u8; X25519_KEY_LEN],
@@ -369,7 +371,7 @@ fn derive_initial_keys(
     ek_mlkem: &[u8; MLKEM768_EK_LEN],
     prekey_id: &str,
     thread_id: &str,
-) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), CoreError> {
+) -> Result<DerivedKeyPair, CoreError> {
     let ct_hash = Sha256::digest(ct_mlkem);
     let ek_hash = Sha256::digest(ek_mlkem);
     let pid = prekey_id.as_bytes();
@@ -411,7 +413,7 @@ pub fn ratchet_advance_chain_key(
     prekey_id: &str,
     thread_id: &str,
     epoch: u32,
-) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), CoreError> {
+) -> Result<DerivedKeyPair, CoreError> {
     if epoch == 0 {
         return Err(CoreError::InvalidKeyEpoch);
     }
@@ -1122,7 +1124,10 @@ mod tests {
         let root_ab = compute_prekey_pool_merkle_root(&[pk1.clone(), pk2.clone()]);
         let root_ba = compute_prekey_pool_merkle_root(&[pk2, pk1.clone()]);
         assert_eq!(root_ab, root_ba);
-        assert_ne!(root_ab, compute_prekey_pool_merkle_root(&[pk1.clone()]));
+        assert_ne!(
+            root_ab,
+            compute_prekey_pool_merkle_root(core::slice::from_ref(&pk1))
+        );
 
         // Expanded 2400-byte ML-KEM-768 decapsulation key works identically
         #[allow(deprecated)]

@@ -35,9 +35,11 @@ pub const EXACT_ALLOWLIST: &[&str] = &[
     "etc/elektrine-maid-agent.env",
     "etc/elektrine-maid-credentials.env",
     "etc/elektrine-kt-witness.env",
+    "etc/elektrine-node/node.env",
     "etc/wireguard/wg-mesh.conf",
     "opt/elektrine-mta/mta.env",
     "opt/elektrine-monarch/monarch.env",
+    "run/elektrine/node.env",
 ];
 
 pub const SUBTREE_ALLOWLIST: &[&str] = &[
@@ -45,6 +47,7 @@ pub const SUBTREE_ALLOWLIST: &[&str] = &[
     "opt/elektrine-mta/dkim/",
     "var/lib/elektrine/dkim/",
     "var/lib/kt-witness/",
+    "run/caddy/",
 ];
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -89,7 +92,7 @@ pub fn is_allowed_secret_path(rel: &str) -> bool {
                 return false;
             }
             let segments: Vec<&str> = rest.split('/').collect();
-            if !(1..=4).contains(&segments.len()) {
+            if !(1..=6).contains(&segments.len()) {
                 return false;
             }
             if segments.iter().all(|seg| {
@@ -343,7 +346,7 @@ fn collect_subtree_files(
 
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(base_path, subtree_rel.to_string(), 0)];
     while let Some((dir_path, rel_prefix, depth)) = stack.pop() {
-        if depth >= 4 {
+        if depth >= 6 {
             continue;
         }
         let entries = fs::read_dir(&dir_path)
@@ -860,6 +863,13 @@ mod tests {
         assert!(is_allowed_secret_path(
             "var/lib/elektrine/dkim/example.org/dkim.json"
         ));
+        assert!(is_allowed_secret_path(
+            "run/caddy/certificates/acme-v02.api.letsencrypt.org-directory/example.com/example.com.crt"
+        ));
+        assert!(is_allowed_secret_path(
+            "run/caddy/acme/acme-v02.api.letsencrypt.org-directory/users/default/default.json"
+        ));
+        assert!(!is_allowed_secret_path("run/caddy/../../etc/shadow"));
 
         assert!(!is_allowed_secret_path("/etc/wireguard/wg-mesh.conf"));
         assert!(!is_allowed_secret_path("etc/../root/.ssh/authorized_keys"));

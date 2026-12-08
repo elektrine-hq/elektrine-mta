@@ -691,8 +691,7 @@ mod tests {
     fn gf256_tables_match_schoolbook_and_field_axioms() {
         // Generator 2 visits all 255 nonzero elements modulo 0x11d.
         let mut seen = [false; 256];
-        for i in 0..255 {
-            let v = EXP_TABLE[i];
+        for (i, &v) in EXP_TABLE.iter().enumerate().take(255) {
             assert_ne!(v, 0);
             assert!(!seen[v as usize], "duplicate exp value {v} at {i}");
             seen[v as usize] = true;

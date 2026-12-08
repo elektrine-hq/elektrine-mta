@@ -49,8 +49,8 @@ impl EdgeRuntimeIdentity {
     ) -> Self {
         let mut ed_seed = Zeroizing::new([0u8; 32]);
         let mut ohttp_sk = Zeroizing::new([0u8; 32]);
-        let _ = getrandom::fill(&mut *ed_seed);
-        let _ = getrandom::fill(&mut *ohttp_sk);
+        getrandom::fill(&mut *ed_seed).expect("OS CSPRNG unavailable for Ed25519 key generation");
+        getrandom::fill(&mut *ohttp_sk).expect("OS CSPRNG unavailable for OHTTP key generation");
 
         let signing_key = SigningKey::from_bytes(&ed_seed);
         let public_key_b64 = BASE64.encode(signing_key.verifying_key().as_bytes());
@@ -98,6 +98,12 @@ impl EdgeRuntimeIdentity {
         let swap_bytes = read_swap_bytes();
         let readonly_root = is_root_readonly();
         let runtime_invariants = collect_live_runtime_invariants();
+        let ram_only = readonly_root
+            && swap_bytes == 0
+            && mlockall_active
+            && rlimit_core_zero
+            && runtime_invariants.zero_writable_block_mounts
+            && runtime_invariants.zero_swap;
 
         Self {
             site_name: normalized_site,
@@ -114,7 +120,7 @@ impl EdgeRuntimeIdentity {
             ech_config_list_b64,
             tls_spki_sha256: normalized_spki,
             sev_snp_report_b64,
-            ram_only: true,
+            ram_only,
             readonly_root,
             mlockall_active,
             rlimit_core_zero,
@@ -481,12 +487,14 @@ fn is_root_readonly() -> bool {
     #[cfg(target_os = "linux")]
     {
         if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+            let mut last_root_ro = false;
             for line in mounts.lines() {
                 let cols: Vec<&str> = line.split_whitespace().collect();
                 if cols.len() >= 4 && cols[1] == "/" {
-                    return cols[3].split(',').any(|opt| opt == "ro");
+                    last_root_ro = cols[3].split(',').any(|opt| opt == "ro");
                 }
             }
+            return last_root_ro;
         }
     }
     false

@@ -216,6 +216,12 @@ impl AttestedRlnVerifier {
         if env.slot >= max_slots {
             return EdgeRlnOutcome::Rejected("slot_exceeds_rate_limit");
         }
+        if !is_fresh_hourly_epoch(&env.epoch, now_unix) {
+            return EdgeRlnOutcome::Rejected("stale_or_invalid_epoch");
+        }
+        if env.message.trim().is_empty() {
+            return EdgeRlnOutcome::Rejected("missing_message");
+        }
 
         // 1. Check scope binding to (expected_domain, epoch, slot)
         let expected_scope = derive_scope(expected_domain, &env.epoch, env.slot);
@@ -223,12 +229,11 @@ impl AttestedRlnVerifier {
             return EdgeRlnOutcome::Rejected("scope_mismatch");
         }
 
-        // 2. Check message hash binding when message string is supplied
-        if !env.message.is_empty() {
-            let expected_msg = hash_message(env.message.as_bytes());
-            if env.proof.public_inputs.msg_m != expected_msg {
-                return EdgeRlnOutcome::Rejected("message_mismatch");
-            }
+        // 2. Always enforce message hash binding so attackers cannot reuse a
+        //    proof without binding the signed message.
+        let expected_msg = hash_message(env.message.as_bytes());
+        if env.proof.public_inputs.msg_m != expected_msg {
+            return EdgeRlnOutcome::Rejected("message_mismatch");
         }
 
         // 3. Verify witness/issuer Ed25519 signatures on the attached root bundle
@@ -297,6 +302,52 @@ impl AttestedRlnVerifier {
             tier: env.root_bundle.tier.clone(),
         }
     }
+}
+
+pub fn is_fresh_hourly_epoch(epoch: &str, now_unix: u64) -> bool {
+    let Some(epoch_unix) = parse_hourly_epoch_unix(epoch) else {
+        return false;
+    };
+    let current_hour_unix = (now_unix / 3600) * 3600;
+    epoch_unix.abs_diff(current_hour_unix) <= 3600
+}
+
+fn parse_hourly_epoch_unix(epoch: &str) -> Option<u64> {
+    let b = epoch.as_bytes();
+    if b.len() != 13 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' {
+        return None;
+    }
+    let year: i64 = std::str::from_utf8(&b[0..4]).ok()?.parse().ok()?;
+    let month: u32 = std::str::from_utf8(&b[5..7]).ok()?.parse().ok()?;
+    let day: u32 = std::str::from_utf8(&b[8..10]).ok()?.parse().ok()?;
+    let hour: u64 = std::str::from_utf8(&b[11..13]).ok()?.parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || hour > 23 {
+        return None;
+    }
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverse (UTC days since 1970-01-01).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3600)
 }
 
 pub fn extract_attested_rln_token(header_value: &str) -> Option<&str> {
@@ -374,7 +425,8 @@ mod tests {
         let commitment = commit_identity(&secret);
         let other = commit_identity(&bytes_to_fe4(b"edge-test-secret\0", b"bob"));
         let (root, siblings, bits) = merkle_root_and_path(&[other, commitment], 1).unwrap();
-        let now = 1_796_680_000u64;
+        // 2026-12-07T23:00:00Z
+        let now = 1_796_684_400u64;
         let (bundle, key_set) = signed_bundle(&sk, "monarch-v1", &root, now);
 
         let scope = derive_scope("acme.com", "2026-12-07T23", 0);
@@ -446,5 +498,25 @@ mod tests {
             }
             other => panic!("expected Slashed, got {other:?}"),
         }
+
+        // Arbitrary or stale epochs MUST be rejected (prevents infinite rate-limit bypass).
+        let stale_env = AttestedRlnEnvelope {
+            epoch: "arbitrary-epoch-999".to_string(),
+            ..env1.clone()
+        };
+        assert_eq!(
+            verifier.verify_envelope(&stale_env, "acme.com", DEFAULT_MAX_SLOTS, &key_set, now),
+            EdgeRlnOutcome::Rejected("stale_or_invalid_epoch")
+        );
+
+        // Empty message MUST be rejected.
+        let empty_msg_env = AttestedRlnEnvelope {
+            message: String::new(),
+            ..env1
+        };
+        assert_eq!(
+            verifier.verify_envelope(&empty_msg_env, "acme.com", DEFAULT_MAX_SLOTS, &key_set, now),
+            EdgeRlnOutcome::Rejected("missing_message")
+        );
     }
 }
