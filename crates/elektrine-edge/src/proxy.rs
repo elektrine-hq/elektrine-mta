@@ -138,6 +138,7 @@ const ATOMINE_EXEMPT_PREFIXES: &[&str] = &[
     "/uploads/",
     "/nodeinfo/",
     "/elektrined/",
+    "/iwa/",
     "/canary/archive/",
     "/dav/",
     "/jmap/",
@@ -2857,6 +2858,10 @@ mod tests {
         assert!(is_atomine_exempt("/sw.js", &[]));
         assert!(is_atomine_exempt("/fonts/Geist-latin.woff2", &[]));
         assert!(is_atomine_exempt("/nodeinfo/2.0", &[]));
+        assert!(is_atomine_exempt("/elektrined/SHA256SUMS", &[]));
+        assert!(is_atomine_exempt("/iwa/elektrine.swbn", &[]));
+        assert!(is_atomine_exempt("/iwa/update_manifest.json", &[]));
+        assert!(!is_atomine_exempt("/iwa", &[]));
         assert!(is_atomine_exempt(
             "/elektrine/elektrine.git/info/refs?service=git-upload-pack",
             &[]
