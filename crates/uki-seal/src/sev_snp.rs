@@ -15,11 +15,16 @@ pub const POLICY_DEBUG_BIT: u64 = 1 << 19;
 pub const SEV_SNP_REPORT_BYTES: usize = 1184;
 pub const SEV_SNP_RESP_HEADER_BYTES: usize = 32;
 
+const REPORT_VERSION_OFFSET: usize = 0;
 const REPORT_POLICY_OFFSET: usize = 8;
 const REPORT_VMPL_OFFSET: usize = 48;
 const REPORT_DATA_OFFSET: usize = 80;
 const REPORT_MEASUREMENT_OFFSET: usize = 144;
 const REPORT_REPORTED_TCB_OFFSET: usize = 384;
+const REPORT_CPUID_FAM_ID_OFFSET: usize = 392;
+const REPORT_CPUID_MOD_ID_OFFSET: usize = 393;
+const REPORT_COMMITTED_TCB_OFFSET: usize = 480;
+const REPORT_LAUNCH_TCB_OFFSET: usize = 496;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AmdCpuGeneration {
@@ -34,13 +39,19 @@ impl AmdCpuGeneration {
     /// `MSG_KEY_REQ.tcb_version` (when `GUEST_FIELD_TCB_VERSION` is set) so the
     /// AMD PSP itself refuses key derivation on downgraded microcode while
     /// preserving vault compatibility across forward firmware updates.
+    ///
+    /// For Milan, `snp_spl` is encoded as 23 (0x17) because hypervisors such as
+    /// Servury Blackbox pin `REPORTED_TCB.snp_spl = 23` via `SNP_SET_EXT_CONFIG`
+    /// while running `committed_tcb`/`launch_tcb` >= 24 (verified separately in
+    /// software before key derivation), and `MSG_KEY_REQ` requires each
+    /// component to be `<= REPORTED_TCB`.
     pub fn min_tcb_u64(self) -> Result<u64, String> {
         match self {
-            AmdCpuGeneration::Milan => Ok(u64::from_le_bytes([4, 0, 0, 0, 0, 0, 24, 213])),
+            AmdCpuGeneration::Milan => Ok(u64::from_le_bytes([4, 0, 0, 0, 0, 0, 23, 213])),
             AmdCpuGeneration::Genoa => Ok(u64::from_le_bytes([10, 0, 0, 0, 0, 0, 24, 84])),
             AmdCpuGeneration::Turin => Ok(u64::from_le_bytes([0, 4, 0, 4, 0, 0, 0, 16])),
             AmdCpuGeneration::Unknown => Err(
-                "refusing SEV-SNP key derivation: unrecognized AMD CPU generation in /proc/cpuinfo"
+                "refusing SEV-SNP key derivation: unrecognized AMD CPU generation in attestation report or /proc/cpuinfo"
                     .to_string(),
             ),
         }
@@ -64,10 +75,18 @@ impl ReportedTcb {
         report: &[u8],
         generation: AmdCpuGeneration,
     ) -> Result<Self, String> {
-        if report.len() < REPORT_REPORTED_TCB_OFFSET + 8 {
-            return Err("SEV-SNP report truncated before reported_tcb".to_string());
+        Self::from_offset_for_generation(report, REPORT_REPORTED_TCB_OFFSET, generation)
+    }
+
+    fn from_offset_for_generation(
+        report: &[u8],
+        offset: usize,
+        generation: AmdCpuGeneration,
+    ) -> Result<Self, String> {
+        if report.len() < offset + 8 {
+            return Err("SEV-SNP report truncated before TCB field".to_string());
         }
-        let slice = &report[REPORT_REPORTED_TCB_OFFSET..REPORT_REPORTED_TCB_OFFSET + 8];
+        let slice = &report[offset..offset + 8];
         match generation {
             AmdCpuGeneration::Turin => Ok(Self {
                 bl_spl: slice[1],
@@ -84,19 +103,44 @@ impl ReportedTcb {
         }
     }
 
+    fn from_optional_offset_for_generation(
+        report: &[u8],
+        offset: usize,
+        generation: AmdCpuGeneration,
+    ) -> Result<Option<Self>, String> {
+        if report.len() < offset + 8 {
+            return Ok(None);
+        }
+        let slice = &report[offset..offset + 8];
+        if slice.iter().all(|&b| b == 0) {
+            return Ok(None);
+        }
+        Self::from_offset_for_generation(report, offset, generation).map(Some)
+    }
+
     /// CVE-2024-56161 safe minimum TCB floors matching `Elektrine.Security.SevSnp`.
     pub fn check_min_floor(self, generation: AmdCpuGeneration) -> Result<(), String> {
-        let (min_bl, min_tee, min_snp, min_ucode, label) = match generation {
+        self.check_floor_with_snp_override(generation, None, "reported")
+    }
+
+    fn check_floor_with_snp_override(
+        self,
+        generation: AmdCpuGeneration,
+        min_snp_override: Option<u8>,
+        field_name: &str,
+    ) -> Result<(), String> {
+        let (min_bl, min_tee, default_min_snp, min_ucode, label) = match generation {
             AmdCpuGeneration::Milan => (4, 0, 24, 213, "Milan"),
             AmdCpuGeneration::Genoa => (10, 0, 24, 84, "Genoa"),
             AmdCpuGeneration::Turin => (4, 0, 4, 16, "Turin"),
             AmdCpuGeneration::Unknown => {
                 return Err(
-                    "refusing SEV-SNP key derivation: unrecognized AMD CPU generation in /proc/cpuinfo"
+                    "refusing SEV-SNP key derivation: unrecognized AMD CPU generation in attestation report or /proc/cpuinfo"
                         .to_string(),
                 );
             }
         };
+        let min_snp = min_snp_override.unwrap_or(default_min_snp);
 
         if self.bl_spl >= min_bl
             && self.tee_spl >= min_tee
@@ -106,7 +150,7 @@ impl ReportedTcb {
             Ok(())
         } else {
             Err(format!(
-                "refusing SEV-SNP key derivation: reported TCB ({label}: bl={}, tee={}, snp={}, ucode={}) is below minimum safe floor (bl>={}, tee>={}, snp>={}, ucode>={})",
+                "refusing SEV-SNP key derivation: {field_name} TCB ({label}: bl={}, tee={}, snp={}, ucode={}) is below minimum safe floor (bl>={}, tee>={}, snp>={}, ucode>={})",
                 self.bl_spl,
                 self.tee_spl,
                 self.snp_spl,
@@ -118,6 +162,44 @@ impl ReportedTcb {
             ))
         }
     }
+}
+
+fn classify_amd_generation(family: u32, model: u32) -> AmdCpuGeneration {
+    match (family, model) {
+        (25, m) if m <= 0x0f => AmdCpuGeneration::Milan,
+        (25, m) if (0x10..=0x1f).contains(&m) || (0xa0..=0xaf).contains(&m) => {
+            AmdCpuGeneration::Genoa
+        }
+        (26, _) => AmdCpuGeneration::Turin,
+        _ => AmdCpuGeneration::Unknown,
+    }
+}
+
+/// Detects the physical AMD EPYC generation from the PSP-signed `CPUID_FAM_ID`
+/// and `CPUID_MOD_ID` fields present in SEV-SNP attestation reports (version >= 3).
+/// Unlike `/proc/cpuinfo`, this reflects the real host silicon even when QEMU
+/// exposes a virtual `-cpu EPYC-v4` (family 23, model 1) CPUID to the guest.
+pub fn detect_amd_generation_from_report_resp(raw_resp: &[u8]) -> AmdCpuGeneration {
+    if raw_resp.len() < SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES {
+        return AmdCpuGeneration::Unknown;
+    }
+    let report =
+        &raw_resp[SEV_SNP_RESP_HEADER_BYTES..SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES];
+    let Ok(ver_bytes): Result<[u8; 4], _> =
+        report[REPORT_VERSION_OFFSET..REPORT_VERSION_OFFSET + 4].try_into()
+    else {
+        return AmdCpuGeneration::Unknown;
+    };
+    let version = u32::from_le_bytes(ver_bytes);
+    if version < 3 {
+        return AmdCpuGeneration::Unknown;
+    }
+    let fam = report[REPORT_CPUID_FAM_ID_OFFSET] as u32;
+    let model = report[REPORT_CPUID_MOD_ID_OFFSET] as u32;
+    if fam == 0 {
+        return AmdCpuGeneration::Unknown;
+    }
+    classify_amd_generation(fam, model)
 }
 
 pub fn detect_amd_generation_from_cpuinfo(cpuinfo: &str) -> AmdCpuGeneration {
@@ -143,11 +225,7 @@ pub fn detect_amd_generation_from_cpuinfo(cpuinfo: &str) -> AmdCpuGeneration {
     }
 
     match (family, model) {
-        (Some(25), Some(m)) if m <= 0x0f => AmdCpuGeneration::Milan,
-        (Some(25), Some(m)) if (0x10..=0x1f).contains(&m) || (0xa0..=0xaf).contains(&m) => {
-            AmdCpuGeneration::Genoa
-        }
-        (Some(26), Some(_)) => AmdCpuGeneration::Turin,
+        (Some(f), Some(m)) => classify_amd_generation(f, m),
         _ => AmdCpuGeneration::Unknown,
     }
 }
@@ -209,7 +287,7 @@ impl Zeroize for HardwareSealingKey {
 /// closed if status is non-zero, size is invalid, `POLICY.DEBUG != 0`,
 /// `POLICY.MIGRATE_MA != 0`, `VMPL != 0`, or the launch measurement is all zeros.
 pub fn parse_report_policy_and_measurement(raw_resp: &[u8]) -> Result<(u64, [u8; 48]), String> {
-    let (policy, measurement, _tcb) =
+    let (policy, measurement, _tcb, _committed, _launch) =
         parse_report_security_fields(raw_resp, AmdCpuGeneration::Milan, None)?;
     Ok((policy, measurement))
 }
@@ -232,17 +310,47 @@ pub fn parse_report_and_verify_tcb_with_challenge(
     generation: AmdCpuGeneration,
     expected_user_data: Option<&[u8; 64]>,
 ) -> Result<(u64, [u8; 48], ReportedTcb), String> {
-    let (policy, measurement, tcb) =
+    let (policy, measurement, tcb, committed_tcb, launch_tcb) =
         parse_report_security_fields(raw_resp, generation, expected_user_data)?;
-    tcb.check_min_floor(generation)?;
+
+    if let Some(committed) = committed_tcb {
+        committed.check_floor_with_snp_override(generation, None, "committed")?;
+    }
+    if let Some(launch) = launch_tcb {
+        launch.check_floor_with_snp_override(generation, None, "launch")?;
+    }
+
+    // Match `Elektrine.Security.SevSnp`: Milan hypervisors such as Servury
+    // Blackbox pin `reported_tcb.snp_spl = 23` via `SNP_SET_EXT_CONFIG` for
+    // VCEK stability across PSP updates while running patched firmware
+    // (`committed_tcb.snp_spl >= 24`, `launch_tcb.snp_spl >= 24`, `ucode_spl >= 213`).
+    let reported_min_snp_override =
+        if generation == AmdCpuGeneration::Milan && committed_tcb.is_some() && launch_tcb.is_some()
+        {
+            Some(23)
+        } else {
+            None
+        };
+
+    tcb.check_floor_with_snp_override(generation, reported_min_snp_override, "reported")?;
     Ok((policy, measurement, tcb))
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_report_security_fields(
     raw_resp: &[u8],
     generation: AmdCpuGeneration,
     expected_user_data: Option<&[u8; 64]>,
-) -> Result<(u64, [u8; 48], ReportedTcb), String> {
+) -> Result<
+    (
+        u64,
+        [u8; 48],
+        ReportedTcb,
+        Option<ReportedTcb>,
+        Option<ReportedTcb>,
+    ),
+    String,
+> {
     if raw_resp.len() < SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES {
         return Err(format!(
             "SNP_GET_REPORT response buffer too small ({} bytes)",
@@ -316,8 +424,18 @@ fn parse_report_security_fields(
     }
 
     let tcb = ReportedTcb::from_report_bytes_for_generation(report, generation)?;
+    let committed_tcb = ReportedTcb::from_optional_offset_for_generation(
+        report,
+        REPORT_COMMITTED_TCB_OFFSET,
+        generation,
+    )?;
+    let launch_tcb = ReportedTcb::from_optional_offset_for_generation(
+        report,
+        REPORT_LAUNCH_TCB_OFFSET,
+        generation,
+    )?;
 
-    Ok((policy, measurement, tcb))
+    Ok((policy, measurement, tcb, committed_tcb, launch_tcb))
 }
 
 /// Validates a 64-byte `MSG_KEY_RSP` buffer returned by `SNP_GET_DERIVED_KEY`.
@@ -341,7 +459,7 @@ pub fn parse_derived_key_response(raw_resp: &[u8; 64]) -> Result<Zeroizing<[u8; 
     Ok(key)
 }
 
-/// Derives the VCEK + `GUEST_POLICY | MEASUREMENT` sealing key directly from `/dev/sev-guest`.
+/// Derives the VCEK + `GUEST_POLICY | MEASUREMENT | TCB_VERSION` sealing key directly from `/dev/sev-guest`.
 #[cfg(target_os = "linux")]
 pub fn derive_hardware_sealing_key() -> Result<HardwareSealingKey, String> {
     use std::fs::OpenOptions;
@@ -390,11 +508,19 @@ pub fn derive_hardware_sealing_key() -> Result<HardwareSealingKey, String> {
         ));
     }
 
-    let generation = std::fs::read_to_string("/proc/cpuinfo")
-        .map(|s| detect_amd_generation_from_cpuinfo(&s))
-        .unwrap_or(AmdCpuGeneration::Unknown);
-    let (_policy, measurement, _tcb) =
-        parse_report_and_verify_tcb_with_challenge(&report_resp.data, generation, Some(&user_data))?;
+    let report_gen = detect_amd_generation_from_report_resp(&report_resp.data);
+    let generation = if report_gen != AmdCpuGeneration::Unknown {
+        report_gen
+    } else {
+        std::fs::read_to_string("/proc/cpuinfo")
+            .map(|s| detect_amd_generation_from_cpuinfo(&s))
+            .unwrap_or(AmdCpuGeneration::Unknown)
+    };
+    let (_policy, measurement, _tcb) = parse_report_and_verify_tcb_with_challenge(
+        &report_resp.data,
+        generation,
+        Some(&user_data),
+    )?;
     report_resp.data.zeroize();
     let min_tcb_u64 = generation.min_tcb_u64()?;
 
@@ -561,6 +687,13 @@ mod tests {
             ),
             AmdCpuGeneration::Turin
         );
+        // QEMU `-cpu EPYC-v4` virtualizes family 23 / model 1 in /proc/cpuinfo.
+        assert_eq!(
+            detect_amd_generation_from_cpuinfo(
+                "cpu family\t: 23\nmodel\t\t: 1\nmodel name\t: AMD EPYC-v4 Processor"
+            ),
+            AmdCpuGeneration::Unknown
+        );
 
         // Unknown CPU generation MUST fail closed rather than falling back to a low floor.
         assert!(parse_report_and_verify_tcb(&resp, AmdCpuGeneration::Unknown).is_err());
@@ -576,8 +709,12 @@ mod tests {
             rep[REPORT_DATA_OFFSET..REPORT_DATA_OFFSET + 64].copy_from_slice(&nonce);
         }
         assert!(
-            parse_report_and_verify_tcb_with_challenge(&resp, AmdCpuGeneration::Genoa, Some(&nonce))
-                .is_ok()
+            parse_report_and_verify_tcb_with_challenge(
+                &resp,
+                AmdCpuGeneration::Genoa,
+                Some(&nonce)
+            )
+            .is_ok()
         );
         let wrong_nonce = [0xA5u8; 64];
         assert!(
@@ -587,6 +724,60 @@ mod tests {
                 Some(&wrong_nonce)
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn report_cpuid_and_servury_milan_reported_tcb_pinning() {
+        let meas = [0xEFu8; 48];
+        let mut resp = make_fake_report_resp(0x30000, meas, 0, SEV_SNP_REPORT_BYTES as u32);
+        {
+            let rep = &mut resp[SEV_SNP_RESP_HEADER_BYTES..];
+            // Report version 5 with physical Milan CPUID (family=25, model=1).
+            rep[REPORT_VERSION_OFFSET..REPORT_VERSION_OFFSET + 4]
+                .copy_from_slice(&5u32.to_le_bytes());
+            rep[REPORT_CPUID_FAM_ID_OFFSET] = 25;
+            rep[REPORT_CPUID_MOD_ID_OFFSET] = 1;
+            // Servury Blackbox Milan: reported_tcb pinned to snp=23, committed/launch snp=31, ucode=213.
+            rep[REPORT_REPORTED_TCB_OFFSET..REPORT_REPORTED_TCB_OFFSET + 8]
+                .copy_from_slice(&[4, 0, 0, 0, 0, 0, 23, 213]);
+            rep[REPORT_COMMITTED_TCB_OFFSET..REPORT_COMMITTED_TCB_OFFSET + 8]
+                .copy_from_slice(&[4, 0, 0, 0, 0, 0, 31, 213]);
+            rep[REPORT_LAUNCH_TCB_OFFSET..REPORT_LAUNCH_TCB_OFFSET + 8]
+                .copy_from_slice(&[4, 0, 0, 0, 0, 0, 31, 213]);
+        }
+
+        let generation = detect_amd_generation_from_report_resp(&resp);
+        assert_eq!(generation, AmdCpuGeneration::Milan);
+        assert_eq!(
+            generation.min_tcb_u64().unwrap(),
+            u64::from_le_bytes([4, 0, 0, 0, 0, 0, 23, 213])
+        );
+        assert!(parse_report_and_verify_tcb(&resp, generation).is_ok());
+
+        // Without patched committed/launch TCB, reported snp=23 MUST still fail closed.
+        let mut unpatched = resp.clone();
+        unpatched[SEV_SNP_RESP_HEADER_BYTES + REPORT_COMMITTED_TCB_OFFSET + 6] = 23;
+        assert!(parse_report_and_verify_tcb(&unpatched, generation).is_err());
+
+        let mut missing_committed = resp.clone();
+        missing_committed[SEV_SNP_RESP_HEADER_BYTES + REPORT_COMMITTED_TCB_OFFSET
+            ..SEV_SNP_RESP_HEADER_BYTES + REPORT_COMMITTED_TCB_OFFSET + 8]
+            .fill(0);
+        assert!(parse_report_and_verify_tcb(&missing_committed, generation).is_err());
+
+        // Downgraded microcode MUST still fail even when committed/launch snp=31.
+        let mut bad_ucode = resp.clone();
+        bad_ucode[SEV_SNP_RESP_HEADER_BYTES + REPORT_REPORTED_TCB_OFFSET + 7] = 209;
+        assert!(parse_report_and_verify_tcb(&bad_ucode, generation).is_err());
+
+        // Report version < 3 ignores CPUID bytes and returns Unknown.
+        let mut v2 = resp.clone();
+        v2[SEV_SNP_RESP_HEADER_BYTES..SEV_SNP_RESP_HEADER_BYTES + 4]
+            .copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            detect_amd_generation_from_report_resp(&v2),
+            AmdCpuGeneration::Unknown
         );
     }
 
