@@ -1,0 +1,383 @@
+use std::env;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use data_encoding::{BASE64, HEXLOWER_PERMISSIVE};
+use elektrine_edge::atomine::AtomineEdgeGate;
+use elektrine_edge::attest::{load_tls_spki_sha256, EdgeRuntimeIdentity};
+use elektrine_edge::cache::DEFAULT_CACHE_MAX_BYTES;
+use elektrine_edge::config_sync::{
+    verify_bundle_ed25519, verify_bundle_hmac, verify_platform_cert_ed25519,
+    verify_platform_cert_hmac, write_platform_cert_and_caddy_snippet, ConfigBundle, EdgeMetrics,
+    OriginTable, PlatformCertBundle,
+};
+use elektrine_edge::ech::load_validated_ech_b64;
+use elektrine_edge::proxy::{build_tls_connector, forward_http, serve, EdgeProxyState};
+use elektrine_edge::sni_router::{serve_sni_router, SniRouterState};
+use elektrine_edge::source_token::{
+    ConnSourceMap, EdgeSourceHasher, DEFAULT_SOURCE_TOKEN_EPOCH_SECS,
+};
+use elektrine_edge::tcp_proxy::{
+    bind_tcp_forward_listener, parse_tcp_forwards, serve_tcp_forward, TcpFloodGuard,
+    TcpForwardState,
+};
+use tokio::net::TcpListener;
+use zeroize::Zeroizing;
+
+#[tokio::main]
+async fn main() {
+    let site_name = env::var("EDGE_SITE_NAME").unwrap_or_else(|_| "edge-1".to_string());
+    let listen_addr =
+        env::var("EDGE_LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:18082".to_string());
+    let sni_listen_addr = env::var("EDGE_SNI_LISTEN_ADDR")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let l7_tls_backend =
+        env::var("EDGE_L7_TLS_BACKEND").unwrap_or_else(|_| "127.0.0.1:18443".to_string());
+    let ohttp_key_id: u8 = env::var("EDGE_OHTTP_KEY_ID")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let ech_config_file = env::var("EDGE_ECH_CONFIG_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let ech_env_fallback = env::var("EDGE_ECH_CONFIG_LIST_B64")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let initial_ech_b64 =
+        load_validated_ech_b64(ech_config_file.as_deref(), ech_env_fallback.as_deref());
+    let default_ohttp_upstream = env::var("EDGE_ORIGIN_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let control_plane_url = env::var("EDGE_CONTROL_PLANE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let site_token = env::var("EDGE_SITE_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(Zeroizing::new);
+    let site_hmac_secret = env::var("EDGE_SITE_HMAC_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(Zeroizing::new);
+    let control_plane_ed25519_pubkey = env::var("EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX")
+        .ok()
+        .and_then(|hex| HEXLOWER_PERMISSIVE.decode(hex.trim().as_bytes()).ok())
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+
+    let atomine_gate_enabled = env::var("EDGE_ATOMINE_GATE_ENABLED")
+        .ok()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true);
+    let atomine_difficulty: u8 = env::var("EDGE_ATOMINE_DIFFICULTY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(18);
+    let extra_tls_domains: Vec<String> = env::var("EDGE_EXTRA_TLS_DOMAINS")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let max_connections: usize = env::var("EDGE_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2048);
+    let stream_idle_timeout = Duration::from_secs(
+        env::var("EDGE_STREAM_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(120),
+    );
+    let cache_enabled = env::var("EDGE_CACHE_ENABLED")
+        .ok()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true);
+    let cache_max_bytes: usize = env::var("EDGE_CACHE_MAX_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_CACHE_MAX_BYTES);
+
+    let xdp_enabled = env::var("EDGE_XDP_ENABLED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    if xdp_enabled {
+        let xdp_iface = env::var("EDGE_XDP_INTERFACE").unwrap_or_else(|_| "ens18".to_string());
+        match elektrine_edge::xdp::try_attach_xdp(&xdp_iface, &elektrine_edge::xdp::XdpPolicy::default()) {
+            Ok(fd) => eprintln!("[elektrine-edge] attached eBPF/XDP DDoS guard to {xdp_iface} (fd={fd})"),
+            Err(err) => eprintln!("[elektrine-edge] eBPF/XDP attach skipped on {xdp_iface} (falling back to nftables): {err}"),
+        }
+    }
+    let tcp_forwards_raw = env::var("EDGE_TCP_FORWARDS").unwrap_or_default();
+    let tcp_max_conns_per_ip: usize = env::var("EDGE_TCP_MAX_CONNS_PER_IP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16);
+    let tcp_connects_per_min: u64 = env::var("EDGE_TCP_CONNECTS_PER_MIN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    let tcp_idle_timeout = Duration::from_secs(
+        env::var("EDGE_TCP_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1800),
+    );
+    let platform_cert_dir = env::var("EDGE_PLATFORM_CERT_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let tls_cert_file = env::var("EDGE_TLS_CERT_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let source_token_epoch_secs: u64 = env::var("EDGE_SOURCE_TOKEN_EPOCH_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_SOURCE_TOKEN_EPOCH_SECS);
+    let initial_tls_spki =
+        load_tls_spki_sha256(tls_cert_file.as_deref(), platform_cert_dir.as_deref());
+
+    let shared_identity = Arc::new(RwLock::new(Arc::new(
+        EdgeRuntimeIdentity::generate_with_tls_spki(
+            &site_name,
+            ohttp_key_id,
+            initial_ech_b64,
+            initial_tls_spki,
+        ),
+    )));
+    let origins = Arc::new(RwLock::new(OriginTable::default()));
+    let metrics = Arc::new(EdgeMetrics::default());
+    let atomine_gate = Arc::new(AtomineEdgeGate::generate(atomine_difficulty));
+    let source_hasher = Arc::new(EdgeSourceHasher::generate_with_epoch(
+        site_hmac_secret.clone(),
+        source_token_epoch_secs,
+    ));
+    let conn_sources = Arc::new(ConnSourceMap::default());
+
+    if let (Some(cp_url), Some(token)) = (control_plane_url, site_token) {
+        let id_store = shared_identity.clone();
+        let origins_cloned = origins.clone();
+        let metrics_cloned = metrics.clone();
+        let ech_file_cloned = ech_config_file.clone();
+        let ech_env_cloned = ech_env_fallback.clone();
+        let platform_cert_dir_cloned = platform_cert_dir.clone();
+        let tls_cert_file_cloned = tls_cert_file.clone();
+        tokio::spawn(async move {
+            let tls = build_tls_connector();
+            let host_header = cp_url
+                .split_once("://")
+                .map(|(_, r)| r.split('/').next().unwrap_or("elektrine.com"))
+                .unwrap_or("elektrine.com")
+                .to_string();
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            let mut last_cert_etag: Option<String> = None;
+            let mut warned_cp_loop = false;
+
+            loop {
+                interval.tick().await;
+                let latest_ech = load_validated_ech_b64(
+                    ech_file_cloned.as_deref(),
+                    ech_env_cloned.as_deref(),
+                );
+                let latest_tls_spki = load_tls_spki_sha256(
+                    tls_cert_file_cloned.as_deref(),
+                    platform_cert_dir_cloned.as_deref(),
+                );
+                let current_id = {
+                    let mut guard = id_store.write().expect("identity lock poisoned");
+                    if guard.ech_config_list_b64 != latest_ech
+                        || guard.tls_spki_sha256 != latest_tls_spki
+                    {
+                        *guard = Arc::new(guard.with_updated_bindings(latest_ech, latest_tls_spki));
+                    }
+                    guard.clone()
+                };
+                let ohttp_b64 = BASE64.encode(&current_id.ohttp_key_config_list);
+                let mut hb = serde_json::json!({
+                    "ohttp_key_config_b64": ohttp_b64,
+                    "metrics": metrics_cloned.snapshot(),
+                    "attestation": current_id.signed_live_attestation_json(),
+                });
+                if let Some(ref ech) = current_id.ech_config_list_b64 {
+                    hb["ech_config_list_b64"] = serde_json::Value::String(ech.clone());
+                }
+                let hb_body = serde_json::to_vec(&hb).unwrap_or_default();
+                let auth_headers = vec![
+                    ("authorization".to_string(), format!("Bearer {}", *token)),
+                    ("content-type".to_string(), "application/json".to_string()),
+                ];
+                let _ = forward_http(
+                    &tls,
+                    cp_url.trim_end_matches('/'),
+                    "POST",
+                    "/_edge/site/v1/heartbeat",
+                    &host_header,
+                    &auth_headers,
+                    &hb_body,
+                )
+                .await;
+
+                if let Ok(resp) = forward_http(
+                    &tls,
+                    cp_url.trim_end_matches('/'),
+                    "GET",
+                    "/_edge/config/v1/bundle",
+                    &host_header,
+                    &[("authorization".to_string(), format!("Bearer {}", *token))],
+                    &[],
+                )
+                .await
+                    && resp.status == 200
+                    && let Ok(bundle) = serde_json::from_slice::<ConfigBundle>(&resp.body)
+                {
+                    let hmac_ok = match site_hmac_secret {
+                        Some(ref secret) => resp
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("x-elektrine-edge-sig"))
+                            .is_some_and(|(_, sig)| verify_bundle_hmac(secret, &bundle, sig)),
+                        None => true,
+                    };
+                    let ed25519_ok = match control_plane_ed25519_pubkey {
+                        Some(ref pk) => resp
+                            .headers
+                            .iter()
+                            .find(|(k, _)| {
+                                k.eq_ignore_ascii_case("x-elektrine-edge-ed25519-sig")
+                            })
+                            .is_some_and(|(_, sig)| verify_bundle_ed25519(pk, &bundle, sig)),
+                        None => true,
+                    };
+                    if hmac_ok && ed25519_ok && let Ok(mut guard) = origins_cloned.write() {
+                        let new_table = OriginTable::from_bundle(&bundle);
+                        if !warned_cp_loop && new_table.lookup(&host_header).is_some() {
+                            warned_cp_loop = true;
+                            eprintln!(
+                                "WARNING: EDGE_CONTROL_PLANE_URL host ({host_header}) is in proxied origins; use an unproxied origin hostname or WireGuard IP to avoid self-routing loops after DNS cutover"
+                            );
+                        }
+                        *guard = new_table;
+                    }
+                }
+
+                if let Some(ref cert_dir) = platform_cert_dir_cloned {
+                    let mut cert_headers =
+                        vec![("authorization".to_string(), format!("Bearer {}", *token))];
+                    if let Some(ref etag) = last_cert_etag {
+                        cert_headers.push(("if-none-match".to_string(), format!("\"{etag}\"")));
+                    }
+                    if let Ok(resp) = forward_http(
+                        &tls,
+                        cp_url.trim_end_matches('/'),
+                        "GET",
+                        "/_edge/site/v1/platform-cert",
+                        &host_header,
+                        &cert_headers,
+                        &[],
+                    )
+                    .await
+                        && resp.status == 200
+                        && let Ok(cert_bundle) =
+                            serde_json::from_slice::<PlatformCertBundle>(&resp.body)
+                    {
+                        let cert_hmac_ok = match site_hmac_secret {
+                            Some(ref secret) => resp
+                                .headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("x-elektrine-edge-sig"))
+                                .is_some_and(|(_, sig)| {
+                                    verify_platform_cert_hmac(secret, &cert_bundle, sig)
+                                }),
+                            None => true,
+                        };
+                        let cert_ed_ok = match control_plane_ed25519_pubkey {
+                            Some(ref pk) => resp
+                                .headers
+                                .iter()
+                                .find(|(k, _)| {
+                                    k.eq_ignore_ascii_case("x-elektrine-edge-ed25519-sig")
+                                })
+                                .is_some_and(|(_, sig)| {
+                                    verify_platform_cert_ed25519(pk, &cert_bundle, sig)
+                                }),
+                            None => true,
+                        };
+                        if cert_hmac_ok && cert_ed_ok {
+                            if let Err(err) =
+                                write_platform_cert_and_caddy_snippet(cert_dir, &cert_bundle)
+                            {
+                                eprintln!("elektrine-edge platform cert write failed: {err}");
+                            } else {
+                                last_cert_etag = Some(cert_bundle.etag);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    if let Some(sni_addr) = sni_listen_addr {
+        let sni_listener = TcpListener::bind(&sni_addr)
+            .await
+            .expect("failed to bind EDGE_SNI_LISTEN_ADDR");
+        let sni_state = SniRouterState::new(origins.clone(), metrics.clone(), l7_tls_backend)
+            .with_platform_origin_url(default_ohttp_upstream.as_deref())
+            .with_source_tracking(source_hasher.clone(), conn_sources.clone())
+            .with_limits(max_connections, stream_idle_timeout);
+        tokio::spawn(async move {
+            if let Err(err) = serve_sni_router(sni_listener, sni_state).await {
+                eprintln!("elektrine-edge SNI router exited with error: {err}");
+                std::process::exit(1);
+            }
+        });
+    }
+
+    for rule in parse_tcp_forwards(&tcp_forwards_raw) {
+        let tcp_listener = bind_tcp_forward_listener(rule.listen_port)
+            .await
+            .unwrap_or_else(|err| {
+                eprintln!(
+                    "failed to bind EDGE_TCP_FORWARDS port {}: {err}",
+                    rule.listen_port
+                );
+                std::process::exit(1);
+            });
+        let tcp_state = TcpForwardState::new(
+            rule,
+            source_hasher.clone(),
+            Arc::new(TcpFloodGuard::new(
+                tcp_max_conns_per_ip,
+                tcp_connects_per_min,
+            )),
+            metrics.clone(),
+        )
+        .with_limits(max_connections, tcp_idle_timeout);
+        tokio::spawn(async move {
+            if let Err(err) = serve_tcp_forward(tcp_listener, tcp_state).await {
+                eprintln!("elektrine-edge TCP forwarder exited with error: {err}");
+                std::process::exit(1);
+            }
+        });
+    }
+
+    let listener = TcpListener::bind(&listen_addr)
+        .await
+        .expect("failed to bind EDGE_LISTEN_ADDR");
+    let state =
+        EdgeProxyState::with_shared_identity(shared_identity, origins, metrics, default_ohttp_upstream)
+            .with_atomine_gate(atomine_gate_enabled, atomine_gate)
+            .with_source_tracking(source_hasher, conn_sources)
+            .with_extra_tls_domains(extra_tls_domains)
+            .with_limits(max_connections, stream_idle_timeout)
+            .with_cache(cache_enabled, cache_max_bytes);
+    if let Err(err) = serve(listener, state).await {
+        eprintln!("elektrine-edge exited with error: {err}");
+        std::process::exit(1);
+    }
+}

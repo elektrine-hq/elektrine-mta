@@ -1,0 +1,37 @@
+[package]
+name = "elektrine-edge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Confidential SEV-SNP UKI L7 proxy & OHTTP gateway daemon for Elektrine edge nodes"
+
+[lib]
+name = "elektrine_edge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "elektrine-edge"
+path = "src/main.rs"
+
+[dependencies]
+data-encoding = { workspace = true, features = ["std"] }
+ed25519-dalek.workspace = true
+elektrine-core = { workspace = true, features = ["std"] }
+getrandom = { workspace = true, features = ["std"] }
+hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
+httparse.workspace = true
+libc.workspace = true
+rsa.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+uuid = { workspace = true, features = ["std"] }
+webpki-roots.workspace = true
+zeroize = { workspace = true, features = ["std"] }

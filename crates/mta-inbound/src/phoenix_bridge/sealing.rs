@@ -192,6 +192,14 @@ pub(crate) fn seal_parsed_mime_for_recipient_inner(
     let from_str = parsed.from.as_deref().unwrap_or(mail_from);
     let to_str = parsed.to.as_deref().unwrap_or(rcpt);
     let subject_str = parsed.subject.as_deref().unwrap_or("");
+    let header_date = parsed
+        .headers_map
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("date"))
+        .and_then(|(_, v)| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let received_at = crate::attestation::format_utc_iso8601(SystemTime::now());
 
     let mut att_list = Vec::with_capacity(parsed.attachments.len());
     let mut sealed_attachments = JsonMap::new();
@@ -260,6 +268,10 @@ pub(crate) fn seal_parsed_mime_for_recipient_inner(
     );
     msg_map.insert("bcc".into(), JsonValue::Null);
     msg_map.insert("subject".into(), JsonValue::String(subject_str.to_string()));
+    msg_map.insert("received_at".into(), JsonValue::String(received_at.clone()));
+    if let Some(d) = header_date {
+        msg_map.insert("date".into(), JsonValue::String(d.to_string()));
+    }
     msg_map.insert(
         "text_body".into(),
         parsed
@@ -324,6 +336,10 @@ pub(crate) fn seal_parsed_mime_for_recipient_inner(
     preview_map.insert("to".into(), JsonValue::String(to_str.to_string()));
     preview_map.insert("subject".into(), JsonValue::String(subject_str.to_string()));
     preview_map.insert("snippet".into(), JsonValue::String(parsed.snippet.clone()));
+    preview_map.insert("received_at".into(), JsonValue::String(received_at));
+    if let Some(d) = header_date {
+        preview_map.insert("date".into(), JsonValue::String(d.to_string()));
+    }
     preview_map.insert(
         "message_id".into(),
         parsed

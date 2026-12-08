@@ -12,5 +12,6 @@ pub use oracle::{
     parse_monarch_share_token, reshare_monarch_tokens,
 };
 pub use ram::{
-    drop_privileges_if_root, first_non_empty_env, harden_cli_core_and_dumpable, harden_process_ram,
+    RuntimeInvariants, collect_runtime_invariants, drop_privileges_if_root, first_non_empty_env,
+    harden_cli_core_and_dumpable, harden_process_ram,
 };

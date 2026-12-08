@@ -1,0 +1,587 @@
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use data_encoding::HEXLOWER;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+pub const RUNTIME_INVARIANTS_VERSION: &str = "zero-log-invariants-v1";
+
+pub const FORBIDDEN_SHELL_PATHS: &[&str] = &[
+    "/bin/sh",
+    "/bin/bash",
+    "/bin/dash",
+    "/bin/ash",
+    "/usr/bin/zsh",
+    "/usr/sbin/sshd",
+    "/sbin/sshd",
+    "/usr/bin/ssh",
+    "/usr/bin/dropbear",
+];
+
+pub const FORBIDDEN_TELEMETRY_PORTS: &[u16] = &[
+    514,   // syslog (UDP/TCP)
+    2003,  // Graphite plaintext
+    2004,  // Graphite pickle
+    4317,  // OpenTelemetry OTLP gRPC
+    4318,  // OpenTelemetry OTLP HTTP
+    5044,  // Logstash Beats
+    6514,  // syslog over TLS
+    8125,  // StatsD
+    9090,  // Prometheus
+    9200,  // Elasticsearch HTTP
+    9300,  // Elasticsearch transport
+    24224, // Fluentd
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeInvariants {
+    pub version: String,
+    pub zero_writable_block_mounts: bool,
+    pub writable_non_tmpfs_mounts: Vec<String>,
+    pub swap_total_kb: u64,
+    pub zero_swap: bool,
+    pub zero_shell_or_ssh_binaries: bool,
+    pub found_shell_paths: Vec<String>,
+    pub zero_unauthorized_outbound_sockets: bool,
+    pub unauthorized_outbound_ports: Vec<u16>,
+    pub all_passed: bool,
+    pub invariants_digest_hex: String,
+}
+
+impl RuntimeInvariants {
+    pub fn from_inputs(
+        proc_mounts: &str,
+        proc_meminfo: &str,
+        present_shell_paths: &[&str],
+        proc_net_contents: &[&str],
+    ) -> Self {
+        let (zero_writable_block_mounts, writable_non_tmpfs_mounts) =
+            audit_proc_mounts(proc_mounts);
+        let swap_total_kb = parse_proc_meminfo_swap_kb(proc_meminfo);
+        let zero_swap = swap_total_kb == 0;
+        let (zero_shell_or_ssh_binaries, found_shell_paths) =
+            audit_shell_paths(present_shell_paths);
+        let (zero_unauthorized_outbound_sockets, unauthorized_outbound_ports) =
+            audit_proc_net_outbound_sockets(proc_net_contents);
+        let all_passed = zero_writable_block_mounts
+            && zero_swap
+            && zero_shell_or_ssh_binaries
+            && zero_unauthorized_outbound_sockets;
+
+        let mut inv = Self {
+            version: String::from(RUNTIME_INVARIANTS_VERSION),
+            zero_writable_block_mounts,
+            writable_non_tmpfs_mounts,
+            swap_total_kb,
+            zero_swap,
+            zero_shell_or_ssh_binaries,
+            found_shell_paths,
+            zero_unauthorized_outbound_sockets,
+            unauthorized_outbound_ports,
+            all_passed,
+            invariants_digest_hex: String::new(),
+        };
+        inv.invariants_digest_hex = inv.compute_digest_hex();
+        inv
+    }
+
+    pub fn canonical_digest_input(&self) -> String {
+        let mut mounts = self.writable_non_tmpfs_mounts.clone();
+        mounts.sort();
+        mounts.dedup();
+
+        let mut shells = self.found_shell_paths.clone();
+        shells.sort();
+        shells.dedup();
+
+        let mut ports = self.unauthorized_outbound_ports.clone();
+        ports.sort_unstable();
+        ports.dedup();
+        let ports_str: Vec<String> = ports.iter().map(u16::to_string).collect();
+
+        format!(
+            "{version}\n\
+             all_passed={all_passed}\n\
+             found_shell_paths={found_shell_paths}\n\
+             swap_total_kb={swap_total_kb}\n\
+             unauthorized_outbound_ports={unauthorized_outbound_ports}\n\
+             writable_non_tmpfs_mounts={writable_non_tmpfs_mounts}\n\
+             zero_shell_or_ssh_binaries={zero_shell_or_ssh_binaries}\n\
+             zero_swap={zero_swap}\n\
+             zero_unauthorized_outbound_sockets={zero_unauthorized_outbound_sockets}\n\
+             zero_writable_block_mounts={zero_writable_block_mounts}\n",
+            version = self.version,
+            all_passed = self.all_passed,
+            found_shell_paths = shells.join(","),
+            swap_total_kb = self.swap_total_kb,
+            unauthorized_outbound_ports = ports_str.join(","),
+            writable_non_tmpfs_mounts = mounts.join(","),
+            zero_shell_or_ssh_binaries = self.zero_shell_or_ssh_binaries,
+            zero_swap = self.zero_swap,
+            zero_unauthorized_outbound_sockets = self.zero_unauthorized_outbound_sockets,
+            zero_writable_block_mounts = self.zero_writable_block_mounts,
+        )
+    }
+
+    pub fn compute_digest_hex(&self) -> String {
+        let canonical = self.canonical_digest_input();
+        let digest = Sha256::digest(canonical.as_bytes());
+        HEXLOWER.encode(&digest)
+    }
+
+    pub fn verify_digest(&self) -> bool {
+        if self.version != RUNTIME_INVARIANTS_VERSION {
+            return false;
+        }
+        let expected_all = self.zero_writable_block_mounts
+            && self.zero_swap
+            && self.zero_shell_or_ssh_binaries
+            && self.zero_unauthorized_outbound_sockets;
+        if self.all_passed != expected_all {
+            return false;
+        }
+        if self.zero_writable_block_mounts != self.writable_non_tmpfs_mounts.is_empty() {
+            return false;
+        }
+        if self.zero_swap != (self.swap_total_kb == 0) {
+            return false;
+        }
+        if self.zero_shell_or_ssh_binaries != self.found_shell_paths.is_empty() {
+            return false;
+        }
+        if self.zero_unauthorized_outbound_sockets != self.unauthorized_outbound_ports.is_empty() {
+            return false;
+        }
+        let expected = self.compute_digest_hex();
+        let actual = self.invariants_digest_hex.as_bytes();
+        let expected_bytes = expected.as_bytes();
+        actual.len() == expected_bytes.len() && bool::from(actual.ct_eq(expected_bytes))
+    }
+}
+
+struct MountEntry<'a> {
+    device: &'a str,
+    mount_point: &'a str,
+    fstype: &'a str,
+    options: &'a str,
+}
+
+pub fn audit_proc_mounts(content: &str) -> (bool, Vec<String>) {
+    let mut mounts = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(device) = parts.next() else { continue };
+        let Some(mount_point) = parts.next() else {
+            continue;
+        };
+        let Some(fstype) = parts.next() else { continue };
+        let Some(options) = parts.next() else {
+            continue;
+        };
+        mounts.push(MountEntry {
+            device,
+            mount_point,
+            fstype,
+            options,
+        });
+    }
+
+    let mut writable = Vec::new();
+    for entry in &mounts {
+        let is_ro = entry.options.split(',').any(|o| o == "ro");
+        let is_rw = entry.options.split(',').any(|o| o == "rw") || !is_ro;
+        if !is_rw {
+            continue;
+        }
+
+        if is_persistent_block_device(entry.device) {
+            writable.push(entry.mount_point.to_string());
+        } else if entry.fstype == "overlay" {
+            if !overlay_upper_is_volatile(entry.options, &mounts) {
+                writable.push(entry.mount_point.to_string());
+            }
+        } else if !is_allowed_volatile_or_pseudo_fs(entry.fstype) {
+            writable.push(entry.mount_point.to_string());
+        }
+    }
+
+    writable.sort();
+    writable.dedup();
+    (writable.is_empty(), writable)
+}
+
+fn is_persistent_block_device(device: &str) -> bool {
+    device.starts_with("/dev/sd")
+        || device.starts_with("/dev/vd")
+        || device.starts_with("/dev/nvme")
+        || device.starts_with("/dev/mmcblk")
+        || device.starts_with("/dev/xvd")
+        || device.starts_with("/dev/mapper/")
+        || device.starts_with("/dev/dm-")
+        || device.starts_with("/dev/md")
+}
+
+fn is_allowed_volatile_or_pseudo_fs(fstype: &str) -> bool {
+    fstype.starts_with("cgroup")
+        || matches!(
+            fstype,
+            "tmpfs"
+                | "ramfs"
+                | "rootfs"
+                | "proc"
+                | "sysfs"
+                | "devtmpfs"
+                | "devpts"
+                | "securityfs"
+                | "efivarfs"
+                | "squashfs"
+                | "erofs"
+                | "pstore"
+                | "bpf"
+                | "tracefs"
+                | "debugfs"
+                | "configfs"
+                | "fusectl"
+                | "mqueue"
+                | "hugetlbfs"
+                | "autofs"
+                | "nsfs"
+                | "binfmt_misc"
+                | "selinuxfs"
+        )
+}
+
+fn overlay_upper_is_volatile(options: &str, mounts: &[MountEntry<'_>]) -> bool {
+    let Some(upper_path) = options
+        .split(',')
+        .find_map(|opt| opt.strip_prefix("upperdir="))
+        .filter(|p| !p.is_empty())
+    else {
+        return false;
+    };
+
+    let mut best_len = 0usize;
+    let mut best_fs: Option<&str> = None;
+    for entry in mounts {
+        if entry.fstype == "overlay" {
+            continue;
+        }
+        let mp = entry.mount_point;
+        let matches = mp == "/"
+            || upper_path == mp
+            || upper_path
+                .strip_prefix(mp)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if matches && mp.len() >= best_len {
+            best_len = mp.len();
+            best_fs = Some(entry.fstype);
+        }
+    }
+
+    matches!(best_fs, Some("tmpfs" | "ramfs"))
+}
+
+pub fn parse_proc_meminfo_swap_kb(content: &str) -> u64 {
+    for line in content.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("SwapTotal:") {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|num| num.parse::<u64>().ok())
+                .unwrap_or(u64::MAX);
+        }
+    }
+    0
+}
+
+pub fn audit_shell_paths(present_paths: &[&str]) -> (bool, Vec<String>) {
+    let mut found = Vec::new();
+    for raw in present_paths {
+        let trimmed = raw.trim();
+        if FORBIDDEN_SHELL_PATHS.contains(&trimmed) {
+            found.push(trimmed.to_string());
+        }
+    }
+    found.sort();
+    found.dedup();
+    (found.is_empty(), found)
+}
+
+pub fn audit_proc_net_outbound_sockets(proc_net_contents: &[&str]) -> (bool, Vec<u16>) {
+    let mut ports = Vec::new();
+    for content in proc_net_contents {
+        for line in content.lines() {
+            let mut cols = line.split_whitespace();
+            let Some(sl) = cols.next() else { continue };
+            if !sl.ends_with(':') {
+                continue;
+            }
+            let Some(_local_addr) = cols.next() else {
+                continue;
+            };
+            let Some(rem_addr) = cols.next() else {
+                continue;
+            };
+            let Some(st_hex) = cols.next() else {
+                continue;
+            };
+            let Some((_rem_ip, rem_port_hex)) = rem_addr.rsplit_once(':') else {
+                continue;
+            };
+            let Ok(rem_port) = u16::from_str_radix(rem_port_hex, 16) else {
+                continue;
+            };
+            let Ok(state) = u8::from_str_radix(st_hex, 16) else {
+                continue;
+            };
+            // 0x01 = ESTABLISHED (TCP or connected UDP), 0x02 = SYN_SENT, 0x07 = UDP with remote port
+            if rem_port != 0
+                && matches!(state, 0x01 | 0x02 | 0x07)
+                && FORBIDDEN_TELEMETRY_PORTS.contains(&rem_port)
+            {
+                ports.push(rem_port);
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    (ports.is_empty(), ports)
+}
+
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub fn collect_live_runtime_invariants() -> RuntimeInvariants {
+    let proc_mounts = std::fs::read_to_string("/proc/mounts")
+        .unwrap_or_else(|_| String::from("/dev/unknown / unknown rw 0 0\n"));
+
+    let proc_meminfo = match std::fs::read_to_string("/proc/meminfo") {
+        Ok(content) if content.contains("SwapTotal:") => content,
+        _ => format!("SwapTotal: {} kB\n", u64::MAX),
+    };
+
+    let present_shells: Vec<&str> = FORBIDDEN_SHELL_PATHS
+        .iter()
+        .copied()
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .collect();
+
+    let mut proc_net_owned = Vec::new();
+    for path in [
+        "/proc/net/tcp",
+        "/proc/net/tcp6",
+        "/proc/net/udp",
+        "/proc/net/udp6",
+    ] {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            proc_net_owned.push(content);
+        }
+    }
+    let proc_net_refs: Vec<&str> = proc_net_owned.iter().map(String::as_str).collect();
+
+    RuntimeInvariants::from_inputs(&proc_mounts, &proc_meminfo, &present_shells, &proc_net_refs)
+}
+
+#[cfg(all(feature = "std", not(target_os = "linux")))]
+pub fn collect_live_runtime_invariants() -> RuntimeInvariants {
+    RuntimeInvariants::from_inputs("", "SwapTotal: 0 kB\n", &[], &[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLEAN_MOUNTS: &str = "\
+rootfs / rootfs rw 0 0
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
+devtmpfs /dev devtmpfs rw,nosuid,size=4096k,mode=755 0 0
+devpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620 0 0
+tmpfs /run tmpfs rw,nosuid,nodev,mode=755 0 0
+ramfs /run/secrets ramfs rw,relatime 0 0
+cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime 0 0
+securityfs /sys/kernel/security securityfs rw,nosuid,nodev,noexec,relatime 0 0
+efivarfs /sys/firmware/efi/efivars efivarfs ro,nosuid,nodev,noexec,relatime 0 0
+/dev/loop0 /ro squashfs ro,relatime 0 0
+/dev/vda1 /boot vfat ro,relatime 0 0
+overlay / overlay rw,relatime,lowerdir=/ro,upperdir=/run/upper,workdir=/run/work 0 0
+";
+
+    const CLEAN_MEMINFO: &str = "\
+MemTotal:       16384000 kB
+MemFree:        12000000 kB
+SwapCached:            0 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+";
+
+    const CLEAN_PROC_NET: &str = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1001 1
+   1: 0A000002:C350 01010101:01BB 01 00000000:00000000 00:00000000 00000000     0        0 1002 1
+";
+
+    #[test]
+    fn clean_uki_inputs_pass_all_invariants_and_verify_digest() {
+        let inv =
+            RuntimeInvariants::from_inputs(CLEAN_MOUNTS, CLEAN_MEMINFO, &[], &[CLEAN_PROC_NET]);
+        assert_eq!(inv.version, RUNTIME_INVARIANTS_VERSION);
+        assert!(inv.zero_writable_block_mounts);
+        assert!(inv.writable_non_tmpfs_mounts.is_empty());
+        assert_eq!(inv.swap_total_kb, 0);
+        assert!(inv.zero_swap);
+        assert!(inv.zero_shell_or_ssh_binaries);
+        assert!(inv.found_shell_paths.is_empty());
+        assert!(inv.zero_unauthorized_outbound_sockets);
+        assert!(inv.unauthorized_outbound_ports.is_empty());
+        assert!(inv.all_passed);
+        assert_eq!(inv.invariants_digest_hex.len(), 64);
+        assert!(inv.verify_digest());
+
+        // Cross-language golden vector (verified identically in maid-node & Elixir).
+        assert_eq!(
+            inv.invariants_digest_hex,
+            "a7a33cd6da76a6cd3ba3622ba8d895149c61c8473fd2511b018952ffabf81875"
+        );
+
+        let dirty = RuntimeInvariants::from_inputs(
+            "/dev/vda1 / ext4 rw 0 0\n/dev/nvme0n1p1 /var/log xfs rw 0 0\n",
+            "SwapTotal: 2048 kB\n",
+            &["/usr/sbin/sshd", "/bin/sh"],
+            &["   0: 0A000002:9000 C0A8010A:1972 01 0:0 0:0 0 0 0 1 1\n\
+                1: 0A000002:9001 C0A8010A:0202 07 0:0 0:0 0 0 0 2 1\n"],
+        );
+        assert!(!dirty.all_passed);
+        assert!(dirty.verify_digest());
+        assert_eq!(
+            dirty.invariants_digest_hex,
+            "6642c871e4dd77e1ef54221b12b3b7ce0c10fa7c386f40f2d43841e4cec2b9bc"
+        );
+    }
+
+    #[test]
+    fn audit_proc_mounts_catches_writable_block_devices_and_non_tmpfs_overlays() {
+        let dirty = "\
+/dev/sda1 / ext4 rw,relatime 0 0
+/dev/vdb /var/log xfs rw,noatime 0 0
+/dev/nvme0n1p2 /data btrfs rw 0 0
+/dev/mmcblk0p2 /mnt/sd ext4 rw 0 0
+/dev/xvda1 /srv ext4 rw 0 0
+/dev/mapper/vg-root /opt ext4 rw 0 0
+/dev/vdc1 /ro-disk ext4 ro,relatime 0 0
+tmpfs /run tmpfs rw 0 0
+overlay /merged-bad overlay rw,lowerdir=/ro-disk,upperdir=/var/log/upper 0 0
+overlay /merged-ro overlay ro,lowerdir=/ro-disk,upperdir=/var/log/upper 0 0
+overlay /merged-ok overlay rw,lowerdir=/ro-disk,upperdir=/run/upper 0 0
+";
+        let (ok, bad) = audit_proc_mounts(dirty);
+        assert!(!ok);
+        assert_eq!(
+            bad,
+            alloc::vec![
+                "/",
+                "/data",
+                "/merged-bad",
+                "/mnt/sd",
+                "/opt",
+                "/srv",
+                "/var/log"
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_proc_meminfo_detects_swap_and_malformed_values() {
+        assert_eq!(parse_proc_meminfo_swap_kb(CLEAN_MEMINFO), 0);
+        assert_eq!(
+            parse_proc_meminfo_swap_kb("MemTotal: 4096 kB\nSwapTotal: 2097148 kB\n"),
+            2_097_148
+        );
+        assert_eq!(
+            parse_proc_meminfo_swap_kb("SwapTotal: not-a-number kB\n"),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn audit_shell_paths_detects_forbidden_binaries_and_ignores_benign_ones() {
+        let (ok, found) = audit_shell_paths(&[
+            "/usr/local/bin/elektrine-edge",
+            "/usr/sbin/sshd",
+            "/bin/sh",
+            "/bin/sh",
+            "/usr/bin/dropbear",
+        ]);
+        assert!(!ok);
+        assert_eq!(
+            found,
+            alloc::vec!["/bin/sh", "/usr/bin/dropbear", "/usr/sbin/sshd"]
+        );
+
+        let (ok_clean, found_clean) = audit_shell_paths(&["/usr/local/bin/mta-inbound"]);
+        assert!(ok_clean);
+        assert!(found_clean.is_empty());
+    }
+
+    #[test]
+    fn audit_proc_net_catches_syslog_otlp_prometheus_elastic_and_ignores_listen_and_https() {
+        // 0x0202 = 514, 0x1972 = 6514, 0x10DD = 4317, 0x2382 = 9090, 0x5EA0 = 24224, 0x13B4 = 5044
+        let tcp = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:2382 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 100 1
+   1: 0A000002:9000 C0A8010A:1972 01 00000000:00000000 00:00000000 00000000     0        0 101 1
+   2: 0A000002:9001 C0A8010A:10DD 02 00000000:00000000 00:00000000 00000000     0        0 102 1
+   3: 0A000002:9002 C0A8010A:01BB 01 00000000:00000000 00:00000000 00000000     0        0 103 1
+";
+        let udp = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0A000002:9003 C0A8010A:0202 07 00000000:00000000 00:00000000 00000000     0        0 201 1
+   1: 00000000:00000000000000000000000000000000:9004 00000000000000000000000001000000:5EA0 01 00000000:00000000 00:00000000 00000000 0 0 202 1
+";
+        let (ok, ports) = audit_proc_net_outbound_sockets(&[tcp, udp]);
+        assert!(!ok);
+        assert_eq!(ports, alloc::vec![514, 4317, 6514, 24224]);
+    }
+
+    #[test]
+    fn verify_digest_rejects_tampered_fields_or_inconsistent_flags() {
+        let inv =
+            RuntimeInvariants::from_inputs(CLEAN_MOUNTS, CLEAN_MEMINFO, &[], &[CLEAN_PROC_NET]);
+        assert!(inv.verify_digest());
+
+        let mut tampered_swap = inv.clone();
+        tampered_swap.swap_total_kb = 4096;
+        assert!(!tampered_swap.verify_digest());
+
+        let mut tampered_digest = inv.clone();
+        tampered_digest.invariants_digest_hex = "0".repeat(64);
+        assert!(!tampered_digest.verify_digest());
+
+        let mut forged_flag = RuntimeInvariants::from_inputs(
+            "/dev/vda1 / ext4 rw 0 0\n",
+            CLEAN_MEMINFO,
+            &["/bin/sh"],
+            &[],
+        );
+        assert!(!forged_flag.all_passed);
+        assert!(forged_flag.verify_digest());
+
+        // Attempting to claim all_passed = true even with recomputed digest must fail consistency check.
+        forged_flag.all_passed = true;
+        forged_flag.invariants_digest_hex = forged_flag.compute_digest_hex();
+        assert!(!forged_flag.verify_digest());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn collect_live_runtime_invariants_never_panics_and_verifies_own_digest() {
+        let inv = collect_live_runtime_invariants();
+        assert_eq!(inv.version, RUNTIME_INVARIANTS_VERSION);
+        assert!(inv.verify_digest());
+    }
+}

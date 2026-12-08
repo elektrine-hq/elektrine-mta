@@ -57,7 +57,7 @@ services:
   rspamd:
     <<: *hardened-ram
     user: "11333:10001"
-    mem_limit: 512m
+    mem_limit: ${MTA_BACKUP_RSPAMD_MEM_LIMIT:-384m}
     pids_limit: 128
     group_add:
       - "11333"
@@ -88,7 +88,7 @@ services:
     # Start as root so CAP_IPC_LOCK is in CapEff for mlockall(MCL_CURRENT|MCL_FUTURE)
     # and legacy DKIM reads, then permanently drop to 10001:10001 before serving.
     user: "0:0"
-    mem_limit: 512m
+    mem_limit: ${MTA_BACKUP_OUTBOUND_MEM_LIMIT:-384m}
     pids_limit: 256
     security_opt:
       - no-new-privileges:true
@@ -116,6 +116,7 @@ services:
       - path: ${MTA_OUTBOUND_ENV_FILE:-/opt/elektrine-mta/mta-outbound.env}
         required: false
     environment:
+      MALLOC_ARENA_MAX: "2"
       ELEKTRINE_MX_HOSTNAME: ${ELEKTRINE_MX_HOSTNAME:-mail.elektrine.com}
       ELEKTRINE_MX_ROLE: ${ELEKTRINE_MX_ROLE:-backup}
       ELEKTRINE_PRIMARY_DOMAIN: ${ELEKTRINE_PRIMARY_DOMAIN:-elektrine.com}
@@ -142,7 +143,7 @@ services:
   mta-inbound:
     <<: *hardened-ram
     user: "0:0"
-    mem_limit: 1g
+    mem_limit: ${MTA_BACKUP_INBOUND_MEM_LIMIT:-768m}
     pids_limit: 256
     ulimits:
       memlock:
@@ -182,6 +183,7 @@ services:
       - path: ${MTA_INBOUND_ENV_FILE:-/opt/elektrine-mta/mta-inbound.env}
         required: false
     environment:
+      MALLOC_ARENA_MAX: "2"
       ELEKTRINE_MX_HOSTNAME: ${ELEKTRINE_MX_HOSTNAME:-mail.elektrine.com}
       ELEKTRINE_MX_ROLE: ${ELEKTRINE_MX_ROLE:-backup}
       ELEKTRINE_SMTP_LISTEN_V4: 0.0.0.0:25

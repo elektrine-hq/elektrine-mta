@@ -1237,6 +1237,9 @@ impl MonarchOracleState {
         if let Some(prev_r255_canary) = self.previous_r255_canary_hex() {
             status_obj["monarch_previous_r255_canary"] = json!(prev_r255_canary);
         }
+        let runtime_invariants = crate::ram::collect_runtime_invariants();
+        status_obj["runtime_invariants_digest"] = json!(runtime_invariants.invariants_digest_hex);
+        status_obj["runtime_invariants"] = json!(runtime_invariants);
     }
 }
 
@@ -1997,5 +2000,27 @@ impl MonarchOracleState {
         drop(guard);
 
         (200, json!({"ok": true, "sealed": true}))
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use elektrine_core::runtime_invariants::{RUNTIME_INVARIANTS_VERSION, RuntimeInvariants};
+
+    #[test]
+    fn populate_status_fields_exposes_verified_runtime_invariants() {
+        let state = MonarchOracleState::new(&MonarchBlindOracleConfig::default());
+        let mut status = json!({"ok": true});
+        state.populate_status_fields(&mut status);
+
+        let inv: RuntimeInvariants =
+            serde_json::from_value(status["runtime_invariants"].clone()).expect("valid JSON");
+        assert_eq!(inv.version, RUNTIME_INVARIANTS_VERSION);
+        assert!(inv.verify_digest());
+        assert_eq!(
+            status["runtime_invariants_digest"].as_str(),
+            Some(inv.invariants_digest_hex.as_str())
+        );
     }
 }

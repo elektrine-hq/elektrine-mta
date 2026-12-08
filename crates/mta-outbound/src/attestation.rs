@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use data_encoding::{BASE64, HEXLOWER};
 use ed25519_dalek::{Signer, SigningKey};
+use elektrine_core::runtime_invariants::{RuntimeInvariants, collect_live_runtime_invariants};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::Zeroizing;
@@ -93,11 +94,24 @@ impl OutboundAttestationIdentity {
     }
 
     pub fn build_signed_attestation(&self) -> JsonValue {
+        self.build_signed_attestation_with_invariants(collect_live_runtime_invariants())
+    }
+
+    pub fn build_signed_attestation_with_invariants(
+        &self,
+        runtime_invariants: RuntimeInvariants,
+    ) -> JsonValue {
+        let invariants_digest = runtime_invariants.invariants_digest_hex.clone();
+
         let mut fields = BTreeMap::new();
         fields.insert("boot_id".to_string(), self.boot_id.clone());
         fields.insert("hostname".to_string(), self.hostname.clone());
         fields.insert("public_key".to_string(), self.public_key_b64.clone());
         fields.insert("role".to_string(), self.role.clone());
+        fields.insert(
+            "runtime_invariants_digest".to_string(),
+            invariants_digest.clone(),
+        );
         if let Some(ref seal_digest) = self.seal_key_sha256 {
             fields.insert("seal_key_sha256".to_string(), seal_digest.clone());
             fields.insert(
@@ -120,6 +134,11 @@ impl OutboundAttestationIdentity {
         out.insert("role".into(), json!(self.role));
         out.insert("boot_id".into(), json!(self.boot_id));
         out.insert("public_key".into(), json!(self.public_key_b64));
+        out.insert(
+            "runtime_invariants_digest".into(),
+            json!(invariants_digest),
+        );
+        out.insert("runtime_invariants".into(), json!(runtime_invariants));
         if let Some(ref seal_digest) = self.seal_key_sha256 {
             out.insert("seal_key_sha256".into(), json!(seal_digest));
             out.insert(
@@ -484,6 +503,13 @@ mod tests {
         assert_eq!(att["version"], OUTBOUND_ATTESTATION_VERSION);
         assert_eq!(att["hostname"], "mx.elektrine.com");
         assert_eq!(att["role"], "primary");
+        let parsed_inv: RuntimeInvariants =
+            serde_json::from_value(att["runtime_invariants"].clone()).unwrap();
+        assert!(parsed_inv.verify_digest());
+        assert_eq!(
+            att["runtime_invariants_digest"].as_str().unwrap(),
+            parsed_inv.invariants_digest_hex
+        );
 
         let mut att_fields = BTreeMap::new();
         att_fields.insert("boot_id".into(), att["boot_id"].as_str().unwrap().into());
@@ -493,6 +519,10 @@ mod tests {
             att["public_key"].as_str().unwrap().into(),
         );
         att_fields.insert("role".into(), att["role"].as_str().unwrap().into());
+        att_fields.insert(
+            "runtime_invariants_digest".into(),
+            att["runtime_invariants_digest"].as_str().unwrap().into(),
+        );
         if let Some(report) = att.get("sev_snp_report").and_then(|v| v.as_str()) {
             att_fields.insert("sev_snp_report".into(), report.into());
         }
@@ -503,6 +533,16 @@ mod tests {
         let att_sig = Signature::from_slice(&att_sig_raw).unwrap();
         vk.verify(att_canonical.as_bytes(), &att_sig)
             .expect("valid outbound attestation signature");
+
+        let mut tampered_att_fields = att_fields.clone();
+        tampered_att_fields.insert("runtime_invariants_digest".into(), "0".repeat(64));
+        let tampered_att_canonical =
+            build_canonical_payload(OUTBOUND_ATTESTATION_VERSION, &tampered_att_fields);
+        assert!(
+            vk.verify(tampered_att_canonical.as_bytes(), &att_sig)
+                .is_err(),
+            "tampered runtime_invariants_digest must fail verification"
+        );
 
         let receipt =
             identity.sign_send_receipt_at("<msg-123@elektrine.com>", "2026-12-04T12:00:00Z");

@@ -80,6 +80,8 @@ pub struct HttpApiMetrics {
     pub sent_ok_total: AtomicU64,
     pub sent_error_total: AtomicU64,
     pub deferred_in_ram_total: AtomicU64,
+    pub stealth_deferred_total: AtomicU64,
+    pub stealth_cover_sent_total: AtomicU64,
     pub deferral_dropped_total: AtomicU64,
     pub dkim_sync_ok_total: AtomicU64,
     pub dkim_sync_error_total: AtomicU64,
@@ -90,9 +92,67 @@ pub struct HttpApiMetrics {
 pub struct LoadedDomainDkim {
     pub domain: String,
     pub selector: String,
-    pub rsa_key: RsaKey<MailSha256>,
+    rsa_key: std::sync::RwLock<Option<RsaKey<MailSha256>>>,
     pub public_key_pem: String,
     pub dns_txt_value: String,
+}
+
+impl LoadedDomainDkim {
+    pub(crate) fn new(
+        domain: String,
+        selector: String,
+        rsa_key: RsaKey<MailSha256>,
+        public_key_pem: String,
+        dns_txt_value: String,
+    ) -> Self {
+        Self {
+            domain,
+            selector,
+            rsa_key: std::sync::RwLock::new(Some(rsa_key)),
+            public_key_pem,
+            dns_txt_value,
+        }
+    }
+
+    /// Explicitly removes and drops the in-RAM RSA private signing key so
+    /// `rsa::PrivateKey::drop` (`ZeroizeOnDrop`) wipes `d`, primes, and CRT
+    /// precomputed factors immediately upon key rotation or domain deletion.
+    pub fn zeroize_private_key(&self) {
+        let taken = {
+            let mut guard = self.rsa_key.write().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        drop(taken);
+        compiler_fence(Ordering::SeqCst);
+    }
+
+    pub fn is_zeroized(&self) -> bool {
+        let guard = self.rsa_key.read().unwrap_or_else(|e| e.into_inner());
+        guard.is_none()
+    }
+
+    pub fn sign_dkim_header(&self, headers: &[&str], mime: &[u8]) -> Result<String, String> {
+        let guard = self
+            .rsa_key
+            .read()
+            .map_err(|_| "DKIM key lock poisoned".to_string())?;
+        let Some(ref key) = *guard else {
+            return Err("DKIM signing key has been rotated and zeroized".to_string());
+        };
+        DkimSigner::from_key(RsaSigningKeyRef(key))
+            .domain(&self.domain)
+            .selector(&self.selector)
+            .headers(headers.iter().copied())
+            .sign(mime)
+            .map(|sig| sig.to_header())
+            .map_err(|e| format!("DKIM signing failed: {e}"))
+    }
+}
+
+impl Drop for LoadedDomainDkim {
+    fn drop(&mut self) {
+        self.zeroize_private_key();
+    }
 }
 
 /// Shared encrypted MIME payload stored in the in-RAM deferral ring so a
@@ -423,10 +483,34 @@ impl HttpRamDeferralRing {
         max_per_domain: usize,
     ) -> Option<PoppedDeferredItem> {
         let now = Instant::now();
-        let idx = self.items.iter().position(|item| {
-            item.due_at <= now
-                && domain_inflight.get(&item.domain_tag).copied().unwrap_or(0) < max_per_domain
-        })?;
+        let eligible_indices: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                if item.due_at <= now
+                    && domain_inflight.get(&item.domain_tag).copied().unwrap_or(0) < max_per_domain
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if eligible_indices.is_empty() {
+            return None;
+        }
+        let chosen_pos = if eligible_indices.len() == 1 {
+            0
+        } else {
+            let mut rnd = [0u8; 8];
+            if getrandom::fill(&mut rnd).is_ok() {
+                (u64::from_le_bytes(rnd) as usize) % eligible_indices.len()
+            } else {
+                0
+            }
+        };
+        let idx = eligible_indices[chosen_pos];
         let mut entry = self.items.remove(idx)?;
         self.total_envelope_bytes = self
             .total_envelope_bytes
@@ -477,6 +561,7 @@ mod mime_builder;
 mod mta_sts;
 
 pub(crate) use http_server::*;
+pub use http_server::is_valid_ephemeral_dkim_selector;
 pub(crate) use mime_builder::*;
 pub use monarch::{
     DEFAULT_BLIND_ORACLE_BURST, DEFAULT_BLIND_ORACLE_RPS, MAX_BLIND_EVAL_BATCH_SIZE,
@@ -504,6 +589,7 @@ pub struct PhoenixOutboundServer {
     dkim_dir: Option<PathBuf>,
     dkim_keys: RwLock<HashMap<String, Arc<LoadedDomainDkim>>>,
     dkim_write_mutex: Mutex<()>,
+    allow_primary_ephemeral_dkim_rotation: bool,
     rspamd_socket_path: Option<PathBuf>,
     outbound_rspamd_fail_open: bool,
     resolver: TokioResolver,
@@ -525,6 +611,41 @@ pub struct PhoenixOutboundServer {
     pub attestation_identity: Arc<crate::attestation::OutboundAttestationIdentity>,
     pub monarch: MonarchOracleState,
     pub oracle_only: bool,
+    stealth_cover: StealthCoverConfig,
+    stealth_cover_last_enqueued: Mutex<Option<Instant>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StealthCoverConfig {
+    pub(crate) interval_secs: u64,
+    pub(crate) sink_addr: Option<String>,
+    pub(crate) from_addr: String,
+    pub(crate) target_bucket_bytes: usize,
+}
+
+impl StealthCoverConfig {
+    pub(crate) fn from_env(primary_domain: &str) -> Self {
+        let interval_secs = std::env::var("STEALTH_COVER_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|v| if v == 0 { 0 } else { v.clamp(60, 3600) })
+            .unwrap_or(0);
+        let sink_addr = std::env::var("STEALTH_COVER_SINK_ADDR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && v.contains('@'));
+        let from_addr = std::env::var("STEALTH_COVER_FROM_ADDR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && v.contains('@'))
+            .unwrap_or_else(|| format!("cover@{primary_domain}"));
+        Self {
+            interval_secs,
+            sink_addr,
+            from_addr,
+            target_bucket_bytes: 8192,
+        }
+    }
 }
 
 pub const MAX_HTTP_API_CONCURRENT_CONNECTIONS: usize = 128;
@@ -542,6 +663,16 @@ pub fn parse_dnssec_validate_env(val: Option<&str>) -> bool {
     !matches!(
         trimmed.to_ascii_lowercase().as_str(),
         "0" | "false" | "no" | "off"
+    )
+}
+
+pub fn parse_allow_primary_ephemeral_dkim_env(val: Option<&str>) -> bool {
+    let Some(raw) = val else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
     )
 }
 
@@ -672,6 +803,7 @@ pub enum SendDispatchOutcome {
     DeferredInRam {
         message_id: String,
         content_sha256: Option<String>,
+        stealth_window_ms: Option<u64>,
     },
 }
 
@@ -695,6 +827,7 @@ pub struct PhoenixOutboundConfig {
     pub bind_ipv4: Option<IpAddr>,
     pub bind_ipv6: Option<IpAddr>,
     pub smtp_port_override: Option<u16>,
+    pub allow_primary_ephemeral_dkim_rotation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -737,6 +870,7 @@ impl PhoenixOutboundServer {
                 bind_ipv4: None,
                 bind_ipv6: None,
                 smtp_port_override: None,
+                allow_primary_ephemeral_dkim_rotation: false,
             },
             monarch,
         )
@@ -897,6 +1031,12 @@ impl PhoenixOutboundServer {
             dkim_dir: effective_dkim_dir,
             dkim_keys: RwLock::new(initial_keys),
             dkim_write_mutex: Mutex::new(()),
+            allow_primary_ephemeral_dkim_rotation: cfg.allow_primary_ephemeral_dkim_rotation
+                || parse_allow_primary_ephemeral_dkim_env(
+                    std::env::var("ELEKTRINE_ALLOW_PRIMARY_EPHEMERAL_DKIM_ROTATION")
+                        .ok()
+                        .as_deref(),
+                ),
             rspamd_socket_path: effective_rspamd_socket,
             outbound_rspamd_fail_open,
             resolver,
@@ -917,6 +1057,8 @@ impl PhoenixOutboundServer {
             attestation_identity: Arc::new(attestation_identity),
             monarch: MonarchOracleState::new(&monarch),
             oracle_only: monarch.oracle_only,
+            stealth_cover: StealthCoverConfig::from_env(&cfg.primary_domain.to_ascii_lowercase()),
+            stealth_cover_last_enqueued: Mutex::new(None),
         });
 
         Ok(srv)
@@ -1090,8 +1232,25 @@ impl PhoenixOutboundServer {
         selector: &str,
         private_key_pem: &str,
     ) -> Result<Arc<LoadedDomainDkim>, DkimDomainError> {
+        self.upsert_dkim_domain_with_options(domain, selector, private_key_pem, false)
+            .await
+    }
+
+    pub async fn upsert_dkim_domain_with_options(
+        &self,
+        domain: &str,
+        selector: &str,
+        private_key_pem: &str,
+        ephemeral_rotation: bool,
+    ) -> Result<Arc<LoadedDomainDkim>, DkimDomainError> {
         let clean_domain = sanitize_domain_name(domain).map_err(DkimDomainError::Invalid)?;
         let clean_selector = sanitize_selector_name(selector).map_err(DkimDomainError::Invalid)?;
+        if ephemeral_rotation && !is_valid_ephemeral_dkim_selector(&clean_selector) {
+            return Err(DkimDomainError::Invalid(
+                "ephemeral_rotation requires daily selector matching ^d[0-9]{8}(-r[0-9]+)?$"
+                    .to_string(),
+            ));
+        }
         let loaded = Arc::new(
             parse_loaded_dkim_key(&clean_domain, &clean_selector, private_key_pem.as_bytes())
                 .map_err(DkimDomainError::Invalid)?,
@@ -1112,9 +1271,11 @@ impl PhoenixOutboundServer {
                 {
                     return Ok(existing);
                 }
-                return Err(DkimDomainError::Forbidden(
-                    "cannot overwrite primary domain DKIM key".to_string(),
-                ));
+                if !(ephemeral_rotation && self.allow_primary_ephemeral_dkim_rotation) {
+                    return Err(DkimDomainError::Forbidden(
+                        "cannot overwrite primary domain DKIM key".to_string(),
+                    ));
+                }
             }
         }
 
@@ -1136,8 +1297,14 @@ impl PhoenixOutboundServer {
             .map_err(|e| DkimDomainError::Invalid(format!("failed to persist DKIM key: {e}")))?;
         }
 
-        let mut guard = self.dkim_keys.write().await;
-        guard.insert(clean_domain, Arc::clone(&loaded));
+        let previous = {
+            let mut guard = self.dkim_keys.write().await;
+            guard.insert(clean_domain, Arc::clone(&loaded))
+        };
+        if let Some(old_dkim) = previous {
+            old_dkim.zeroize_private_key();
+            drop(old_dkim);
+        }
         Ok(loaded)
     }
 
@@ -1167,8 +1334,17 @@ impl PhoenixOutboundServer {
             .map_err(|e| DkimDomainError::Invalid(format!("DKIM delete task failed: {e}")))?
             .map_err(|e| DkimDomainError::Invalid(format!("failed to delete DKIM key: {e}")))?;
         }
-        let mut guard = self.dkim_keys.write().await;
-        Ok(guard.remove(&clean_domain).is_some())
+        let removed = {
+            let mut guard = self.dkim_keys.write().await;
+            guard.remove(&clean_domain)
+        };
+        if let Some(old_dkim) = removed {
+            old_dkim.zeroize_private_key();
+            drop(old_dkim);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub async fn serve_http(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
@@ -1180,6 +1356,7 @@ impl PhoenixOutboundServer {
                 let mut ticker = tokio::time::interval(Duration::from_millis(250));
                 loop {
                     ticker.tick().await;
+                    bg_self.maybe_enqueue_stealth_cover().await;
                     bg_self.drain_due_deferrals().await;
                 }
             });
@@ -1242,6 +1419,74 @@ impl PhoenixOutboundServer {
     /// semaphore (`MAX_DEFERRAL_CONCURRENCY`) with a per-domain concurrency cap
     /// (`MAX_DEFERRAL_PER_DOMAIN_CONCURRENCY`), so one slow/tarpit domain cannot
     /// block outbound mail to healthy domains.
+    pub(crate) async fn maybe_enqueue_stealth_cover(&self) {
+        if self.oracle_only || self.stealth_cover.interval_secs == 0 {
+            return;
+        }
+        let Some(ref sink_addr) = self.stealth_cover.sink_addr else {
+            return;
+        };
+
+        let interval = Duration::from_secs(self.stealth_cover.interval_secs);
+        {
+            let mut last = self.stealth_cover_last_enqueued.lock().await;
+            let now = Instant::now();
+            if let Some(prev) = *last
+                && now.duration_since(prev) < interval
+            {
+                return;
+            }
+            *last = Some(now);
+        }
+
+        let max_jitter_secs = (self.stealth_cover.interval_secs / 2).max(1);
+        let mut rnd = [0u8; 8];
+        if getrandom::fill(&mut rnd).is_err() {
+            return;
+        }
+        let jitter_secs = u64::from_le_bytes(rnd) % max_jitter_secs.saturating_add(1);
+        let delay = Duration::from_secs(jitter_secs.max(1));
+
+        let Ok(now_secs) = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        else {
+            return;
+        };
+        let window = i64::try_from(self.stealth_cover.interval_secs.max(60)).unwrap_or(60);
+        let date_epoch_secs = now_secs - now_secs.rem_euclid(window);
+
+        let Ok(cover_mime) = build_stealth_cover_mime(
+            &self.stealth_cover.from_addr,
+            sink_addr,
+            date_epoch_secs,
+            self.stealth_cover.target_bucket_bytes,
+        ) else {
+            return;
+        };
+
+        let sign_domain = extract_email_domain(&self.stealth_cover.from_addr)
+            .unwrap_or_else(|| self.primary_domain.clone());
+        let mut ring = self.deferral_ring.lock().await;
+        if let Ok(shared_mime) = ring.encrypt_shared_mime(&cover_mime)
+            && ring
+                .push_with_shared_mime(
+                    self.stealth_cover.from_addr.clone(),
+                    sink_addr.clone(),
+                    sign_domain,
+                    shared_mime,
+                    0,
+                    delay,
+                    true,
+                )
+                .is_ok()
+        {
+            self.metrics
+                .stealth_cover_sent_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub async fn drain_due_deferrals(self: &Arc<Self>) {
         struct DomainInflightGuard {
             map: Arc<std::sync::Mutex<HashMap<[u8; 16], usize>>>,
@@ -1574,6 +1819,22 @@ impl PhoenixOutboundServer {
         drop(body_budget_permit);
 
         let min_delay_ms = req.min_delay_ms.unwrap_or(0).min(MAX_OUTBOUND_MIN_DELAY_MS);
+        let stealth_active = req.stealth_send == Some(true) || req.stealth_window_ms.is_some();
+        let stealth_plan = if stealth_active {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let requested_window = req.stealth_window_ms.unwrap_or(DEFAULT_STEALTH_WINDOW_MS);
+            Some(
+                compute_stealth_release_plan(now_ms, requested_window, req.min_delay_ms)
+                    .map_err(|e| (503, e))?,
+            )
+        } else {
+            None
+        };
+        let defer_hold_ms = stealth_plan.map(|p| p.hold_ms).unwrap_or(min_delay_ms);
+        let defer_in_ram = stealth_plan.is_some() || defer_hold_ms > 0;
 
         let envelope_from = extract_angle_or_bare_email(
             req.sender
@@ -1627,7 +1888,12 @@ impl PhoenixOutboundServer {
             let scrubbed = strip_jpeg_exif_in_raw_mime_parts(&sanitized);
             zeroize_with_fence(&mut *sanitized);
             sanitized = scrubbed;
-            if min_delay_ms > 0 {
+            if let Some(plan) = stealth_plan {
+                let stealth_date = format_quantized_utc_date_secs(plan.date_epoch_secs);
+                let rewritten = replace_or_insert_date_header_in_ram(&sanitized, &stealth_date);
+                zeroize_with_fence(&mut *sanitized);
+                sanitized = rewritten;
+            } else if min_delay_ms > 0 {
                 let post_hold_date = format_post_hold_quantized_utc_date(min_delay_ms);
                 let rewritten = replace_or_insert_date_header_in_ram(&sanitized, &post_hold_date);
                 zeroize_with_fence(&mut *sanitized);
@@ -1637,13 +1903,16 @@ impl PhoenixOutboundServer {
                 .unwrap_or_else(|| generate_msg_id(&sign_domain));
             (sanitized, msg_id)
         } else {
-            build_structured_mime(&mut req, &sign_domain).map_err(|e| (400, e))?
+            let date_override =
+                stealth_plan.map(|plan| format_quantized_utc_date_secs(plan.date_epoch_secs));
+            build_structured_mime_with_date_override(&mut req, &sign_domain, date_override.as_deref())
+                .map_err(|e| (400, e))?
         };
 
-        // MED-1: When min_delay_ms > 0, defer DKIM signing until release from the
-        // RAM hold ring so `DKIM-Signature: t=` reflects post-hold delivery time
-        // rather than leaking the exact pre-hold click second.
-        let mut scan_and_send_mime = if min_delay_ms > 0 {
+        // MED-1: When min_delay_ms > 0 or Stealth Send is enabled, defer DKIM signing
+        // until release from the RAM hold ring so `DKIM-Signature: t=` reflects post-hold
+        // batch release time rather than leaking the exact pre-hold click second.
+        let mut scan_and_send_mime = if defer_in_ram {
             std::mem::replace(&mut mime_bytes, Zeroizing::new(Vec::new()))
         } else {
             let signed = self
@@ -1679,8 +1948,8 @@ impl PhoenixOutboundServer {
             }
         }
 
-        if min_delay_ms > 0 {
-            let hold_delay = Duration::from_millis(min_delay_ms);
+        if defer_in_ram {
+            let hold_delay = Duration::from_millis(defer_hold_ms);
             let mut queued = 0usize;
             let mut last_err: Option<String> = None;
             {
@@ -1721,9 +1990,18 @@ impl PhoenixOutboundServer {
                     last_err.unwrap_or_else(|| "RAM deferral ring unavailable".into()),
                 ));
             }
+            if stealth_plan.is_some() {
+                self.metrics
+                    .stealth_deferred_total
+                    .fetch_add(queued as u64, Ordering::Relaxed);
+            }
+            self.metrics
+                .deferred_in_ram_total
+                .fetch_add(queued as u64, Ordering::Relaxed);
             return Ok(SendDispatchOutcome::DeferredInRam {
                 message_id,
                 content_sha256,
+                stealth_window_ms: stealth_plan.map(|p| p.window_ms),
             });
         }
 
@@ -1899,6 +2177,7 @@ impl PhoenixOutboundServer {
             return Ok(SendDispatchOutcome::DeferredInRam {
                 message_id,
                 content_sha256,
+                stealth_window_ms: None,
             });
         }
 
@@ -1914,65 +2193,84 @@ impl PhoenixOutboundServer {
         unsigned_mime: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, String> {
         let stripped_mime = strip_dkim_signatures_for_domain_in_ram(unsigned_mime, sender_domain);
+        let domain_key = sender_domain.to_ascii_lowercase();
 
-        let dkim_key = {
-            let guard = self.dkim_keys.read().await;
-            guard.get(&sender_domain.to_ascii_lowercase()).cloned()
-        };
+        // Retry once if an ephemeral rotation zeroized the grabbed Arc right
+        // between map lookup and entering `spawn_blocking`.
+        let mut owned_mime = stripped_mime;
+        for attempt in 0..2 {
+            let dkim_key = {
+                let guard = self.dkim_keys.read().await;
+                guard.get(&domain_key).cloned()
+            };
 
-        let Some(dkim) = dkim_key else {
-            return Ok(stripped_mime);
-        };
+            let Some(dkim) = dkim_key else {
+                return Ok(owned_mime);
+            };
 
-        let owned_mime = stripped_mime;
-        tokio::task::spawn_blocking(move || {
-            // HIGH-7: Oversign single-instance critical headers (RFC 6376 §5.4)
-            // and include `Sender` and `Content-Transfer-Encoding` so prepended
-            // duplicate headers invalidate the DKIM signature.
-            let signed_headers = [
-                "From",
-                "From",
-                "Sender",
-                "Sender",
-                "To",
-                "To",
-                "Cc",
-                "Cc",
-                "Reply-To",
-                "Reply-To",
-                "Subject",
-                "Subject",
-                "Date",
-                "Date",
-                "Message-ID",
-                "Message-ID",
-                "MIME-Version",
-                "MIME-Version",
-                "Content-Type",
-                "Content-Type",
-                "Content-Transfer-Encoding",
-                "Content-Transfer-Encoding",
-                "In-Reply-To",
-                "References",
-            ];
+            let res = tokio::task::spawn_blocking(move || {
+                // HIGH-7: Oversign single-instance critical headers (RFC 6376 §5.4)
+                // and include `Sender` and `Content-Transfer-Encoding` so prepended
+                // duplicate headers invalidate the DKIM signature.
+                let signed_headers = [
+                    "From",
+                    "From",
+                    "Sender",
+                    "Sender",
+                    "To",
+                    "To",
+                    "Cc",
+                    "Cc",
+                    "Reply-To",
+                    "Reply-To",
+                    "Subject",
+                    "Subject",
+                    "Date",
+                    "Date",
+                    "Message-ID",
+                    "Message-ID",
+                    "MIME-Version",
+                    "MIME-Version",
+                    "Content-Type",
+                    "Content-Type",
+                    "Content-Transfer-Encoding",
+                    "Content-Transfer-Encoding",
+                    "In-Reply-To",
+                    "References",
+                ];
 
-            let sig_header = DkimSigner::from_key(RsaSigningKeyRef(&dkim.rsa_key))
-                .domain(&dkim.domain)
-                .selector(&dkim.selector)
-                .headers(signed_headers)
-                .sign(&owned_mime)
-                .map_err(|e| format!("DKIM signing failed: {e}"))?
-                .to_header();
+                match dkim.sign_dkim_header(&signed_headers, &owned_mime) {
+                    Ok(sig_header) => {
+                        let mut out =
+                            Zeroizing::new(Vec::with_capacity(sig_header.len() + owned_mime.len()));
+                        out.extend_from_slice(sig_header.as_bytes());
+                        out.extend_from_slice(&owned_mime);
+                        let mut drop_mime = owned_mime;
+                        zeroize_with_fence(&mut *drop_mime);
+                        Ok(out)
+                    }
+                    Err(err) => Err((err, owned_mime)),
+                }
+            })
+            .await
+            .map_err(|e| format!("DKIM sign join error: {e}"))?;
 
-            let mut out = Zeroizing::new(Vec::with_capacity(sig_header.len() + owned_mime.len()));
-            out.extend_from_slice(sig_header.as_bytes());
-            out.extend_from_slice(&owned_mime);
-            let mut drop_mime = owned_mime;
-            zeroize_with_fence(&mut *drop_mime);
-            Ok(out)
-        })
-        .await
-        .map_err(|e| format!("DKIM sign join error: {e}"))?
+            match res {
+                Ok(signed) => return Ok(signed),
+                Err((err, returned_mime))
+                    if attempt == 0 && err.contains("rotated and zeroized") =>
+                {
+                    owned_mime = returned_mime;
+                    continue;
+                }
+                Err((err, mut returned_mime)) => {
+                    zeroize_with_fence(&mut *returned_mime);
+                    return Err(err);
+                }
+            }
+        }
+
+        Err("DKIM signing interrupted by key rotation".to_string())
     }
 
     pub(crate) async fn deliver_single_recipient(

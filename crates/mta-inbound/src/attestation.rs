@@ -15,6 +15,7 @@ use crate::error::AirlockError;
 use crate::phoenix_bridge::PhoenixBridgeConfig;
 use crate::secret_ram::SecretRamBuffer;
 use elektrine_core::CoreError;
+use elektrine_core::runtime_invariants::{RuntimeInvariants, collect_live_runtime_invariants};
 
 pub const ATTESTATION_VERSION: &str = "mta-ram-attest-v1";
 pub const SEAL_RECEIPT_VERSION: &str = "mta-seal-receipt-v1";
@@ -88,8 +89,17 @@ impl AttestationIdentity {
     }
 
     pub fn sign_seal_receipt(&self, sealed_payload: &JsonValue) -> Option<JsonValue> {
+        self.sign_seal_receipt_bucketed(sealed_payload, 0)
+    }
+
+    pub fn sign_seal_receipt_bucketed(
+        &self,
+        sealed_payload: &JsonValue,
+        bucket_secs: u64,
+    ) -> Option<JsonValue> {
         let payload_sha256 = canonical_sealed_payload_digest_hex(sealed_payload)?;
-        let sealed_at = format_utc_iso8601(SystemTime::now());
+        let ts = bucket_unix_timestamp(SystemTime::now(), bucket_secs);
+        let sealed_at = format_utc_iso8601(ts);
         Some(self.sign_seal_receipt_at(&payload_sha256, &sealed_at))
     }
 
@@ -171,6 +181,7 @@ impl AttestationIdentity {
         let readonly_root = read_readonly_root();
         let rlimit_core_zero = check_rlimit_core_zero();
         let sev_snp_report = read_sev_snp_report().or_else(|| self.cached_sev_snp_report.clone());
+        let runtime_invariants = collect_live_runtime_invariants();
 
         self.sign_measurements(LiveMeasurements {
             attested_at,
@@ -178,10 +189,13 @@ impl AttestationIdentity {
             readonly_root,
             rlimit_core_zero,
             sev_snp_report,
+            runtime_invariants,
         })
     }
 
     fn sign_measurements(&self, live: LiveMeasurements) -> JsonValue {
+        let invariants_digest = live.runtime_invariants.invariants_digest_hex.clone();
+
         let mut canonical_fields = BTreeMap::new();
         canonical_fields.insert("attested_at".to_string(), live.attested_at.clone());
         canonical_fields.insert("binary_sha256".to_string(), self.binary_sha256.clone());
@@ -207,6 +221,10 @@ impl AttestationIdentity {
             live.rlimit_core_zero.to_string(),
         );
         canonical_fields.insert("role".to_string(), self.role.clone());
+        canonical_fields.insert(
+            "runtime_invariants_digest".to_string(),
+            invariants_digest.clone(),
+        );
         if let Some(ref report) = live.sev_snp_report {
             canonical_fields.insert("sev_snp_report".to_string(), report.clone());
             canonical_fields.insert(
@@ -241,6 +259,10 @@ impl AttestationIdentity {
         measurements.insert("binary_sha256".into(), json!(self.binary_sha256));
         measurements.insert("booted_at".into(), json!(self.booted_at));
         measurements.insert("attested_at".into(), json!(live.attested_at));
+        measurements.insert(
+            "runtime_invariants_digest".into(),
+            json!(invariants_digest),
+        );
         if let Some(report) = live.sev_snp_report {
             measurements.insert("sev_snp_report".into(), json!(report));
             measurements.insert(
@@ -254,6 +276,8 @@ impl AttestationIdentity {
             "public_key": self.public_key_b64,
             "signature": sig_b64,
             "measurements": JsonValue::Object(measurements),
+            "runtime_invariants": live.runtime_invariants,
+            "runtime_invariants_digest": invariants_digest,
         })
     }
 }
@@ -264,6 +288,7 @@ struct LiveMeasurements {
     readonly_root: bool,
     rlimit_core_zero: bool,
     sev_snp_report: Option<String>,
+    runtime_invariants: RuntimeInvariants,
 }
 
 pub fn canonical_sealed_payload_digest_hex(payload: &JsonValue) -> Option<String> {
@@ -710,6 +735,18 @@ fn read_sev_snp_report() -> Option<String> {
     None
 }
 
+pub fn bucket_unix_timestamp(ts: SystemTime, bucket_secs: u64) -> SystemTime {
+    if bucket_secs == 0 {
+        return ts;
+    }
+    let secs = ts
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let floored = secs - (secs % bucket_secs);
+    UNIX_EPOCH + Duration::from_secs(floored)
+}
+
 pub fn format_utc_iso8601(ts: SystemTime) -> String {
     let secs = ts
         .duration_since(UNIX_EPOCH)
@@ -786,15 +823,23 @@ mod tests {
         )
         .expect("capture attestation identity");
 
+        let inv = RuntimeInvariants::from_inputs("", "SwapTotal: 0 kB\n", &[], &[]);
         let payload = identity.sign_measurements(LiveMeasurements {
             attested_at: "2026-11-30T17:45:12Z".to_string(),
             swap_bytes: 0,
             readonly_root: true,
             rlimit_core_zero: true,
             sev_snp_report: None,
+            runtime_invariants: inv.clone(),
         });
 
         assert_eq!(payload["version"], ATTESTATION_VERSION);
+        assert_eq!(payload["runtime_invariants_digest"], inv.invariants_digest_hex);
+        let parsed_inv: RuntimeInvariants =
+            serde_json::from_value(payload["runtime_invariants"].clone()).unwrap();
+        assert!(parsed_inv.verify_digest());
+        assert_eq!(parsed_inv.invariants_digest_hex, inv.invariants_digest_hex);
+
         let pub_bytes = BASE64
             .decode(payload["public_key"].as_str().unwrap().as_bytes())
             .unwrap();
@@ -818,10 +863,20 @@ mod tests {
         }
         let canonical = build_canonical_payload(&sorted);
         assert!(vk.verify(canonical.as_bytes(), &sig).is_ok());
+
+        let mut tampered_sorted = sorted.clone();
+        tampered_sorted.insert("runtime_invariants_digest".to_string(), "f".repeat(64));
+        let tampered_canonical = build_canonical_payload(&tampered_sorted);
+        assert!(vk.verify(tampered_canonical.as_bytes(), &sig).is_err());
+
         assert_eq!(measurements["hostname"], "mx.elektrine.com");
         assert_eq!(measurements["country_code"], "BG");
         assert_eq!(measurements["role"], "primary");
         assert_eq!(measurements["swap_bytes"], 0);
+        assert_eq!(
+            measurements["runtime_invariants_digest"],
+            inv.invariants_digest_hex
+        );
     }
 
     #[test]
@@ -865,12 +920,14 @@ mod tests {
         )
         .expect("capture second identity");
 
+        let inv = collect_live_runtime_invariants();
         let live = LiveMeasurements {
             attested_at: "2026-12-02T20:00:00Z".to_string(),
             swap_bytes: 0,
             readonly_root: true,
             rlimit_core_zero: true,
             sev_snp_report: None,
+            runtime_invariants: inv.clone(),
         };
         let p1 = id1.sign_measurements(LiveMeasurements {
             attested_at: live.attested_at.clone(),
@@ -878,6 +935,7 @@ mod tests {
             readonly_root: live.readonly_root,
             rlimit_core_zero: live.rlimit_core_zero,
             sev_snp_report: None,
+            runtime_invariants: inv,
         });
         let p2 = id2.sign_measurements(live);
 

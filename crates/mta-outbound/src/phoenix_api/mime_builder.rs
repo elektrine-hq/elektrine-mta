@@ -59,7 +59,95 @@ pub(crate) struct SendApiRequest {
     pub(crate) headers: Option<JsonMap<String, JsonValue>>,
     pub(crate) min_delay_ms: Option<u64>,
     #[serde(default)]
+    pub(crate) stealth_send: Option<bool>,
+    #[serde(default)]
+    pub(crate) stealth_window_ms: Option<u64>,
+    #[serde(default)]
     pub(crate) attachments: Vec<SendApiAttachment>,
+}
+
+pub(crate) const MIN_STEALTH_WINDOW_MS: u64 = 60_000;
+pub(crate) const DEFAULT_STEALTH_WINDOW_MS: u64 = 300_000;
+pub(crate) const MAX_STEALTH_WINDOW_MS: u64 = 900_000;
+pub(crate) const MAX_STEALTH_HOLD_MS: u64 = 1_350_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StealthReleasePlan {
+    pub(crate) hold_ms: u64,
+    pub(crate) release_at_ms: u64,
+    pub(crate) date_epoch_secs: i64,
+    pub(crate) window_ms: u64,
+}
+
+pub(crate) fn compute_stealth_release_plan(
+    now_ms: u64,
+    requested_window_ms: u64,
+    min_delay_ms: Option<u64>,
+) -> Result<StealthReleasePlan, String> {
+    let window_ms = requested_window_ms.clamp(MIN_STEALTH_WINDOW_MS, MAX_STEALTH_WINDOW_MS);
+    let boundary_ms = ((now_ms / window_ms).saturating_add(1)).saturating_mul(window_ms);
+    let max_jitter_ms = window_ms / 2;
+    let jitter_ms = if max_jitter_ms == 0 {
+        0
+    } else {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).map_err(|_| "CSPRNG failure planning stealth release".to_string())?;
+        u64::from_le_bytes(rnd) % (max_jitter_ms.saturating_add(1))
+    };
+
+    let min_floor_ms = now_ms.saturating_add(min_delay_ms.unwrap_or(0).min(MAX_OUTBOUND_MIN_DELAY_MS));
+    let raw_release_ms = boundary_ms.saturating_add(jitter_ms).max(min_floor_ms);
+    let hold_ms = raw_release_ms.saturating_sub(now_ms).min(MAX_STEALTH_HOLD_MS);
+    let release_at_ms = now_ms.saturating_add(hold_ms);
+
+    let window_secs = i64::try_from((window_ms / 1000).max(60)).unwrap_or(60);
+    let rel_secs = i64::try_from(release_at_ms / 1000).unwrap_or(i64::MAX);
+    let date_epoch_secs = rel_secs - rel_secs.rem_euclid(window_secs);
+
+    Ok(StealthReleasePlan {
+        hold_ms,
+        release_at_ms,
+        date_epoch_secs,
+        window_ms,
+    })
+}
+
+pub(crate) fn format_quantized_utc_date_secs(epoch_secs: i64) -> String {
+    format_rfc5322_utc_at_secs(epoch_secs)
+}
+
+pub(crate) fn build_stealth_cover_mime(
+    from_addr: &str,
+    to_addr: &str,
+    date_epoch_secs: i64,
+    target_bucket_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let bucket = target_bucket_bytes.clamp(1024, 65_536).next_power_of_two();
+    let mut id_bytes = [0u8; 16];
+    getrandom::fill(&mut id_bytes).map_err(|_| "CSPRNG failure generating cover ID".to_string())?;
+    let from_domain = extract_email_domain(from_addr).unwrap_or_else(|| "elektrine.com".to_string());
+    let msg_id = format!("<cover-{}@{}>", HEXUPPER.encode(&id_bytes), from_domain);
+    let date_hdr = format_quantized_utc_date_secs(date_epoch_secs);
+
+    let header = format!(
+        "From: <{from_addr}>\r\nTo: <{to_addr}>\r\nSubject: [cover]\r\nDate: {date_hdr}\r\nMessage-ID: {msg_id}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nX-Elektrine-Cover: 1\r\n\r\n"
+    );
+    let header_bytes = header.as_bytes();
+    let remaining = bucket.saturating_sub(header_bytes.len().saturating_add(2));
+    let raw_len = (remaining / 4) * 3;
+    let mut noise = Zeroizing::new(vec![0u8; raw_len.max(64)]);
+    getrandom::fill(&mut noise).map_err(|_| "CSPRNG failure generating cover body".to_string())?;
+    let mut b64 = Zeroizing::new(BASE64.encode(&noise));
+    b64.truncate(remaining);
+    while b64.len() < remaining {
+        b64.push('A');
+    }
+
+    let mut out = Zeroizing::new(Vec::with_capacity(bucket));
+    out.extend_from_slice(header_bytes);
+    out.extend_from_slice(b64.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    Ok(out)
 }
 
 #[derive(Default, Deserialize, Zeroize)]
@@ -264,9 +352,18 @@ pub(crate) fn split_address_list(raw: &str) -> Vec<String> {
     parts
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_structured_mime(
     req: &mut SendApiRequest,
     fallback_domain: &str,
+) -> Result<(Zeroizing<Vec<u8>>, String), String> {
+    build_structured_mime_with_date_override(req, fallback_domain, None)
+}
+
+pub(crate) fn build_structured_mime_with_date_override(
+    req: &mut SendApiRequest,
+    fallback_domain: &str,
+    override_date: Option<&str>,
 ) -> Result<(Zeroizing<Vec<u8>>, String), String> {
     let from_hdr = req
         .from
@@ -300,7 +397,9 @@ pub(crate) fn build_structured_mime(
         .unwrap_or_else(|| generate_msg_id(&from_domain));
 
     let effective_delay_ms = req.min_delay_ms.unwrap_or(0).min(MAX_OUTBOUND_MIN_DELAY_MS);
-    let date_hdr = if effective_delay_ms > 0 {
+    let date_hdr = if let Some(forced_date) = override_date {
+        forced_date.to_string()
+    } else if effective_delay_ms > 0 {
         format_post_hold_quantized_utc_date(effective_delay_ms)
     } else {
         format_rfc5322_utc_now()

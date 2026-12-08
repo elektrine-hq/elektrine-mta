@@ -215,6 +215,14 @@ where
                 {
                     obj.insert("relay_hostname".into(), json!(srv.mx_hostname));
                     obj.insert(
+                        "stealth_deferred_total".into(),
+                        json!(srv.metrics.stealth_deferred_total.load(Ordering::Relaxed)),
+                    );
+                    obj.insert(
+                        "stealth_cover_sent_total".into(),
+                        json!(srv.metrics.stealth_cover_sent_total.load(Ordering::Relaxed)),
+                    );
+                    obj.insert(
                         "outbound_attestation".into(),
                         srv.attestation_identity.build_signed_attestation(),
                     );
@@ -332,6 +340,10 @@ where
                      elektrine_http_api_sent_error_total {}\n\
                      # TYPE elektrine_http_api_deferred_in_ram_total counter\n\
                      elektrine_http_api_deferred_in_ram_total {}\n\
+                     # TYPE elektrine_http_api_stealth_deferred_total counter\n\
+                     elektrine_http_api_stealth_deferred_total {}\n\
+                     # TYPE elektrine_http_api_stealth_cover_sent_total counter\n\
+                     elektrine_http_api_stealth_cover_sent_total {}\n\
                      # TYPE elektrine_http_api_deferral_ring_depth gauge\n\
                      elektrine_http_api_deferral_ring_depth {}\n\
                      # TYPE elektrine_http_api_deferral_dropped_total counter\n\
@@ -352,6 +364,8 @@ where
                     m.sent_ok_total.load(Ordering::Relaxed),
                     m.sent_error_total.load(Ordering::Relaxed),
                     m.deferred_in_ram_total.load(Ordering::Relaxed),
+                    m.stealth_deferred_total.load(Ordering::Relaxed),
+                    m.stealth_cover_sent_total.load(Ordering::Relaxed),
                     ring_depth,
                     m.deferral_dropped_total.load(Ordering::Relaxed),
                     m.dkim_sync_ok_total.load(Ordering::Relaxed),
@@ -411,6 +425,7 @@ where
                         Ok(SendDispatchOutcome::DeferredInRam {
                             message_id,
                             content_sha256,
+                            stealth_window_ms,
                         }) => {
                             srv.metrics.sent_ok_total.fetch_add(1, Ordering::Relaxed);
                             let send_receipt =
@@ -418,18 +433,25 @@ where
                                     &message_id,
                                     content_sha256.as_deref(),
                                 );
+                            let mut resp = json!({
+                                "ok": true,
+                                "queued": true,
+                                "deferred_in_ram": true,
+                                "success": true,
+                                "message_id": message_id,
+                                "relay_hostname": srv.mx_hostname,
+                                "send_receipt": send_receipt,
+                            });
+                            if let Some(window_ms) = stealth_window_ms
+                                && let Some(obj) = resp.as_object_mut()
+                            {
+                                obj.insert("stealth_deferred".into(), json!(true));
+                                obj.insert("stealth_window_ms".into(), json!(window_ms));
+                            }
                             write_json_response(
                                 &mut write_half,
                                 202,
-                                &json!({
-                                    "ok": true,
-                                    "queued": true,
-                                    "deferred_in_ram": true,
-                                    "success": true,
-                                    "message_id": message_id,
-                                    "relay_hostname": srv.mx_hostname,
-                                    "send_receipt": send_receipt,
-                                }),
+                                &resp,
                                 keep_alive,
                             )
                             .await?;
@@ -511,15 +533,20 @@ where
                         struct DkimPutReq {
                             selector: String,
                             private_key: String,
+                            #[serde(default)]
+                            #[zeroize(skip)]
+                            ephemeral_rotation: bool,
                         }
                         match serde_json::from_slice::<DkimPutReq>(&body) {
                             Ok(mut put_req) => {
                                 zeroize_with_fence(&mut *body);
+                                let is_ephemeral_rotation = put_req.ephemeral_rotation;
                                 let res = srv
-                                    .upsert_dkim_domain(
+                                    .upsert_dkim_domain_with_options(
                                         &decoded_dom,
                                         &put_req.selector,
                                         &put_req.private_key,
+                                        is_ephemeral_rotation,
                                     )
                                     .await;
                                 put_req.zeroize();
@@ -538,6 +565,7 @@ where
                                                 "host": format!("{}._domainkey.{}", dkim.selector, dkim.domain),
                                                 "public_key": dkim.public_key_pem,
                                                 "value": dkim.dns_txt_value,
+                                                "ephemeral_rotation": is_ephemeral_rotation,
                                             }),
                                             keep_alive,
                                         )
@@ -682,13 +710,13 @@ pub fn parse_loaded_dkim_key(
 
     let dns_txt_value = format!("v=DKIM1; k=rsa; p={spki_b64}");
 
-    Ok(LoadedDomainDkim {
-        domain: domain.to_ascii_lowercase(),
-        selector: selector.to_string(),
-        rsa_key: rsa_signing_key,
-        public_key_pem: pub_pem,
+    Ok(LoadedDomainDkim::new(
+        domain.to_ascii_lowercase(),
+        selector.to_string(),
+        rsa_signing_key,
+        pub_pem,
         dns_txt_value,
-    })
+    ))
 }
 
 pub(crate) fn persist_dkim_key_on_disk(
@@ -853,6 +881,22 @@ pub(crate) fn sanitize_selector_name(raw: &str) -> Result<String, String> {
         return Err("invalid DKIM selector".into());
     }
     Ok(s)
+}
+
+/// Validates a daily ephemeral DKIM selector matching `^d[0-9]{8}(-r[0-9]+)?$`.
+pub fn is_valid_ephemeral_dkim_selector(selector: &str) -> bool {
+    let bytes = selector.as_bytes();
+    if bytes.len() < 9 || bytes.len() > 63 || bytes[0] != b'd' {
+        return false;
+    }
+    if !bytes[1..9].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let rest = &bytes[9..];
+    if rest.is_empty() {
+        return true;
+    }
+    rest.len() >= 3 && rest[0] == b'-' && rest[1] == b'r' && rest[2..].iter().all(u8::is_ascii_digit)
 }
 
 pub(crate) fn percent_decode_str(input: &str) -> String {

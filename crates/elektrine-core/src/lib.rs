@@ -12,23 +12,36 @@ use hmac::Hmac;
 use sha2::Sha256;
 pub use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+pub mod attested_rln;
+pub mod canary_trap;
 pub mod edge_seal;
 pub mod hybrid;
+pub mod kt_vrf;
 pub mod mail_format;
+pub mod ohttp;
 pub mod opaque;
+pub mod pq_x3dh_email;
+pub mod reed_solomon;
 pub mod ristretto_voprf;
+pub mod runtime_invariants;
+pub mod shamir;
 pub mod vault;
+pub mod vdf;
 pub mod voprf;
 pub mod vouchers;
 pub mod xwing;
 
+pub use canary_trap::*;
 pub use ed25519_dalek::VerifyingKey as KtVerifyingKey;
 pub use edge_seal::*;
 pub use hybrid::*;
+pub use kt_vrf::*;
 pub use mail_format::*;
 pub use opaque::*;
 pub use ristretto_voprf::*;
+pub use shamir::*;
 pub use vault::*;
+pub use vdf::*;
 pub use voprf::*;
 pub use vouchers::*;
 pub use xwing::*;
@@ -121,6 +134,8 @@ pub enum CoreError {
     EmptySearchQuery,
     InvalidVoprfElement,
     InvalidVoprfScalar,
+    ShamirSplitError,
+    InvalidShamirShard,
 }
 
 impl fmt::Display for CoreError {
@@ -215,6 +230,8 @@ impl fmt::Display for CoreError {
                     "invalid RFC 3526 Group 16 VOPRF scalar (must be in 1..q)"
                 )
             }
+            Self::ShamirSplitError => write!(f, "invalid Shamir secret split parameters"),
+            Self::InvalidShamirShard => write!(f, "invalid or corrupted Shamir recovery shard"),
         }
     }
 }

@@ -1,0 +1,33 @@
+[package]
+name = "elektrine-mta-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+elektrine-core = { path = "../crates/elektrine-core", features = ["std"] }
+mta-inbound = { path = "../crates/mta-inbound" }
+
+[[bin]]
+name = "fuzz_shamir"
+path = "fuzz_targets/fuzz_shamir.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_kt_vrf"
+path = "fuzz_targets/fuzz_kt_vrf.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mail_format"
+path = "fuzz_targets/fuzz_mail_format.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mta_inbound_parsers"
+path = "fuzz_targets/fuzz_mta_inbound_parsers.rs"
+doc = false

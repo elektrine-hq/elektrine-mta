@@ -30,6 +30,8 @@ const LEGACY_DOCKER_DKIM_SUBTREE: &str =
     "var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data";
 
 pub const EXACT_ALLOWLIST: &[&str] = &[
+    "etc/elektrine-edge/env",
+    "etc/elektrine-edge/ingress.env",
     "etc/elektrine-maid-agent.env",
     "etc/elektrine-maid-credentials.env",
     "etc/elektrine-kt-witness.env",

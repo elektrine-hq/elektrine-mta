@@ -59,6 +59,7 @@ async fn seal_key_multi_rcpt_unseal_410_rotation_and_delay() {
         bind_ipv4: None,
         bind_ipv6: None,
         smtp_port_override: Some(mx_port),
+        allow_primary_ephemeral_dkim_rotation: false,
     })
     .unwrap();
 

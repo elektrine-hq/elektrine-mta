@@ -267,12 +267,8 @@ impl VerifiedKtProof {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn verify_kt_inclusion_proof_checked(
+fn verify_kt_head_and_merkle_path(
     pinned_kt_key: &VerifyingKey,
-    email: &str,
-    expected_kind: u8,
-    expected_fp_bytes: &[u8],
-    expected_epoch: Option<u8>,
     freshness: Option<KtFreshnessWindow>,
     tree_size: u64,
     head_root: &[u8; 32],
@@ -281,6 +277,8 @@ pub fn verify_kt_inclusion_proof_checked(
     leaf: &[u8],
     position: u64,
     audit_path: &[[u8; 32]],
+    leaf_timestamp_ms: u64,
+    leaf_epoch: Option<u8>,
 ) -> Result<VerifiedKtProof, CoreError> {
     if tree_size == 0 || position >= tree_size {
         return Err(CoreError::PubkeyMerkleSignatureInvalid);
@@ -289,7 +287,8 @@ pub fn verify_kt_inclusion_proof_checked(
     if let Some(window) = freshness
         && (head_timestamp == 0
             || window.now_ms.saturating_sub(head_timestamp) > window.max_past_age_ms
-            || head_timestamp.saturating_sub(window.now_ms) > window.max_future_skew_ms)
+            || head_timestamp.saturating_sub(window.now_ms) > window.max_future_skew_ms
+            || leaf_timestamp_ms > head_timestamp.saturating_add(window.max_future_skew_ms))
     {
         return Err(CoreError::PubkeyMerkleSignatureInvalid);
     }
@@ -305,6 +304,63 @@ pub fn verify_kt_inclusion_proof_checked(
         .verify_strict(&msg, &sig)
         .map_err(|_| CoreError::PubkeyMerkleSignatureInvalid)?;
 
+    let mut leaf_hasher = Sha256::new();
+    leaf_hasher.update([0x00u8]);
+    leaf_hasher.update(leaf);
+    let mut hash: [u8; 32] = leaf_hasher.finalize().into();
+
+    let mut fn_val = position;
+    let mut sn_val = tree_size - 1;
+    for sibling in audit_path {
+        if sn_val == 0 {
+            return Err(CoreError::PubkeyMerkleSignatureInvalid);
+        }
+        let mut node_hasher = Sha256::new();
+        node_hasher.update([0x01u8]);
+        if (fn_val & 1) == 1 || fn_val == sn_val {
+            node_hasher.update(sibling);
+            node_hasher.update(hash);
+            while (fn_val & 1) == 0 && fn_val != 0 {
+                fn_val >>= 1;
+                sn_val >>= 1;
+            }
+        } else {
+            node_hasher.update(hash);
+            node_hasher.update(sibling);
+        }
+        hash = node_hasher.finalize().into();
+        fn_val >>= 1;
+        sn_val >>= 1;
+    }
+
+    if sn_val != 0 || &hash != head_root {
+        return Err(CoreError::PubkeyMerkleSignatureInvalid);
+    }
+    Ok(VerifiedKtProof {
+        tree_size,
+        head_timestamp_ms: head_timestamp,
+        leaf_timestamp_ms,
+        leaf_epoch,
+        position,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_kt_inclusion_proof_checked(
+    pinned_kt_key: &VerifyingKey,
+    email: &str,
+    expected_kind: u8,
+    expected_fp_bytes: &[u8],
+    expected_epoch: Option<u8>,
+    freshness: Option<KtFreshnessWindow>,
+    tree_size: u64,
+    head_root: &[u8; 32],
+    head_timestamp: u64,
+    head_signature: &[u8; 64],
+    leaf: &[u8],
+    position: u64,
+    audit_path: &[[u8; 32]],
+) -> Result<VerifiedKtProof, CoreError> {
     if leaf.is_empty() {
         return Err(CoreError::PubkeyMerkleSignatureInvalid);
     }
@@ -376,51 +432,73 @@ pub fn verify_kt_inclusion_proof_checked(
     let mut ts_arr = [0u8; 8];
     ts_arr.copy_from_slice(ts_slice);
     let leaf_timestamp_ms = u64::from_be_bytes(ts_arr);
-    if let Some(window) = freshness
-        && leaf_timestamp_ms > head_timestamp.saturating_add(window.max_future_skew_ms)
-    {
-        return Err(CoreError::PubkeyMerkleSignatureInvalid);
-    }
 
-    let mut leaf_hasher = Sha256::new();
-    leaf_hasher.update([0x00u8]);
-    leaf_hasher.update(leaf);
-    let mut hash: [u8; 32] = leaf_hasher.finalize().into();
-
-    let mut fn_val = position;
-    let mut sn_val = tree_size - 1;
-    for sibling in audit_path {
-        if sn_val == 0 {
-            return Err(CoreError::PubkeyMerkleSignatureInvalid);
-        }
-        let mut node_hasher = Sha256::new();
-        node_hasher.update([0x01u8]);
-        if (fn_val & 1) == 1 || fn_val == sn_val {
-            node_hasher.update(sibling);
-            node_hasher.update(hash);
-            while (fn_val & 1) == 0 && fn_val != 0 {
-                fn_val >>= 1;
-                sn_val >>= 1;
-            }
-        } else {
-            node_hasher.update(hash);
-            node_hasher.update(sibling);
-        }
-        hash = node_hasher.finalize().into();
-        fn_val >>= 1;
-        sn_val >>= 1;
-    }
-
-    if sn_val != 0 || &hash != head_root {
-        return Err(CoreError::PubkeyMerkleSignatureInvalid);
-    }
-    Ok(VerifiedKtProof {
+    verify_kt_head_and_merkle_path(
+        pinned_kt_key,
+        freshness,
         tree_size,
-        head_timestamp_ms: head_timestamp,
+        head_root,
+        head_timestamp,
+        head_signature,
+        leaf,
+        position,
+        audit_path,
         leaf_timestamp_ms,
         leaf_epoch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_kt_vrf_inclusion_proof(
+    pinned_kt_key: &VerifyingKey,
+    vrf_public_key: &[u8; 32],
+    vrf_signature: &[u8; 64],
+    vrf_proof: &[u8; crate::kt_vrf::KT_VRF_PROOF_LEN],
+    email: &str,
+    expected_kind: u8,
+    expected_fp_bytes: &[u8],
+    freshness: Option<KtFreshnessWindow>,
+    tree_size: u64,
+    head_root: &[u8; 32],
+    head_timestamp: u64,
+    head_signature: &[u8; 64],
+    leaf: &[u8],
+    position: u64,
+    audit_path: &[[u8; 32]],
+) -> Result<VerifiedKtProof, CoreError> {
+    crate::kt_vrf::verify_kt_vrf_key_endorsement(pinned_kt_key, vrf_public_key, vrf_signature)?;
+
+    if leaf.len() != 1 + 32 + 1 + 1 + 32 + 8 || leaf[0] != 3 || leaf[33] != expected_kind || leaf[34] != 32 {
+        return Err(CoreError::PubkeyMerkleSignatureInvalid);
+    }
+
+    let vrf_index = crate::kt_vrf::r255_vrf_verify(vrf_public_key, email, vrf_proof)?;
+    if leaf[1..33] != vrf_index {
+        return Err(CoreError::PubkeyMerkleSignatureInvalid);
+    }
+    let expected_commitment =
+        crate::kt_vrf::kt_vrf_key_commitment(&vrf_index, expected_kind, expected_fp_bytes);
+    if leaf[35..67] != expected_commitment {
+        return Err(CoreError::PubkeyMerkleSignatureInvalid);
+    }
+
+    let mut ts_arr = [0u8; 8];
+    ts_arr.copy_from_slice(&leaf[67..75]);
+    let leaf_timestamp_ms = u64::from_be_bytes(ts_arr);
+
+    verify_kt_head_and_merkle_path(
+        pinned_kt_key,
+        freshness,
+        tree_size,
+        head_root,
+        head_timestamp,
+        head_signature,
+        leaf,
         position,
-    })
+        audit_path,
+        leaf_timestamp_ms,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

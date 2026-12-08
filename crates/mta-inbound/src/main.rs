@@ -78,8 +78,46 @@ async fn bind_v6_listener(addr_str: &str) -> std::io::Result<TcpListener> {
     TcpListener::bind(addr_str).await
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+const DEFAULT_MAX_TOKIO_WORKERS: usize = 4;
+const MAX_TOKIO_WORKERS: usize = 32;
+const MAX_TOKIO_BLOCKING_THREADS: usize = 16;
+const TOKIO_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
+
+fn resolve_tokio_worker_threads(env_val: Option<&str>, available_cpus: usize) -> usize {
+    if let Some(raw) = env_val
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed > 0
+    {
+        return parsed.min(MAX_TOKIO_WORKERS);
+    }
+    available_cpus.clamp(2, DEFAULT_MAX_TOKIO_WORKERS)
+}
+
+fn build_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let available = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(DEFAULT_MAX_TOKIO_WORKERS);
+    let workers = resolve_tokio_worker_threads(
+        env::var("ELEKTRINE_TOKIO_WORKERS").ok().as_deref(),
+        available,
+    );
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(MAX_TOKIO_BLOCKING_THREADS)
+        .thread_stack_size(TOKIO_THREAD_STACK_BYTES)
+        .enable_all()
+        .build()
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Cap Tokio worker threads and stack size before entering the async runtime so
+    // `mlockall(MCL_CURRENT | MCL_FUTURE)` does not pin dozens of host-CPU threads
+    // and glibc arenas inside a bounded container memlock/memory budget.
+    let runtime = build_tokio_runtime()?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     harden_process_ram()?;
 
     let primary_domains: HashSet<String> =
@@ -232,6 +270,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_bounded_tokio_worker_threads() {
+        assert_eq!(resolve_tokio_worker_threads(None, 32), 4);
+        assert_eq!(resolve_tokio_worker_threads(None, 1), 2);
+        assert_eq!(resolve_tokio_worker_threads(Some("8"), 32), 8);
+        assert_eq!(resolve_tokio_worker_threads(Some("128"), 32), 32);
+        assert_eq!(resolve_tokio_worker_threads(Some("0"), 32), 4);
+        assert_eq!(resolve_tokio_worker_threads(Some("invalid"), 32), 4);
+    }
 
     #[tokio::test]
     async fn bind_v6_listener_coexists_with_ipv4_same_port() {

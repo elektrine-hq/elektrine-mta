@@ -1,3 +1,9 @@
+pub use elektrine_core::runtime_invariants::{RuntimeInvariants, collect_live_runtime_invariants};
+
+pub fn collect_runtime_invariants() -> RuntimeInvariants {
+    collect_live_runtime_invariants()
+}
+
 pub fn first_non_empty_env(keys: &[&str]) -> Option<String> {
     for &k in keys {
         if let Ok(val) = std::env::var(k) {
@@ -168,5 +174,9 @@ mod tests {
             )))
             .is_err()
         );
+
+        let inv = collect_runtime_invariants();
+        assert_eq!(inv.version, "zero-log-invariants-v1");
+        assert!(inv.verify_digest());
     }
 }

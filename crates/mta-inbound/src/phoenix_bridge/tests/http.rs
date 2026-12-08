@@ -59,6 +59,17 @@ fn fail_closed_http_2xx_auth_and_recipient_parsing() {
     let present = parse_verify_recipient_response(200, br#"{"exists":true}"#).unwrap();
     assert!(present.exists);
     assert!(present.edge_seal.is_none());
+    assert!(present.delivery_token.is_none());
+    assert_eq!(present.timestamp_bucket_secs, 0);
+
+    let blinded = parse_verify_recipient_response(
+        200,
+        br#"{"exists":true,"delivery_token":"tok123","timestamp_bucket_secs":900}"#,
+    )
+    .unwrap();
+    assert!(blinded.exists);
+    assert_eq!(blinded.delivery_token.as_deref(), Some("tok123"));
+    assert_eq!(blinded.timestamp_bucket_secs, 900);
 
     let not_found = parse_verify_recipient_response(404, b"").unwrap();
     assert!(!not_found.exists);

@@ -1,0 +1,3082 @@
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use elektrine_core::ohttp::{
+    decapsulate_request, decode_bhttp_request, encode_bhttp_response,
+    encapsulate_response_deterministic, pad_to_bucket, BhttpResponse, OHTTP_RESPONSE_NONCE_LEN,
+};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+
+use crate::atomine::{
+    cookie_scope, embedded_asset, parse_form_urlencoded, safe_return_to, AtomineEdgeGate,
+    ATOMINE_CLEARANCE_TTL_SECS, ATOMINE_COOKIE_NAME, ATOMINE_VERIFY_PATH,
+};
+use crate::attest::EdgeRuntimeIdentity;
+use crate::cache::{EdgeResponseCache, DEFAULT_CACHE_MAX_BYTES, MAX_CACHE_ENTRY_BYTES};
+use crate::config_sync::{EdgeMetrics, OriginEntry, SharedOriginTable};
+use crate::masque::{bridge_capsule_udp_stream, parse_masque_udp_path, MasqueConfig};
+use crate::attested_rln::{AttestedRlnVerifier, EdgeRlnOutcome};
+use crate::privacy_pass::{build_www_authenticate_header, PrivacyPassVerifier};
+use crate::rules::{
+    evaluate_rules, EdgeRateLimiter, EdgeRuleEntry, HeaderRewrites, RuleOutcome,
+};
+use crate::source_token::{
+    ConnSourceMap, EdgeSourceHasher, EDGE_LOCAL_PORT_HEADER, EDGE_SOURCE_AUTH_HEADER,
+    EDGE_SOURCE_HEADER,
+};
+use crate::ssrf;
+use crate::unfurl::{self, UnfurlConfig, UnfurlRequest, MAX_UNFURL_REQ_BYTES};
+use crate::webtransport::discovery_document as webtransport_discovery;
+
+const MAX_HTTP_HEAD_BYTES: usize = 32 * 1024;
+const MAX_OHTTP_BODY_BYTES: usize = 512 * 1024;
+const MAX_FORM_BODY_BYTES: usize = 8 * 1024;
+const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
+const CLIENT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_CONNECTIONS: usize = 2048;
+const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub type SharedRuntimeIdentity = Arc<RwLock<Arc<EdgeRuntimeIdentity>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeProxyError;
+
+impl From<()> for EdgeProxyError {
+    fn from(_: ()) -> Self {
+        Self
+    }
+}
+
+const IP_STRIP_HEADERS: &[&str] = &[
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+];
+
+const HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+const UNTRUSTED_ROUTING_HEADERS: &[&str] = &[
+    "x-original-url",
+    "x-rewrite-url",
+    "x-host",
+    "x-forwarded-server",
+    "x-forwarded-scheme",
+    "x-elektrine-circuit-id",
+    "x-elektrine-circuit-auth",
+    "x-elektrine-tls-fingerprint",
+    EDGE_SOURCE_HEADER,
+    EDGE_SOURCE_AUTH_HEADER,
+    EDGE_LOCAL_PORT_HEADER,
+];
+
+const ATOMINE_EXEMPT_PATHS: &[&str] = &[
+    "/health",
+    "/health/monarch",
+    "/health/monero",
+    "/robots.txt",
+    "/llms.txt",
+    "/site.webmanifest",
+    "/sitemap.xml",
+    "/favicon.ico",
+    "/favicon.svg",
+    "/sw.js",
+    "/canary/current.md",
+    "/canary/current.md.asc",
+    "/canary/current.md.mldsa65.sig",
+    "/canary-key.asc",
+    "/canary-key.mldsa65.pem",
+    "/inbox",
+    "/jmap",
+    "/oauth/jwks",
+    "/oauth/token",
+    "/oauth/revoke",
+    "/oauth/userinfo",
+    "/oauth/indieauth/metadata",
+    "/oauth/indieauth/auth",
+    "/oauth/indieauth/token",
+    "/login/oauth/access_token",
+    "/login/oauth/userinfo",
+];
+
+const ATOMINE_EXEMPT_PREFIXES: &[&str] = &[
+    "/.well-known/",
+    "/api/",
+    "/_edge/",
+    "/__atomine_edge/",
+    "/__atomine_gate/",
+    "/atomine/",
+    "/assets/",
+    "/wasm/",
+    "/fonts/",
+    "/images/",
+    "/uploads/",
+    "/nodeinfo/",
+    "/elektrined/",
+    "/canary/archive/",
+    "/dav/",
+    "/jmap/",
+    "/xrpc/",
+    "/health/",
+];
+
+const MACHINE_ACCEPT_TYPES: &[&str] = &[
+    "application/activity+json",
+    "application/ld+json",
+    "application/json",
+    "application/manifest+json",
+    "application/atom+xml",
+    "application/rss+xml",
+    "application/xrd+xml",
+    "application/jrd+json",
+];
+
+#[derive(Debug)]
+struct NoVerifyCert {
+    webpki_verifier: Arc<rustls::client::WebPkiServerVerifier>,
+}
+
+impl ServerCertVerifier for NoVerifyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.webpki_verifier
+            .verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.webpki_verifier
+            .verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.webpki_verifier.supported_verify_schemes()
+    }
+}
+
+#[derive(Clone)]
+pub struct EdgeProxyState {
+    pub identity: SharedRuntimeIdentity,
+    pub origins: SharedOriginTable,
+    pub metrics: Arc<EdgeMetrics>,
+    pub default_ohttp_upstream: Option<String>,
+    pub atomine_gate: Arc<AtomineEdgeGate>,
+    pub privacy_pass: Arc<PrivacyPassVerifier>,
+    pub attested_rln: Arc<AttestedRlnVerifier>,
+    pub masque: Arc<MasqueConfig>,
+    pub atomine_gate_enabled: bool,
+    pub extra_tls_domains: Vec<String>,
+    pub allow_private_origins: bool,
+    pub max_connections: usize,
+    pub stream_idle_timeout: Duration,
+    pub rate_limiter: Arc<EdgeRateLimiter>,
+    pub cache: Arc<EdgeResponseCache>,
+    pub cache_enabled: bool,
+    pub source_hasher: Arc<EdgeSourceHasher>,
+    pub conn_sources: Arc<ConnSourceMap>,
+    pub unfurl_config: UnfurlConfig,
+    tls_connector: TlsConnector,
+    insecure_tls_connector: TlsConnector,
+}
+
+pub fn build_tls_connector() -> TlsConnector {
+    let root_store = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("valid TLS protocol versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+
+    TlsConnector::from(Arc::new(tls_cfg))
+}
+
+pub fn build_insecure_tls_connector() -> TlsConnector {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let root_store = Arc::new(RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    });
+    let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        root_store,
+        provider.clone(),
+    )
+    .build()
+    .expect("valid webpki verifier");
+
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("valid TLS protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerifyCert { webpki_verifier }))
+        .with_no_client_auth();
+
+    TlsConnector::from(Arc::new(tls_cfg))
+}
+
+impl EdgeProxyState {
+    pub fn new(
+        identity: Arc<EdgeRuntimeIdentity>,
+        origins: SharedOriginTable,
+        metrics: Arc<EdgeMetrics>,
+        default_ohttp_upstream: Option<String>,
+    ) -> Self {
+        Self::with_shared_identity(
+            Arc::new(RwLock::new(identity)),
+            origins,
+            metrics,
+            default_ohttp_upstream,
+        )
+    }
+
+    pub fn with_shared_identity(
+        identity: SharedRuntimeIdentity,
+        origins: SharedOriginTable,
+        metrics: Arc<EdgeMetrics>,
+        default_ohttp_upstream: Option<String>,
+    ) -> Self {
+        Self {
+            identity,
+            origins,
+            metrics,
+            default_ohttp_upstream,
+            atomine_gate: Arc::new(AtomineEdgeGate::generate(18)),
+            privacy_pass: Arc::new(PrivacyPassVerifier::new()),
+            attested_rln: Arc::new(AttestedRlnVerifier::new()),
+            masque: Arc::new(MasqueConfig::from_env()),
+            atomine_gate_enabled: true,
+            extra_tls_domains: Vec::new(),
+            allow_private_origins: false,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
+            rate_limiter: Arc::new(EdgeRateLimiter::default()),
+            cache: Arc::new(EdgeResponseCache::new(DEFAULT_CACHE_MAX_BYTES)),
+            cache_enabled: true,
+            source_hasher: Arc::new(EdgeSourceHasher::generate(None)),
+            conn_sources: Arc::new(ConnSourceMap::default()),
+            unfurl_config: UnfurlConfig::default(),
+            tls_connector: build_tls_connector(),
+            insecure_tls_connector: build_insecure_tls_connector(),
+        }
+    }
+
+    pub fn with_source_tracking(
+        mut self,
+        source_hasher: Arc<EdgeSourceHasher>,
+        conn_sources: Arc<ConnSourceMap>,
+    ) -> Self {
+        self.source_hasher = source_hasher;
+        self.conn_sources = conn_sources;
+        self
+    }
+
+    pub fn current_identity(&self) -> Arc<EdgeRuntimeIdentity> {
+        self.identity
+            .read()
+            .expect("identity lock poisoned")
+            .clone()
+    }
+
+    pub fn with_atomine_gate(mut self, enabled: bool, gate: Arc<AtomineEdgeGate>) -> Self {
+        self.atomine_gate_enabled = enabled;
+        self.atomine_gate = gate;
+        self
+    }
+
+    pub fn with_extra_tls_domains(mut self, domains: Vec<String>) -> Self {
+        self.extra_tls_domains = domains
+            .into_iter()
+            .map(|d| ssrf::normalize_host(&d))
+            .filter(|d| !d.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_limits(mut self, max_connections: usize, stream_idle_timeout: Duration) -> Self {
+        self.max_connections = max_connections.max(1);
+        self.stream_idle_timeout = stream_idle_timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    pub fn with_cache(mut self, enabled: bool, max_total_bytes: usize) -> Self {
+        self.cache_enabled = enabled;
+        self.cache = Arc::new(EdgeResponseCache::new(max_total_bytes));
+        self
+    }
+
+    pub fn with_allow_private_origins_for_test(mut self, allow: bool) -> Self {
+        self.allow_private_origins = allow;
+        self
+    }
+
+    pub fn with_unfurl_config(mut self, config: UnfurlConfig) -> Self {
+        self.unfurl_config = config;
+        self
+    }
+}
+
+pub async fn copy_with_idle_timeout<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle_timeout: Duration,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = timeout(idle_timeout, reader.read(&mut buf))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "stream read idle timeout"))??;
+        if n == 0 {
+            return Ok(total);
+        }
+        timeout(idle_timeout, writer.write_all(&buf[..n]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "stream write idle timeout"))??;
+        total = total.saturating_add(n as u64);
+    }
+}
+
+pub async fn copy_bidirectional_with_idle_timeout<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle_timeout: Duration,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+
+    let client_to_upstream = async {
+        let n = copy_with_idle_timeout(&mut ar, &mut bw, idle_timeout).await?;
+        let _ = bw.shutdown().await;
+        Ok::<u64, io::Error>(n)
+    };
+    let upstream_to_client = async {
+        let n = copy_with_idle_timeout(&mut br, &mut aw, idle_timeout).await?;
+        let _ = aw.shutdown().await;
+        Ok::<u64, io::Error>(n)
+    };
+
+    tokio::try_join!(client_to_upstream, upstream_to_client)
+}
+
+pub async fn serve(listener: TcpListener, state: EdgeProxyState) -> std::io::Result<()> {
+    let semaphore = Arc::new(Semaphore::new(state.max_connections.max(1)));
+    loop {
+        let (mut stream, peer_addr) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+            let _ = timeout(
+                Duration::from_secs(1),
+                write_http_response(&mut stream, 503, "text/plain", b"Service Unavailable\n"),
+            )
+            .await;
+            continue;
+        };
+        let state_cloned = state.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = handle_connection(stream, peer_addr.ip(), state_cloned).await;
+        });
+    }
+}
+
+enum UpstreamStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for UpstreamStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            UpstreamStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            UpstreamStream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            UpstreamStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            UpstreamStream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            UpstreamStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            UpstreamStream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            UpstreamStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            UpstreamStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
+        }
+    }
+}
+
+struct ParsedHttpHead {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    peer_ip: IpAddr,
+    state: EdgeProxyState,
+) -> Result<(), ()> {
+    let (head, leftover) =
+        read_http_head(&mut stream, MAX_HTTP_HEAD_BYTES, CLIENT_HEAD_TIMEOUT).await?;
+
+    let bare_path = head.path.split('?').next().unwrap_or(head.path.as_str());
+
+    match (head.method.as_str(), bare_path) {
+        ("GET", "/status") => {
+            let identity = state.current_identity();
+            let body = serde_json::json!({
+                "ok": true,
+                "site_name": identity.site_name,
+                "ram_only": identity.ram_only,
+                "sev_snp_report_present": identity.sev_snp_report_b64.is_some(),
+                "ech_present": identity.ech_config_list_b64.is_some(),
+                "metrics": state.metrics.snapshot(),
+            });
+            let bytes = serde_json::to_vec(&body).unwrap_or_default();
+            state.metrics.record_response(200, bytes.len());
+            write_http_response(&mut stream, 200, "application/json", &bytes).await
+        }
+        ("GET", "/.well-known/ohttp-gateway") => {
+            let identity = state.current_identity();
+            let bytes = identity.ohttp_key_config_list.clone();
+            state.metrics.record_response(200, bytes.len());
+            write_http_response(&mut stream, 200, "application/ohttp-keys", &bytes).await
+        }
+        ("GET", "/.well-known/webtransport") => {
+            let host = first_header(&head.headers, "host").unwrap_or("elektrine.com");
+            let bytes = serde_json::to_vec(&webtransport_discovery(host)).unwrap_or_default();
+            state.metrics.record_response(200, bytes.len());
+            write_http_response(&mut stream, 200, "application/json", &bytes).await
+        }
+        ("POST" | "CONNECT", p) if p.starts_with("/.well-known/masque/udp/") => {
+            handle_masque_udp(&mut stream, &state, &head, leftover).await
+        }
+        ("GET", "/_edge/tls/allow") => handle_tls_allow(&mut stream, &state, &head.path).await,
+        ("POST", "/_edge/unfurl") => {
+            let body = read_bounded_body(&mut stream, &head.headers, leftover, MAX_UNFURL_REQ_BYTES)
+                .await?;
+            let (status, content_type, resp_body) = handle_unfurl_request(&state, &body).await;
+            write_http_response(&mut stream, status, content_type, &resp_body).await
+        }
+        ("POST", "/ohttp") => {
+            let body = read_bounded_body(&mut stream, &head.headers, leftover, MAX_OHTTP_BODY_BYTES)
+                .await?;
+            let (status, content_type, resp_body) = handle_ohttp_request(&state, &body).await;
+            write_http_response(&mut stream, status, content_type, &resp_body).await
+        }
+        ("GET" | "HEAD", p) if embedded_asset(p).is_some() => {
+            if let Some((content_type, bytes)) = embedded_asset(p) {
+                state.metrics.record_response(200, bytes.len());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: public, max-age=31536000, immutable\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                stream.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+                if head.method != "HEAD" {
+                    stream.write_all(bytes).await.map_err(|_| ())?;
+                }
+                stream.flush().await.map_err(|_| ())
+            } else {
+                Ok(())
+            }
+        }
+        ("POST", p) if p == ATOMINE_VERIFY_PATH => {
+            let body =
+                read_bounded_body(&mut stream, &head.headers, leftover, MAX_FORM_BODY_BYTES).await?;
+            handle_atomine_verify(&mut stream, &state, &head, &body).await
+        }
+        _ => proxy_http_stream(&mut stream, peer_ip, &state, &head, leftover).await,
+    }
+}
+
+async fn handle_masque_udp(
+    stream: &mut TcpStream,
+    state: &EdgeProxyState,
+    head: &ParsedHttpHead,
+    leftover: Vec<u8>,
+) -> Result<(), ()> {
+    let auth = first_header(&head.headers, "proxy-authorization")
+        .or_else(|| first_header(&head.headers, "authorization"));
+    if !state.masque.is_authorized(auth) {
+        state.metrics.record_response(407, 29);
+        return write_http_response(
+            stream,
+            407,
+            "text/plain",
+            b"MASQUE Proxy Auth Required\n",
+        )
+        .await;
+    }
+    let Some(target) = parse_masque_udp_path(&head.path) else {
+        state.metrics.record_response(400, 21);
+        return write_http_response(stream, 400, "text/plain", b"Invalid MASQUE path\n").await;
+    };
+    if !state.masque.is_target_allowed(target) {
+        state.metrics.record_response(403, 25);
+        return write_http_response(stream, 403, "text/plain", b"MASQUE target forbidden\n").await;
+    }
+
+    let ok_hdr = "HTTP/1.1 200 OK\r\nCapsule-Protocol: ?1\r\nCache-Control: no-store\r\n\r\n";
+    stream.write_all(ok_hdr.as_bytes()).await.map_err(|_| ())?;
+    stream.flush().await.map_err(|_| ())?;
+    state.metrics.record_response(200, 0);
+
+    // Prepend any buffered capsule bytes before bridging to the live UDP target.
+    let prefixed = PrefixedStream {
+        prefix: leftover,
+        pos: 0,
+        inner: stream,
+    };
+    let _ = bridge_capsule_udp_stream(prefixed, target, state.stream_idle_timeout).await;
+    Ok(())
+}
+
+struct PrefixedStream<'a> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: &'a mut TcpStream,
+}
+
+impl AsyncRead for PrefixedStream<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let rem = &self.prefix[self.pos..];
+            let n = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..n]);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedStream<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn handle_tls_allow(
+    stream: &mut TcpStream,
+    state: &EdgeProxyState,
+    path_with_query: &str,
+) -> Result<(), ()> {
+    let raw_domain = extract_query_param(path_with_query, "domain").unwrap_or_default();
+    let domain = ssrf::normalize_host(&raw_domain);
+    let allowed = !domain.is_empty()
+        && (state.extra_tls_domains.iter().any(|d| d == &domain)
+            || state
+                .origins
+                .read()
+                .ok()
+                .is_some_and(|table| table.allows_l7_tls(&domain)));
+
+    if allowed {
+        state.metrics.record_response(200, 7);
+        write_http_response(stream, 200, "text/plain", b"allowed").await
+    } else {
+        state.metrics.record_response(403, 9);
+        write_http_response(stream, 403, "text/plain", b"forbidden").await
+    }
+}
+
+async fn handle_atomine_verify(
+    stream: &mut TcpStream,
+    state: &EdgeProxyState,
+    head: &ParsedHttpHead,
+    body: &[u8],
+) -> Result<(), ()> {
+    let host = first_header(&head.headers, "host").unwrap_or("");
+    let ua = first_header(&head.headers, "user-agent").unwrap_or("");
+    let form = parse_form_urlencoded(body);
+    let challenge = form.get("challenge").map(String::as_str).unwrap_or("");
+    let solution = form.get("solution").map(String::as_str).unwrap_or("");
+    let return_to = safe_return_to(form.get("return_to").map(String::as_str).unwrap_or("/"));
+    let now = AtomineEdgeGate::unix_now();
+
+    let shared_secret = state
+        .origins
+        .read()
+        .ok()
+        .and_then(|t| t.atomine_secret().copied());
+
+    if state.atomine_gate.verify_solution_with_key(
+        host,
+        ua,
+        challenge,
+        solution,
+        now,
+        shared_secret.as_ref(),
+    ) {
+        state
+            .metrics
+            .atomine_passed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.metrics.record_response(303, 0);
+        let cookie_val = state.atomine_gate.issue_clearance_cookie_with_key(
+            host,
+            ua,
+            now,
+            shared_secret.as_ref(),
+        );
+        let set_cookie_headers = match cookie_scope(host).1 {
+            Some(domain) => format!(
+                "Set-Cookie: {ATOMINE_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0\r\nSet-Cookie: {ATOMINE_COOKIE_NAME}={cookie_val}; Path=/; Domain={domain}; HttpOnly; Secure; SameSite=Lax; Max-Age={ATOMINE_CLEARANCE_TTL_SECS}\r\n"
+            ),
+            None => format!(
+                "Set-Cookie: {ATOMINE_COOKIE_NAME}={cookie_val}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={ATOMINE_CLEARANCE_TTL_SECS}\r\n"
+            ),
+        };
+        let resp = format!(
+            "HTTP/1.1 303 See Other\r\nLocation: {return_to}\r\n{set_cookie_headers}Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+        stream.flush().await.map_err(|_| ())
+    } else {
+        state
+            .metrics
+            .atomine_blocked
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.metrics.record_response(403, 19);
+        write_http_response(stream, 403, "text/plain", b"PoW check failed.\n").await
+    }
+}
+
+async fn handle_unfurl_request(
+    state: &EdgeProxyState,
+    body: &[u8],
+) -> (u16, &'static str, Vec<u8>) {
+    let Ok(req) = serde_json::from_slice::<UnfurlRequest>(body) else {
+        let err = br#"{"error":"invalid_json"}"#.to_vec();
+        state.metrics.record_response(400, err.len());
+        return (400, "application/json", err);
+    };
+
+    let identity = state.current_identity();
+    let blocked_ips = state
+        .origins
+        .read()
+        .ok()
+        .map(|g| g.blocked_edge_ips().to_vec())
+        .unwrap_or_default();
+
+    match unfurl::unfurl_url(
+        &req,
+        &state.tls_connector,
+        &blocked_ips,
+        &identity.site_name,
+        &state.unfurl_config,
+    )
+    .await
+    {
+        Ok(res) => {
+            let bytes = serde_json::to_vec(&res).unwrap_or_default();
+            state.metrics.record_response(200, bytes.len());
+            (200, "application/json", bytes)
+        }
+        Err(err) => {
+            let status = err.status_code();
+            let bytes = err.to_error_json();
+            state.metrics.record_response(status, bytes.len());
+            (status, "application/json", bytes)
+        }
+    }
+}
+
+async fn handle_ohttp_request(
+    state: &EdgeProxyState,
+    enc_req: &[u8],
+) -> (u16, &'static str, Vec<u8>) {
+    let identity = state.current_identity();
+    let Ok((bhttp_req_bytes, ctx)) = decapsulate_request(
+        identity.ohttp_key_id,
+        identity.ohttp_secret_key(),
+        enc_req,
+    ) else {
+        state.metrics.record_response(400, 18);
+        return (400, "text/plain", b"Invalid OHTTP req\n".to_vec());
+    };
+
+    let Ok(inner) = decode_bhttp_request(&bhttp_req_bytes) else {
+        state.metrics.record_response(400, 19);
+        return (400, "text/plain", b"Invalid BHTTP body\n".to_vec());
+    };
+
+    let bare_inner_path = inner.path.split('?').next().unwrap_or(inner.path.as_str());
+    let inner_res = if inner.method.eq_ignore_ascii_case("POST")
+        && bare_inner_path == "/_edge/unfurl"
+    {
+        let (status, content_type, resp_body) = handle_unfurl_request(state, &inner.body).await;
+        BhttpResponse {
+            status,
+            headers: vec![
+                ("content-type".to_string(), content_type.to_string()),
+                ("cache-control".to_string(), "no-store".to_string()),
+            ],
+            body: resp_body,
+        }
+    } else if let Some(origin) = resolve_origin_for_host(&state.origins, &inner.authority) {
+        if origin.origin_type == "public" {
+            let host = origin.origin_host.as_deref().unwrap_or(&origin.host);
+            let scheme = origin.origin_scheme.as_deref().unwrap_or("https");
+            let port = origin
+                .origin_port
+                .unwrap_or(if scheme == "http" { 80 } else { 443 });
+            let sni_host = origin.origin_host_header.as_deref().unwrap_or(host);
+            let stripped = strip_client_ip_headers(&inner.headers);
+            let tls = if origin.origin_tls_verify {
+                &state.tls_connector
+            } else {
+                &state.insecure_tls_connector
+            };
+            match dial_public_and_forward_bhttp(
+                state,
+                tls,
+                scheme,
+                host,
+                port,
+                sni_host,
+                &inner.method,
+                &inner.path,
+                &inner.authority,
+                &stripped,
+                &inner.body,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => BhttpResponse {
+                    status: 502,
+                    headers: vec![],
+                    body: b"Upstream unreachable".to_vec(),
+                },
+            }
+        } else if let Some(ref upstream) = state.default_ohttp_upstream {
+            let stripped = strip_client_ip_headers(&inner.headers);
+            match forward_http(
+                &state.tls_connector,
+                upstream,
+                &inner.method,
+                &inner.path,
+                &inner.authority,
+                &stripped,
+                &inner.body,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => BhttpResponse {
+                    status: 502,
+                    headers: vec![],
+                    body: b"Upstream unreachable".to_vec(),
+                },
+            }
+        } else {
+            BhttpResponse {
+                status: 502,
+                headers: vec![],
+                body: b"Missing tunnel upstream".to_vec(),
+            }
+        }
+    } else if let Some(ref upstream) = state.default_ohttp_upstream {
+        let stripped = strip_client_ip_headers(&inner.headers);
+        match forward_http(
+            &state.tls_connector,
+            upstream,
+            &inner.method,
+            &inner.path,
+            &inner.authority,
+            &stripped,
+            &inner.body,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => BhttpResponse {
+                status: 502,
+                headers: vec![],
+                body: b"Upstream unreachable".to_vec(),
+            },
+        }
+    } else {
+        BhttpResponse {
+            status: 404,
+            headers: vec![],
+            body: b"Unknown OHTTP authority".to_vec(),
+        }
+    };
+
+    let Ok(bhttp_res_raw) = encode_bhttp_response(&inner_res) else {
+        state.metrics.record_response(502, 16);
+        return (502, "text/plain", b"Bad inner response".to_vec());
+    };
+    let padded = pad_to_bucket(&bhttp_res_raw, 256);
+
+    let mut resp_nonce = [0u8; OHTTP_RESPONSE_NONCE_LEN];
+    if getrandom::fill(&mut resp_nonce).is_err() {
+        state.metrics.record_response(500, 0);
+        return (500, "text/plain", Vec::new());
+    }
+    let Ok(enc_res) = encapsulate_response_deterministic(&ctx, &resp_nonce, &padded) else {
+        state.metrics.record_response(500, 0);
+        return (500, "text/plain", Vec::new());
+    };
+
+    state.metrics.record_response(200, enc_res.len());
+    (200, "message/ohttp-res", enc_res)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_public_and_forward_bhttp(
+    state: &EdgeProxyState,
+    tls: &TlsConnector,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    sni_host: &str,
+    method: &str,
+    path: &str,
+    authority: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<BhttpResponse, EdgeProxyError> {
+    let mut upstream = connect_public_upstream(state, tls, scheme, host, port, sni_host).await?;
+    let mut req_bytes =
+        format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("host")
+            && !k.eq_ignore_ascii_case("connection")
+            && !k.eq_ignore_ascii_case("content-length")
+            && !k.contains(['\r', '\n'])
+            && !v.contains(['\r', '\n'])
+        {
+            req_bytes.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    if !body.is_empty() {
+        req_bytes.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req_bytes.push_str("\r\n");
+
+    upstream
+        .write_all(req_bytes.as_bytes())
+        .await
+        .map_err(|_| EdgeProxyError)?;
+    if !body.is_empty() {
+        upstream.write_all(body).await.map_err(|_| EdgeProxyError)?;
+    }
+    upstream.flush().await.map_err(|_| EdgeProxyError)?;
+
+    let mut raw_resp = Vec::new();
+    upstream
+        .read_to_end(&mut raw_resp)
+        .await
+        .map_err(|_| EdgeProxyError)?;
+    parse_http_response(&raw_resp).map_err(|()| EdgeProxyError)
+}
+
+async fn proxy_http_stream(
+    client: &mut TcpStream,
+    peer_ip: IpAddr,
+    state: &EdgeProxyState,
+    head: &ParsedHttpHead,
+    leftover: Vec<u8>,
+) -> Result<(), ()> {
+    if first_header(&head.headers, "x-elektrine-edge-proxy").is_some() {
+        state.metrics.record_response(508, 14);
+        return write_http_response(client, 508, "text/plain", b"Loop Detected\n").await;
+    }
+
+    let host = first_header(&head.headers, "host").unwrap_or("");
+    let (origin, rules_snapshot) = match lookup_origin_and_rules(&state.origins, host) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            state.metrics.record_response(404, 15);
+            return write_http_response(client, 404, "text/plain", b"Unknown host\n").await;
+        }
+        Err(()) => {
+            state.metrics.record_response(500, 0);
+            return write_http_response(client, 500, "text/plain", b"Internal Error\n").await;
+        }
+    };
+
+    if origin.mode == "blind_l4" {
+        state.metrics.record_response(421, 20);
+        return write_http_response(client, 421, "text/plain", b"Misdirected Request\n").await;
+    }
+    if origin.mode == "ohttp_relay" {
+        state.metrics.record_response(403, 21);
+        return write_http_response(client, 403, "text/plain", b"OHTTP Relay Required\n").await;
+    }
+
+    let ua = first_header(&head.headers, "user-agent").unwrap_or("");
+    let (source_token, per_visitor_source) = resolve_source_token(peer_ip, &head.headers, state);
+    let now = AtomineEdgeGate::unix_now();
+
+    // Evaluate pre-origin Edge Rules (redirects, WAF, rate limits, rewrites, cache opt-in, gate).
+    let (rewrites, cache_rule, force_gate) = if !rules_snapshot.is_empty() {
+        match evaluate_rules(
+            &rules_snapshot,
+            &state.rate_limiter,
+            host,
+            &head.method,
+            &head.path,
+            &source_token,
+            now,
+        ) {
+            RuleOutcome::Redirect { status, location } => {
+                state.metrics.record_response(status, 0);
+                let reason = default_reason(status);
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nLocation: {location}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                client.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+                return client.flush().await.map_err(|_| ());
+            }
+            RuleOutcome::Deny { status, message } => {
+                state.metrics.record_response(status, message.len());
+                return write_http_response(client, status, "text/plain", message.as_bytes()).await;
+            }
+            RuleOutcome::RateLimited { retry_after_secs } => {
+                let body = b"Too Many Requests\n";
+                state.metrics.record_response(429, body.len());
+                let resp = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after_secs}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                client.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+                client.write_all(body).await.map_err(|_| ())?;
+                return client.flush().await.map_err(|_| ());
+            }
+            RuleOutcome::Allow {
+                rewrites,
+                cache,
+                force_atomine_gate,
+                ..
+            } => (rewrites, cache, force_atomine_gate),
+        }
+    } else {
+        (HeaderRewrites::default(), None, false)
+    };
+
+    // Native Rust Atomine PoW gate for public and platform origins (record gate or rule gate),
+    // automatically bypassing machine/API/federation/well-known/health/static/git-http endpoints.
+    if matches!(origin.origin_type.as_str(), "public" | "platform")
+        && state.atomine_gate_enabled
+        && (origin.atomine_gate || force_gate)
+        && !is_atomine_exempt(&head.path, &head.headers)
+    {
+        let cookie_hdr = join_headers(&head.headers, "cookie", "; ");
+        let auth_hdr = first_header(&head.headers, "authorization").unwrap_or("");
+        let (shared_secret, pp_keys, pp_first_b64, rln_keys) = match state.origins.read() {
+            Ok(t) => (
+                t.atomine_secret().copied(),
+                t.privacy_pass_keys().clone(),
+                t.first_privacy_pass_key_b64url().map(str::to_string),
+                t.attested_rln_keys().clone(),
+            ),
+            Err(_) => (None, Default::default(), None, Default::default()),
+        };
+        let privacy_pass_ok = !auth_hdr.is_empty()
+            && state
+                .privacy_pass
+                .verify_authorization_header(auth_hdr, &pp_keys);
+        let attested_rln_ok = !privacy_pass_ok
+            && !auth_hdr.is_empty()
+            && !rln_keys.is_empty()
+            && matches!(
+                state
+                    .attested_rln
+                    .verify_authorization_header(auth_hdr, host, &rln_keys, now),
+                EdgeRlnOutcome::Allowed { .. }
+            );
+        if privacy_pass_ok
+            || attested_rln_ok
+            || state.atomine_gate.verify_clearance_cookie_with_key(
+                host,
+                ua,
+                &cookie_hdr,
+                now,
+                shared_secret.as_ref(),
+            )
+        {
+            state
+                .metrics
+                .atomine_passed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if head.method == "GET" || head.method == "HEAD" {
+            state
+                .metrics
+                .atomine_issued
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.metrics.record_response(200, 0);
+            let chal = state.atomine_gate.issue_challenge_with_key(
+                host,
+                ua,
+                now,
+                shared_secret.as_ref(),
+            );
+            let html = state.atomine_gate.render_challenge_html(host, &head.path, &chal);
+            let www_auth_hdr = match pp_first_b64.as_deref() {
+                Some(key_b64) => format!(
+                    "WWW-Authenticate: {}\r\n",
+                    build_www_authenticate_header(host, key_b64)
+                ),
+                None => String::new(),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{www_auth_hdr}Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                html.len()
+            );
+            client.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+            if head.method != "HEAD" {
+                client.write_all(&html).await.map_err(|_| ())?;
+            }
+            return client.flush().await.map_err(|_| ());
+        } else {
+            state
+                .metrics
+                .atomine_blocked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.metrics.record_response(403, 20);
+            return write_http_response(client, 403, "text/plain", b"Verification Failed\n").await;
+        }
+    }
+
+    // Opt-in RAM cache lookup (strictly GET/HEAD without Authorization/Cookie).
+    let cache_lookup_key = if state.cache_enabled
+        && let Some(policy) = cache_rule
+        && EdgeResponseCache::is_cacheable_request(&head.method, &head.headers)
+    {
+        let key = EdgeResponseCache::build_key(host, &head.path, &head.headers);
+        if let Some(hit) = state.cache.get(&key) {
+            return write_cached_response(client, state, &head.method, hit, &rewrites).await;
+        }
+        Some((key, policy.ttl_seconds))
+    } else {
+        None
+    };
+
+    let request_framing = match inspect_body_framing(&head.headers) {
+        Ok(f) => f,
+        Err(()) => {
+            state.metrics.record_response(400, 12);
+            return write_http_response(client, 400, "text/plain", b"Bad Request\n").await;
+        }
+    };
+
+    let is_ws_upgrade = is_websocket_upgrade(&head.headers);
+    let forward_host = if origin.origin_type == "public" {
+        origin
+            .origin_host_header
+            .as_deref()
+            .filter(|h| !h.starts_with("*."))
+            .unwrap_or(host)
+    } else {
+        host
+    };
+
+    let mut upstream = match connect_origin_upstream(state, &origin, host).await {
+        Ok(s) => s,
+        Err(_) => {
+            state.metrics.record_response(502, 12);
+            return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
+        }
+    };
+
+    let edge_source_auth = if origin.send_edge_source_token && per_visitor_source {
+        state
+            .source_hasher
+            .sign_source_token(&source_token)
+            .map(|sig| (source_token.as_str(), sig))
+    } else {
+        None
+    };
+
+    let out_head = build_upstream_request_head(
+        &head.method,
+        &head.path,
+        forward_host,
+        &head.headers,
+        &rewrites.request,
+        origin.strip_client_ip,
+        origin.origin_type == "public",
+        is_ws_upgrade,
+        edge_source_auth
+            .as_ref()
+            .map(|(tok, sig)| (*tok, sig.as_str())),
+    );
+
+    if upstream.write_all(out_head.as_bytes()).await.is_err() {
+        state.metrics.record_response(502, 12);
+        return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
+    }
+
+    if is_ws_upgrade {
+        if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
+            state.metrics.record_response(502, 12);
+            return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
+        }
+        if upstream.flush().await.is_err() {
+            state.metrics.record_response(502, 12);
+            return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
+        }
+        return proxy_websocket_handshake_and_tunnel(client, upstream, state).await;
+    }
+
+    if stream_request_body(
+        client,
+        &mut upstream,
+        leftover,
+        request_framing,
+        state.stream_idle_timeout,
+    )
+    .await
+    .is_err()
+    {
+        state.metrics.record_response(502, 12);
+        return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
+    }
+    if upstream.flush().await.is_err() {
+        state.metrics.record_response(502, 12);
+        return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
+    }
+
+    let Ok((status, reason, resp_headers, resp_leftover)) =
+        read_upstream_response_head(&mut upstream, MAX_HTTP_HEAD_BYTES, UPSTREAM_HEAD_TIMEOUT)
+            .await
+    else {
+        state.metrics.record_response(502, 12);
+        return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
+    };
+
+    let bodyless = head.method == "HEAD"
+        || status == 204
+        || status == 304
+        || (100..200).contains(&status);
+
+    let cache_miss_hdr = cache_lookup_key.is_some();
+    if head.method == "GET"
+        && let Some((ref cache_key, ttl_seconds)) = cache_lookup_key
+        && !bodyless
+        && EdgeResponseCache::is_cacheable_response(status, &resp_headers)
+        && !resp_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        let content_len_opt = first_header(&resp_headers, "content-length")
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        if content_len_opt.is_none_or(|len| len <= MAX_CACHE_ENTRY_BYTES)
+            && let Some(full_body) =
+                try_buffer_for_cache(&mut upstream, &resp_leftover, state.stream_idle_timeout).await?
+        {
+            state.cache.put(
+                cache_key.clone(),
+                status,
+                reason.clone(),
+                resp_headers.clone(),
+                full_body.clone(),
+                ttl_seconds,
+            );
+            return write_proxied_head_and_body(
+                client,
+                state,
+                status,
+                &reason,
+                &resp_headers,
+                &rewrites.response,
+                Some("MISS"),
+                &full_body,
+            )
+            .await;
+        }
+    }
+
+    let resp_head_bytes = build_response_head_bytes(
+        status,
+        &reason,
+        &resp_headers,
+        &rewrites.response,
+        cache_miss_hdr.then_some("MISS"),
+    );
+
+    if client.write_all(&resp_head_bytes).await.is_err() {
+        return Err(());
+    }
+
+    let mut forwarded_bytes = 0usize;
+    if !bodyless {
+        if !resp_leftover.is_empty() {
+            forwarded_bytes = forwarded_bytes.saturating_add(resp_leftover.len());
+            if timeout(state.stream_idle_timeout, client.write_all(&resp_leftover))
+                .await
+                .is_err()
+            {
+                return Err(());
+            }
+        }
+        if let Ok(copied) =
+            copy_with_idle_timeout(&mut upstream, client, state.stream_idle_timeout).await
+        {
+            forwarded_bytes = forwarded_bytes.saturating_add(usize::try_from(copied).unwrap_or(0));
+        }
+    }
+
+    state.metrics.record_response(status, forwarded_bytes);
+    client.flush().await.map_err(|_| ())
+}
+
+async fn try_buffer_for_cache(
+    upstream: &mut UpstreamStream,
+    leftover: &[u8],
+    idle_timeout: Duration,
+) -> Result<Option<Vec<u8>>, ()> {
+    if leftover.len() > MAX_CACHE_ENTRY_BYTES {
+        return Ok(None);
+    }
+    let mut body = Vec::with_capacity(leftover.len().min(64 * 1024));
+    body.extend_from_slice(leftover);
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = timeout(idle_timeout, upstream.read(&mut chunk))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 {
+            return Ok(Some(body));
+        }
+        if body.len() + n > MAX_CACHE_ENTRY_BYTES {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn write_cached_response(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    method: &str,
+    hit: crate::cache::CachedResponse,
+    rewrites: &HeaderRewrites,
+) -> Result<(), ()> {
+    let body = if method == "HEAD" {
+        &[][..]
+    } else {
+        &hit.body[..]
+    };
+    write_proxied_head_and_body(
+        client,
+        state,
+        hit.status,
+        &hit.reason,
+        &hit.headers,
+        &rewrites.response,
+        Some("HIT"),
+        body,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_proxied_head_and_body(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    status: u16,
+    reason: &str,
+    headers: &[(String, String)],
+    response_rewrites: &[(String, String)],
+    cache_tag: Option<&str>,
+    body: &[u8],
+) -> Result<(), ()> {
+    let head = build_response_head_bytes(status, reason, headers, response_rewrites, cache_tag);
+    client.write_all(&head).await.map_err(|_| ())?;
+    if !body.is_empty() {
+        timeout(state.stream_idle_timeout, client.write_all(body))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+    }
+    state.metrics.record_response(status, body.len());
+    client.flush().await.map_err(|_| ())
+}
+
+fn build_response_head_bytes(
+    status: u16,
+    reason: &str,
+    resp_headers: &[(String, String)],
+    response_rewrites: &[(String, String)],
+    cache_tag: Option<&str>,
+) -> Vec<u8> {
+    let mut head_bytes = Vec::with_capacity(1024);
+    head_bytes.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
+    let conn_nominated = connection_nominated_headers(resp_headers);
+    for (k, v) in resp_headers {
+        let lower = k.to_ascii_lowercase();
+        if HOP_BY_HOP_HEADERS.contains(&lower.as_str())
+            || conn_nominated.iter().any(|h| h == &lower)
+            || k.contains(['\r', '\n'])
+            || v.contains(['\r', '\n'])
+            || (lower == "x-elektrine-cache" && cache_tag.is_some())
+            || response_rewrites.iter().any(|(rk, _)| rk == &lower)
+        {
+            continue;
+        }
+        head_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    for (k, v) in response_rewrites {
+        head_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    if let Some(tag) = cache_tag {
+        head_bytes.extend_from_slice(format!("X-Elektrine-Cache: {tag}\r\n").as_bytes());
+    }
+    head_bytes.extend_from_slice(b"Connection: close\r\n\r\n");
+    head_bytes
+}
+
+fn lookup_origin_and_rules(
+    origins: &SharedOriginTable,
+    host: &str,
+) -> Result<Option<(OriginEntry, Vec<EdgeRuleEntry>)>, ()> {
+    let guard = origins.read().map_err(|_| ())?;
+    let Some(entry) = guard.lookup(host).cloned() else {
+        return Ok(None);
+    };
+    let matching_rules: Vec<EdgeRuleEntry> = guard
+        .rules()
+        .iter()
+        .filter(|r| r.zone_domain.is_empty() || host_in_zone(host, &r.zone_domain))
+        .cloned()
+        .collect();
+    Ok(Some((entry, matching_rules)))
+}
+
+fn host_in_zone(host: &str, zone_domain: &str) -> bool {
+    let bare = ssrf::normalize_host(host.split(':').next().unwrap_or(""));
+    let zone = zone_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    !zone.is_empty() && (bare == zone || bare.ends_with(&format!(".{zone}")))
+}
+
+async fn proxy_websocket_handshake_and_tunnel(
+    client: &mut TcpStream,
+    mut upstream: UpstreamStream,
+    state: &EdgeProxyState,
+) -> Result<(), ()> {
+    let Ok((status, reason, resp_headers, resp_leftover)) =
+        read_upstream_response_head(&mut upstream, MAX_HTTP_HEAD_BYTES, UPSTREAM_HEAD_TIMEOUT)
+            .await
+    else {
+        state.metrics.record_response(502, 12);
+        return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
+    };
+
+    let mut head_bytes = Vec::with_capacity(512);
+    head_bytes.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
+    for (k, v) in &resp_headers {
+        let lower = k.to_ascii_lowercase();
+        let allow_hop = status == 101 && (lower == "connection" || lower == "upgrade");
+        if (!HOP_BY_HOP_HEADERS.contains(&lower.as_str()) || allow_hop)
+            && !k.contains(['\r', '\n'])
+            && !v.contains(['\r', '\n'])
+        {
+            head_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        }
+    }
+    head_bytes.extend_from_slice(b"\r\n");
+    client.write_all(&head_bytes).await.map_err(|_| ())?;
+    if !resp_leftover.is_empty() {
+        client.write_all(&resp_leftover).await.map_err(|_| ())?;
+    }
+    client.flush().await.map_err(|_| ())?;
+
+    if status == 101 {
+        let (up_b, down_b) =
+            copy_bidirectional_with_idle_timeout(client, &mut upstream, state.stream_idle_timeout)
+                .await
+                .map_err(|_| ())?;
+        let total = resp_leftover.len() + usize::try_from(up_b + down_b).unwrap_or(0);
+        state.metrics.record_response(101, total);
+        Ok(())
+    } else {
+        state.metrics.record_response(status, resp_leftover.len());
+        let _ = copy_with_idle_timeout(&mut upstream, client, state.stream_idle_timeout).await;
+        client.flush().await.map_err(|_| ())
+    }
+}
+
+async fn connect_origin_upstream(
+    state: &EdgeProxyState,
+    origin: &OriginEntry,
+    customer_host: &str,
+) -> Result<UpstreamStream, EdgeProxyError> {
+    if origin.origin_type == "public" {
+        let scheme = origin.origin_scheme.as_deref().unwrap_or("https");
+        let target_host = origin.origin_host.as_deref().unwrap_or(&origin.host);
+        let default_port = if scheme == "http" { 80 } else { 443 };
+        let port = origin.origin_port.unwrap_or(default_port);
+        let sni_host = origin
+            .origin_host_header
+            .as_deref()
+            .filter(|h| h.parse::<IpAddr>().is_err() && !h.trim().is_empty())
+            .unwrap_or(target_host);
+        let tls = if origin.origin_tls_verify {
+            &state.tls_connector
+        } else {
+            &state.insecure_tls_connector
+        };
+        connect_public_upstream(state, tls, scheme, target_host, port, sni_host).await
+    } else {
+        let Some(ref base_url) = state.default_ohttp_upstream else {
+            return Err(EdgeProxyError);
+        };
+        let (scheme, host, port) = parse_base_url(base_url)?;
+        let tcp = timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| EdgeProxyError)?
+            .map_err(|_| EdgeProxyError)?;
+        let _ = tcp.set_nodelay(true);
+        if scheme == "https" {
+            let sni_target = if host.parse::<IpAddr>().is_ok() {
+                ssrf::normalize_host(customer_host)
+            } else {
+                host.to_string()
+            };
+            let sni = ServerName::try_from(sni_target).map_err(|_| EdgeProxyError)?;
+            let tls_stream = state
+                .tls_connector
+                .connect(sni, tcp)
+                .await
+                .map_err(|_| EdgeProxyError)?;
+            Ok(UpstreamStream::Tls(Box::new(tls_stream)))
+        } else {
+            Ok(UpstreamStream::Plain(tcp))
+        }
+    }
+}
+
+async fn connect_public_upstream(
+    state: &EdgeProxyState,
+    tls: &TlsConnector,
+    scheme: &str,
+    target_host: &str,
+    port: u16,
+    sni_host: &str,
+) -> Result<UpstreamStream, EdgeProxyError> {
+    let tcp = if state.allow_private_origins {
+        timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((target_host, port)))
+            .await
+            .map_err(|_| EdgeProxyError)?
+            .map_err(|_| EdgeProxyError)?
+    } else {
+        let blocked = state
+            .origins
+            .read()
+            .ok()
+            .map(|g| g.blocked_edge_ips().to_vec())
+            .unwrap_or_default();
+        let addr: SocketAddr = ssrf::resolve_safe_public_addr(target_host, port, &blocked)
+            .await
+            .map_err(|_| EdgeProxyError)?;
+        timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| EdgeProxyError)?
+            .map_err(|_| EdgeProxyError)?
+    };
+    let _ = tcp.set_nodelay(true);
+
+    if scheme == "https" {
+        let bare_sni = ssrf::normalize_host(sni_host);
+        let sni = ServerName::try_from(bare_sni).map_err(|_| EdgeProxyError)?;
+        let tls_stream = tls.connect(sni, tcp).await.map_err(|_| EdgeProxyError)?;
+        Ok(UpstreamStream::Tls(Box::new(tls_stream)))
+    } else {
+        Ok(UpstreamStream::Plain(tcp))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyFraming {
+    None,
+    ContentLength(usize),
+    Chunked,
+}
+
+fn inspect_body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
+    let has_chunked = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding")
+            && v.to_ascii_lowercase().contains("chunked")
+    });
+    let cl_values: Vec<usize> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map(|(_, v)| v.trim().parse::<usize>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ())?;
+
+    if has_chunked && !cl_values.is_empty() {
+        return Err(());
+    }
+    if cl_values.len() > 1 && cl_values.windows(2).any(|w| w[0] != w[1]) {
+        return Err(());
+    }
+    if has_chunked {
+        return Ok(BodyFraming::Chunked);
+    }
+    match cl_values.first().copied() {
+        Some(len) if len > MAX_PROXY_BODY_BYTES => Err(()),
+        Some(len) if len > 0 => Ok(BodyFraming::ContentLength(len)),
+        _ => Ok(BodyFraming::None),
+    }
+}
+
+async fn stream_request_body(
+    client: &mut TcpStream,
+    upstream: &mut UpstreamStream,
+    leftover: Vec<u8>,
+    framing: BodyFraming,
+    idle_timeout: Duration,
+) -> Result<(), ()> {
+    match framing {
+        BodyFraming::None => Ok(()),
+        BodyFraming::ContentLength(total_len) => {
+            let mut sent = 0usize;
+            if !leftover.is_empty() {
+                let take = leftover.len().min(total_len);
+                timeout(idle_timeout, upstream.write_all(&leftover[..take]))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                sent += take;
+            }
+            let mut buf = [0u8; 8192];
+            while sent < total_len {
+                let want = (total_len - sent).min(buf.len());
+                let n = timeout(idle_timeout, client.read(&mut buf[..want]))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                if n == 0 {
+                    return Err(());
+                }
+                timeout(idle_timeout, upstream.write_all(&buf[..n]))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                sent += n;
+            }
+            Ok(())
+        }
+        BodyFraming::Chunked => {
+            let mut buf = leftover;
+            let mut tmp = [0u8; 8192];
+            let mut total_decoded = 0usize;
+
+            loop {
+                let line_end = loop {
+                    if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                        break pos;
+                    }
+                    if buf.len() > 4096 {
+                        return Err(());
+                    }
+                    let n = timeout(idle_timeout, client.read(&mut tmp))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    if n == 0 {
+                        return Err(());
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+
+                let size_line = std::str::from_utf8(&buf[..line_end]).map_err(|_| ())?;
+                let size_hex = size_line.split(';').next().unwrap_or("").trim();
+                let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| ())?;
+                total_decoded = total_decoded.checked_add(chunk_len).ok_or(())?;
+                if total_decoded > MAX_PROXY_BODY_BYTES {
+                    return Err(());
+                }
+
+                upstream
+                    .write_all(&buf[..line_end + 2])
+                    .await
+                    .map_err(|_| ())?;
+                buf.drain(..line_end + 2);
+
+                if chunk_len == 0 {
+                    loop {
+                        if buf.starts_with(b"\r\n") {
+                            upstream.write_all(b"\r\n").await.map_err(|_| ())?;
+                            return Ok(());
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            upstream.write_all(&buf[..pos + 4]).await.map_err(|_| ())?;
+                            return Ok(());
+                        }
+                        if buf.len() > 16 * 1024 {
+                            return Err(());
+                        }
+                        let n = timeout(idle_timeout, client.read(&mut tmp))
+                            .await
+                            .map_err(|_| ())?
+                            .map_err(|_| ())?;
+                        if n == 0 {
+                            return Err(());
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                }
+
+                let need = chunk_len + 2;
+                let mut sent_chunk = 0usize;
+                if !buf.is_empty() {
+                    let take = buf.len().min(need);
+                    upstream.write_all(&buf[..take]).await.map_err(|_| ())?;
+                    buf.drain(..take);
+                    sent_chunk += take;
+                }
+                while sent_chunk < need {
+                    let want = (need - sent_chunk).min(tmp.len());
+                    let n = timeout(idle_timeout, client.read(&mut tmp[..want]))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    if n == 0 {
+                        return Err(());
+                    }
+                    upstream.write_all(&tmp[..n]).await.map_err(|_| ())?;
+                    sent_chunk += n;
+                }
+            }
+        }
+    }
+}
+
+fn resolve_source_token(
+    peer_ip: IpAddr,
+    headers: &[(String, String)],
+    state: &EdgeProxyState,
+) -> (String, bool) {
+    if peer_ip.is_loopback() {
+        if let Some(port_raw) = first_header(headers, EDGE_LOCAL_PORT_HEADER)
+            && let Ok(local_port) = port_raw.trim().parse::<u16>()
+            && let Some(tok) = state.conn_sources.lookup(local_port)
+        {
+            return (tok, true);
+        }
+        // Never sign and forward hash(127.0.0.1) as a shared visitor source
+        // token when the loopback connection is missing from ConnSourceMap.
+        return (state.source_hasher.hash_ip(peer_ip), false);
+    }
+    (state.source_hasher.hash_ip(peer_ip), true)
+}
+
+fn is_atomine_exempt(path_with_query: &str, headers: &[(String, String)]) -> bool {
+    let bare = path_with_query.split('?').next().unwrap_or("/");
+    if ATOMINE_EXEMPT_PATHS.contains(&bare)
+        || ATOMINE_EXEMPT_PREFIXES.iter().any(|p| bare.starts_with(p))
+    {
+        return true;
+    }
+    if bare.starts_with("/users/") && (bare.ends_with("/inbox") || bare.ends_with("/outbox")) {
+        return true;
+    }
+    if bare.ends_with("/info/refs")
+        || bare.ends_with("/git-upload-pack")
+        || bare.ends_with("/git-receive-pack")
+    {
+        return true;
+    }
+    if headers.iter().any(|(k, v)| {
+        !v.trim().is_empty()
+            && (k.eq_ignore_ascii_case("authorization")
+                || k.eq_ignore_ascii_case("signature")
+                || k.eq_ignore_ascii_case("x-api-key"))
+    }) {
+        return true;
+    }
+    if let Some(accept) = first_header(headers, "accept") {
+        let lower = accept.to_ascii_lowercase();
+        if !lower.contains("text/html")
+            && !lower.contains("*/*")
+            && MACHINE_ACCEPT_TYPES.iter().any(|t| lower.contains(t))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_upstream_request_head(
+    method: &str,
+    path: &str,
+    forward_host: &str,
+    headers: &[(String, String)],
+    request_rewrites: &[(String, String)],
+    strip_client_ip: bool,
+    mark_edge_proxy: bool,
+    is_ws_upgrade: bool,
+    edge_source: Option<(&str, &str)>,
+) -> String {
+    let conn_nominated = connection_nominated_headers(headers);
+    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {forward_host}\r\n");
+
+    if is_ws_upgrade {
+        out.push_str("Connection: Upgrade\r\n");
+    } else {
+        out.push_str("Connection: close\r\n");
+    }
+
+    if mark_edge_proxy {
+        out.push_str("X-Elektrine-Edge-Proxy: 1\r\n");
+    }
+    if let Some((token, auth)) = edge_source {
+        out.push_str(&format!("X-Elektrine-Edge-Source: {token}\r\n"));
+        out.push_str(&format!("X-Elektrine-Edge-Source-Auth: {auth}\r\n"));
+    }
+    out.push_str("X-Forwarded-Proto: https\r\n");
+
+    for (k, v) in headers {
+        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+            continue;
+        }
+        let lower = k.to_ascii_lowercase();
+        if lower == "host"
+            || lower == "connection"
+            || lower == "x-forwarded-proto"
+            || lower == "x-elektrine-edge-proxy"
+            || UNTRUSTED_ROUTING_HEADERS.contains(&lower.as_str())
+            || conn_nominated.iter().any(|h| h == &lower)
+            || request_rewrites.iter().any(|(rk, _)| rk == &lower)
+        {
+            continue;
+        }
+        if strip_client_ip && IP_STRIP_HEADERS.contains(&lower.as_str()) {
+            continue;
+        }
+        if HOP_BY_HOP_HEADERS.contains(&lower.as_str()) && !(is_ws_upgrade && lower == "upgrade") {
+            continue;
+        }
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+
+    for (k, v) in request_rewrites {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+
+    out.push_str("\r\n");
+    out
+}
+
+fn is_websocket_upgrade(headers: &[(String, String)]) -> bool {
+    let has_conn_upgrade = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection")
+            && v.to_ascii_lowercase()
+                .split(',')
+                .any(|part| part.trim() == "upgrade")
+    });
+    let has_ws_upgrade = headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket"));
+    has_conn_upgrade && has_ws_upgrade
+}
+
+fn connection_nominated_headers(headers: &[(String, String)]) -> Vec<String> {
+    let mut nominated = Vec::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("connection") {
+            for token in v.split(',') {
+                let lower = token.trim().to_ascii_lowercase();
+                if !lower.is_empty() && lower != "close" && lower != "keep-alive" && lower != "upgrade"
+                {
+                    nominated.push(lower);
+                }
+            }
+        }
+    }
+    nominated
+}
+
+pub fn strip_client_ip_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            let lower = k.to_ascii_lowercase();
+            !IP_STRIP_HEADERS.contains(&lower.as_str())
+        })
+        .cloned()
+        .collect()
+}
+
+fn resolve_origin_for_host(origins: &SharedOriginTable, host: &str) -> Option<OriginEntry> {
+    origins.read().ok()?.lookup(host).cloned()
+}
+
+fn parse_base_url(base_url: &str) -> Result<(&str, &str, u16), EdgeProxyError> {
+    let (scheme, rest) = base_url.split_once("://").ok_or(EdgeProxyError)?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if let Some(after_bracket) = authority.strip_prefix('[')
+        && let Some((ipv6, port_part)) = after_bracket.split_once(']')
+    {
+        let port = match port_part.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().map_err(|_| EdgeProxyError)?,
+            None => if scheme == "https" { 443 } else { 80 },
+        };
+        return Ok((scheme, ipv6, port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| EdgeProxyError)?),
+        None => (authority, if scheme == "https" { 443 } else { 80 }),
+    };
+    Ok((scheme, host, port))
+}
+
+pub async fn forward_http(
+    tls: &TlsConnector,
+    base_url: &str,
+    method: &str,
+    path: &str,
+    host_header: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<BhttpResponse, EdgeProxyError> {
+    let (scheme, host, port) = parse_base_url(base_url)?;
+
+    let mut req_bytes =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("host")
+            && !k.eq_ignore_ascii_case("connection")
+            && !k.eq_ignore_ascii_case("content-length")
+            && !k.contains(['\r', '\n'])
+            && !v.contains(['\r', '\n'])
+        {
+            req_bytes.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    if !body.is_empty() {
+        req_bytes.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req_bytes.push_str("\r\n");
+
+    let tcp = timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| EdgeProxyError)?
+        .map_err(|_| EdgeProxyError)?;
+    let _ = tcp.set_nodelay(true);
+    let mut raw_resp = Vec::new();
+
+    if scheme == "https" {
+        let sni = ServerName::try_from(host.to_string()).map_err(|_| EdgeProxyError)?;
+        let mut tls_stream = tls.connect(sni, tcp).await.map_err(|_| EdgeProxyError)?;
+        tls_stream
+            .write_all(req_bytes.as_bytes())
+            .await
+            .map_err(|_| EdgeProxyError)?;
+        if !body.is_empty() {
+            tls_stream
+                .write_all(body)
+                .await
+                .map_err(|_| EdgeProxyError)?;
+        }
+        tls_stream.flush().await.map_err(|_| EdgeProxyError)?;
+        tls_stream
+            .read_to_end(&mut raw_resp)
+            .await
+            .map_err(|_| EdgeProxyError)?;
+    } else {
+        let mut tcp = tcp;
+        tcp.write_all(req_bytes.as_bytes())
+            .await
+            .map_err(|_| EdgeProxyError)?;
+        if !body.is_empty() {
+            tcp.write_all(body).await.map_err(|_| EdgeProxyError)?;
+        }
+        tcp.flush().await.map_err(|_| EdgeProxyError)?;
+        tcp.read_to_end(&mut raw_resp)
+            .await
+            .map_err(|_| EdgeProxyError)?;
+    }
+
+    parse_http_response(&raw_resp).map_err(|()| EdgeProxyError)
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<BhttpResponse, ()> {
+    let mut headers_buf = [httparse::EMPTY_HEADER; 64];
+    let mut resp = httparse::Response::new(&mut headers_buf);
+    let httparse::Status::Complete(header_len) = resp.parse(raw).map_err(|_| ())? else {
+        return Err(());
+    };
+    let status = resp.code.unwrap_or(502);
+    let mut is_chunked = false;
+    let headers: Vec<(String, String)> = resp
+        .headers
+        .iter()
+        .filter_map(|h| {
+            let lower = h.name.to_ascii_lowercase();
+            let val = String::from_utf8_lossy(h.value).to_string();
+            if lower == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+                return None;
+            }
+            if lower == "set-cookie" {
+                return None;
+            }
+            Some((lower, val))
+        })
+        .collect();
+
+    let raw_body = &raw[header_len..];
+    let body = if is_chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+
+    Ok(BhttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, ()> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < raw.len() {
+        let rel_end = raw[pos..].windows(2).position(|w| w == b"\r\n").ok_or(())?;
+        let line_end = pos + rel_end;
+        let line = std::str::from_utf8(&raw[pos..line_end]).map_err(|_| ())?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let len = usize::from_str_radix(size_hex, 16).map_err(|_| ())?;
+        pos = line_end + 2;
+        if len == 0 {
+            return Ok(out);
+        }
+        let end = pos.checked_add(len).ok_or(())?;
+        if end + 2 > raw.len() {
+            return Err(());
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end + 2;
+    }
+    Err(())
+}
+
+async fn read_http_head(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+    read_timeout: Duration,
+) -> Result<(ParsedHttpHead, Vec<u8>), ()> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let header_end = split + 4;
+            let mut hdrs = [httparse::EMPTY_HEADER; 100];
+            let mut req = httparse::Request::new(&mut hdrs);
+            let httparse::Status::Complete(_) = req.parse(&buf[..header_end]).map_err(|_| ())?
+            else {
+                return Err(());
+            };
+            let method = req.method.ok_or(())?.to_ascii_uppercase();
+            let path = req.path.ok_or(())?.to_string();
+            let headers = req
+                .headers
+                .iter()
+                .map(|h| {
+                    (
+                        h.name.to_string(),
+                        String::from_utf8_lossy(h.value).to_string(),
+                    )
+                })
+                .collect();
+            let leftover = buf[header_end..].to_vec();
+            return Ok((ParsedHttpHead { method, path, headers }, leftover));
+        }
+
+        let n = timeout(read_timeout, stream.read(&mut chunk))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 || buf.len() + n > max_bytes {
+            return Err(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn read_upstream_response_head(
+    stream: &mut UpstreamStream,
+    max_bytes: usize,
+    read_timeout: Duration,
+) -> Result<(u16, String, Vec<(String, String)>, Vec<u8>), ()> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let header_end = split + 4;
+            let mut hdrs = [httparse::EMPTY_HEADER; 100];
+            let mut resp = httparse::Response::new(&mut hdrs);
+            let httparse::Status::Complete(_) = resp.parse(&buf[..header_end]).map_err(|_| ())?
+            else {
+                return Err(());
+            };
+            let status = resp.code.unwrap_or(502);
+            let reason = resp.reason.unwrap_or(default_reason(status)).to_string();
+            let headers = resp
+                .headers
+                .iter()
+                .map(|h| {
+                    (
+                        h.name.to_string(),
+                        String::from_utf8_lossy(h.value).to_string(),
+                    )
+                })
+                .collect();
+            let leftover = buf[header_end..].to_vec();
+            return Ok((status, reason, headers, leftover));
+        }
+
+        let n = timeout(read_timeout, stream.read(&mut chunk))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 || buf.len() + n > max_bytes {
+            return Err(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn read_bounded_body(
+    stream: &mut TcpStream,
+    headers: &[(String, String)],
+    leftover: Vec<u8>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ()> {
+    let content_len = first_header(headers, "content-length")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_len > max_bytes {
+        return Err(());
+    }
+    let mut body = leftover;
+    let mut chunk = [0u8; 4096];
+    while body.len() < content_len {
+        let n = timeout(CLIENT_HEAD_TIMEOUT, stream.read(&mut chunk))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 || body.len() + n > max_bytes {
+            return Err(());
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_len);
+    Ok(body)
+}
+
+fn first_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn join_headers(headers: &[(String, String)], name: &str, sep: &str) -> String {
+    let mut out = String::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case(name) {
+            if !out.is_empty() {
+                out.push_str(sep);
+            }
+            out.push_str(v);
+        }
+    }
+    out
+}
+
+fn extract_query_param(path_with_query: &str, key: &str) -> Option<String> {
+    let (_, query) = path_with_query.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn default_reason(status: u16) -> &'static str {
+    match status {
+        101 => "Switching Protocols",
+        200 => "OK",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        421 => "Misdirected Request",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        508 => "Loop Detected",
+        _ => "Bad Gateway",
+    }
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), ()> {
+    let reason = default_reason(status);
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.map_err(|_| ())?;
+    stream.write_all(body).await.map_err(|_| ())?;
+    stream.flush().await.map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::RwLock;
+
+    use elektrine_core::ohttp::{
+        decapsulate_response, decode_bhttp_response, encapsulate_request_deterministic,
+        encode_bhttp_request, BhttpRequest,
+    };
+    use sha2::{Digest, Sha256};
+
+    use crate::atomine::has_leading_zero_bits;
+    use crate::config_sync::OriginTable;
+    use crate::rules::RuleMatch;
+
+    fn solve_test_pow(challenge: &str, diff: u8) -> String {
+        for n in 0u64.. {
+            let candidate = n.to_string();
+            let digest: [u8; 32] = Sha256::digest(format!("{challenge}:{candidate}").as_bytes()).into();
+            if has_leading_zero_bits(&digest, diff) {
+                return candidate;
+            }
+        }
+        unreachable!()
+    }
+
+    async fn read_raw_http_response(stream: &mut TcpStream) -> Vec<u8> {
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        raw
+    }
+
+    fn public_origin(host: &str, port: u16) -> OriginEntry {
+        OriginEntry {
+            host: host.to_string(),
+            origin_type: "public".to_string(),
+            origin_scheme: Some("http".to_string()),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(port),
+            origin_host_header: Some(host.to_string()),
+            atomine_gate: false,
+            mode: "confidential_l7".to_string(),
+            strip_client_ip: true,
+            origin_tls_verify: true,
+            send_edge_source_token: false,
+        }
+    }
+
+    #[test]
+    fn strip_client_ip_headers_removes_forwarding_headers() {
+        let headers = vec![
+            ("Accept".to_string(), "application/json".to_string()),
+            ("X-Forwarded-For".to_string(), "203.0.113.9".to_string()),
+            ("X-Real-IP".to_string(), "203.0.113.9".to_string()),
+            ("Forwarded".to_string(), "for=203.0.113.9".to_string()),
+            ("CF-Connecting-IP".to_string(), "203.0.113.9".to_string()),
+            ("True-Client-IP".to_string(), "203.0.113.9".to_string()),
+        ];
+        let stripped = strip_client_ip_headers(&headers);
+        assert_eq!(
+            stripped,
+            vec![("Accept".to_string(), "application/json".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_loopback_ohttp_gateway_forwards_without_ip_headers() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = origin_listener.accept().await.unwrap();
+            let (head, leftover) =
+                read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            let _ = read_bounded_body(&mut sock, &head.headers, leftover, 65536)
+                .await
+                .unwrap();
+            assert!(!head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for")));
+            let _ = write_http_response(&mut sock, 200, "application/json", br#"{"secret":"ok"}"#).await;
+        });
+
+        let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-loopback", 3, None));
+        let table = Arc::new(RwLock::new(OriginTable::default()));
+        let metrics = Arc::new(EdgeMetrics::default());
+
+        let state = EdgeProxyState::new(
+            identity.clone(),
+            table,
+            metrics.clone(),
+            Some(format!("http://127.0.0.1:{}", origin_addr.port())),
+        )
+        .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)));
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        let bhttp_req = encode_bhttp_request(&BhttpRequest {
+            method: "GET".to_string(),
+            scheme: "https".to_string(),
+            authority: "elektrine.com".to_string(),
+            path: "/api/kt/head".to_string(),
+            headers: vec![("x-forwarded-for".to_string(), "198.51.100.5".to_string())],
+            body: Vec::new(),
+        })
+        .unwrap();
+        let eph_sk = [0x44u8; 32];
+        let (enc_req, client_ctx) =
+            encapsulate_request_deterministic(&identity.ohttp_key_config, &eph_sk, &bhttp_req)
+                .unwrap();
+
+        let mut client = TcpStream::connect(edge_addr).await.unwrap();
+        let http_req = format!(
+            "POST /ohttp HTTP/1.1\r\nHost: edge\r\nContent-Type: message/ohttp-req\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            enc_req.len()
+        );
+        client.write_all(http_req.as_bytes()).await.unwrap();
+        client.write_all(&enc_req).await.unwrap();
+        let raw_resp = read_raw_http_response(&mut client).await;
+
+        let resp = parse_http_response(&raw_resp).unwrap();
+        assert_eq!(resp.status, 200);
+        let dec_bhttp = decapsulate_response(&client_ctx, &resp.body).unwrap();
+        let inner = decode_bhttp_response(&dec_bhttp).unwrap();
+        assert_eq!(inner.status, 200);
+        assert_eq!(inner.body, br#"{"secret":"ok"}"#);
+        assert_eq!(metrics.requests_total.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn streams_customer_website_headers_cookies_and_chunked_body() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = origin_listener.accept().await.unwrap();
+            let (head, _) =
+                read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            assert!(!head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for")));
+            assert!(head.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-elektrine-edge-proxy") && v == "1"));
+
+            let payload = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "Set-Cookie: sid=abc; HttpOnly\r\n",
+                "Set-Cookie: theme=dark; Path=/\r\n",
+                "Location: /welcome\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+                "7\r\n<h1>hi!\r\n",
+                "5\r\n</h1>\r\n",
+                "0\r\n\r\n"
+            );
+            sock.write_all(payload.as_bytes()).await.unwrap();
+        });
+
+        let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-web", 1, None));
+        let mut table = OriginTable::default();
+        table.insert_for_test(public_origin("site.example", origin_addr.port()));
+        let state = EdgeProxyState::new(
+            identity,
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        )
+        .with_allow_private_origins_for_test(true);
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        let mut client = TcpStream::connect(edge_addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: site.example\r\nX-Forwarded-For: 203.0.113.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let raw = read_raw_http_response(&mut client).await;
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("Content-Type: text/html; charset=utf-8\r\n"));
+        assert!(text.contains("Set-Cookie: sid=abc; HttpOnly\r\n"));
+        assert!(text.contains("Set-Cookie: theme=dark; Path=/\r\n"));
+        assert!(text.contains("Location: /welcome\r\n"));
+
+        let decoded = decode_chunked_body(&raw[raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(decoded, b"<h1>hi!</h1>");
+    }
+
+    #[tokio::test]
+    async fn blocks_ssrf_loops_and_gates_tls_allowlist() {
+        let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-sec", 1, None));
+        let mut table = OriginTable::default();
+        table.insert_for_test(public_origin("ssrf.example", 8080));
+        let mut blind = public_origin("blind.example", 443);
+        blind.mode = "blind_l4".to_string();
+        table.insert_for_test(blind);
+
+        let state = EdgeProxyState::new(
+            identity,
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        )
+        .with_extra_tls_domains(vec!["custom.example".to_string()]);
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+        c1.write_all(b"GET / HTTP/1.1\r\nHost: ssrf.example\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let r1 = String::from_utf8_lossy(&read_raw_http_response(&mut c1).await).into_owned();
+        assert!(r1.starts_with("HTTP/1.1 502 "));
+
+        let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+        c2.write_all(b"GET / HTTP/1.1\r\nHost: ssrf.example\r\nX-Elektrine-Edge-Proxy: 1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let r2 = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
+        assert!(r2.starts_with("HTTP/1.1 508 "));
+
+        for (domain, expected) in [
+            ("ssrf.example", "200"),
+            ("custom.example", "200"),
+            ("blind.example", "403"),
+            ("nope.example", "403"),
+        ] {
+            let mut c = TcpStream::connect(edge_addr).await.unwrap();
+            let req = format!("GET /_edge/tls/allow?domain={domain} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            c.write_all(req.as_bytes()).await.unwrap();
+            let r = String::from_utf8_lossy(&read_raw_http_response(&mut c).await).into_owned();
+            assert!(r.starts_with(&format!("HTTP/1.1 {expected} ")), "domain={domain} resp={r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn atomine_edge_gate_challenges_and_clears_after_pow() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = origin_listener.accept().await.unwrap();
+            let _ = read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                .await
+                .unwrap();
+            let _ = write_http_response(&mut sock, 200, "text/plain", b"ORIGIN_CLEARED").await;
+        });
+
+        let mut gated = public_origin("protected.example", origin_addr.port());
+        gated.atomine_gate = true;
+        let mut table = OriginTable::default();
+        table.insert_for_test(gated);
+
+        let gate = Arc::new(AtomineEdgeGate::from_seed_for_test([0x77u8; 32], 4));
+        let state = EdgeProxyState::new(
+            Arc::new(EdgeRuntimeIdentity::generate("edge-pow", 1, None)),
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        )
+        .with_allow_private_origins_for_test(true)
+        .with_atomine_gate(true, gate);
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+        c1.write_all(b"GET /app HTTP/1.1\r\nHost: protected.example\r\nUser-Agent: TestUA\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let html = String::from_utf8_lossy(&read_raw_http_response(&mut c1).await).into_owned();
+        let marker = "name=\"challenge\" value=\"";
+        let start = html.find(marker).expect("challenge input missing") + marker.len();
+        let end = html[start..].find('"').unwrap() + start;
+        let challenge = &html[start..end];
+        let solution = solve_test_pow(challenge, 4);
+
+        let body = format!("challenge={challenge}&solution={solution}&return_to=%2Fapp");
+        let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+        let post = format!(
+            "POST /__atomine_edge/verify HTTP/1.1\r\nHost: protected.example\r\nUser-Agent: TestUA\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        c2.write_all(post.as_bytes()).await.unwrap();
+        let verify_resp = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
+        assert!(verify_resp.starts_with("HTTP/1.1 303 "));
+        let cookie_prefix = format!("Set-Cookie: {ATOMINE_COOKIE_NAME}=");
+        let cstart = verify_resp.find(&cookie_prefix).unwrap() + "Set-Cookie: ".len();
+        let cend = verify_resp[cstart..].find(';').unwrap() + cstart;
+        let cookie_kv = &verify_resp[cstart..cend];
+
+        let mut c3 = TcpStream::connect(edge_addr).await.unwrap();
+        let get2 = format!(
+            "GET /app HTTP/1.1\r\nHost: protected.example\r\nUser-Agent: TestUA\r\nCookie: {cookie_kv}\r\nConnection: close\r\n\r\n"
+        );
+        c3.write_all(get2.as_bytes()).await.unwrap();
+        let final_resp = String::from_utf8_lossy(&read_raw_http_response(&mut c3).await).into_owned();
+        assert!(final_resp.ends_with("ORIGIN_CLEARED"));
+    }
+
+    #[tokio::test]
+    async fn enforces_edge_rules_and_ram_get_cache_hit_miss() {
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let hits_cloned = origin_hits.clone();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin_listener.accept().await {
+                hits_cloned.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_head(&mut sock, 4096, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: public, max-age=60\r\nContent-Length: 9\r\nConnection: close\r\n\r\nCACHEABLE";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut table = OriginTable::default();
+        table.insert_for_test(public_origin("app.rules.example", origin_addr.port()));
+        table.insert_rule_for_test(EdgeRuleEntry {
+            id: 1,
+            zone_id: 1,
+            zone_domain: "rules.example".to_string(),
+            name: "old-redir".to_string(),
+            priority: 10,
+            match_cfg: RuleMatch {
+                path_prefix: Some("/old".to_string()),
+                ..Default::default()
+            },
+            action: serde_json::json!({"type": "redirect", "status": 301, "location": "/new"}),
+        });
+        table.insert_rule_for_test(EdgeRuleEntry {
+            id: 2,
+            zone_id: 1,
+            zone_domain: "rules.example".to_string(),
+            name: "rewrite".to_string(),
+            priority: 20,
+            match_cfg: RuleMatch::default(),
+            action: serde_json::json!({"type": "rewrite_headers", "response": {"x-edge-rule": "applied"}}),
+        });
+        table.insert_rule_for_test(EdgeRuleEntry {
+            id: 3,
+            zone_id: 1,
+            zone_domain: "rules.example".to_string(),
+            name: "cache-get".to_string(),
+            priority: 30,
+            match_cfg: RuleMatch::default(),
+            action: serde_json::json!({"type": "cache", "ttl_seconds": 120}),
+        });
+
+        let state = EdgeProxyState::new(
+            Arc::new(EdgeRuntimeIdentity::generate("edge-rules", 1, None)),
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        )
+        .with_allow_private_origins_for_test(true)
+        .with_cache(true, 4 * 1024 * 1024);
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        // 1. Redirect rule short-circuits before origin
+        let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+        c1.write_all(b"GET /old HTTP/1.1\r\nHost: app.rules.example\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let r1 = String::from_utf8_lossy(&read_raw_http_response(&mut c1).await).into_owned();
+        assert!(r1.starts_with("HTTP/1.1 301 "));
+        assert!(r1.contains("Location: /new\r\n"));
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+        // 2. First GET populates cache (MISS + rewritten header)
+        let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+        c2.write_all(b"GET /page HTTP/1.1\r\nHost: app.rules.example\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let r2 = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
+        assert!(r2.contains("X-Elektrine-Cache: MISS\r\n"));
+        assert!(r2.contains("x-edge-rule: applied\r\n"));
+        assert!(r2.ends_with("CACHEABLE"));
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Second GET hits cache without touching origin
+        let mut c3 = TcpStream::connect(edge_addr).await.unwrap();
+        c3.write_all(b"GET /page HTTP/1.1\r\nHost: app.rules.example\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let r3 = String::from_utf8_lossy(&read_raw_http_response(&mut c3).await).into_owned();
+        assert!(r3.contains("X-Elektrine-Cache: HIT\r\n"));
+        assert!(r3.contains("x-edge-rule: applied\r\n"));
+        assert!(r3.ends_with("CACHEABLE"));
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn semaphore_rejects_excess_connections_with_503() {
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        let state = EdgeProxyState::new(
+            Arc::new(EdgeRuntimeIdentity::generate("edge-cap", 1, None)),
+            Arc::new(RwLock::new(OriginTable::default())),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        )
+        .with_limits(1, Duration::from_secs(5));
+
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        // Hold the single slot open with a silent connection that has not sent CRLFCRLF yet.
+        let _holder = TcpStream::connect(edge_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Second concurrent connection immediately hits 503 Service Unavailable.
+        let mut overflow = TcpStream::connect(edge_addr).await.unwrap();
+        let resp = String::from_utf8_lossy(&read_raw_http_response(&mut overflow).await).into_owned();
+        assert!(resp.starts_with("HTTP/1.1 503 "));
+    }
+
+    #[tokio::test]
+    async fn upgrades_websocket_and_forwards_tunnel_without_loop_header() {
+        let ws_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = ws_origin.accept().await.unwrap();
+            let _ = read_http_head(&mut sock, 4096, Duration::from_secs(5))
+                .await
+                .unwrap();
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).await.unwrap();
+            sock.write_all(&buf[..n]).await.unwrap();
+        });
+
+        let cp_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_port = cp_origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = cp_origin.accept().await.unwrap();
+            let (head, _) = read_http_head(&mut sock, 4096, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(!head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-elektrine-edge-proxy")));
+            assert!(head.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("host") && v == "home.example"));
+            let _ = write_http_response(&mut sock, 200, "text/plain", b"TUNNEL_OK").await;
+        });
+
+        let mut table = OriginTable::default();
+        table.insert_for_test(public_origin("ws.example", ws_port));
+        table.insert_for_test(OriginEntry {
+            host: "home.example".to_string(),
+            origin_type: "tunnel".to_string(),
+            origin_scheme: None,
+            origin_host: None,
+            origin_port: None,
+            origin_host_header: Some("home.example".to_string()),
+            atomine_gate: false,
+            mode: "confidential_l7".to_string(),
+            strip_client_ip: true,
+            origin_tls_verify: true,
+            send_edge_source_token: false,
+        });
+
+        let state = EdgeProxyState::new(
+            Arc::new(EdgeRuntimeIdentity::generate("edge-ws", 1, None)),
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            Some(format!("http://127.0.0.1:{cp_port}")),
+        )
+        .with_allow_private_origins_for_test(true);
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        let mut ws_client = TcpStream::connect(edge_addr).await.unwrap();
+        ws_client
+            .write_all(
+                b"GET /chat HTTP/1.1\r\nHost: ws.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut ws_buf = vec![0u8; 256];
+        let n = ws_client.read(&mut ws_buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&ws_buf[..n]).starts_with("HTTP/1.1 101 "));
+        ws_client.write_all(b"ping-ws").await.unwrap();
+        let n2 = ws_client.read(&mut ws_buf).await.unwrap();
+        assert_eq!(&ws_buf[..n2], b"ping-ws");
+
+        let mut tun_client = TcpStream::connect(edge_addr).await.unwrap();
+        tun_client
+            .write_all(b"GET / HTTP/1.1\r\nHost: home.example\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let tun_resp = String::from_utf8_lossy(&read_raw_http_response(&mut tun_client).await).into_owned();
+        assert!(tun_resp.ends_with("TUNNEL_OK"));
+    }
+
+    #[tokio::test]
+    async fn emits_signed_edge_source_only_for_platform_origins_and_strips_spoofed() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = origin_listener.accept().await.unwrap();
+                let (head, _) = read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                let src = first_header(&head.headers, EDGE_SOURCE_HEADER).unwrap_or("");
+                let auth = first_header(&head.headers, EDGE_SOURCE_AUTH_HEADER).unwrap_or("");
+                let xff = first_header(&head.headers, "x-forwarded-for").unwrap_or("");
+                let body = format!("src={src}|auth={auth}|xff={xff}");
+                let _ = write_http_response(&mut sock, 200, "text/plain", body.as_bytes()).await;
+            }
+        });
+
+        let mut platform = public_origin("elektrine.test", origin_port);
+        platform.send_edge_source_token = true;
+        let customer = public_origin("customer.test", origin_port);
+
+        let mut table = OriginTable::default();
+        table.insert_for_test(platform);
+        table.insert_for_test(customer);
+
+        let hasher = Arc::new(EdgeSourceHasher::from_seed_for_test(
+            [0x44u8; 32],
+            Some("edge-hmac-secret".to_string()),
+        ));
+        let conn_sources = Arc::new(ConnSourceMap::default());
+        let expected_tok = hasher.hash_ip(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 42)));
+        let expected_auth = hasher.sign_source_token(&expected_tok).unwrap();
+        let _guard = conn_sources.register(54321, expected_tok.clone());
+
+        let state = EdgeProxyState::new(
+            Arc::new(EdgeRuntimeIdentity::generate("edge-src", 1, None)),
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        )
+        .with_allow_private_origins_for_test(true)
+        .with_source_tracking(hasher, conn_sources);
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        // Platform origin gets verified token from ConnSourceMap and never spoofed headers or XFF.
+        let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+        c1.write_all(
+            b"GET / HTTP/1.1\r\nHost: elektrine.test\r\nX-Elektrine-Edge-Local-Port: 54321\r\nX-Elektrine-Edge-Source: spoofed\r\nX-Elektrine-Edge-Source-Auth: deadbeef\r\nX-Forwarded-For: 1.2.3.4\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let resp1 = String::from_utf8_lossy(&read_raw_http_response(&mut c1).await).into_owned();
+        let want = format!("src={expected_tok}|auth={expected_auth}|xff=");
+        assert!(resp1.ends_with(&want), "unexpected platform resp: {resp1}");
+
+        // Third-party customer origin gets NEITHER edge source token NOR spoofed headers NOR XFF.
+        let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+        c2.write_all(
+            b"GET / HTTP/1.1\r\nHost: customer.test\r\nX-Elektrine-Edge-Local-Port: 54321\r\nX-Elektrine-Edge-Source: spoofed\r\nX-Forwarded-For: 1.2.3.4\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let resp2 = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
+        assert!(resp2.ends_with("src=|auth=|xff="), "unexpected customer resp: {resp2}");
+
+        // Missing ConnSourceMap entry on loopback must NEVER emit a shared hash(127.0.0.1) token.
+        let mut c3 = TcpStream::connect(edge_addr).await.unwrap();
+        c3.write_all(
+            b"GET / HTTP/1.1\r\nHost: elektrine.test\r\nX-Elektrine-Edge-Local-Port: 59999\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let resp3 = String::from_utf8_lossy(&read_raw_http_response(&mut c3).await).into_owned();
+        assert!(resp3.ends_with("src=|auth=|xff="), "unexpected loopback fallback resp: {resp3}");
+    }
+
+    #[test]
+    fn atomine_edge_gate_exempts_api_federation_and_health_endpoints() {
+        assert!(is_atomine_exempt("/health", &[]));
+        assert!(is_atomine_exempt("/api/edge/attestations", &[]));
+        assert!(is_atomine_exempt("/.well-known/webfinger?resource=acct:a@b", &[]));
+        assert!(is_atomine_exempt("/users/alice/inbox", &[]));
+        assert!(is_atomine_exempt("/dav/calendars/", &[]));
+        assert!(is_atomine_exempt("/oauth/token", &[]));
+        assert!(is_atomine_exempt("/assets/app.js", &[]));
+        assert!(is_atomine_exempt("/wasm/elektrine_wasm.js", &[]));
+        assert!(is_atomine_exempt("/wasm/enclave_worker.js", &[]));
+        assert!(is_atomine_exempt("/wasm/elektrine_wasm_bg.wasm", &[]));
+        assert!(is_atomine_exempt("/sw.js", &[]));
+        assert!(is_atomine_exempt("/fonts/Geist-latin.woff2", &[]));
+        assert!(is_atomine_exempt("/nodeinfo/2.0", &[]));
+        assert!(is_atomine_exempt(
+            "/elektrine/elektrine.git/info/refs?service=git-upload-pack",
+            &[]
+        ));
+        assert!(is_atomine_exempt("/elektrine/elektrine.git/git-upload-pack", &[]));
+        assert!(is_atomine_exempt(
+            "/some-page",
+            &[("Authorization".to_string(), "Bearer tok".to_string())]
+        ));
+        assert!(is_atomine_exempt(
+            "/users/alice",
+            &[("Accept".to_string(), "application/activity+json".to_string())]
+        ));
+        assert!(!is_atomine_exempt("/app", &[]));
+        assert!(!is_atomine_exempt(
+            "/app",
+            &[("Accept".to_string(), "text/html,application/xhtml+xml,*/*".to_string())]
+        ));
+    }
+
+    #[tokio::test]
+    async fn atomine_edge_gate_challenges_platform_origin_and_clears_after_pow() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = origin_listener.accept().await.unwrap();
+            let _ = read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                .await
+                .unwrap();
+            let _ = write_http_response(&mut sock, 200, "text/plain", b"PLATFORM_CLEARED").await;
+        });
+
+        let mut platform = public_origin("elektrine.test", origin_addr.port());
+        platform.origin_type = "platform".to_string();
+        platform.atomine_gate = true;
+        let mut table = OriginTable::default();
+        table.insert_for_test(platform);
+
+        let gate = Arc::new(AtomineEdgeGate::from_seed_for_test([0x55u8; 32], 4));
+        let state = EdgeProxyState::new(
+            Arc::new(EdgeRuntimeIdentity::generate("edge-pow-plat", 1, None)),
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            Some(format!("http://127.0.0.1:{}", origin_addr.port())),
+        )
+        .with_allow_private_origins_for_test(true)
+        .with_atomine_gate(true, gate);
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+        c1.write_all(
+            b"GET / HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: TestUA\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let html = String::from_utf8_lossy(&read_raw_http_response(&mut c1).await).into_owned();
+        let marker = "name=\"challenge\" value=\"";
+        let start = html.find(marker).expect("platform challenge missing") + marker.len();
+        let end = html[start..].find('"').unwrap() + start;
+        let challenge = &html[start..end];
+        let solution = solve_test_pow(challenge, 4);
+
+        let body = format!("challenge={challenge}&solution={solution}&return_to=%2F");
+        let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+        let post = format!(
+            "POST /__atomine_edge/verify HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: TestUA\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        c2.write_all(post.as_bytes()).await.unwrap();
+        let verify_resp = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
+        assert!(verify_resp.starts_with("HTTP/1.1 303 "));
+        let cookie_prefix = format!("Set-Cookie: {ATOMINE_COOKIE_NAME}=");
+        let cstart = verify_resp.find(&cookie_prefix).unwrap() + "Set-Cookie: ".len();
+        let cend = verify_resp[cstart..].find(';').unwrap() + cstart;
+        let cookie_kv = &verify_resp[cstart..cend];
+
+        let mut c3 = TcpStream::connect(edge_addr).await.unwrap();
+        let get2 = format!(
+            "GET / HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: TestUA\r\nCookie: {cookie_kv}\r\nConnection: close\r\n\r\n"
+        );
+        c3.write_all(get2.as_bytes()).await.unwrap();
+        let final_resp = String::from_utf8_lossy(&read_raw_http_response(&mut c3).await).into_owned();
+        assert!(final_resp.ends_with("PLATFORM_CLEARED"));
+    }
+
+    #[tokio::test]
+    async fn edge_unfurl_serves_direct_and_ohttp_without_contacting_origin() {
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let origin_hits_bg = origin_hits.clone();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin_listener.accept().await {
+                origin_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = write_http_response(&mut sock, 200, "text/plain", b"ORIGIN").await;
+            }
+        });
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = target_listener.accept().await.unwrap();
+                let (head, _) = read_http_head(&mut sock, 16384, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                assert_eq!(head.path, "/news?id=7");
+                let html = b"<!doctype html><html><head><title>Zero Origin News</title><meta property=\"og:description\" content=\"No origin DB saw this URL\"></head></html>";
+                let _ = write_http_response(&mut sock, 200, "text/html; charset=utf-8", html).await;
+            }
+        });
+
+        let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-unfurl-snp", 5, None));
+        let state = EdgeProxyState::new(
+            identity.clone(),
+            Arc::new(RwLock::new(OriginTable::default())),
+            Arc::new(EdgeMetrics::default()),
+            Some(format!("http://127.0.0.1:{origin_port}")),
+        )
+        .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)))
+        .with_unfurl_config(
+            UnfurlConfig::default()
+                .with_jitter_range_ms(0, 0)
+                .with_allow_private_targets_for_test(true),
+        );
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        // 1. Direct POST /_edge/unfurl
+        let payload = serde_json::json!({
+            "url": format!("http://127.0.0.1:{target_port}/news?id=7&utm_source=leak&fbclid=xyz"),
+            "strip_canary": true
+        })
+        .to_string();
+        let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+        let req1 = format!(
+            "POST /_edge/unfurl HTTP/1.1\r\nHost: edge\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        c1.write_all(req1.as_bytes()).await.unwrap();
+        let raw1 = read_raw_http_response(&mut c1).await;
+        let parsed1 = parse_http_response(&raw1).unwrap();
+        assert_eq!(parsed1.status, 200);
+        let json1: unfurl::UnfurlResponse = serde_json::from_slice(&parsed1.body).unwrap();
+        assert_eq!(json1.title.as_deref(), Some("Zero Origin News"));
+        assert_eq!(json1.fetched_by_site, "edge-unfurl-snp");
+        assert!(json1.canary_warning);
+        assert_eq!(json1.canary_params_stripped, vec!["utm_source", "fbclid"]);
+
+        // 2. OHTTP-encapsulated POST /_edge/unfurl via POST /ohttp (never hits origin!)
+        let bhttp_req = encode_bhttp_request(&BhttpRequest {
+            method: "POST".to_string(),
+            scheme: "https".to_string(),
+            authority: "elektrine.com".to_string(),
+            path: "/_edge/unfurl".to_string(),
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            body: payload.into_bytes(),
+        })
+        .unwrap();
+        let eph_sk = [0x91u8; 32];
+        let (enc_req, client_ctx) =
+            encapsulate_request_deterministic(&identity.ohttp_key_config, &eph_sk, &bhttp_req)
+                .unwrap();
+
+        let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+        let req2 = format!(
+            "POST /ohttp HTTP/1.1\r\nHost: edge\r\nContent-Type: message/ohttp-req\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            enc_req.len()
+        );
+        c2.write_all(req2.as_bytes()).await.unwrap();
+        c2.write_all(&enc_req).await.unwrap();
+        let raw2 = read_raw_http_response(&mut c2).await;
+        let parsed2 = parse_http_response(&raw2).unwrap();
+        assert_eq!(parsed2.status, 200);
+        let dec_bhttp = decapsulate_response(&client_ctx, &parsed2.body).unwrap();
+        let inner = decode_bhttp_response(&dec_bhttp).unwrap();
+        assert_eq!(inner.status, 200);
+        let json2: unfurl::UnfurlResponse = serde_json::from_slice(&inner.body).unwrap();
+        assert_eq!(json2.title.as_deref(), Some("Zero Origin News"));
+        assert_eq!(json2.description.as_deref(), Some("No origin DB saw this URL"));
+        assert_eq!(json2.fetched_by_site, "edge-unfurl-snp");
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn edge_unfurl_rejects_ssrf_private_ip_with_403() {
+        let state = EdgeProxyState::new(
+            Arc::new(EdgeRuntimeIdentity::generate("edge-unfurl-ssrf", 1, None)),
+            Arc::new(RwLock::new(OriginTable::default())),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        )
+        .with_unfurl_config(UnfurlConfig::default().with_jitter_range_ms(0, 0));
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        let payload = r#"{"url":"http://169.254.169.254/latest/meta-data/","strip_canary":true}"#;
+        let mut c = TcpStream::connect(edge_addr).await.unwrap();
+        let req = format!(
+            "POST /_edge/unfurl HTTP/1.1\r\nHost: edge\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let raw = read_raw_http_response(&mut c).await;
+        let parsed = parse_http_response(&raw).unwrap();
+        assert_eq!(parsed.status, 403);
+        let body: serde_json::Value = serde_json::from_slice(&parsed.body).unwrap();
+        assert_eq!(body["error"], "forbidden_ip");
+    }
+}

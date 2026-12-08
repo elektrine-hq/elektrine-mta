@@ -90,6 +90,7 @@ async fn phoenix_api_status_metrics_dkim_and_starttls_send_e2e() {
         bind_ipv4: None,
         bind_ipv6: None,
         smtp_port_override: Some(mx_port),
+        allow_primary_ephemeral_dkim_rotation: false,
     })
     .unwrap();
 
@@ -216,6 +217,7 @@ async fn phoenix_api_http11_keep_alive_reuses_single_tcp_stream() {
         bind_ipv4: None,
         bind_ipv6: None,
         smtp_port_override: None,
+        allow_primary_ephemeral_dkim_rotation: false,
     })
     .unwrap();
 
@@ -366,6 +368,7 @@ async fn phoenix_api_send_flushes_large_html_over_starttls() {
         bind_ipv4: None,
         bind_ipv6: None,
         smtp_port_override: Some(mx_port),
+        allow_primary_ephemeral_dkim_rotation: false,
     })
     .unwrap();
 
@@ -418,6 +421,7 @@ async fn deliver_to_mx_blocks_non_public_ips() {
         bind_ipv4: None,
         bind_ipv6: None,
         smtp_port_override: None,
+        allow_primary_ephemeral_dkim_rotation: false,
     })
     .unwrap();
 
@@ -2263,6 +2267,18 @@ async fn status_returns_verifiable_outbound_attestation_matching_mx_hostname() {
         att["public_key"].as_str().unwrap().into(),
     );
     fields.insert("role".into(), att["role"].as_str().unwrap().into());
+    if let Some(inv_digest) = att
+        .get("runtime_invariants_digest")
+        .and_then(|v| v.as_str())
+    {
+        assert_eq!(inv_digest.len(), 64);
+        let parsed_inv: elektrine_core::runtime_invariants::RuntimeInvariants =
+            serde_json::from_value(att["runtime_invariants"].clone())
+                .expect("valid runtime_invariants JSON");
+        assert!(parsed_inv.verify_digest());
+        assert_eq!(parsed_inv.invariants_digest_hex, inv_digest);
+        fields.insert("runtime_invariants_digest".into(), inv_digest.into());
+    }
     if let Some(seal_key_sha256) = att.get("seal_key_sha256").and_then(|v| v.as_str()) {
         assert_eq!(seal_key_sha256.len(), 64);
         fields.insert("seal_key_sha256".into(), seal_key_sha256.into());
@@ -2286,4 +2302,135 @@ async fn status_returns_verifiable_outbound_attestation_matching_mx_hostname() {
     let sig = Signature::from_slice(&sig_raw).unwrap();
     vk.verify(canonical.as_bytes(), &sig)
         .expect("status outbound attestation signature must verify");
+}
+
+#[test]
+fn stealth_release_plan_aligns_utc_epochs_and_pop_due_eligible_shuffles_batch() {
+    use std::collections::HashSet;
+
+    // Plan respects clamping, UTC epoch alignment, and quantized Date <= release_at_ms
+    let now_ms = 1_700_000_123_456u64;
+    for requested in [1_000u64, 300_000, 900_000, 5_000_000] {
+        let plan = compute_stealth_release_plan(now_ms, requested, Some(120_000)).unwrap();
+        assert!((MIN_STEALTH_WINDOW_MS..=MAX_STEALTH_WINDOW_MS).contains(&plan.window_ms));
+        assert!(plan.hold_ms >= 120_000);
+        assert!(plan.hold_ms <= MAX_STEALTH_HOLD_MS);
+        let boundary = ((now_ms / plan.window_ms) + 1) * plan.window_ms;
+        assert!(plan.release_at_ms >= boundary);
+        let window_secs = (plan.window_ms / 1000) as i64;
+        assert_eq!(plan.date_epoch_secs.rem_euclid(window_secs), 0);
+        assert!(plan.date_epoch_secs <= (plan.release_at_ms / 1000) as i64);
+    }
+
+    // Due-eligible pop chooses randomly among due batch members instead of strict FIFO
+    let mut first_popped = HashSet::new();
+    for _ in 0..32 {
+        let mut ring = HttpRamDeferralRing::new().unwrap();
+        let mime = ring.encrypt_shared_mime(b"Subject: Batch\r\n\r\nhi\r\n").unwrap();
+        for i in 0..8 {
+            ring.push_with_shared_mime(
+                "a@elektrine.com".to_string(),
+                format!("user{i}@external-{i}.org"),
+                "elektrine.com".to_string(),
+                Arc::clone(&mime),
+                0,
+                Duration::ZERO,
+                true,
+            )
+            .unwrap();
+        }
+        let popped = ring.pop_due().expect("must pop a due batch item");
+        first_popped.insert(popped.rcpt_to.clone());
+    }
+    assert!(
+        first_popped.len() > 1,
+        "pop_due_eligible must shuffle across due items instead of strict FIFO"
+    );
+}
+
+#[tokio::test]
+async fn http_send_stealth_returns_202_stealth_metadata_and_metrics() {
+    use ::monarch::http::compute_http_hmac_sha256_hex;
+
+    let secret = "http-stealth-test-key";
+    let cfg = base_test_outbound_cfg(secret);
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = srv.serve_http(listener).await;
+    });
+
+    let body = serde_json::to_vec(&json!({
+        "from": "alice@elektrine.com",
+        "to": ["bob@external.org"],
+        "subject": "Stealth HTTP",
+        "text_body": "delayed",
+        "stealth_send": true,
+        "stealth_window_ms": 300_000
+    }))
+    .unwrap();
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    let nonce1 = "stealth-http-nonce-1";
+    let sig1 =
+        compute_http_hmac_sha256_hex(secret.as_bytes(), "POST", "/api/v1/send", &now_ts, nonce1, &body);
+    let req1 = format!(
+        "POST /api/v1/send HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nX-API-Key: {secret}\r\nX-Elektrine-Timestamp: {now_ts}\r\n\
+         X-Elektrine-Nonce: {nonce1}\r\nX-Elektrine-Signature: {sig1}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    sock.write_all(req1.as_bytes()).await.unwrap();
+    sock.write_all(&body).await.unwrap();
+    let mut resp = Vec::new();
+    sock.read_to_end(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(resp_str.starts_with("HTTP/1.1 202 "), "expected 202, got: {resp_str}");
+    let body_str = resp_str.split("\r\n\r\n").nth(1).unwrap();
+    let parsed: JsonValue = serde_json::from_str(body_str).unwrap();
+    assert_eq!(parsed["success"], true);
+    assert_eq!(parsed["deferred_in_ram"], true);
+    assert_eq!(parsed["stealth_deferred"], true);
+    assert_eq!(parsed["stealth_window_ms"], 300_000);
+
+    // Check /metrics exposes elektrine_http_api_stealth_deferred_total 1
+    let nonce2 = "stealth-http-nonce-2";
+    let sig2 = compute_http_hmac_sha256_hex(secret.as_bytes(), "GET", "/metrics", &now_ts, nonce2, b"");
+    let req2 = format!(
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {secret}\r\n\
+         X-Elektrine-Timestamp: {now_ts}\r\nX-Elektrine-Nonce: {nonce2}\r\n\
+         X-Elektrine-Signature: {sig2}\r\nConnection: close\r\n\r\n"
+    );
+    let mut sock2 = TcpStream::connect(addr).await.unwrap();
+    sock2.write_all(req2.as_bytes()).await.unwrap();
+    let mut resp2 = Vec::new();
+    sock2.read_to_end(&mut resp2).await.unwrap();
+    handle.abort();
+
+    let metrics_str = String::from_utf8_lossy(&resp2);
+    assert!(metrics_str.contains("elektrine_http_api_stealth_deferred_total 1"));
+    assert!(metrics_str.contains("elektrine_http_api_stealth_cover_sent_total 0"));
+}
+
+#[test]
+fn stealth_cover_mime_is_bucketed_and_zero_pii() {
+    let cover = build_stealth_cover_mime(
+        "cover@example.com",
+        "sink@relay.example",
+        1_700_000_000,
+        8192,
+    )
+    .expect("build cover mime");
+    assert_eq!(cover.len(), 8192);
+    let text = String::from_utf8_lossy(&cover);
+    assert!(text.contains("X-Elektrine-Cover: 1\r\n"));
+    assert!(text.contains("From: <cover@example.com>\r\n"));
+    assert!(text.contains("To: <sink@relay.example>\r\n"));
+    assert!(text.ends_with("\r\n"));
 }

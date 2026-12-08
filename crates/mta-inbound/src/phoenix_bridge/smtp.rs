@@ -50,6 +50,7 @@ pub(crate) struct SmtpTxState {
     pub(crate) recipients: Vec<String>,
     pub(crate) recipient_set: HashSet<String>,
     pub(crate) recipient_edge_seals: HashMap<String, Option<EdgeSealConfig>>,
+    pub(crate) recipient_verifications: HashMap<String, RecipientVerification>,
 }
 
 impl SmtpTxState {
@@ -65,6 +66,7 @@ impl SmtpTxState {
             recipients: Vec::new(),
             recipient_set: HashSet::new(),
             recipient_edge_seals: HashMap::new(),
+            recipient_verifications: HashMap::new(),
         }
     }
 
@@ -79,6 +81,9 @@ impl SmtpTxState {
             zeroize_with_fence(&mut r);
         }
         for (mut k, _) in self.recipient_edge_seals.drain() {
+            zeroize_with_fence(&mut k);
+        }
+        for (mut k, _) in self.recipient_verifications.drain() {
             zeroize_with_fence(&mut k);
         }
     }
@@ -481,7 +486,10 @@ pub(crate) async fn process_single_smtp_command<R: AsyncRead + Unpin, W: AsyncWr
                     Ok(ver) if ver.exists => {
                         state
                             .recipient_edge_seals
-                            .insert(norm_rcpt.clone(), ver.edge_seal);
+                            .insert(norm_rcpt.clone(), ver.edge_seal.clone());
+                        state
+                            .recipient_verifications
+                            .insert(norm_rcpt.clone(), ver);
                         state.recipient_set.insert(norm_rcpt);
                         state.recipients.push(rcpt);
                         writer.write_all(b"250 2.1.5 Ok\r\n").await?;
@@ -513,7 +521,10 @@ pub(crate) async fn process_single_smtp_command<R: AsyncRead + Unpin, W: AsyncWr
                 Ok(ver) if ver.exists => {
                     state
                         .recipient_edge_seals
-                        .insert(norm_rcpt.clone(), ver.edge_seal);
+                        .insert(norm_rcpt.clone(), ver.edge_seal.clone());
+                    state
+                        .recipient_verifications
+                        .insert(norm_rcpt.clone(), ver);
                     state.recipient_set.insert(norm_rcpt);
                     state.recipients.push(rcpt);
                     writer.write_all(b"250 2.1.5 Ok\r\n").await?;
@@ -1453,10 +1464,12 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
     let mut outcomes: Vec<WebhookDeliveryOutcome> = Vec::with_capacity(hosted_rcpts.len());
     for rcpt in &hosted_rcpts {
         let norm_rcpt = rcpt.trim().to_ascii_lowercase();
-        let fetched_edge_seal: Option<EdgeSealConfig> =
-            if !state.recipient_edge_seals.contains_key(&norm_rcpt) {
+        let fetched_verification: Option<RecipientVerification> =
+            if !state.recipient_edge_seals.contains_key(&norm_rcpt)
+                && !state.recipient_verifications.contains_key(&norm_rcpt)
+            {
                 match cfg.verify_recipient_with_seal(rcpt).await {
-                    Ok(ver) if ver.exists => ver.edge_seal,
+                    Ok(ver) if ver.exists => Some(ver),
                     Ok(_) => continue,
                     Err(_) => {
                         drop(parsed);
@@ -1470,11 +1483,17 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
             } else {
                 None
             };
+        let cached_verification = state
+            .recipient_verifications
+            .get(&norm_rcpt)
+            .or(fetched_verification.as_ref());
         let maybe_edge_seal = state
             .recipient_edge_seals
             .get(&norm_rcpt)
             .and_then(|opt| opt.as_ref())
-            .or(fetched_edge_seal.as_ref());
+            .or_else(|| cached_verification.and_then(|v| v.edge_seal.as_ref()));
+        let delivery_token_opt = cached_verification.and_then(|v| v.delivery_token.clone());
+        let timestamp_bucket_secs = cached_verification.map(|v| v.timestamp_bucket_secs).unwrap_or(0);
 
         let mut payload = JsonMap::new();
         if let Some(edge_seal) = maybe_edge_seal {
@@ -1516,8 +1535,13 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
                 "sender_origin_hash".into(),
                 JsonValue::String(sender_origin_hash_hex.clone()),
             );
-            payload.insert("rcpt_to".into(), JsonValue::String(rcpt.clone()));
-            payload.insert("to".into(), JsonValue::String(rcpt.clone()));
+            if let Some(ref delivery_token) = delivery_token_opt {
+                payload.insert("delivery_token".into(), JsonValue::String(delivery_token.clone()));
+                payload.insert("to".into(), JsonValue::String("Encrypted recipients".into()));
+            } else {
+                payload.insert("rcpt_to".into(), JsonValue::String(rcpt.clone()));
+                payload.insert("to".into(), JsonValue::String(rcpt.clone()));
+            }
             payload.insert("from".into(), JsonValue::String("Encrypted sender".into()));
             payload.insert(
                 "subject".into(),
@@ -1552,7 +1576,8 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
                 JsonValue::Bool(from_domain_local_unauthenticated),
             );
             if let Some(ref att_id) = cfg.attestation_identity
-                && let Some(receipt) = att_id.sign_seal_receipt(&sealed.client_encrypted_payload)
+                && let Some(receipt) = att_id
+                    .sign_seal_receipt_bucketed(&sealed.client_encrypted_payload, timestamp_bucket_secs)
             {
                 payload.insert("seal_receipt".into(), receipt);
             }

@@ -690,3 +690,360 @@ async fn forged_dkim_signature_in_raw_base64_cannot_bypass_exif_date_or_dkim_sig
     );
     assert!(signed_str.contains("d=other.org"));
 }
+
+#[tokio::test]
+async fn stealth_send_defers_dkim_quantizes_date_and_returns_stealth_metadata() {
+    let mut cfg = base_test_outbound_cfg("stealth-dkim-secret");
+    cfg.dkim_dir = None;
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+    let rsa_pem = generate_test_rsa_pem();
+    srv.upsert_dkim_domain("elektrine.com", "s1", &rsa_pem)
+        .await
+        .unwrap();
+
+    // Structured send with 15-minute stealth batching
+    let payload = Zeroizing::new(
+        json!({
+            "from": "alice@elektrine.com",
+            "to": ["bob@external.org"],
+            "subject": "Stealth Window Structured",
+            "text_body": "Hello stealth",
+            "stealth_send": true,
+            "stealth_window_ms": 900_000
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let out = srv
+        .handle_send_payload_outcome(payload)
+        .await
+        .expect("stealth send must enqueue in RAM deferral ring");
+    assert!(matches!(
+        out,
+        SendDispatchOutcome::DeferredInRam {
+            stealth_window_ms: Some(900_000),
+            ..
+        }
+    ));
+    assert_eq!(srv.metrics.stealth_deferred_total.load(Ordering::Relaxed), 1);
+
+    let ring = srv.deferral_ring.lock().await;
+    assert_eq!(ring.items.len(), 1);
+    let item = &ring.items[0];
+    assert!(item.needs_dkim_sign, "stealth items must defer DKIM signing until batch release");
+    let (_env, stored_bytes) = ring.decrypt_item_for_inspection(item).unwrap();
+    let stored_str = String::from_utf8(stored_bytes.to_vec()).unwrap();
+    assert!(!stored_str.contains("DKIM-Signature:"), "DKIM must not be signed before release");
+    let date_val = extract_header_value(stored_str.as_bytes(), "date").unwrap();
+    // 15-minute UTC alignment means minutes are one of :00, :15, :30, :45 and seconds :00
+    assert!(date_val.ends_with(":00 +0000"), "unexpected stealth date format: {date_val}");
+    let time_part = date_val.split_whitespace().nth(4).unwrap();
+    let mins: u32 = time_part.split(':').nth(1).unwrap().parse().unwrap();
+    assert_eq!(mins % 15, 0, "15m stealth Date minute not aligned: {date_val}");
+}
+
+#[test]
+fn ephemeral_dkim_selector_validation_enforces_daily_pattern() {
+    assert!(is_valid_ephemeral_dkim_selector("d20261208"));
+    assert!(is_valid_ephemeral_dkim_selector("d20261208-r2"));
+    assert!(is_valid_ephemeral_dkim_selector("d20261208-r12"));
+    assert!(is_valid_ephemeral_dkim_selector("d20260101-r0"));
+
+    assert!(!is_valid_ephemeral_dkim_selector(""));
+    assert!(!is_valid_ephemeral_dkim_selector("default"));
+    assert!(!is_valid_ephemeral_dkim_selector("s1"));
+    assert!(!is_valid_ephemeral_dkim_selector("d2026120"));
+    assert!(!is_valid_ephemeral_dkim_selector("d202612080"));
+    assert!(!is_valid_ephemeral_dkim_selector("D20261208"));
+    assert!(!is_valid_ephemeral_dkim_selector("x20261208"));
+    assert!(!is_valid_ephemeral_dkim_selector("d20261208-"));
+    assert!(!is_valid_ephemeral_dkim_selector("d20261208-r"));
+    assert!(!is_valid_ephemeral_dkim_selector("d20261208-x2"));
+    assert!(!is_valid_ephemeral_dkim_selector("d20261208-r2a"));
+    assert!(!is_valid_ephemeral_dkim_selector("d20261208_r2"));
+}
+
+#[tokio::test]
+async fn ephemeral_dkim_rotation_rotates_and_zeroizes_old_key_in_ram() {
+    let tmp_dkim = std::env::temp_dir().join(format!(
+        "elektrine-ephemeral-dkim-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let mut cfg = base_test_outbound_cfg("ephemeral-dkim-api-key");
+    cfg.dkim_dir = Some(tmp_dkim.clone());
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let srv_clone = Arc::clone(&srv);
+    tokio::spawn(async move {
+        let _ = srv_clone.serve_http(http_listener).await;
+    });
+
+    let rsa_pem_1 = generate_test_rsa_pem();
+    let rsa_pem_2 = generate_test_rsa_pem();
+    let rsa_pem_3 = generate_test_rsa_pem();
+
+    // Invalid (non-daily) selector with ephemeral_rotation: true must fail with 422.
+    let bad_sel_put = json!({
+        "selector": "default",
+        "private_key": rsa_pem_1,
+        "ephemeral_rotation": true,
+    })
+    .to_string();
+    let (code, body) = raw_http_call(
+        http_addr,
+        "PUT",
+        "/api/v1/dkim/domains/deniable.example",
+        Some("ephemeral-dkim-api-key"),
+        Some(&bad_sel_put),
+    )
+    .await;
+    assert_eq!(code, 422, "expected 422 for non-daily selector, got: {body}");
+
+    // Day 1 ephemeral key install
+    let day1_put = json!({
+        "selector": "d20261208",
+        "private_key": rsa_pem_1,
+        "ephemeral_rotation": true,
+    })
+    .to_string();
+    let (code, body) = raw_http_call(
+        http_addr,
+        "PUT",
+        "/api/v1/dkim/domains/deniable.example",
+        Some("ephemeral-dkim-api-key"),
+        Some(&day1_put),
+    )
+    .await;
+    assert_eq!(code, 200, "day1 put failed: {body}");
+    let day1_json: JsonValue = serde_json::from_str(&body).unwrap();
+    assert_eq!(day1_json["selector"], "d20261208");
+    assert_eq!(day1_json["ephemeral_rotation"], true);
+
+    let key1_arc = srv
+        .get_dkim_domain("deniable.example")
+        .await
+        .expect("day1 key loaded");
+    assert!(!key1_arc.is_zeroized());
+
+    // Day 2 rotation: replaces in-RAM + persisted key and zeroizes key1 in RAM.
+    let day2_put = json!({
+        "selector": "d20261209",
+        "private_key": rsa_pem_2,
+        "ephemeral_rotation": true,
+    })
+    .to_string();
+    let (code, body) = raw_http_call(
+        http_addr,
+        "PUT",
+        "/api/v1/dkim/domains/deniable.example",
+        Some("ephemeral-dkim-api-key"),
+        Some(&day2_put),
+    )
+    .await;
+    assert_eq!(code, 200, "day2 rotation failed: {body}");
+
+    // Old Arc must be explicitly zeroized immediately upon replacement!
+    assert!(
+        key1_arc.is_zeroized(),
+        "old LoadedDomainDkim private key must be zeroized in RAM on rotation"
+    );
+    assert!(
+        key1_arc
+            .sign_dkim_header(&["From"], b"From: a@deniable.example\r\n\r\nhi\r\n")
+            .is_err(),
+        "zeroized old key must refuse to sign"
+    );
+
+    let key2_arc = srv
+        .get_dkim_domain("deniable.example")
+        .await
+        .expect("day2 key loaded");
+    assert_eq!(key2_arc.selector, "d20261209");
+    assert!(!key2_arc.is_zeroized());
+
+    // Outbound signing must use the rotated daily selector.
+    let signed = srv
+        .maybe_sign_dkim_in_ram(
+            "deniable.example",
+            b"From: alice@deniable.example\r\nTo: bob@other.org\r\nSubject: Hi\r\n\r\nBody\r\n",
+        )
+        .await
+        .unwrap();
+    let signed_str = String::from_utf8(signed.to_vec()).unwrap();
+    assert!(
+        signed_str.contains("s=d20261209;"),
+        "expected rotated selector in DKIM-Signature, got: {signed_str}"
+    );
+
+    // Same-day re-rotation (-r2) also succeeds and zeroizes key2.
+    let rev2_put = json!({
+        "selector": "d20261209-r2",
+        "private_key": rsa_pem_3,
+        "ephemeral_rotation": true,
+    })
+    .to_string();
+    let (code, _) = raw_http_call(
+        http_addr,
+        "PUT",
+        "/api/v1/dkim/domains/deniable.example",
+        Some("ephemeral-dkim-api-key"),
+        Some(&rev2_put),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(key2_arc.is_zeroized());
+
+    // Disk persistence reflects latest rotated selector and 0600 mode.
+    let persisted: PersistedDkimJson =
+        serde_json::from_slice(&fs::read(tmp_dkim.join("deniable.example/dkim.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted.selector, "d20261209-r2");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(tmp_dkim.join("deniable.example/dkim.json")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    // Deleting a custom domain also zeroizes its active key in RAM.
+    let key3_arc = srv.get_dkim_domain("deniable.example").await.unwrap();
+    assert!(!key3_arc.is_zeroized());
+    let (code, _) = raw_http_call(
+        http_addr,
+        "DELETE",
+        "/api/v1/dkim/domains/deniable.example",
+        Some("ephemeral-dkim-api-key"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(key3_arc.is_zeroized());
+
+    let _ = fs::remove_dir_all(&tmp_dkim);
+}
+
+#[tokio::test]
+async fn primary_domain_ephemeral_rotation_requires_explicit_opt_in_and_keeps_delete_blocked() {
+    let rsa_pem_1 = generate_test_rsa_pem();
+    let rsa_pem_2 = generate_test_rsa_pem();
+    let rsa_pem_3 = generate_test_rsa_pem();
+
+    // 1. Default config (allow_primary_ephemeral_dkim_rotation = false):
+    //    even ephemeral_rotation: true with a daily selector must be forbidden for primary_domain.
+    let srv_locked = PhoenixOutboundServer::new(base_test_outbound_cfg("prim-locked-key")).unwrap();
+    srv_locked
+        .upsert_dkim_domain("elektrine.com", "default", &rsa_pem_1)
+        .await
+        .unwrap();
+    let locked_err = srv_locked
+        .upsert_dkim_domain_with_options("elektrine.com", "d20261208", &rsa_pem_2, true)
+        .await;
+    assert!(matches!(locked_err, Err(DkimDomainError::Forbidden(_))));
+
+    // 2. Explicitly opted-in config (allow_primary_ephemeral_dkim_rotation = true):
+    let mut cfg = base_test_outbound_cfg("prim-allowed-key");
+    cfg.allow_primary_ephemeral_dkim_rotation = true;
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let srv_clone = Arc::clone(&srv);
+    tokio::spawn(async move {
+        let _ = srv_clone.serve_http(http_listener).await;
+    });
+
+    // Initial primary key
+    let init_put = json!({"selector": "default", "private_key": rsa_pem_1}).to_string();
+    let (code, _) = raw_http_call(
+        http_addr,
+        "PUT",
+        "/api/v1/dkim/domains/elektrine.com",
+        Some("prim-allowed-key"),
+        Some(&init_put),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let old_primary_arc = srv.get_dkim_domain("elektrine.com").await.unwrap();
+
+    // Unauthorized non-ephemeral overwrite is STILL 403 Forbidden.
+    let overwrite_put = json!({"selector": "default", "private_key": rsa_pem_2}).to_string();
+    let (code, _) = raw_http_call(
+        http_addr,
+        "PUT",
+        "/api/v1/dkim/domains/elektrine.com",
+        Some("prim-allowed-key"),
+        Some(&overwrite_put),
+    )
+    .await;
+    assert_eq!(code, 403);
+    assert!(!old_primary_arc.is_zeroized());
+
+    // Ephemeral rotation with non-daily selector is 422 Invalid.
+    let bad_ephemeral = json!({
+        "selector": "evil",
+        "private_key": rsa_pem_2,
+        "ephemeral_rotation": true,
+    })
+    .to_string();
+    let (code, _) = raw_http_call(
+        http_addr,
+        "PUT",
+        "/api/v1/dkim/domains/elektrine.com",
+        Some("prim-allowed-key"),
+        Some(&bad_ephemeral),
+    )
+    .await;
+    assert_eq!(code, 422);
+
+    // Ephemeral rotation with valid daily selector succeeds and zeroizes old key!
+    let valid_ephemeral = json!({
+        "selector": "d20261208",
+        "private_key": rsa_pem_2,
+        "ephemeral_rotation": true,
+    })
+    .to_string();
+    let (code, body) = raw_http_call(
+        http_addr,
+        "PUT",
+        "/api/v1/dkim/domains/elektrine.com",
+        Some("prim-allowed-key"),
+        Some(&valid_ephemeral),
+    )
+    .await;
+    assert_eq!(code, 200, "primary ephemeral rotation failed: {body}");
+    assert!(old_primary_arc.is_zeroized());
+
+    let active_arc = srv.get_dkim_domain("elektrine.com").await.unwrap();
+    assert_eq!(active_arc.selector, "d20261208");
+
+    // Rotate again to next day
+    let day2_ephemeral = json!({
+        "selector": "d20261209",
+        "private_key": rsa_pem_3,
+        "ephemeral_rotation": true,
+    })
+    .to_string();
+    let (code, _) = raw_http_call(
+        http_addr,
+        "PUT",
+        "/api/v1/dkim/domains/elektrine.com",
+        Some("prim-allowed-key"),
+        Some(&day2_ephemeral),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(active_arc.is_zeroized());
+
+    // DELETE of primary domain is STILL 403 Forbidden.
+    let (code, _) = raw_http_call(
+        http_addr,
+        "DELETE",
+        "/api/v1/dkim/domains/elektrine.com",
+        Some("prim-allowed-key"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 403);
+}

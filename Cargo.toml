@@ -2,11 +2,13 @@
 resolver = "2"
 members = [
     "crates/elektrine-core",
+    "crates/elektrine-edge",
     "crates/monarch",
     "crates/mta-inbound",
     "crates/mta-outbound",
     "crates/uki-seal",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

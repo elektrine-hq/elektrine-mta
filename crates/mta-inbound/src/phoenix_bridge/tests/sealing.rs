@@ -1481,6 +1481,19 @@ fn hybrid_v4_omits_ciphertext_and_strips_ip_headers_once() {
         .decode(inner["raw_source_base64"].as_str().unwrap().as_bytes())
         .unwrap();
     assert_eq!(raw_back.as_slice(), scrubbed.as_slice());
+    assert!(inner["received_at"].as_str().unwrap().ends_with('Z'));
+
+    let prev_blob = BASE64
+        .decode(
+            sealed.client_encrypted_preview["blob"]
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+    let prev_plain = unseal_mailbox_hybrid_v4(&pq_sk, &prev_blob, "preview").unwrap();
+    let prev_inner: JsonValue = serde_json::from_slice(&prev_plain).unwrap();
+    assert!(prev_inner["received_at"].as_str().unwrap().ends_with('Z'));
 }
 
 #[tokio::test]
@@ -1896,5 +1909,215 @@ async fn standard_inbound_webhook_includes_verified_receive_receipt_when_attesta
         fields.insert(key.to_string(), receipt[key].as_str().unwrap().to_string());
     }
     let canonical = build_receive_receipt_canonical_payload(&fields);
+    assert!(vk.verify(canonical.as_bytes(), &sig).is_ok());
+}
+
+#[tokio::test]
+async fn edge_sealed_webhook_with_delivery_token_omits_plaintext_rcpt_and_buckets_sealed_at() {
+    use crate::attestation::{
+        AttestationIdentity, build_seal_receipt_canonical_payload,
+    };
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    use elektrine_core::MasterVaultKey;
+    use std::collections::BTreeMap;
+    use tokio::sync::Mutex;
+
+    let mvk = MasterVaultKey::generate().unwrap();
+    let epoch = KeyEpoch::new(1).unwrap();
+    let (pq_pk, _pq_sk) = mvk.derive_epoch_kem_keypair(epoch).unwrap();
+    let pq_x_b64 = BASE64.encode(&pq_pk.x25519_pk);
+    let pq_ek_b64 = BASE64.encode(&pq_pk.mlkem768_ek);
+
+    let phoenix_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let phoenix_addr = phoenix_listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<JsonValue>::new()));
+    let captured_clone = Arc::clone(&captured);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = phoenix_listener.accept().await else {
+                break;
+            };
+            let cap = Arc::clone(&captured_clone);
+            let x_b64 = pq_x_b64.clone();
+            let ek_b64 = pq_ek_b64.clone();
+            tokio::spawn(async move {
+                let (rh, mut wh) = sock.split();
+                let mut reader = BufReader::new(rh);
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line).await;
+                let mut content_len = 0usize;
+                let mut hdr_line = String::new();
+                loop {
+                    hdr_line.clear();
+                    let n = reader.read_line(&mut hdr_line).await.unwrap_or(0);
+                    if n == 0 || hdr_line == "\r\n" || hdr_line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr_line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body_bytes).await;
+                }
+                let body_json: JsonValue =
+                    serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
+
+                if req_line.starts_with("POST /api/mta/verify-recipient") {
+                    let resp = json!({
+                        "exists": true,
+                        "delivery_token": "blinded-tok-xyz",
+                        "timestamp_bucket_secs": 86_400,
+                        "edge_seal": {
+                            "version": 4,
+                            "suite": "hybrid_x25519_mlkem768_xchacha20",
+                            "epoch": 1,
+                            "x25519_pub": x_b64,
+                            "mlkem768_ek": ek_b64,
+                        }
+                    })
+                    .to_string();
+                    let _ = wh
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp}",
+                                resp.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                } else if req_line.starts_with("POST /api/mta/inbound") {
+                    cap.lock().await.push(body_json);
+                    let resp = r#"{"status":"success","message_id":101}"#;
+                    let _ = wh
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{resp}",
+                                resp.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let identity = Arc::new(
+        AttestationIdentity::capture(
+            "mx.elektrine.com".to_string(),
+            "primary".to_string(),
+            Some("BG".to_string()),
+            false,
+        )
+        .unwrap(),
+    );
+    let mut primary = HashSet::new();
+    primary.insert("elektrine.com".into());
+    let cfg = Arc::new(
+        PhoenixBridgeConfig::new(
+            "mx.elektrine.com".into(),
+            format!("http://{phoenix_addr}"),
+            "blind-tok-api-key".into(),
+            None,
+            None,
+            None,
+            false,
+            primary,
+        )
+        .unwrap()
+        .with_attestation_identity(Arc::clone(&identity)),
+    );
+
+    let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_addr = smtp_listener.local_addr().unwrap();
+    let cfg_srv = Arc::clone(&cfg);
+    tokio::spawn(async move {
+        let (mut sock, peer) = smtp_listener.accept().await.unwrap();
+        sock.write_all(b"220 mx.elektrine.com ESMTP Elektrine-MTA\r\n")
+            .await
+            .unwrap();
+        let (r, mut w) = sock.split();
+        let mut reader = BufReader::new(r);
+        let mut st = SmtpTxState::new();
+        let _ = run_smtp_command_loop(
+            &mut reader,
+            &mut w,
+            peer.ip(),
+            false,
+            ListenerMode::InboundMx25,
+            &cfg_srv,
+            &mut st,
+        )
+        .await;
+    });
+
+    let mut client = TcpStream::connect(smtp_addr).await.unwrap();
+    let (cr, mut cw) = client.split();
+    let mut creader = BufReader::new(cr);
+    let mut line = String::new();
+    creader.read_line(&mut line).await.unwrap();
+    for cmd in [
+        "EHLO sender.example.org\r\n",
+        "MAIL FROM:<alice@example.org>\r\n",
+        "RCPT TO:<hiddenmonarch@elektrine.com>\r\n",
+    ] {
+        cw.write_all(cmd.as_bytes()).await.unwrap();
+        loop {
+            line.clear();
+            creader.read_line(&mut line).await.unwrap();
+            if line.starts_with("250 ") {
+                break;
+            }
+        }
+    }
+    cw.write_all(b"DATA\r\n").await.unwrap();
+    line.clear();
+    creader.read_line(&mut line).await.unwrap();
+    cw.write_all(
+        b"From: Alice <alice@example.org>\r\nTo: hiddenmonarch@elektrine.com\r\nDate: Mon, 16 Nov 2026 10:14:37 +0000\r\nSubject: Secret\r\n\r\nBody\r\n.\r\n",
+    )
+    .await
+    .unwrap();
+    line.clear();
+    creader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("250 "), "expected 250 OK, got {line}");
+    let _ = cw.write_all(b"QUIT\r\n").await;
+
+    let posts = captured.lock().await.clone();
+    assert_eq!(posts.len(), 1);
+    let post = &posts[0];
+    assert_eq!(post["mta_edge_sealed"], true);
+    assert_eq!(post["delivery_token"], "blinded-tok-xyz");
+    assert!(post.get("rcpt_to").is_none(), "rcpt_to must be omitted when delivery_token is present");
+    assert_eq!(post["to"], "Encrypted recipients");
+
+    let receipt = post.get("seal_receipt").expect("seal_receipt must be present");
+    let sealed_at = receipt["sealed_at"].as_str().unwrap();
+    assert!(sealed_at.ends_with("T00:00:00Z"), "Monarch 86400s bucket must floor sealed_at to UTC midnight: {sealed_at}");
+    let pub_bytes = BASE64
+        .decode(receipt["public_key"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let sig_bytes = BASE64
+        .decode(receipt["signature"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let vk = VerifyingKey::from_bytes(&pub_bytes.try_into().unwrap()).unwrap();
+    let sig = Signature::from_bytes(&sig_bytes.try_into().unwrap());
+    let mut fields = BTreeMap::new();
+    for key in [
+        "boot_id",
+        "hostname",
+        "payload_sha256",
+        "public_key",
+        "role",
+        "sealed_at",
+    ] {
+        fields.insert(key.to_string(), receipt[key].as_str().unwrap().to_string());
+    }
+    let canonical = build_seal_receipt_canonical_payload(&fields);
     assert!(vk.verify(canonical.as_bytes(), &sig).is_ok());
 }

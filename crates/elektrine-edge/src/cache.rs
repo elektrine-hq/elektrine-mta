@@ -1,0 +1,225 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_CACHE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct CachedResponse {
+    pub status: u16,
+    pub reason: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub expires_at_secs: u64,
+    pub inserted_seq: u64,
+}
+
+#[derive(Debug)]
+struct CacheInner {
+    entries: HashMap<String, CachedResponse>,
+    total_bytes: usize,
+    seq: u64,
+}
+
+#[derive(Debug)]
+pub struct EdgeResponseCache {
+    max_total_bytes: usize,
+    inner: Mutex<CacheInner>,
+}
+
+impl EdgeResponseCache {
+    pub fn new(max_total_bytes: usize) -> Self {
+        Self {
+            max_total_bytes: max_total_bytes.max(MAX_CACHE_ENTRY_BYTES),
+            inner: Mutex::new(CacheInner {
+                entries: HashMap::new(),
+                total_bytes: 0,
+                seq: 0,
+            }),
+        }
+    }
+
+    pub fn build_key(host: &str, path_with_query: &str, headers: &[(String, String)]) -> String {
+        let bare_host = host
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let ae = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .map(|(_, v)| v.to_ascii_lowercase())
+            .unwrap_or_default();
+        let enc_tag = if ae.contains("br") {
+            "br"
+        } else if ae.contains("gzip") {
+            "gzip"
+        } else {
+            ""
+        };
+        format!("{bare_host}|{path_with_query}|{enc_tag}")
+    }
+
+    pub fn is_cacheable_request(method: &str, headers: &[(String, String)]) -> bool {
+        if !(method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")) {
+            return false;
+        }
+        !headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie")
+        })
+    }
+
+    pub fn is_cacheable_response(status: u16, headers: &[(String, String)]) -> bool {
+        if status != 200 {
+            return false;
+        }
+        for (k, v) in headers {
+            let lower = k.to_ascii_lowercase();
+            let val_lower = v.to_ascii_lowercase();
+            if lower == "set-cookie" {
+                return false;
+            }
+            if lower == "cache-control"
+                && (val_lower.contains("no-store")
+                    || val_lower.contains("private")
+                    || val_lower.contains("no-cache"))
+            {
+                return false;
+            }
+            if lower == "vary" && val_lower.contains('*') {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn get(&self, key: &str) -> Option<CachedResponse> {
+        let now = unix_now();
+        let mut inner = self.inner.lock().ok()?;
+        let entry = inner.entries.get(key)?.clone();
+        if entry.expires_at_secs <= now {
+            if let Some(removed) = inner.entries.remove(key) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.body.len());
+            }
+            return None;
+        }
+        Some(entry)
+    }
+
+    pub fn put(
+        &self,
+        key: String,
+        status: u16,
+        reason: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        ttl_seconds: u64,
+    ) {
+        if body.len() > MAX_CACHE_ENTRY_BYTES || ttl_seconds == 0 {
+            return;
+        }
+        let now = unix_now();
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+
+        // Drop expired entries first.
+        let expired_keys: Vec<String> = inner
+            .entries
+            .iter()
+            .filter_map(|(k, v)| (v.expires_at_secs <= now).then_some(k.clone()))
+            .collect();
+        for ek in expired_keys {
+            if let Some(removed) = inner.entries.remove(&ek) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.body.len());
+            }
+        }
+
+        if let Some(prev) = inner.entries.remove(&key) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(prev.body.len());
+        }
+
+        // Evict oldest while over cap.
+        while inner.total_bytes + body.len() > self.max_total_bytes {
+            let Some(oldest_key) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.inserted_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = inner.entries.remove(&oldest_key) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.body.len());
+            }
+        }
+
+        inner.seq = inner.seq.saturating_add(1);
+        let seq = inner.seq;
+        inner.total_bytes = inner.total_bytes.saturating_add(body.len());
+        inner.entries.insert(
+            key,
+            CachedResponse {
+                status,
+                reason,
+                headers,
+                body,
+                expires_at_secs: now.saturating_add(ttl_seconds),
+                inserted_seq: seq,
+            },
+        );
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_auth_and_set_cookie_bypass_and_stores_within_cap() {
+        assert!(!EdgeResponseCache::is_cacheable_request(
+            "GET",
+            &[("Cookie".to_string(), "a=b".to_string())]
+        ));
+        assert!(!EdgeResponseCache::is_cacheable_request(
+            "POST",
+            &[]
+        ));
+        assert!(EdgeResponseCache::is_cacheable_request("HEAD", &[]));
+
+        assert!(!EdgeResponseCache::is_cacheable_response(
+            200,
+            &[("Set-Cookie".to_string(), "sid=1".to_string())]
+        ));
+        assert!(!EdgeResponseCache::is_cacheable_response(
+            200,
+            &[("Cache-Control".to_string(), "private, max-age=60".to_string())]
+        ));
+        assert!(EdgeResponseCache::is_cacheable_response(
+            200,
+            &[("Content-Type".to_string(), "text/html".to_string())]
+        ));
+
+        let cache = EdgeResponseCache::new(4 * 1024 * 1024);
+        let key = EdgeResponseCache::build_key("Example.COM:443", "/page?x=1", &[]);
+        cache.put(
+            key.clone(),
+            200,
+            "OK".to_string(),
+            vec![("Content-Type".to_string(), "text/plain".to_string())],
+            b"cached-body".to_vec(),
+            60,
+        );
+        let hit = cache.get(&key).expect("cache hit");
+        assert_eq!(hit.body, b"cached-body");
+    }
+}

@@ -10,8 +10,38 @@ use mta_outbound::{drop_privileges_if_root, first_non_empty_env};
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+const DEFAULT_MAX_TOKIO_WORKERS: usize = 4;
+const MAX_TOKIO_WORKERS: usize = 32;
+const MAX_TOKIO_BLOCKING_THREADS: usize = 16;
+const TOKIO_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
+
+fn resolve_tokio_worker_threads(env_val: Option<&str>, available_cpus: usize) -> usize {
+    if let Some(raw) = env_val
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed > 0
+    {
+        return parsed.min(MAX_TOKIO_WORKERS);
+    }
+    available_cpus.clamp(2, DEFAULT_MAX_TOKIO_WORKERS)
+}
+
+fn build_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let available = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(DEFAULT_MAX_TOKIO_WORKERS);
+    let workers = resolve_tokio_worker_threads(
+        env::var("ELEKTRINE_TOKIO_WORKERS").ok().as_deref(),
+        available,
+    );
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(MAX_TOKIO_BLOCKING_THREADS)
+        .thread_stack_size(TOKIO_THREAD_STACK_BYTES)
+        .enable_all()
+        .build()
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     mta_outbound::harden_cli_core_and_dumpable("mta-outbound");
 
     let cli_args: Vec<String> = env::args().collect();
@@ -19,6 +49,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return res;
     }
 
+    let runtime = build_tokio_runtime()?;
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     mta_outbound::harden_process_ram("mta-outbound")?;
 
     let bind_ipv4 = env::var("ELEKTRINE_BIND_IPV4")
@@ -72,6 +107,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dnssec_validate = mta_outbound::phoenix_api::parse_dnssec_validate_env(
         env::var("ELEKTRINE_DNSSEC_VALIDATE").ok().as_deref(),
     );
+    let allow_primary_ephemeral_dkim_rotation =
+        mta_outbound::phoenix_api::parse_allow_primary_ephemeral_dkim_env(
+            env::var("ELEKTRINE_ALLOW_PRIMARY_EPHEMERAL_DKIM_ROTATION")
+                .ok()
+                .as_deref(),
+        );
 
     let smtp_port_override = if oracle_only {
         None
@@ -103,6 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bind_ipv4,
             bind_ipv6,
             smtp_port_override,
+            allow_primary_ephemeral_dkim_rotation,
         },
         monarch_cfg,
     )?;
@@ -132,4 +174,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     srv.serve_http(last_listener).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_bounded_tokio_worker_threads() {
+        assert_eq!(resolve_tokio_worker_threads(None, 32), 4);
+        assert_eq!(resolve_tokio_worker_threads(None, 1), 2);
+        assert_eq!(resolve_tokio_worker_threads(Some("8"), 32), 8);
+        assert_eq!(resolve_tokio_worker_threads(Some("128"), 32), 32);
+        assert_eq!(resolve_tokio_worker_threads(Some("0"), 32), 4);
+        assert_eq!(resolve_tokio_worker_threads(Some("invalid"), 32), 4);
+    }
 }

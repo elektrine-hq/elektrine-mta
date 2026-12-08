@@ -117,6 +117,7 @@ services:
       - path: ${MTA_OUTBOUND_ENV_FILE:-/opt/elektrine-mta/mta-outbound.env}
         required: false
     environment:
+      MALLOC_ARENA_MAX: "2"
       ELEKTRINE_PRIMARY_DOMAIN: ${ELEKTRINE_PRIMARY_DOMAIN:-elektrine.com}
       # Append the host mesh/VPN listener (127.0.0.1:18080,<MESH_IP>:18080) in mta-outbound.env.
       ELEKTRINE_DKIM_DIR: /var/lib/elektrine/dkim
@@ -181,6 +182,7 @@ services:
       - path: ${MTA_INBOUND_ENV_FILE:-/opt/elektrine-mta/mta-inbound.env}
         required: false
     environment:
+      MALLOC_ARENA_MAX: "2"
       ELEKTRINE_MX_HOSTNAME: ${ELEKTRINE_MX_HOSTNAME:-mx.elektrine.com}
       ELEKTRINE_MX_ROLE: ${ELEKTRINE_MX_ROLE:-primary}
       ELEKTRINE_MX_COUNTRY: ${ELEKTRINE_MX_COUNTRY:-BG}

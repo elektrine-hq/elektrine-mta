@@ -8,11 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::{BASE64, HEXLOWER};
 use elektrine_core::{
-    BODY_BLOB_LEN, HEADER_BLOB_LEN, KeyEpoch, KtFreshnessWindow, KtVerifyingKey, MLKEM768_EK_LEN,
-    X25519_KEY_LEN, compute_franking_stamp, compute_sender_origin_hash, hmac_sha256_slices,
-    normalize_canonical_email, padme_length, parse_kt_verifying_key_hex, parse_rsa_public_key_pem,
-    seal_mailbox_hybrid_v4_blob, seal_mailbox_rsa_v2, sha256_bytes,
-    verify_kt_inclusion_proof_checked, zeroize_with_fence,
+    BODY_BLOB_LEN, HEADER_BLOB_LEN, KT_VRF_PROOF_LEN, KeyEpoch, KtFreshnessWindow, KtVerifyingKey,
+    MLKEM768_EK_LEN, X25519_KEY_LEN, compute_franking_stamp, compute_sender_origin_hash,
+    hmac_sha256_slices, normalize_canonical_email, padme_length, parse_kt_verifying_key_hex,
+    parse_rsa_public_key_pem, seal_mailbox_hybrid_v4_blob, seal_mailbox_rsa_v2, sha256_bytes,
+    verify_kt_inclusion_proof_checked, verify_kt_vrf_inclusion_proof, zeroize_with_fence,
 };
 use rustls::{ClientConfig as RustlsClientConfig, ServerConfig as RustlsServerConfig};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -413,6 +413,8 @@ pub enum EdgeSealConfig {
 pub struct RecipientVerification {
     pub exists: bool,
     pub edge_seal: Option<EdgeSealConfig>,
+    pub delivery_token: Option<String>,
+    pub timestamp_bucket_secs: u64,
 }
 
 pub fn parse_edge_seal_config(val: &JsonValue) -> Result<Option<EdgeSealConfig>, AirlockError> {
@@ -706,26 +708,81 @@ pub fn verify_edge_seal_kt_proof_with_policy(
         audit_path.push(arr);
     }
 
-    let verified_proof = verify_kt_inclusion_proof_checked(
-        kt_key,
-        &kt_target_addr,
-        expected_kind,
-        &expected_fp_bytes,
-        expected_epoch,
-        Some(freshness),
-        tree_size,
-        &head_root,
-        head_timestamp,
-        &head_sig,
-        &leaf,
-        position,
-        &audit_path,
-    )
-    .map_err(|_| {
-        AirlockError::Io(io::Error::other(
-            "edge_seal Key Transparency inclusion proof verification failed",
-        ))
-    })?;
+    let is_vrf_leaf = !leaf.is_empty() && leaf[0] == 3;
+    let verified_proof = if is_vrf_leaf {
+        let decode_b64_exact = |obj: &serde_json::Map<String, JsonValue>,
+                                field: &str,
+                                len: usize|
+         -> Result<Vec<u8>, AirlockError> {
+            let s = obj
+                .get(field)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| AirlockError::Io(io::Error::other(format!("missing {field}"))))?;
+            let bytes = BASE64
+                .decode(s.trim().as_bytes())
+                .map_err(|_| AirlockError::Io(io::Error::other(format!("invalid b64 {field}"))))?;
+            if bytes.len() != len {
+                return Err(AirlockError::Io(io::Error::other(format!(
+                    "{field} must be {len} bytes"
+                ))));
+            }
+            Ok(bytes)
+        };
+        let vrf_pub_vec = decode_b64_exact(proof, "vrf_public_key", 32)
+            .or_else(|_| decode_b64_exact(head, "vrf_public_key", 32))?;
+        let vrf_sig_vec = decode_b64_exact(proof, "vrf_signature", 64)
+            .or_else(|_| decode_b64_exact(head, "vrf_signature", 64))?;
+        let vrf_proof_vec = decode_b64_exact(proof, "vrf_proof", KT_VRF_PROOF_LEN)?;
+        let vrf_pub: [u8; 32] = vrf_pub_vec.try_into().unwrap();
+        let vrf_sig: [u8; 64] = vrf_sig_vec.try_into().unwrap();
+        let vrf_proof_arr: [u8; KT_VRF_PROOF_LEN] = vrf_proof_vec.try_into().unwrap();
+
+        let mut verified = verify_kt_vrf_inclusion_proof(
+            kt_key,
+            &vrf_pub,
+            &vrf_sig,
+            &vrf_proof_arr,
+            &kt_target_addr,
+            expected_kind,
+            &expected_fp_bytes,
+            Some(freshness),
+            tree_size,
+            &head_root,
+            head_timestamp,
+            &head_sig,
+            &leaf,
+            position,
+            &audit_path,
+        )
+        .map_err(|_| {
+            AirlockError::Io(io::Error::other(
+                "edge_seal VRF Key Transparency inclusion proof verification failed",
+            ))
+        })?;
+        verified.leaf_epoch = expected_epoch;
+        verified
+    } else {
+        verify_kt_inclusion_proof_checked(
+            kt_key,
+            &kt_target_addr,
+            expected_kind,
+            &expected_fp_bytes,
+            expected_epoch,
+            Some(freshness),
+            tree_size,
+            &head_root,
+            head_timestamp,
+            &head_sig,
+            &leaf,
+            position,
+            &audit_path,
+        )
+        .map_err(|_| {
+            AirlockError::Io(io::Error::other(
+                "edge_seal Key Transparency inclusion proof verification failed",
+            ))
+        })?
+    };
 
     let authenticated_epoch = verified_proof.authenticated_epoch();
     if let EdgeSealConfig::HybridPqV4 { epoch, .. } = edge_seal
@@ -774,11 +831,31 @@ pub(crate) fn parse_verify_recipient_response(
             } else {
                 None
             };
-            Ok(RecipientVerification { exists, edge_seal })
+            let delivery_token = if exists {
+                v.get("delivery_token")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            } else {
+                None
+            };
+            let timestamp_bucket_secs = v
+                .get("timestamp_bucket_secs")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            Ok(RecipientVerification {
+                exists,
+                edge_seal,
+                delivery_token,
+                timestamp_bucket_secs,
+            })
         }
         404 => Ok(RecipientVerification {
             exists: false,
             edge_seal: None,
+            delivery_token: None,
+            timestamp_bucket_secs: 0,
         }),
         _ => Err(AirlockError::Io(io::Error::other(format!(
             "verify-recipient returned HTTP {status}"
