@@ -69,7 +69,7 @@ services:
     # Point at a local DoT-capable resolver via ELEKTRINE_DNS_PRIMARY/SECONDARY when available.
     dns:
       - ${ELEKTRINE_DNS_PRIMARY:-9.9.9.9}
-      - ${ELEKTRINE_DNS_SECONDARY:-1.1.1.1}
+      - ${ELEKTRINE_DNS_SECONDARY:-149.112.112.112}
     networks:
       - mta_egress
     tmpfs:
@@ -127,7 +127,7 @@ services:
       ELEKTRINE_DKIM_SELECTOR: ${ELEKTRINE_DKIM_SELECTOR:-default}
       ELEKTRINE_RSPAMD_SOCKET: /run/elektrine/rspamd.sock
       # Set ELEKTRINE_DNS_SERVERS to a local DoT-capable resolver reachable on mta_shared when deployed; fallback preserves DNSSEC/TLSA on Docker bridge.
-      ELEKTRINE_DNS_SERVERS: ${ELEKTRINE_DNS_SERVERS:-9.9.9.9:53,1.1.1.1:53}
+      ELEKTRINE_DNS_SERVERS: ${ELEKTRINE_DNS_SERVERS:-9.9.9.9:53,149.112.112.112:53}
       ELEKTRINE_DNSSEC_VALIDATE: ${ELEKTRINE_DNSSEC_VALIDATE:-1}
     networks:
       mta_shared:

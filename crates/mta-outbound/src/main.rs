@@ -99,7 +99,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let dns_servers: Vec<SocketAddr> = env::var("ELEKTRINE_DNS_SERVERS")
-        .unwrap_or_else(|_| "1.1.1.1:53,9.9.9.9:53".into())
+        .unwrap_or_else(|_| "9.9.9.9:53,149.112.112.112:53".into())
         .split(',')
         .filter_map(|s| s.trim().parse::<SocketAddr>().ok())
         .collect();

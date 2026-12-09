@@ -73,7 +73,8 @@ impl VaultDomain {
     }
 
     pub fn allows_legacy_v1_fallback(self) -> bool {
-        matches!(self, Self::Secrets | Self::CaddyCache)
+        let _ = self;
+        false
     }
 
     pub fn allows_path(self, rel: &str) -> bool {
@@ -704,13 +705,19 @@ fn is_valid_node_id(raw: &str) -> bool {
 }
 
 fn extract_staged_node_id(src_dir: &Path) -> Option<String> {
-    for rel in ["run/elektrine/node.env", "etc/elektrine-node/node.env"] {
+    const CANDIDATES: &[(&str, &str)] = &[
+        ("run/elektrine/node.env", "NODE_PUBLIC_ID="),
+        ("etc/elektrine-node/node.env", "NODE_PUBLIC_ID="),
+        ("etc/elektrine-edge/env", "EDGE_SITE_NAME="),
+        ("opt/elektrine-mta/mta.env", "ELEKTRINE_MX_HOSTNAME="),
+    ];
+    for (rel, prefix) in CANDIDATES {
         let p = src_dir.join(rel);
         if let Ok((bytes, _)) = read_regular_file_bounded(&p)
             && let Ok(text) = std::str::from_utf8(&bytes)
         {
             for line in text.lines() {
-                if let Some(val) = line.trim().strip_prefix("NODE_PUBLIC_ID=") {
+                if let Some(val) = line.trim().strip_prefix(prefix) {
                     let clean = val.trim().trim_matches('"').trim_matches('\'');
                     if !clean.is_empty() {
                         return Some(clean.to_string());
@@ -799,9 +806,10 @@ pub fn verify_signed_bootstrap_manifest_with_context(
         return Err("signed bootstrap manifest contains no files".to_string());
     }
 
-    if let Some(exp) = manifest.expires_at
-        && (exp == 0 || now_unix > exp)
-    {
+    let exp = manifest
+        .expires_at
+        .ok_or_else(|| "signed bootstrap manifest is missing required expires_at".to_string())?;
+    if exp == 0 || now_unix > exp {
         return Err(format!(
             "signed bootstrap manifest expired (expires_at={exp}, now={now_unix})"
         ));
@@ -1338,14 +1346,21 @@ mod tests {
                 HEXLOWER.encode(blake3::hash(wg_bytes).as_bytes()),
             ),
         ];
-        let canonical = bootstrap_manifest_canonical_payload(&pairs);
+        let future_exp = current_unix_secs() + 3600;
+        let canonical = bootstrap_manifest_canonical_payload_with_meta(
+            &pairs,
+            None,
+            Some(future_exp),
+            None,
+        );
         let sig = signing_key.sign(canonical.as_bytes());
         let manifest = SignedBootstrapManifest {
             version: BOOTSTRAP_MANIFEST_VERSION.to_string(),
             node_id: None,
-            expires_at: None,
+            expires_at: Some(future_exp),
             uki_measurement: None,
             files: pairs
+                .clone()
                 .into_iter()
                 .map(|(path, blake3)| SignedBootstrapFile { path, blake3 })
                 .collect(),
@@ -1357,6 +1372,30 @@ mod tests {
         let count = verify_signed_bootstrap_manifest(&src, &manifest_path, &pubkey_path)
             .expect("valid signed bootstrap manifest verifies");
         assert_eq!(count, 2);
+
+        // Non-expiring manifest (missing expires_at) MUST fail closed.
+        let non_expiring_canonical = bootstrap_manifest_canonical_payload(&pairs);
+        let non_expiring_sig = signing_key.sign(non_expiring_canonical.as_bytes());
+        let non_expiring_manifest = SignedBootstrapManifest {
+            version: BOOTSTRAP_MANIFEST_VERSION.to_string(),
+            node_id: None,
+            expires_at: None,
+            uki_measurement: None,
+            files: pairs
+                .into_iter()
+                .map(|(path, blake3)| SignedBootstrapFile { path, blake3 })
+                .collect(),
+            signature: BASE64.encode(&non_expiring_sig.to_bytes()),
+        };
+        let non_expiring_path = root.join("non-expiring.sig.json");
+        fs::write(
+            &non_expiring_path,
+            serde_json::to_vec(&non_expiring_manifest).unwrap(),
+        )
+        .unwrap();
+        let err =
+            verify_signed_bootstrap_manifest(&src, &non_expiring_path, &pubkey_path).unwrap_err();
+        assert!(err.contains("missing required expires_at"));
 
         // Tampering with a secret file must fail closed.
         fs::write(
@@ -1398,7 +1437,7 @@ mod tests {
     }
 
     #[test]
-    fn domain_separation_isolates_vaults_while_preserving_legacy_v1_read_fallback() {
+    fn domain_separation_isolates_vaults_and_rejects_legacy_v1_blobs() {
         let hw = fake_hw_key(0x55, 0xEE);
 
         let caddy_payload = VaultPayload {
@@ -1464,8 +1503,8 @@ mod tests {
                 .is_err()
         );
 
-        // Legacy v1 vault (header[10] == 0, legacy KDF) still unseals under Secrets & CaddyCache,
-        // but NEVER under KtWitnessState.
+        // Legacy v1 vault (header[10] == 0, un-domain-separated KDF) MUST be rejected
+        // across all domains to prevent cross-domain vault-swap downgrade attacks.
         let plaintext = serde_json::to_vec(&mta_payload).unwrap();
         let kdf_salt = [0x12u8; 32];
         let nonce = [0x34u8; 24];
@@ -1494,7 +1533,11 @@ mod tests {
         legacy_blob.extend_from_slice(&ct);
 
         assert!(
-            decrypt_payload_with_key_and_domain(&legacy_blob, &hw, VaultDomain::Secrets).is_ok()
+            decrypt_payload_with_key_and_domain(&legacy_blob, &hw, VaultDomain::Secrets).is_err()
+        );
+        assert!(
+            decrypt_payload_with_key_and_domain(&legacy_blob, &hw, VaultDomain::CaddyCache)
+                .is_err()
         );
         assert!(
             decrypt_payload_with_key_and_domain(&legacy_blob, &hw, VaultDomain::KtWitnessState)

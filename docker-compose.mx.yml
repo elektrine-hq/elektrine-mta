@@ -69,7 +69,7 @@ services:
     # Point at a local DoT-capable resolver via ELEKTRINE_DNS_PRIMARY/SECONDARY when available.
     dns:
       - ${ELEKTRINE_DNS_PRIMARY:-9.9.9.9}
-      - ${ELEKTRINE_DNS_SECONDARY:-1.1.1.1}
+      - ${ELEKTRINE_DNS_SECONDARY:-149.112.112.112}
     networks:
       - mta_egress
     tmpfs:
