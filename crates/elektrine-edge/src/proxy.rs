@@ -38,7 +38,6 @@ use crate::source_token::{
 };
 use crate::ssrf;
 use crate::unfurl::{self, UnfurlConfig, UnfurlRequest, MAX_UNFURL_REQ_BYTES};
-use crate::webtransport::discovery_document as webtransport_discovery;
 
 const MAX_HTTP_HEAD_BYTES: usize = 32 * 1024;
 const MAX_OHTTP_BODY_BYTES: usize = 512 * 1024;
@@ -69,6 +68,9 @@ const IP_STRIP_HEADERS: &[&str] = &[
     "true-client-ip",
     "x-client-ip",
     "x-cluster-client-ip",
+    EDGE_SOURCE_HEADER,
+    EDGE_SOURCE_AUTH_HEADER,
+    EDGE_LOCAL_PORT_HEADER,
 ];
 
 const HOP_BY_HOP_HEADERS: &[&str] = &[
@@ -205,6 +207,7 @@ pub struct EdgeProxyState {
     pub origins: SharedOriginTable,
     pub metrics: Arc<EdgeMetrics>,
     pub default_ohttp_upstream: Option<String>,
+    pub ohttp_gateway_url: String,
     pub control_plane_url: Option<String>,
     pub atomine_gate: Arc<AtomineEdgeGate>,
     pub privacy_pass: Arc<PrivacyPassVerifier>,
@@ -283,11 +286,17 @@ impl EdgeProxyState {
         metrics: Arc<EdgeMetrics>,
         default_ohttp_upstream: Option<String>,
     ) -> Self {
+        let ohttp_gateway_url = default_ohttp_upstream
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|u| format!("{}/api/ohttp", u.trim().trim_end_matches('/')))
+            .unwrap_or_else(|| "https://elektrine.com/api/ohttp".to_string());
         Self {
             identity,
             origins,
             metrics,
             default_ohttp_upstream,
+            ohttp_gateway_url,
             control_plane_url: None,
             atomine_gate: Arc::new(AtomineEdgeGate::generate(18)),
             privacy_pass: Arc::new(PrivacyPassVerifier::new()),
@@ -307,6 +316,13 @@ impl EdgeProxyState {
             tls_connector: build_tls_connector(),
             insecure_tls_connector: build_insecure_tls_connector(),
         }
+    }
+
+    pub fn with_ohttp_gateway_url(mut self, url: Option<String>) -> Self {
+        if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
+            self.ohttp_gateway_url = u.trim().to_string();
+        }
+        self
     }
 
     pub fn with_source_tracking(
@@ -521,13 +537,18 @@ async fn handle_connection(
             let identity = state.current_identity();
             let bytes = identity.ohttp_key_config_list.clone();
             state.metrics.record_response(200, bytes.len());
-            write_http_response(&mut stream, 200, "application/ohttp-keys", &bytes).await
+            write_ohttp_cors_response(
+                &mut stream,
+                200,
+                "application/ohttp-keys",
+                &bytes,
+                "GET, OPTIONS",
+            )
+            .await
         }
-        ("GET", "/.well-known/webtransport") => {
-            let host = first_header(&head.headers, "host").unwrap_or("elektrine.com");
-            let bytes = serde_json::to_vec(&webtransport_discovery(host)).unwrap_or_default();
-            state.metrics.record_response(200, bytes.len());
-            write_http_response(&mut stream, 200, "application/json", &bytes).await
+        ("OPTIONS", "/.well-known/ohttp-gateway") => {
+            state.metrics.record_response(204, 0);
+            write_ohttp_preflight_response(&mut stream, "GET, OPTIONS").await
         }
         ("POST" | "CONNECT", p) if p.starts_with("/.well-known/masque/udp/") => {
             handle_masque_udp(&mut stream, &state, &head, leftover).await
@@ -539,11 +560,29 @@ async fn handle_connection(
             let (status, content_type, resp_body) = handle_unfurl_request(&state, &body).await;
             write_http_response(&mut stream, status, content_type, &resp_body).await
         }
+        ("OPTIONS", "/ohttp/relay") => {
+            state.metrics.record_response(204, 0);
+            write_ohttp_preflight_response(&mut stream, "POST, OPTIONS").await
+        }
+        ("POST", "/ohttp/relay") => {
+            handle_ohttp_relay_connection(&mut stream, &state, &head, leftover).await
+        }
+        ("OPTIONS", "/ohttp") => {
+            state.metrics.record_response(204, 0);
+            write_ohttp_preflight_response(&mut stream, "POST, OPTIONS").await
+        }
         ("POST", "/ohttp") => {
             let body = read_bounded_body(&mut stream, &head.headers, leftover, MAX_OHTTP_BODY_BYTES)
                 .await?;
             let (status, content_type, resp_body) = handle_ohttp_request(&state, &body).await;
-            write_http_response(&mut stream, status, content_type, &resp_body).await
+            write_ohttp_cors_response(
+                &mut stream,
+                status,
+                content_type,
+                &resp_body,
+                "POST, OPTIONS",
+            )
+            .await
         }
         ("GET" | "HEAD", p) if embedded_asset(p).is_some() => {
             if let Some((content_type, bytes)) = embedded_asset(p) {
@@ -778,6 +817,138 @@ async fn handle_unfurl_request(
             (status, "application/json", bytes)
         }
     }
+}
+
+/// RFC 9458 Blind OHTTP Relay (`POST /ohttp/relay`).
+///
+/// Validates `Content-Type: message/ohttp-req`, reads a bounded body without
+/// EVER attempting to decrypt it, strips all client IP / identifying headers,
+/// forwards the opaque encapsulated request bytes to `state.ohttp_gateway_url`
+/// over HTTPS (`state.tls_connector`), and returns the gateway's opaque
+/// `message/ohttp-res` bytes verbatim with CORS headers.
+async fn handle_ohttp_relay_connection(
+    stream: &mut TcpStream,
+    state: &EdgeProxyState,
+    head: &ParsedHttpHead,
+    leftover: Vec<u8>,
+) -> Result<(), ()> {
+    let valid_ct = first_header(&head.headers, "content-type")
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("message/ohttp-req"));
+
+    if !valid_ct {
+        let err = b"Content-Type must be message/ohttp-req\n";
+        state.metrics.record_response(415, err.len());
+        return write_ohttp_cors_response(stream, 415, "text/plain", err, "POST, OPTIONS").await;
+    }
+
+    if let Some(cl_raw) = first_header(&head.headers, "content-length") {
+        match cl_raw.trim().parse::<usize>() {
+            Ok(len) if len > MAX_OHTTP_BODY_BYTES => {
+                let err = b"OHTTP request body too large\n";
+                state.metrics.record_response(413, err.len());
+                return write_ohttp_cors_response(stream, 413, "text/plain", err, "POST, OPTIONS")
+                    .await;
+            }
+            Ok(0) => {
+                let err = b"Empty OHTTP request body\n";
+                state.metrics.record_response(400, err.len());
+                return write_ohttp_cors_response(stream, 400, "text/plain", err, "POST, OPTIONS")
+                    .await;
+            }
+            Err(_) => {
+                let err = b"Invalid Content-Length\n";
+                state.metrics.record_response(400, err.len());
+                return write_ohttp_cors_response(stream, 400, "text/plain", err, "POST, OPTIONS")
+                    .await;
+            }
+            Ok(_) => {}
+        }
+    }
+
+    let body = read_bounded_body(stream, &head.headers, leftover, MAX_OHTTP_BODY_BYTES).await?;
+    if body.is_empty() {
+        let err = b"Empty OHTTP request body\n";
+        state.metrics.record_response(400, err.len());
+        return write_ohttp_cors_response(stream, 400, "text/plain", err, "POST, OPTIONS").await;
+    }
+
+    let Ok((gateway_base, gateway_path, gateway_host)) =
+        split_url_base_path(&state.ohttp_gateway_url)
+    else {
+        let err = b"Invalid OHTTP gateway configuration\n";
+        state.metrics.record_response(502, err.len());
+        return write_ohttp_cors_response(stream, 502, "text/plain", err, "POST, OPTIONS").await;
+    };
+
+    // Blind RFC 9458 relay: NEVER decrypt `body` and NEVER forward any client
+    // IP, edge-source, cookie, user-agent, or identifying headers. Send only
+    // minimal stateless OHTTP framing headers to the gateway.
+    let forward_headers = vec![
+        ("content-type".to_string(), "message/ohttp-req".to_string()),
+        ("accept".to_string(), "message/ohttp-res".to_string()),
+    ];
+
+    match timeout(
+        UPSTREAM_HEAD_TIMEOUT,
+        forward_http(
+            &state.tls_connector,
+            gateway_base,
+            "POST",
+            gateway_path,
+            gateway_host,
+            &forward_headers,
+            &body,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => {
+            let resp_ct = first_header(&resp.headers, "content-type")
+                .filter(|v| !v.contains(['\r', '\n']) && !v.trim().is_empty())
+                .unwrap_or(if resp.status == 200 {
+                    "message/ohttp-res"
+                } else {
+                    "text/plain"
+                });
+            state.metrics.record_response(resp.status, resp.body.len());
+            write_ohttp_cors_response(stream, resp.status, resp_ct, &resp.body, "POST, OPTIONS")
+                .await
+        }
+        Ok(Err(_)) => {
+            let err = b"OHTTP gateway unreachable\n";
+            state.metrics.record_response(502, err.len());
+            write_ohttp_cors_response(stream, 502, "text/plain", err, "POST, OPTIONS").await
+        }
+        Err(_) => {
+            let err = b"OHTTP gateway timeout\n";
+            state.metrics.record_response(504, err.len());
+            write_ohttp_cors_response(stream, 504, "text/plain", err, "POST, OPTIONS").await
+        }
+    }
+}
+
+fn split_url_base_path(url: &str) -> Result<(&str, &str, &str), EdgeProxyError> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://").ok_or(EdgeProxyError)?;
+    if !matches!(scheme, "https" | "http") || rest.is_empty() {
+        return Err(EdgeProxyError);
+    }
+    let (authority, path, base) = match rest.find('/') {
+        Some(idx) => {
+            let auth = &rest[..idx];
+            let p = &rest[idx..];
+            let b = &trimmed[..scheme.len() + 3 + idx];
+            (auth, p, b)
+        }
+        None => (rest, "/", trimmed),
+    };
+    if authority.is_empty() {
+        return Err(EdgeProxyError);
+    }
+    // Validate base URL parses cleanly (host + port).
+    let _ = parse_base_url(base)?;
+    Ok((base, path, authority))
 }
 
 async fn handle_ohttp_request(
@@ -2279,6 +2450,9 @@ fn default_reason(status: u16) -> &'static str {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         421 => "Misdirected Request",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
@@ -2302,6 +2476,34 @@ async fn write_http_response(
     );
     stream.write_all(head.as_bytes()).await.map_err(|_| ())?;
     stream.write_all(body).await.map_err(|_| ())?;
+    stream.flush().await.map_err(|_| ())
+}
+
+async fn write_ohttp_cors_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    allow_methods: &str,
+) -> Result<(), ()> {
+    let reason = default_reason(status);
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: {allow_methods}\r\nAccess-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.map_err(|_| ())?;
+    stream.write_all(body).await.map_err(|_| ())?;
+    stream.flush().await.map_err(|_| ())
+}
+
+async fn write_ohttp_preflight_response(
+    stream: &mut TcpStream,
+    allow_methods: &str,
+) -> Result<(), ()> {
+    let head = format!(
+        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: {allow_methods}\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 86400\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.map_err(|_| ())?;
     stream.flush().await.map_err(|_| ())
 }
 
@@ -3149,5 +3351,177 @@ mod tests {
         assert_eq!(parsed.status, 403);
         let body: serde_json::Value = serde_json::from_slice(&parsed.body).unwrap();
         assert_eq!(body["error"], "forbidden_ip");
+    }
+
+    #[tokio::test]
+    async fn blind_ohttp_relay_forwards_opaque_bytes_strips_ip_headers_and_handles_cors() {
+        let opaque_req = b"\x01\x00\x20\x00\x01\x00\x01OPAQUE_ENCRYPTED_FOR_OTHER_GATEWAY_KEY".to_vec();
+        let opaque_res = b"\xde\xad\xbe\xefOPAQUE_OHTTP_RESPONSE_BYTES".to_vec();
+
+        let expected_req = opaque_req.clone();
+        let gateway_res = opaque_res.clone();
+        let gateway_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_port = gateway_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = gateway_listener.accept().await.unwrap();
+            let (head, leftover) =
+                read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            assert_eq!(head.method, "POST");
+            assert_eq!(head.path, "/api/ohttp");
+            assert_eq!(
+                first_header(&head.headers, "content-type"),
+                Some("message/ohttp-req")
+            );
+            for forbidden in [
+                "x-forwarded-for",
+                "x-real-ip",
+                "forwarded",
+                "x-elektrine-edge-source",
+                "cf-connecting-ip",
+                "true-client-ip",
+                "cookie",
+                "user-agent",
+            ] {
+                assert!(
+                    first_header(&head.headers, forbidden).is_none(),
+                    "blind OHTTP relay leaked header {forbidden}"
+                );
+            }
+            let body = read_bounded_body(&mut sock, &head.headers, leftover, 65536)
+                .await
+                .unwrap();
+            assert_eq!(body, expected_req);
+            let _ = write_http_response(&mut sock, 200, "message/ohttp-res", &gateway_res).await;
+        });
+
+        // Relay uses its own unrelated keypair (proving it NEVER tries to decrypt the body).
+        let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-blind-relay", 9, None));
+        let state = EdgeProxyState::new(
+            identity,
+            Arc::new(RwLock::new(OriginTable::default())),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        )
+        .with_ohttp_gateway_url(Some(format!("http://127.0.0.1:{gateway_port}/api/ohttp")));
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        // 1. CORS preflight OPTIONS /ohttp/relay
+        let mut opt_client = TcpStream::connect(edge_addr).await.unwrap();
+        opt_client
+            .write_all(
+                b"OPTIONS /ohttp/relay HTTP/1.1\r\nHost: relay.example\r\nOrigin: https://elektrine.com\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let opt_raw = read_raw_http_response(&mut opt_client).await;
+        let opt_resp = parse_http_response(&opt_raw).unwrap();
+        assert_eq!(opt_resp.status, 204);
+        assert_eq!(
+            first_header(&opt_resp.headers, "access-control-allow-origin"),
+            Some("*")
+        );
+        assert_eq!(
+            first_header(&opt_resp.headers, "access-control-allow-methods"),
+            Some("POST, OPTIONS")
+        );
+        assert_eq!(
+            first_header(&opt_resp.headers, "access-control-allow-headers"),
+            Some("Content-Type")
+        );
+        assert_eq!(
+            first_header(&opt_resp.headers, "cache-control"),
+            Some("no-store")
+        );
+
+        // 2. Reject invalid Content-Type with 415 + CORS
+        let mut bad_ct_client = TcpStream::connect(edge_addr).await.unwrap();
+        bad_ct_client
+            .write_all(
+                b"POST /ohttp/relay HTTP/1.1\r\nHost: relay.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        let bad_ct_raw = read_raw_http_response(&mut bad_ct_client).await;
+        let bad_ct_resp = parse_http_response(&bad_ct_raw).unwrap();
+        assert_eq!(bad_ct_resp.status, 415);
+        assert_eq!(
+            first_header(&bad_ct_resp.headers, "access-control-allow-origin"),
+            Some("*")
+        );
+
+        // 3. Blind POST /ohttp/relay forwards opaque bytes & strips all IP headers
+        let mut relay_client = TcpStream::connect(edge_addr).await.unwrap();
+        let req_head = format!(
+            concat!(
+                "POST /ohttp/relay HTTP/1.1\r\n",
+                "Host: relay.example\r\n",
+                "Origin: https://elektrine.com\r\n",
+                "Content-Type: message/ohttp-req\r\n",
+                "X-Forwarded-For: 203.0.113.55\r\n",
+                "X-Real-IP: 203.0.113.55\r\n",
+                "Forwarded: for=203.0.113.55\r\n",
+                "X-Elektrine-Edge-Source: spoofed-source\r\n",
+                "CF-Connecting-IP: 203.0.113.55\r\n",
+                "True-Client-IP: 203.0.113.55\r\n",
+                "Cookie: session=secret\r\n",
+                "User-Agent: SecretBrowser/1.0\r\n",
+                "Content-Length: {}\r\n",
+                "Connection: close\r\n\r\n"
+            ),
+            opaque_req.len()
+        );
+        relay_client.write_all(req_head.as_bytes()).await.unwrap();
+        relay_client.write_all(&opaque_req).await.unwrap();
+        let relay_raw = read_raw_http_response(&mut relay_client).await;
+        let relay_resp = parse_http_response(&relay_raw).unwrap();
+        assert_eq!(relay_resp.status, 200);
+        assert_eq!(
+            first_header(&relay_resp.headers, "content-type"),
+            Some("message/ohttp-res")
+        );
+        assert_eq!(
+            first_header(&relay_resp.headers, "access-control-allow-origin"),
+            Some("*")
+        );
+        assert_eq!(
+            first_header(&relay_resp.headers, "access-control-allow-methods"),
+            Some("POST, OPTIONS")
+        );
+        assert_eq!(
+            first_header(&relay_resp.headers, "access-control-allow-headers"),
+            Some("Content-Type")
+        );
+        assert_eq!(
+            first_header(&relay_resp.headers, "cache-control"),
+            Some("no-store")
+        );
+        assert_eq!(relay_resp.body, opaque_res);
+
+        // 4. GET /.well-known/ohttp-gateway also serves CORS headers
+        let mut wk_client = TcpStream::connect(edge_addr).await.unwrap();
+        wk_client
+            .write_all(
+                b"GET /.well-known/ohttp-gateway HTTP/1.1\r\nHost: relay.example\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let wk_raw = read_raw_http_response(&mut wk_client).await;
+        let wk_resp = parse_http_response(&wk_raw).unwrap();
+        assert_eq!(wk_resp.status, 200);
+        assert_eq!(
+            first_header(&wk_resp.headers, "content-type"),
+            Some("application/ohttp-keys")
+        );
+        assert_eq!(
+            first_header(&wk_resp.headers, "access-control-allow-origin"),
+            Some("*")
+        );
     }
 }

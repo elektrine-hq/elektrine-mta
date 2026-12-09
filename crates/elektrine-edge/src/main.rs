@@ -50,6 +50,9 @@ async fn main() {
     let default_ohttp_upstream = env::var("EDGE_ORIGIN_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let ohttp_gateway_url = env::var("EDGE_OHTTP_GATEWAY_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let control_plane_url = env::var("EDGE_CONTROL_PLANE_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -61,10 +64,42 @@ async fn main() {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(Zeroizing::new);
-    let control_plane_ed25519_pubkey = env::var("EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX")
+    let control_plane_ed25519_pubkey = match env::var("EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            match HEXLOWER_PERMISSIVE
+                .decode(raw.trim().as_bytes())
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            {
+                Some(pk) => Some(pk),
+                None => {
+                    eprintln!(
+                        "ERROR: [elektrine-edge] invalid EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX (must be 64 hex chars)"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => None,
+    };
+    let edge_production = env::var("EDGE_PRODUCTION").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    let has_any_config_verify_key =
+        site_hmac_secret.is_some() || control_plane_ed25519_pubkey.is_some();
+    let require_signed_config = env::var("EDGE_REQUIRE_SIGNED_CONFIG")
         .ok()
-        .and_then(|hex| HEXLOWER_PERMISSIVE.decode(hex.trim().as_bytes()).ok())
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+        .filter(|s| !s.trim().is_empty())
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(has_any_config_verify_key || edge_production);
 
     let atomine_gate_enabled = env::var("EDGE_ATOMINE_GATE_ENABLED")
         .ok()
@@ -177,6 +212,8 @@ async fn main() {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             let mut last_cert_etag: Option<String> = None;
             let mut warned_cp_loop = false;
+            let mut warned_unsigned_dev = false;
+            let mut warned_unsigned_reject = false;
 
             loop {
                 interval.tick().await;
@@ -235,25 +272,49 @@ async fn main() {
                     && resp.status == 200
                     && let Ok(bundle) = serde_json::from_slice::<ConfigBundle>(&resp.body)
                 {
-                    let hmac_ok = match site_hmac_secret {
-                        Some(ref secret) => resp
-                            .headers
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("x-elektrine-edge-sig"))
-                            .is_some_and(|(_, sig)| verify_bundle_hmac(secret, &bundle, sig)),
-                        None => true,
+                    let bundle_sig_ok = if has_any_config_verify_key {
+                        let hmac_ok = match site_hmac_secret {
+                            Some(ref secret) => resp
+                                .headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("x-elektrine-edge-sig"))
+                                .is_some_and(|(_, sig)| verify_bundle_hmac(secret, &bundle, sig)),
+                            None => true,
+                        };
+                        let ed25519_ok = match control_plane_ed25519_pubkey {
+                            Some(ref pk) => resp
+                                .headers
+                                .iter()
+                                .find(|(k, _)| {
+                                    k.eq_ignore_ascii_case("x-elektrine-edge-ed25519-sig")
+                                })
+                                .is_some_and(|(_, sig)| verify_bundle_ed25519(pk, &bundle, sig)),
+                            None => true,
+                        };
+                        if !(hmac_ok && ed25519_ok) {
+                            eprintln!(
+                                "ERROR: [elektrine-edge] rejected config bundle: signature verification failed (hmac_ok={hmac_ok}, ed25519_ok={ed25519_ok})"
+                            );
+                        }
+                        hmac_ok && ed25519_ok
+                    } else if require_signed_config {
+                        if !warned_unsigned_reject {
+                            warned_unsigned_reject = true;
+                            eprintln!(
+                                "ERROR: [elektrine-edge] refusing unsigned control-plane config/cert: EDGE_REQUIRE_SIGNED_CONFIG is enabled but neither EDGE_SITE_HMAC_SECRET nor EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX is configured"
+                            );
+                        }
+                        false
+                    } else {
+                        if !warned_unsigned_dev {
+                            warned_unsigned_dev = true;
+                            eprintln!(
+                                "WARNING: [elektrine-edge] accepting unsigned control-plane config/cert in dev mode (set EDGE_SITE_HMAC_SECRET / EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX or EDGE_PRODUCTION=1 to enforce signed config)"
+                            );
+                        }
+                        true
                     };
-                    let ed25519_ok = match control_plane_ed25519_pubkey {
-                        Some(ref pk) => resp
-                            .headers
-                            .iter()
-                            .find(|(k, _)| {
-                                k.eq_ignore_ascii_case("x-elektrine-edge-ed25519-sig")
-                            })
-                            .is_some_and(|(_, sig)| verify_bundle_ed25519(pk, &bundle, sig)),
-                        None => true,
-                    };
-                    if hmac_ok && ed25519_ok && let Ok(mut guard) = origins_cloned.write() {
+                    if bundle_sig_ok && let Ok(mut guard) = origins_cloned.write() {
                         let new_table = OriginTable::from_bundle(&bundle);
                         if !warned_cp_loop && new_table.lookup(&host_header).is_some() {
                             warned_cp_loop = true;
@@ -285,29 +346,53 @@ async fn main() {
                         && let Ok(cert_bundle) =
                             serde_json::from_slice::<PlatformCertBundle>(&resp.body)
                     {
-                        let cert_hmac_ok = match site_hmac_secret {
-                            Some(ref secret) => resp
-                                .headers
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case("x-elektrine-edge-sig"))
-                                .is_some_and(|(_, sig)| {
-                                    verify_platform_cert_hmac(secret, &cert_bundle, sig)
-                                }),
-                            None => true,
+                        let cert_sig_ok = if has_any_config_verify_key {
+                            let cert_hmac_ok = match site_hmac_secret {
+                                Some(ref secret) => resp
+                                    .headers
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("x-elektrine-edge-sig"))
+                                    .is_some_and(|(_, sig)| {
+                                        verify_platform_cert_hmac(secret, &cert_bundle, sig)
+                                    }),
+                                None => true,
+                            };
+                            let cert_ed_ok = match control_plane_ed25519_pubkey {
+                                Some(ref pk) => resp
+                                    .headers
+                                    .iter()
+                                    .find(|(k, _)| {
+                                        k.eq_ignore_ascii_case("x-elektrine-edge-ed25519-sig")
+                                    })
+                                    .is_some_and(|(_, sig)| {
+                                        verify_platform_cert_ed25519(pk, &cert_bundle, sig)
+                                    }),
+                                None => true,
+                            };
+                            if !(cert_hmac_ok && cert_ed_ok) {
+                                eprintln!(
+                                    "ERROR: [elektrine-edge] rejected platform cert bundle: signature verification failed (hmac_ok={cert_hmac_ok}, ed25519_ok={cert_ed_ok})"
+                                );
+                            }
+                            cert_hmac_ok && cert_ed_ok
+                        } else if require_signed_config {
+                            if !warned_unsigned_reject {
+                                warned_unsigned_reject = true;
+                                eprintln!(
+                                    "ERROR: [elektrine-edge] refusing unsigned control-plane config/cert: EDGE_REQUIRE_SIGNED_CONFIG is enabled but neither EDGE_SITE_HMAC_SECRET nor EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX is configured"
+                                );
+                            }
+                            false
+                        } else {
+                            if !warned_unsigned_dev {
+                                warned_unsigned_dev = true;
+                                eprintln!(
+                                    "WARNING: [elektrine-edge] accepting unsigned control-plane config/cert in dev mode (set EDGE_SITE_HMAC_SECRET / EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX or EDGE_PRODUCTION=1 to enforce signed config)"
+                                );
+                            }
+                            true
                         };
-                        let cert_ed_ok = match control_plane_ed25519_pubkey {
-                            Some(ref pk) => resp
-                                .headers
-                                .iter()
-                                .find(|(k, _)| {
-                                    k.eq_ignore_ascii_case("x-elektrine-edge-ed25519-sig")
-                                })
-                                .is_some_and(|(_, sig)| {
-                                    verify_platform_cert_ed25519(pk, &cert_bundle, sig)
-                                }),
-                            None => true,
-                        };
-                        if cert_hmac_ok && cert_ed_ok {
+                        if cert_sig_ok {
                             if let Err(err) =
                                 write_platform_cert_and_caddy_snippet(cert_dir, &cert_bundle)
                             {
@@ -371,6 +456,7 @@ async fn main() {
         .expect("failed to bind EDGE_LISTEN_ADDR");
     let state =
         EdgeProxyState::with_shared_identity(shared_identity, origins, metrics, default_ohttp_upstream)
+            .with_ohttp_gateway_url(ohttp_gateway_url)
             .with_control_plane_url(control_plane_url)
             .with_atomine_gate(atomine_gate_enabled, atomine_gate)
             .with_source_tracking(source_hasher, conn_sources)

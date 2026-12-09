@@ -10,16 +10,31 @@ use subtle::ConstantTimeEq;
 pub const RUNTIME_INVARIANTS_VERSION: &str = "zero-log-invariants-v1";
 
 pub const FORBIDDEN_SHELL_PATHS: &[&str] = &[
-    "/bin/sh",
-    "/bin/bash",
-    "/bin/dash",
-    "/bin/ash",
-    "/usr/bin/zsh",
     "/usr/sbin/sshd",
     "/sbin/sshd",
     "/usr/bin/ssh",
+    "/usr/sbin/dropbear",
     "/usr/bin/dropbear",
+    "/usr/sbin/telnetd",
+    "/usr/sbin/in.telnetd",
+    "/usr/sbin/rshd",
+    "/usr/sbin/in.rshd",
+    "/usr/bin/sudo",
+    "/bin/su",
+    "/usr/bin/su",
+    "/bin/login",
+    "/usr/bin/login",
+    "/sbin/agetty",
+    "/usr/sbin/agetty",
 ];
+
+// Synthetic `/proc/net` row pointing at syslog port 514 (0x0202) in ESTABLISHED
+// state, used to fail closed when `/proc/net/*` tables cannot be read while
+// preserving `verify_digest()` consistency (`zero_unauthorized_outbound_sockets
+// == unauthorized_outbound_ports.is_empty()`).
+#[cfg(all(feature = "std", any(target_os = "linux", test)))]
+const UNREADABLE_PROC_NET_SENTINEL: &str =
+    "   0: 00000000:0000 00000000:0202 01 0:0 0:0 0 0 0 0 1\n";
 
 pub const FORBIDDEN_TELEMETRY_PORTS: &[u16] = &[
     514,   // syslog (UDP/TCP)
@@ -332,6 +347,11 @@ pub fn audit_shell_paths(present_paths: &[&str]) -> (bool, Vec<String>) {
 }
 
 pub fn audit_proc_net_outbound_sockets(proc_net_contents: &[&str]) -> (bool, Vec<u16>) {
+    // Fail closed when no `/proc/net/*` tables were supplied or readable.
+    if proc_net_contents.is_empty() {
+        return (false, alloc::vec![514]);
+    }
+
     let mut ports = Vec::new();
     for content in proc_net_contents {
         for line in content.lines() {
@@ -372,6 +392,30 @@ pub fn audit_proc_net_outbound_sockets(proc_net_contents: &[&str]) -> (bool, Vec
     (ports.is_empty(), ports)
 }
 
+#[cfg(all(feature = "std", any(target_os = "linux", test)))]
+fn read_proc_net_tables(paths: &[(&str, bool)]) -> Vec<String> {
+    let mut proc_net_owned = Vec::new();
+    let mut read_failed = false;
+
+    for &(path, required) in paths {
+        match std::fs::read_to_string(path) {
+            Ok(content) => proc_net_owned.push(content),
+            Err(err) if !required && err.kind() == std::io::ErrorKind::NotFound => {
+                // IPv6 kernel module disabled; IPv4 tables are still required.
+            }
+            Err(_) => {
+                read_failed = true;
+            }
+        }
+    }
+
+    if read_failed || proc_net_owned.is_empty() {
+        proc_net_owned.push(String::from(UNREADABLE_PROC_NET_SENTINEL));
+    }
+
+    proc_net_owned
+}
+
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub fn collect_live_runtime_invariants() -> RuntimeInvariants {
     let proc_mounts = std::fs::read_to_string("/proc/mounts")
@@ -388,17 +432,12 @@ pub fn collect_live_runtime_invariants() -> RuntimeInvariants {
         .filter(|path| std::fs::symlink_metadata(path).is_ok())
         .collect();
 
-    let mut proc_net_owned = Vec::new();
-    for path in [
-        "/proc/net/tcp",
-        "/proc/net/tcp6",
-        "/proc/net/udp",
-        "/proc/net/udp6",
-    ] {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            proc_net_owned.push(content);
-        }
-    }
+    let proc_net_owned = read_proc_net_tables(&[
+        ("/proc/net/tcp", true),
+        ("/proc/net/tcp6", false),
+        ("/proc/net/udp", true),
+        ("/proc/net/udp6", false),
+    ]);
     let proc_net_refs: Vec<&str> = proc_net_owned.iter().map(String::as_str).collect();
 
     RuntimeInvariants::from_inputs(&proc_mounts, &proc_meminfo, &present_shells, &proc_net_refs)
@@ -452,8 +491,13 @@ SwapFree:              0 kB
 
     #[test]
     fn clean_uki_inputs_pass_all_invariants_and_verify_digest() {
-        let inv =
-            RuntimeInvariants::from_inputs(CLEAN_MOUNTS, CLEAN_MEMINFO, &[], &[CLEAN_PROC_NET]);
+        // Clean UKI with /bin/sh & /bin/bash (required by Debian minbase/systemd) still passes.
+        let inv = RuntimeInvariants::from_inputs(
+            CLEAN_MOUNTS,
+            CLEAN_MEMINFO,
+            &["/bin/sh", "/bin/bash"],
+            &[CLEAN_PROC_NET],
+        );
         assert_eq!(inv.version, RUNTIME_INVARIANTS_VERSION);
         assert!(inv.zero_writable_block_mounts);
         assert!(inv.writable_non_tmpfs_mounts.is_empty());
@@ -476,14 +520,25 @@ SwapFree:              0 kB
         let dirty = RuntimeInvariants::from_inputs(
             "/dev/vda1 / ext4 rw 0 0\n/dev/nvme0n1p1 /var/log xfs rw 0 0\n",
             "SwapTotal: 2048 kB\n",
-            &["/usr/sbin/sshd", "/bin/sh"],
+            &["/usr/sbin/sshd", "/usr/bin/sudo", "/bin/sh"],
             &["   0: 0A000002:9000 C0A8010A:1972 01 0:0 0:0 0 0 0 1 1\n\
                 1: 0A000002:9001 C0A8010A:0202 07 0:0 0:0 0 0 0 2 1\n"],
         );
         assert!(!dirty.all_passed);
-        assert!(dirty.verify_digest());
+        assert!(!dirty.zero_shell_or_ssh_binaries);
         assert_eq!(
-            dirty.invariants_digest_hex,
+            dirty.found_shell_paths,
+            alloc::vec!["/usr/bin/sudo", "/usr/sbin/sshd"]
+        );
+        assert!(dirty.verify_digest());
+
+        // Cross-language dirty digest golden vector remains canonical on identical struct fields.
+        let mut cross_lang_dirty = dirty.clone();
+        cross_lang_dirty.found_shell_paths =
+            alloc::vec!["/bin/sh".to_string(), "/usr/sbin/sshd".to_string()];
+        cross_lang_dirty.invariants_digest_hex = cross_lang_dirty.compute_digest_hex();
+        assert_eq!(
+            cross_lang_dirty.invariants_digest_hex,
             "6642c871e4dd77e1ef54221b12b3b7ce0c10fa7c386f40f2d43841e4cec2b9bc"
         );
     }
@@ -546,18 +601,35 @@ overlay / overlay rw,relatime,lowerdir=/newroot/.uki/ro,upperdir=/newroot/.uki/u
     fn audit_shell_paths_detects_forbidden_binaries_and_ignores_benign_ones() {
         let (ok, found) = audit_shell_paths(&[
             "/usr/local/bin/elektrine-edge",
+            "/bin/sh",
+            "/bin/bash",
             "/usr/sbin/sshd",
-            "/bin/sh",
-            "/bin/sh",
+            "/usr/sbin/sshd",
             "/usr/bin/dropbear",
+            "/usr/sbin/telnetd",
+            "/usr/sbin/rshd",
+            "/usr/bin/sudo",
+            "/bin/su",
+            "/bin/login",
+            "/sbin/agetty",
         ]);
         assert!(!ok);
         assert_eq!(
             found,
-            alloc::vec!["/bin/sh", "/usr/bin/dropbear", "/usr/sbin/sshd"]
+            alloc::vec![
+                "/bin/login",
+                "/bin/su",
+                "/sbin/agetty",
+                "/usr/bin/dropbear",
+                "/usr/bin/sudo",
+                "/usr/sbin/rshd",
+                "/usr/sbin/sshd",
+                "/usr/sbin/telnetd",
+            ]
         );
 
-        let (ok_clean, found_clean) = audit_shell_paths(&["/usr/local/bin/mta-inbound"]);
+        let (ok_clean, found_clean) =
+            audit_shell_paths(&["/usr/local/bin/mta-inbound", "/bin/sh", "/bin/bash"]);
         assert!(ok_clean);
         assert!(found_clean.is_empty());
     }
@@ -580,6 +652,25 @@ overlay / overlay rw,relatime,lowerdir=/newroot/.uki/ro,upperdir=/newroot/.uki/u
         let (ok, ports) = audit_proc_net_outbound_sockets(&[tcp, udp]);
         assert!(!ok);
         assert_eq!(ports, alloc::vec![514, 4317, 6514, 24224]);
+
+        // Unreadable / empty `/proc/net/*` must fail closed, never pass.
+        let (empty_ok, empty_ports) = audit_proc_net_outbound_sockets(&[]);
+        assert!(!empty_ok);
+        assert!(!empty_ports.is_empty());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn unreadable_proc_net_tables_fail_closed() {
+        let tables = read_proc_net_tables(&[
+            ("/nonexistent/elektrine/proc/net/tcp", true),
+            ("/nonexistent/elektrine/proc/net/udp", true),
+        ]);
+        let refs: Vec<&str> = tables.iter().map(String::as_str).collect();
+        let inv = RuntimeInvariants::from_inputs(CLEAN_MOUNTS, CLEAN_MEMINFO, &[], &refs);
+        assert!(!inv.zero_unauthorized_outbound_sockets);
+        assert!(!inv.all_passed);
+        assert!(inv.verify_digest());
     }
 
     #[test]
@@ -599,7 +690,7 @@ overlay / overlay rw,relatime,lowerdir=/newroot/.uki/ro,upperdir=/newroot/.uki/u
         let mut forged_flag = RuntimeInvariants::from_inputs(
             "/dev/vda1 / ext4 rw 0 0\n",
             CLEAN_MEMINFO,
-            &["/bin/sh"],
+            &["/usr/sbin/sshd"],
             &[],
         );
         assert!(!forged_flag.all_passed);

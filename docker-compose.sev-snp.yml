@@ -4,3 +4,6 @@ services:
   mta-inbound:
     devices:
       - /dev/sev-guest:/dev/sev-guest:rwm
+  mta-outbound:
+    devices:
+      - /dev/sev-guest:/dev/sev-guest:rwm

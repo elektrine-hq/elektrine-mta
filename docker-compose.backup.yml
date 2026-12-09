@@ -133,9 +133,9 @@ services:
           - mta-outbound
     tmpfs:
       - /tmp:size=16m,mode=1777,nosuid,nodev,noexec
+      - /var/lib/elektrine/dkim:rw,noexec,nosuid,size=16m,nodev,uid=10001,gid=10001,mode=0700
     volumes:
       - elektrine_backup_ipc:/run/elektrine
-      - elektrine_backup_dkim:/var/lib/elektrine/dkim
       - /opt/elektrine-mta/dkim:/etc/elektrine/legacy-dkim:ro
     labels:
       elektrine.mta.tree: "${MTA_TREE_SHA:-manual}"
@@ -209,7 +209,6 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: "size=67108864,mode=1777,nosuid,nodev,noexec"
-  elektrine_backup_dkim:
 
 networks:
   mta_shared:

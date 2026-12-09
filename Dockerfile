@@ -82,7 +82,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -g 10001 -r elektrine \
- && useradd -u 10001 -r -g elektrine -s /usr/sbin/nologin -d /nonexistent -M elektrine
+ && useradd -u 10001 -r -g elektrine -s /usr/sbin/nologin -d /nonexistent -M elektrine \
+ && rm -f /usr/sbin/sshd /sbin/sshd /usr/bin/ssh /usr/sbin/dropbear /usr/bin/dropbear \
+          /usr/sbin/telnetd /usr/sbin/in.telnetd /usr/sbin/rshd /usr/sbin/in.rshd \
+          /usr/bin/sudo /bin/su /usr/bin/su /bin/login /usr/bin/login \
+          /sbin/agetty /usr/sbin/agetty
 
 FROM runtime-base AS mta-outbound
 

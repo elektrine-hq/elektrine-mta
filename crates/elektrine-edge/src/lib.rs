@@ -13,5 +13,4 @@ pub mod source_token;
 pub mod ssrf;
 pub mod tcp_proxy;
 pub mod unfurl;
-pub mod webtransport;
 pub mod xdp;
