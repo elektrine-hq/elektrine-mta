@@ -186,17 +186,56 @@ impl EdgeRuntimeIdentity {
     }
 
     pub fn signed_attestation_json(&self) -> serde_json::Value {
-        self.signed_attestation_json_with_invariants(&self.runtime_invariants)
+        self.signed_attestation_json_with_live(
+            &self.runtime_invariants,
+            self.ram_only,
+            self.readonly_root,
+            self.swap_bytes,
+        )
     }
 
     pub fn signed_live_attestation_json(&self) -> serde_json::Value {
-        let live = collect_live_runtime_invariants();
-        self.signed_attestation_json_with_invariants(&live)
+        let live_invariants = collect_live_runtime_invariants();
+        let live_swap_bytes = read_swap_bytes();
+        let live_readonly_root = is_root_readonly();
+        let live_ram_only = live_readonly_root
+            && live_swap_bytes == 0
+            && self.mlockall_active
+            && self.rlimit_core_zero
+            && live_invariants.zero_writable_block_mounts
+            && live_invariants.zero_swap;
+        self.signed_attestation_json_with_live(
+            &live_invariants,
+            live_ram_only,
+            live_readonly_root,
+            live_swap_bytes,
+        )
     }
 
     pub fn signed_attestation_json_with_invariants(
         &self,
         runtime_invariants: &RuntimeInvariants,
+    ) -> serde_json::Value {
+        let ram_only = self.readonly_root
+            && self.swap_bytes == 0
+            && self.mlockall_active
+            && self.rlimit_core_zero
+            && runtime_invariants.zero_writable_block_mounts
+            && runtime_invariants.zero_swap;
+        self.signed_attestation_json_with_live(
+            runtime_invariants,
+            ram_only,
+            self.readonly_root,
+            self.swap_bytes,
+        )
+    }
+
+    pub fn signed_attestation_json_with_live(
+        &self,
+        runtime_invariants: &RuntimeInvariants,
+        ram_only: bool,
+        readonly_root: bool,
+        swap_bytes: u64,
     ) -> serde_json::Value {
         let attested_at = current_iso8601();
         let ech_sha = self.ech_sha256();
@@ -212,15 +251,15 @@ impl EdgeRuntimeIdentity {
         canonical_fields.insert("kernel_release", self.kernel_release.clone());
         canonical_fields.insert("mlockall_active", self.mlockall_active.to_string());
         canonical_fields.insert("ohttp_sha256", ohttp_sha.clone());
-        canonical_fields.insert("ram_only", self.ram_only.to_string());
-        canonical_fields.insert("readonly_root", self.readonly_root.to_string());
+        canonical_fields.insert("ram_only", ram_only.to_string());
+        canonical_fields.insert("readonly_root", readonly_root.to_string());
         canonical_fields.insert("rlimit_core_zero", self.rlimit_core_zero.to_string());
         canonical_fields.insert("runtime_invariants_digest", invariants_digest.clone());
         if let Some(ref report) = self.sev_snp_report_b64 {
             canonical_fields.insert("sev_snp_report", report.clone());
         }
         canonical_fields.insert("site_name", self.site_name.clone());
-        canonical_fields.insert("swap_bytes", self.swap_bytes.to_string());
+        canonical_fields.insert("swap_bytes", swap_bytes.to_string());
         if let Some(ref spki) = self.tls_spki_sha256 {
             canonical_fields.insert("tls_spki_sha256", spki.clone());
         }
@@ -247,11 +286,11 @@ impl EdgeRuntimeIdentity {
             "binary_sha256": self.binary_sha256,
             "ech_sha256": ech_sha,
             "ohttp_sha256": ohttp_sha,
-            "ram_only": self.ram_only,
-            "readonly_root": self.readonly_root,
+            "ram_only": ram_only,
+            "readonly_root": readonly_root,
             "mlockall_active": self.mlockall_active,
             "rlimit_core_zero": self.rlimit_core_zero,
-            "swap_bytes": self.swap_bytes,
+            "swap_bytes": swap_bytes,
             "runtime_invariants_digest": invariants_digest,
         });
         if let Some(ref report) = self.sev_snp_report_b64 {
@@ -464,23 +503,32 @@ fn read_kernel_release() -> String {
         .unwrap_or_else(|| std::env::consts::OS.to_string())
 }
 
-fn read_swap_bytes() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(content) = fs::read_to_string("/proc/swaps") {
+fn parse_swap_read_result(res: std::io::Result<String>, fail_closed: bool) -> u64 {
+    match res {
+        Ok(content) => {
             let mut total = 0u64;
             for line in content.lines().skip(1) {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() >= 3
-                    && let Ok(kb) = cols[2].parse::<u64>()
-                {
-                    total = total.saturating_add(kb * 1024);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let cols: Vec<&str> = trimmed.split_whitespace().collect();
+                if cols.len() >= 3 {
+                    let kb = cols[2].parse::<u64>().unwrap_or(1);
+                    total = total.saturating_add(kb.saturating_mul(1024));
+                } else {
+                    total = total.saturating_add(1024);
                 }
             }
-            return total;
+            total
         }
+        Err(_) if fail_closed => u64::MAX,
+        Err(_) => 0,
     }
-    0
+}
+
+fn read_swap_bytes() -> u64 {
+    parse_swap_read_result(fs::read_to_string("/proc/swaps"), cfg!(target_os = "linux"))
 }
 
 fn is_root_readonly() -> bool {
@@ -503,14 +551,15 @@ fn is_root_readonly() -> bool {
 fn enforce_memory_hardening() -> (bool, bool) {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: `mlockall` and `setrlimit(RLIMIT_CORE)` take plain scalar arguments/POD struct.
+        // SAFETY: `mlockall`, `setrlimit(RLIMIT_CORE)`, and `prctl(PR_SET_DUMPABLE)` take plain scalar/POD arguments.
         let mlock_ok = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) == 0 };
         let rlim = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
         };
         let core_ok = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &rlim) == 0 };
-        (mlock_ok, core_ok)
+        let dumpable_ok = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) == 0 };
+        (mlock_ok, core_ok && dumpable_ok)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -693,5 +742,41 @@ mod tests {
         let rd_v2 = expected_report_data_v2(&id.public_key_b64, "edge-ca1", &id.boot_id, &id.ech_sha256(), &id.ohttp_sha256());
         let rd_v3 = expected_report_data_v3(&id.public_key_b64, "edge-ca1", &id.boot_id, &id.ech_sha256(), &id.ohttp_sha256(), &expected_spki);
         assert_ne!(rd_v2, rd_v3);
+    }
+
+    #[test]
+    fn swap_read_fails_closed_on_linux_and_live_attestation_reflects_live_swap_and_ram_only() {
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(parse_swap_read_result(Err(err), true), u64::MAX);
+        let err2 = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        assert_eq!(parse_swap_read_result(Err(err2), false), 0);
+        assert_eq!(
+            parse_swap_read_result(
+                Ok("Filename\tType\tSize\tUsed\tPriority\n/swapfile\tfile\t2048\t0\t-2\n".to_string()),
+                true
+            ),
+            2048 * 1024
+        );
+
+        let mut id = EdgeRuntimeIdentity::generate("edge-live", 1, None);
+        id.ram_only = true;
+        id.readonly_root = true;
+        id.mlockall_active = true;
+        id.rlimit_core_zero = true;
+        id.swap_bytes = 0;
+
+        let dirty_inv = RuntimeInvariants::from_inputs(
+            "/dev/vda1 / ext4 rw 0 0\n",
+            "SwapTotal: 4096 kB\n",
+            &[],
+            &[],
+        );
+        let live_payload = id.signed_attestation_json_with_live(&dirty_inv, false, false, 4096 * 1024);
+        assert_eq!(live_payload["measurements"]["ram_only"], false);
+        assert_eq!(live_payload["measurements"]["readonly_root"], false);
+        assert_eq!(live_payload["measurements"]["swap_bytes"], 4096 * 1024);
+
+        let inv_only_payload = id.signed_attestation_json_with_invariants(&dirty_inv);
+        assert_eq!(inv_only_payload["measurements"]["ram_only"], false);
     }
 }

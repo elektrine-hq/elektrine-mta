@@ -3,22 +3,31 @@
 //! QUIC variable-length integer encoding for tunneling Maid VPN UDP traffic
 //! over standard HTTPS/HTTP/3 edge connections.
 
-use std::net::SocketAddr;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use elektrine_core::hmac_sha256_slices;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 pub const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
 pub const MAX_CAPSULE_PAYLOAD_BYTES: usize = 65_535;
+pub const DEFAULT_MASQUE_UDP_PORT: u16 = 8444;
+pub const MASQUE_UDP_PACKET_MAGIC: &[u8; 4] = b"MSQ1";
 const MASQUE_UDP_PREFIX: &str = "/.well-known/masque/udp/";
+const MASQUE_UDP_MAC_DOMAIN: &[u8] = b"elektrine-masque-udp-v1|";
+const MAX_MASQUE_UDP_SESSIONS: usize = 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct MasqueConfig {
     pub auth_token: Option<Zeroizing<String>>,
     pub allowed_targets: Vec<SocketAddr>,
+    pub listen_addr: Option<String>,
 }
 
 impl MasqueConfig {
@@ -33,10 +42,26 @@ impl MasqueConfig {
             .split(',')
             .filter_map(|item| item.trim().parse::<SocketAddr>().ok())
             .collect();
+        let listen_addr = std::env::var("EDGE_MASQUE_LISTEN_ADDR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             auth_token,
             allowed_targets,
+            listen_addr,
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.auth_token.is_some() && !self.allowed_targets.is_empty()
+    }
+
+    pub fn listen_port(&self) -> Option<u16> {
+        self.listen_addr
+            .as_deref()
+            .and_then(|addr| addr.parse::<SocketAddr>().ok().map(|sa| sa.port()))
+            .filter(|&p| p > 0)
     }
 
     pub fn is_authorized(&self, proxy_auth_header: Option<&str>) -> bool {
@@ -220,6 +245,268 @@ where
     }
 }
 
+/// Decodes an RFC 9000 QUIC variable-length integer from a byte slice.
+pub fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    let &first = buf.first()?;
+    let prefix = first >> 6;
+    let first_val = u64::from(first & 0x3f);
+    match prefix {
+        0 => Some((first_val, 1)),
+        1 => {
+            if buf.len() < 2 {
+                return None;
+            }
+            Some(((first_val << 8) | u64::from(buf[1]), 2))
+        }
+        2 => {
+            if buf.len() < 4 {
+                return None;
+            }
+            let val = (first_val << 24)
+                | (u64::from(buf[1]) << 16)
+                | (u64::from(buf[2]) << 8)
+                | u64::from(buf[3]);
+            Some((val, 4))
+        }
+        _ => {
+            if buf.len() < 8 {
+                return None;
+            }
+            let mut acc = first_val;
+            for &b in &buf[1..8] {
+                acc = (acc << 8) | u64::from(b);
+            }
+            Some((acc, 8))
+        }
+    }
+}
+
+/// Decodes a single RFC 9297/9298 `DATAGRAM` capsule (`type=0x00`, `context_id=0x00`)
+/// from a complete datagram slice, returning the inner UDP payload.
+pub fn decode_udp_datagram_capsule(buf: &[u8]) -> Option<&[u8]> {
+    let (capsule_type, n1) = decode_varint(buf)?;
+    if capsule_type != CAPSULE_TYPE_DATAGRAM {
+        return None;
+    }
+    let (len, n2) = decode_varint(&buf[n1..])?;
+    let body_start = n1 + n2;
+    let len_usize = usize::try_from(len).ok()?;
+    if len_usize == 0 || len_usize > MAX_CAPSULE_PAYLOAD_BYTES + 1 {
+        return None;
+    }
+    let body_end = body_start.checked_add(len_usize)?;
+    if body_end != buf.len() || buf[body_start] != 0x00 {
+        return None;
+    }
+    Some(&buf[body_start + 1..body_end])
+}
+
+/// Encodes an authenticated direct-UDP MASQUE datagram packet carrying an
+/// RFC 9297/9298 `DATAGRAM` capsule for `target`, authenticated via HMAC-SHA256
+/// under `auth_token`.
+pub fn encode_masque_udp_packet(
+    auth_token: &str,
+    target: SocketAddr,
+    payload: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    if auth_token.is_empty() {
+        return Err("MASQUE auth token must not be empty");
+    }
+    let capsule = encode_udp_datagram_capsule(payload)?;
+    let mut addr_hdr = Vec::with_capacity(19);
+    match target.ip() {
+        IpAddr::V4(v4) => {
+            addr_hdr.push(1u8);
+            addr_hdr.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            addr_hdr.push(2u8);
+            addr_hdr.extend_from_slice(&v6.octets());
+        }
+    }
+    addr_hdr.extend_from_slice(&target.port().to_be_bytes());
+    let mac = hmac_sha256_slices(
+        auth_token.as_bytes(),
+        &[MASQUE_UDP_MAC_DOMAIN, &addr_hdr, &capsule],
+    );
+
+    let mut out = Vec::with_capacity(4 + addr_hdr.len() + 32 + capsule.len());
+    out.extend_from_slice(MASQUE_UDP_PACKET_MAGIC);
+    out.extend_from_slice(&addr_hdr);
+    out.extend_from_slice(&mac);
+    out.extend_from_slice(&capsule);
+    Ok(out)
+}
+
+/// Verifies and decodes an authenticated direct-UDP MASQUE datagram packet,
+/// enforcing constant-time HMAC-SHA256 authentication and `allowed_targets`.
+pub fn decode_masque_udp_packet<'a>(
+    cfg: &MasqueConfig,
+    packet: &'a [u8],
+) -> Option<(SocketAddr, &'a [u8])> {
+    let expected_token = cfg.auth_token.as_deref()?;
+    if expected_token.is_empty() || packet.len() < 4 + 7 + 32 + 3 {
+        return None;
+    }
+    if &packet[0..4] != MASQUE_UDP_PACKET_MAGIC {
+        return None;
+    }
+    let addr_type = packet[4];
+    let (ip, addr_hdr_len) = match addr_type {
+        1 => {
+            if packet.len() < 4 + 7 + 32 {
+                return None;
+            }
+            let octets: [u8; 4] = packet[5..9].try_into().ok()?;
+            (IpAddr::V4(Ipv4Addr::from(octets)), 7usize)
+        }
+        2 => {
+            if packet.len() < 4 + 19 + 32 {
+                return None;
+            }
+            let octets: [u8; 16] = packet[5..21].try_into().ok()?;
+            (IpAddr::V6(Ipv6Addr::from(octets)), 19usize)
+        }
+        _ => return None,
+    };
+    let port_off = 4 + addr_hdr_len - 2;
+    let port = u16::from_be_bytes([packet[port_off], packet[port_off + 1]]);
+    if port == 0 {
+        return None;
+    }
+    let target = SocketAddr::new(ip, port);
+    if !cfg.is_target_allowed(target) {
+        return None;
+    }
+
+    let addr_hdr = &packet[4..4 + addr_hdr_len];
+    let mac_off = 4 + addr_hdr_len;
+    let provided_mac = &packet[mac_off..mac_off + 32];
+    let capsule = &packet[mac_off + 32..];
+    let expected_mac = hmac_sha256_slices(
+        expected_token.as_bytes(),
+        &[MASQUE_UDP_MAC_DOMAIN, addr_hdr, capsule],
+    );
+    if !bool::from(provided_mac.ct_eq(&expected_mac)) {
+        return None;
+    }
+    let payload = decode_udp_datagram_capsule(capsule)?;
+    Some((target, payload))
+}
+
+struct MasqueUdpSession {
+    upstream: Arc<UdpSocket>,
+    last_active: Arc<Mutex<Instant>>,
+}
+
+/// Serves direct UDP MASQUE capsule forwarding on a dedicated UDP socket
+/// (e.g. `0.0.0.0:8444`), avoiding HTTP/1.1 proxy bottlenecks while enforcing
+/// constant-time HMAC authentication, strict target allowlisting, and bounded
+/// per-session idle timeouts. Unauthenticated packets are silently dropped.
+pub async fn serve_masque_udp_listener(
+    socket: UdpSocket,
+    cfg: Arc<MasqueConfig>,
+    idle_timeout: Duration,
+) -> std::io::Result<()> {
+    let listener = Arc::new(socket);
+    let sessions: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), MasqueUdpSession>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let mut recv_buf = vec![0u8; MAX_CAPSULE_PAYLOAD_BYTES + 128];
+
+    loop {
+        let (n, client_addr) = listener.recv_from(&mut recv_buf).await?;
+        let Some((target, payload)) = decode_masque_udp_packet(&cfg, &recv_buf[..n]) else {
+            continue;
+        };
+
+        let existing = {
+            let guard = sessions.lock().await;
+            guard
+                .get(&(client_addr, target))
+                .map(|s| (Arc::clone(&s.upstream), Arc::clone(&s.last_active)))
+        };
+
+        if let Some((upstream, last_active)) = existing {
+            *last_active.lock().await = Instant::now();
+            let _ = upstream.send(payload).await;
+            continue;
+        }
+
+        // Evict stale sessions before creating a new upstream NAT binding.
+        {
+            let now = Instant::now();
+            let mut guard = sessions.lock().await;
+            let mut stale_keys = Vec::new();
+            for (k, sess) in guard.iter() {
+                if let Ok(ts) = sess.last_active.try_lock()
+                    && now.saturating_duration_since(*ts) >= idle_timeout
+                {
+                    stale_keys.push(*k);
+                }
+            }
+            for k in stale_keys {
+                guard.remove(&k);
+            }
+            if guard.len() >= MAX_MASQUE_UDP_SESSIONS {
+                continue;
+            }
+        }
+
+        let bind_addr = if target.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let Ok(upstream_raw) = UdpSocket::bind(bind_addr).await else {
+            continue;
+        };
+        if upstream_raw.connect(target).await.is_err() {
+            continue;
+        }
+        let upstream = Arc::new(upstream_raw);
+        let last_active = Arc::new(Mutex::new(Instant::now()));
+
+        {
+            let mut guard = sessions.lock().await;
+            if guard.len() >= MAX_MASQUE_UDP_SESSIONS {
+                continue;
+            }
+            guard.insert(
+                (client_addr, target),
+                MasqueUdpSession {
+                    upstream: Arc::clone(&upstream),
+                    last_active: Arc::clone(&last_active),
+                },
+            );
+        }
+
+        let _ = upstream.send(payload).await;
+
+        let listener_tx = Arc::clone(&listener);
+        let sessions_ref = Arc::clone(&sessions);
+        let cfg_ref = Arc::clone(&cfg);
+        let upstream_rx = Arc::clone(&upstream);
+        tokio::spawn(async move {
+            let mut reply_buf = vec![0u8; MAX_CAPSULE_PAYLOAD_BYTES];
+            loop {
+                match tokio::time::timeout(idle_timeout, upstream_rx.recv(&mut reply_buf)).await {
+                    Ok(Ok(rn)) => {
+                        *last_active.lock().await = Instant::now();
+                        if let Some(tok) = cfg_ref.auth_token.as_deref()
+                            && let Ok(frame) =
+                                encode_masque_udp_packet(tok, target, &reply_buf[..rn])
+                        {
+                            let _ = listener_tx.send_to(&frame, client_addr).await;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            sessions_ref.lock().await.remove(&(client_addr, target));
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,7 +527,10 @@ mod tests {
         let cfg = MasqueConfig {
             auth_token: Some(Zeroizing::new("secret-masque-token".to_string())),
             allowed_targets: vec!["127.0.0.1:51820".parse().unwrap()],
+            listen_addr: Some("0.0.0.0:8444".to_string()),
         };
+        assert!(cfg.is_enabled());
+        assert_eq!(cfg.listen_port(), Some(8444));
         assert!(cfg.is_authorized(Some("Bearer secret-masque-token")));
         assert!(!cfg.is_authorized(Some("Bearer wrong-token")));
         assert!(!cfg.is_authorized(None));
@@ -284,5 +574,60 @@ mod tests {
 
         drop(client);
         let _ = bridge_handle.await;
+    }
+
+    #[tokio::test]
+    async fn direct_udp_masque_listener_authenticates_forwards_and_drops_unauthorized() {
+        let echo_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = echo_udp.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            if let Ok((n, peer)) = echo_udp.recv_from(&mut buf).await {
+                let mut reply = b"direct:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = echo_udp.send_to(&reply, peer).await;
+            }
+        });
+
+        let masque_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let masque_addr = masque_sock.local_addr().unwrap();
+        let cfg = Arc::new(MasqueConfig {
+            auth_token: Some(Zeroizing::new("direct-masque-secret".to_string())),
+            allowed_targets: vec![target],
+            listen_addr: Some(masque_addr.to_string()),
+        });
+        let cfg_verify = Arc::clone(&cfg);
+        let server_task = tokio::spawn(serve_masque_udp_listener(
+            masque_sock,
+            cfg,
+            Duration::from_secs(2),
+        ));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Wrong auth token must be silently dropped
+        let bad_pkt = encode_masque_udp_packet("wrong-token", target, b"nope").unwrap();
+        client.send_to(&bad_pkt, masque_addr).await.unwrap();
+
+        // Disallowed target must be silently dropped
+        let bad_target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let bad_target_pkt =
+            encode_masque_udp_packet("direct-masque-secret", bad_target, b"ssrf").unwrap();
+        client.send_to(&bad_target_pkt, masque_addr).await.unwrap();
+
+        // Valid authenticated capsule packet forwards and returns authenticated reply
+        let ok_pkt = encode_masque_udp_packet("direct-masque-secret", target, b"wg-init").unwrap();
+        client.send_to(&ok_pkt, masque_addr).await.unwrap();
+
+        let mut resp_buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut resp_buf))
+            .await
+            .expect("masque reply timeout")
+            .unwrap();
+        let (resp_target, resp_payload) =
+            decode_masque_udp_packet(&cfg_verify, &resp_buf[..n]).expect("valid reply packet");
+        assert_eq!(resp_target, target);
+        assert_eq!(resp_payload, b"direct:wg-init");
+
+        server_task.abort();
     }
 }

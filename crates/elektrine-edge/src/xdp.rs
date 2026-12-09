@@ -37,20 +37,27 @@ const BPF_JA: u8 = 0x00;
 const BPF_JEQ: u8 = 0x10;
 const BPF_JGT: u8 = 0x20;
 const BPF_JGE: u8 = 0x30;
+const BPF_JNE: u8 = 0x50;
 const BPF_JLT: u8 = 0xa0;
 const BPF_EXIT: u8 = 0x90;
 
 const ETH_HLEN: i32 = 14;
 const IPV4_MIN_HLEN: i32 = 20;
 const IPV6_HLEN: i32 = 40;
+const IPV6_EXT_MIN_HLEN: i32 = 8;
+const IPV6_MAX_EXT_HEADERS: usize = 4;
 const TCP_MIN_HLEN: i32 = 20;
 const UDP_HLEN: i32 = 8;
 
 const ETH_P_IP_NET_LE: i32 = 0x0008; // 0x0800 in network byte order loaded as u16 LE
 const ETH_P_IPV6_NET_LE: i32 = 0xdd86; // 0x86dd in network byte order loaded as u16 LE
 
+const IPPROTO_HOPOPTS: i32 = 0;
 const IPPROTO_TCP: i32 = 6;
 const IPPROTO_UDP: i32 = 17;
+const IPPROTO_ROUTING: i32 = 43;
+const IPPROTO_FRAGMENT: i32 = 44;
+const IPPROTO_DSTOPTS: i32 = 60;
 
 const EPHEMERAL_PORT_MIN: u16 = 32768;
 
@@ -93,22 +100,46 @@ impl Default for XdpPolicy {
     fn default() -> Self {
         Self {
             allow_tcp_ports: vec![80, 443],
-            allow_udp_ports: vec![443, 51820],
+            allow_udp_ports: vec![443, 51820, 51822, 8444],
             allow_ephemeral_replies: true,
         }
     }
 }
 
+impl XdpPolicy {
+    /// Appends additional TCP destination ports (e.g. configured `EDGE_TCP_FORWARDS`)
+    /// while unconditionally refusing SSH (port 22) and port 0.
+    pub fn with_extra_tcp_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
+        for port in ports {
+            if port != 0 && port != 22 && !self.allow_tcp_ports.contains(&port) {
+                self.allow_tcp_ports.push(port);
+            }
+        }
+        self
+    }
+
+    /// Appends additional UDP destination ports (e.g. custom MASQUE UDP port)
+    /// while refusing port 0.
+    pub fn with_extra_udp_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
+        for port in ports {
+            if port != 0 && !self.allow_udp_ports.contains(&port) {
+                self.allow_udp_ports.push(port);
+            }
+        }
+        self
+    }
+}
+
 struct BpfAssembler {
     insns: Vec<BpfInsn>,
-    patches: Vec<(usize, &'static str)>,
-    labels: Vec<(&'static str, usize)>,
+    patches: Vec<(usize, String)>,
+    labels: Vec<(String, usize)>,
 }
 
 impl BpfAssembler {
     fn new() -> Self {
         Self {
-            insns: Vec::with_capacity(128),
+            insns: Vec::with_capacity(256),
             patches: Vec::new(),
             labels: Vec::new(),
         }
@@ -118,26 +149,26 @@ impl BpfAssembler {
         self.insns.push(insn);
     }
 
-    fn label(&mut self, name: &'static str) {
-        self.labels.push((name, self.insns.len()));
+    fn label(&mut self, name: impl Into<String>) {
+        self.labels.push((name.into(), self.insns.len()));
     }
 
-    fn jmp_imm(&mut self, op: u8, dst: u8, imm: i32, target: &'static str) {
+    fn jmp_imm(&mut self, op: u8, dst: u8, imm: i32, target: impl Into<String>) {
         let idx = self.insns.len();
         self.insns.push(BpfInsn::new(BPF_JMP | op | BPF_K, dst, 0, 0, imm));
-        self.patches.push((idx, target));
+        self.patches.push((idx, target.into()));
     }
 
-    fn jmp_reg(&mut self, op: u8, dst: u8, src: u8, target: &'static str) {
+    fn jmp_reg(&mut self, op: u8, dst: u8, src: u8, target: impl Into<String>) {
         let idx = self.insns.len();
         self.insns.push(BpfInsn::new(BPF_JMP | op | BPF_X, dst, src, 0, 0));
-        self.patches.push((idx, target));
+        self.patches.push((idx, target.into()));
     }
 
-    fn ja(&mut self, target: &'static str) {
+    fn ja(&mut self, target: impl Into<String>) {
         let idx = self.insns.len();
         self.insns.push(BpfInsn::new(BPF_JMP | BPF_JA, 0, 0, 0, 0));
-        self.patches.push((idx, target));
+        self.patches.push((idx, target.into()));
     }
 
     fn ldx(&mut self, size: u8, dst: u8, src: u8, off: i16) {
@@ -243,8 +274,62 @@ pub fn build_xdp_program(policy: &XdpPolicy) -> Vec<BpfInsn> {
     a.mov_reg(8, 2);
     a.add_imm(8, ETH_HLEN + IPV6_HLEN);
 
+    // Walk up to 4 IPv6 extension headers (Hop-by-Hop 0, Routing 43, Fragment 44,
+    // Destination Options 60) before reading L4 protocol/port so extension headers
+    // cannot bypass L4 filtering. Unrolled into a bounded acyclic DAG for kernel
+    // eBPF verifier compatibility.
+    for step in 0..IPV6_MAX_EXT_HEADERS {
+        let step_lbl = format!("ipv6_step_{step}");
+        let next_lbl = format!("ipv6_step_{}", step + 1);
+        let frag_lbl = format!("ipv6_frag_{step}");
+        let ext_lbl = format!("ipv6_ext_{step}");
+
+        a.label(step_lbl);
+        a.jmp_imm(BPF_JEQ, 6, IPPROTO_TCP, "l4_tcp");
+        a.jmp_imm(BPF_JEQ, 6, IPPROTO_UDP, "l4_udp");
+        a.jmp_imm(BPF_JEQ, 6, IPPROTO_FRAGMENT, frag_lbl.clone());
+        a.jmp_imm(BPF_JEQ, 6, IPPROTO_HOPOPTS, ext_lbl.clone());
+        a.jmp_imm(BPF_JEQ, 6, IPPROTO_ROUTING, ext_lbl.clone());
+        a.jmp_imm(BPF_JEQ, 6, IPPROTO_DSTOPTS, ext_lbl.clone());
+        a.ja("pass");
+
+        // Fragment header (44): fixed 8-byte header. Drop non-initial fragments
+        // (fragment offset != 0) so attackers cannot bypass port filtering.
+        a.label(frag_lbl);
+        a.mov_reg(4, 8);
+        a.add_imm(4, IPV6_EXT_MIN_HLEN);
+        a.jmp_reg(BPF_JGT, 4, 3, "drop");
+        a.ldx(BPF_B, 5, 8, 2);
+        a.jmp_imm(BPF_JNE, 5, 0, "drop");
+        a.ldx(BPF_B, 5, 8, 3);
+        a.and_imm(5, 0xf8);
+        a.jmp_imm(BPF_JNE, 5, 0, "drop");
+        a.ldx(BPF_B, 6, 8, 0);
+        a.add_imm(8, IPV6_EXT_MIN_HLEN);
+        a.ja(next_lbl);
+
+        // Hop-by-Hop (0), Routing (43), Destination Options (60):
+        // length in bytes = (hdr_ext_len << 3) + 8 (range 8..=2048).
+        a.label(ext_lbl);
+        a.mov_reg(4, 8);
+        a.add_imm(4, IPV6_EXT_MIN_HLEN);
+        a.jmp_reg(BPF_JGT, 4, 3, "drop");
+        a.ldx(BPF_B, 6, 8, 0);
+        a.ldx(BPF_B, 7, 8, 1);
+        a.lsh_imm(7, 3);
+        a.add_imm(7, IPV6_EXT_MIN_HLEN);
+        a.add_reg(8, 7);
+        a.jmp_reg(BPF_JGT, 8, 3, "drop");
+    }
+
+    a.label(format!("ipv6_step_{IPV6_MAX_EXT_HEADERS}"));
     a.jmp_imm(BPF_JEQ, 6, IPPROTO_TCP, "l4_tcp");
     a.jmp_imm(BPF_JEQ, 6, IPPROTO_UDP, "l4_udp");
+    // Refuse excessive (>4) IPv6 extension header chains used to evade L4 filtering.
+    a.jmp_imm(BPF_JEQ, 6, IPPROTO_HOPOPTS, "drop");
+    a.jmp_imm(BPF_JEQ, 6, IPPROTO_ROUTING, "drop");
+    a.jmp_imm(BPF_JEQ, 6, IPPROTO_FRAGMENT, "drop");
+    a.jmp_imm(BPF_JEQ, 6, IPPROTO_DSTOPTS, "drop");
     a.ja("pass");
 
     // ---- TCP (r8 = l4_ptr) ----
@@ -413,6 +498,7 @@ pub fn evaluate_packet(insns: &[BpfInsn], packet: &[u8]) -> Result<u32, String> 
                 let lhs = regs[dst];
                 let taken = match op {
                     BPF_JEQ => lhs == rhs,
+                    BPF_JNE => lhs != rhs,
                     BPF_JGT => lhs > rhs,
                     BPF_JGE => lhs >= rhs,
                     BPF_JLT => lhs < rhs,
@@ -432,8 +518,19 @@ pub fn evaluate_packet(insns: &[BpfInsn], packet: &[u8]) -> Result<u32, String> 
 /// Attempts to load and attach the XDP DDoS guard onto `interface` on Linux.
 /// Returns `Ok(prog_fd)` on success or a descriptive `Err` (caller falls back
 /// cleanly to `nftables` on unprivileged or non-Linux hosts).
-#[cfg(target_os = "linux")]
 pub fn try_attach_xdp(interface: &str, policy: &XdpPolicy) -> Result<i32, String> {
+    try_attach_xdp_with_mode(interface, policy).map(|(fd, _)| fd)
+}
+
+/// Attempts to load and attach the XDP DDoS guard onto `interface` on Linux,
+/// trying native driver mode (`XDP_FLAGS_DRV_MODE`) first and falling back to
+/// generic SKB mode (`XDP_FLAGS_SKB_MODE`) if the NIC driver lacks native XDP.
+/// Returns `Ok((prog_fd, mode))` where `mode` is `"drv"` or `"skb"`.
+#[cfg(target_os = "linux")]
+pub fn try_attach_xdp_with_mode(
+    interface: &str,
+    policy: &XdpPolicy,
+) -> Result<(i32, &'static str), String> {
     use std::ffi::CString;
 
     let insns = build_xdp_program(policy);
@@ -507,17 +604,34 @@ pub fn try_attach_xdp(interface: &str, policy: &XdpPolicy) -> Result<i32, String
     }
 
     // Attach via rtnetlink RTM_SETLINK (IFLA_XDP_FD), trying DRV then SKB mode.
-    if let Err(e) = attach_xdp_netlink(ifindex as i32, prog_fd) {
-        // SAFETY: closing our owned BPF fd on error.
-        unsafe { libc::close(prog_fd) };
-        return Err(e);
+    match attach_xdp_netlink(ifindex as i32, prog_fd) {
+        Ok(mode) => Ok((prog_fd, mode)),
+        Err(e) => {
+            // SAFETY: closing our owned BPF fd on error.
+            unsafe { libc::close(prog_fd) };
+            Err(e)
+        }
     }
-
-    Ok(prog_fd)
 }
 
 #[cfg(target_os = "linux")]
-fn attach_xdp_netlink(ifindex: i32, prog_fd: i32) -> Result<(), String> {
+fn attach_xdp_netlink(ifindex: i32, prog_fd: i32) -> Result<&'static str, String> {
+    const XDP_FLAGS_SKB_MODE: u32 = 1 << 1;
+    const XDP_FLAGS_DRV_MODE: u32 = 1 << 2;
+
+    match attach_xdp_netlink_with_flags(ifindex, prog_fd, XDP_FLAGS_DRV_MODE) {
+        Ok(()) => Ok("drv"),
+        Err(drv_err) => match attach_xdp_netlink_with_flags(ifindex, prog_fd, XDP_FLAGS_SKB_MODE) {
+            Ok(()) => Ok("skb"),
+            Err(skb_err) => Err(format!(
+                "DRV attach failed ({drv_err}); SKB fallback failed ({skb_err})"
+            )),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn attach_xdp_netlink_with_flags(ifindex: i32, prog_fd: i32, xdp_flags: u32) -> Result<(), String> {
     const RTM_SETLINK: u16 = 19;
     const NLM_F_REQUEST: u16 = 1;
     const NLM_F_ACK: u16 = 4;
@@ -525,7 +639,6 @@ fn attach_xdp_netlink(ifindex: i32, prog_fd: i32) -> Result<(), String> {
     const IFLA_XDP_FD: u16 = 1;
     const IFLA_XDP_FLAGS: u16 = 3;
     const NLA_F_NESTED: u16 = 1 << 15;
-    const XDP_FLAGS_SKB_MODE: u32 = 1 << 1;
 
     // SAFETY: opening a standard NETLINK_ROUTE socket.
     let sock = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
@@ -552,7 +665,7 @@ fn attach_xdp_netlink(ifindex: i32, prog_fd: i32) -> Result<(), String> {
     // IFLA_XDP_FLAGS at offset 44 (len = 8)
     msg[44..46].copy_from_slice(&8u16.to_ne_bytes());
     msg[46..48].copy_from_slice(&IFLA_XDP_FLAGS.to_ne_bytes());
-    msg[48..52].copy_from_slice(&XDP_FLAGS_SKB_MODE.to_ne_bytes());
+    msg[48..52].copy_from_slice(&xdp_flags.to_ne_bytes());
 
     let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     sa.nl_family = libc::AF_NETLINK as u16;
@@ -589,7 +702,10 @@ fn attach_xdp_netlink(ifindex: i32, prog_fd: i32) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn try_attach_xdp(_interface: &str, policy: &XdpPolicy) -> Result<i32, String> {
+pub fn try_attach_xdp_with_mode(
+    _interface: &str,
+    policy: &XdpPolicy,
+) -> Result<(i32, &'static str), String> {
     let _ = build_xdp_program(policy);
     Err("XDP kernel attach is only available on Linux".to_string())
 }
@@ -637,10 +753,51 @@ mod tests {
         frame
     }
 
+    fn build_ipv6_with_ext_headers(
+        ext_headers: &[(u8, Vec<u8>)],
+        l4_proto: u8,
+        l4_payload: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = vec![0u8; 14 + 40];
+        frame[12] = 0x86;
+        frame[13] = 0xdd;
+        frame[14] = 0x60; // IPv6
+        frame[14 + 6] = ext_headers.first().map(|(p, _)| *p).unwrap_or(l4_proto);
+
+        for (idx, (_proto, body)) in ext_headers.iter().enumerate() {
+            let next_hdr = ext_headers
+                .get(idx + 1)
+                .map(|(p, _)| *p)
+                .unwrap_or(l4_proto);
+            let mut ext = body.clone();
+            if !ext.is_empty() {
+                ext[0] = next_hdr;
+            }
+            frame.extend_from_slice(&ext);
+        }
+        frame.extend_from_slice(l4_payload);
+        frame
+    }
+
+    fn tcp_header(dst_port: u16, tcp_flags: u8) -> Vec<u8> {
+        let mut hdr = vec![0u8; 20];
+        hdr[2] = (dst_port >> 8) as u8;
+        hdr[3] = (dst_port & 0xff) as u8;
+        hdr[13] = tcp_flags;
+        hdr
+    }
+
+    fn udp_header(dst_port: u16) -> Vec<u8> {
+        let mut hdr = vec![0u8; 8];
+        hdr[2] = (dst_port >> 8) as u8;
+        hdr[3] = (dst_port & 0xff) as u8;
+        hdr
+    }
+
     #[test]
     fn xdp_ebpf_program_passes_legitimate_traffic_and_drops_floods_and_closed_ports() {
         let prog = build_xdp_program(&XdpPolicy::default());
-        assert!(prog.len() < 128, "compact BPF program: {} insns", prog.len());
+        assert!(prog.len() < 256, "compact BPF program: {} insns", prog.len());
 
         // Allowed TCP 443 / 80 + ephemeral return traffic (SYN=0x02, ACK=0x10)
         assert_eq!(evaluate_packet(&prog, &build_ipv4_tcp_frame(443, 0x02)).unwrap(), XDP_PASS);
@@ -648,9 +805,11 @@ mod tests {
         assert_eq!(evaluate_packet(&prog, &build_ipv4_tcp_frame(49152, 0x10)).unwrap(), XDP_PASS);
         assert_eq!(evaluate_packet(&prog, &build_ipv6_tcp_frame(443, 0x02)).unwrap(), XDP_PASS);
 
-        // Allowed UDP 443 (HTTP/3 QUIC), 51820 (WireGuard), ephemeral replies
+        // Allowed UDP 443 (HTTP/3 QUIC), 51820/51822 (WireGuard/PQ-PSK), 8444 (MASQUE), ephemeral replies
         assert_eq!(evaluate_packet(&prog, &build_ipv4_udp_frame(443)).unwrap(), XDP_PASS);
         assert_eq!(evaluate_packet(&prog, &build_ipv4_udp_frame(51820)).unwrap(), XDP_PASS);
+        assert_eq!(evaluate_packet(&prog, &build_ipv4_udp_frame(51822)).unwrap(), XDP_PASS);
+        assert_eq!(evaluate_packet(&prog, &build_ipv4_udp_frame(8444)).unwrap(), XDP_PASS);
         assert_eq!(evaluate_packet(&prog, &build_ipv4_udp_frame(53000)).unwrap(), XDP_PASS);
 
         // Blocked ports on public NIC (SSH 22, Monarch 18081, Redis 6379, DNS UDP 53)
@@ -676,5 +835,87 @@ mod tests {
         arp[12] = 0x08;
         arp[13] = 0x06;
         assert_eq!(evaluate_packet(&prog, &arp).unwrap(), XDP_PASS);
+    }
+
+    #[test]
+    fn xdp_policy_accepts_configured_tcp_forwards_while_never_allowing_ssh() {
+        let policy = XdpPolicy::default()
+            .with_extra_tcp_ports([587, 993, 6697, 22, 0])
+            .with_extra_udp_ports([9444, 0]);
+        let prog = build_xdp_program(&policy);
+
+        assert_eq!(evaluate_packet(&prog, &build_ipv4_tcp_frame(587, 0x02)).unwrap(), XDP_PASS);
+        assert_eq!(evaluate_packet(&prog, &build_ipv4_tcp_frame(993, 0x02)).unwrap(), XDP_PASS);
+        assert_eq!(evaluate_packet(&prog, &build_ipv6_tcp_frame(6697, 0x02)).unwrap(), XDP_PASS);
+        assert_eq!(evaluate_packet(&prog, &build_ipv4_udp_frame(9444)).unwrap(), XDP_PASS);
+        // Port 22 must remain blocked even if passed to with_extra_tcp_ports
+        assert_eq!(evaluate_packet(&prog, &build_ipv4_tcp_frame(22, 0x02)).unwrap(), XDP_DROP);
+        assert_eq!(evaluate_packet(&prog, &build_ipv4_tcp_frame(6379, 0x02)).unwrap(), XDP_DROP);
+    }
+
+    #[test]
+    fn xdp_walks_ipv6_extension_headers_and_prevents_l4_filter_bypass() {
+        let prog = build_xdp_program(&XdpPolicy::default());
+
+        // Hop-by-Hop (0, len=1 -> 16 bytes) + Routing (43, len=0 -> 8 bytes)
+        // + Destination Options (60, len=2 -> 24 bytes) + Fragment (44, 8 bytes, offset 0)
+        let mut hbh = vec![0u8; 16];
+        hbh[1] = 1; // (1 + 1) * 8 = 16 bytes
+        let routing = vec![0u8; 8]; // hdr_ext_len = 0 -> 8 bytes
+        let mut dst_opts = vec![0u8; 24];
+        dst_opts[1] = 2; // (2 + 1) * 8 = 24 bytes
+        let frag_initial = vec![0u8; 8]; // offset = 0
+
+        let chain4 = vec![
+            (0u8, hbh.clone()),
+            (43u8, routing.clone()),
+            (60u8, dst_opts.clone()),
+            (44u8, frag_initial.clone()),
+        ];
+
+        // Blocked TCP/22 behind 4 chained IPv6 extension headers MUST be dropped!
+        let ssh_evasion = build_ipv6_with_ext_headers(&chain4, 6, &tcp_header(22, 0x02));
+        assert_eq!(evaluate_packet(&prog, &ssh_evasion).unwrap(), XDP_DROP);
+
+        // XMAS attack on TCP/443 behind Hop-by-Hop MUST be dropped!
+        let xmas_evasion = build_ipv6_with_ext_headers(&[(0u8, hbh.clone())], 6, &tcp_header(443, 0x29));
+        assert_eq!(evaluate_packet(&prog, &xmas_evasion).unwrap(), XDP_DROP);
+
+        // Legitimate TCP/443 behind 4 chained extension headers passes!
+        let ok_tcp = build_ipv6_with_ext_headers(&chain4, 6, &tcp_header(443, 0x02));
+        assert_eq!(evaluate_packet(&prog, &ok_tcp).unwrap(), XDP_PASS);
+
+        // Blocked UDP/53 behind Destination Options dropped; allowed UDP/8444 passes!
+        let bad_udp = build_ipv6_with_ext_headers(&[(60u8, dst_opts.clone())], 17, &udp_header(53));
+        assert_eq!(evaluate_packet(&prog, &bad_udp).unwrap(), XDP_DROP);
+        let ok_udp = build_ipv6_with_ext_headers(&[(60u8, dst_opts.clone())], 17, &udp_header(8444));
+        assert_eq!(evaluate_packet(&prog, &ok_udp).unwrap(), XDP_PASS);
+
+        // >4 chained extension headers dropped to prevent L4 evasion!
+        let chain5 = vec![
+            (0u8, vec![0u8; 8]),
+            (43u8, vec![0u8; 8]),
+            (60u8, vec![0u8; 8]),
+            (60u8, vec![0u8; 8]),
+            (44u8, vec![0u8; 8]),
+        ];
+        let over_chain = build_ipv6_with_ext_headers(&chain5, 6, &tcp_header(443, 0x02));
+        assert_eq!(evaluate_packet(&prog, &over_chain).unwrap(), XDP_DROP);
+
+        // Non-initial IPv6 fragment (offset != 0) dropped!
+        let mut frag_non_zero = vec![0u8; 8];
+        frag_non_zero[3] = 0x08; // fragment offset = 1 (8 bytes)
+        let non_initial = build_ipv6_with_ext_headers(&[(44u8, frag_non_zero)], 6, &tcp_header(443, 0x02));
+        assert_eq!(evaluate_packet(&prog, &non_initial).unwrap(), XDP_DROP);
+
+        // Truncated extension header claiming more bytes than packet length drops cleanly without OOB!
+        let mut truncated_ext = vec![0u8; 8];
+        truncated_ext[1] = 10; // claims 88 bytes, only 8 + 20 present
+        let trunc_pkt = build_ipv6_with_ext_headers(&[(0u8, truncated_ext)], 6, &tcp_header(443, 0x02));
+        assert_eq!(evaluate_packet(&prog, &trunc_pkt).unwrap(), XDP_DROP);
+
+        // Hop-by-Hop -> ICMPv6 (58) passes cleanly (e.g. MLD router alert)
+        let icmpv6 = build_ipv6_with_ext_headers(&[(0u8, vec![0u8; 8])], 58, &[0u8; 8]);
+        assert_eq!(evaluate_packet(&prog, &icmpv6).unwrap(), XDP_PASS);
     }
 }

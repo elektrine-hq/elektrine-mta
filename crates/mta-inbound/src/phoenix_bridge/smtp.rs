@@ -1116,20 +1116,20 @@ pub fn validate_authenticated_raw_headers(
         }
     }
 
-    let mut unfolded_lines: Vec<String> = Vec::new();
+    let mut unfolded_lines: Vec<Zeroizing<String>> = Vec::new();
     for raw_line in hdr_bytes.split(|&b| b == b'\n') {
         let trimmed_cr = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if trimmed_cr.is_empty() {
             continue;
         }
-        let s = String::from_utf8_lossy(trimmed_cr);
+        let s = Zeroizing::new(String::from_utf8_lossy(trimmed_cr).into_owned());
         if s.starts_with(' ') || s.starts_with('\t') {
             let Some(last) = unfolded_lines.last_mut() else {
                 return Err("folded continuation at start of header block");
             };
             last.push_str(&s);
         } else {
-            unfolded_lines.push(s.into_owned());
+            unfolded_lines.push(s);
         }
     }
 
@@ -1171,6 +1171,178 @@ pub fn validate_authenticated_raw_headers(
     };
 
     Ok((from_addr, sender_addr))
+}
+
+struct ZeroizingStringVec(Vec<String>);
+
+impl ZeroizingStringVec {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, value: String) {
+        self.0.push(value);
+    }
+
+    fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Drop for ZeroizingStringVec {
+    fn drop(&mut self) {
+        for s in &mut self.0 {
+            zeroize_with_fence(s);
+        }
+        self.0.clear();
+    }
+}
+
+pub(crate) fn build_canary_trap_report_json(parsed: &ParsedInboundMime) -> JsonValue {
+    let text_report = parsed
+        .text_body
+        .as_ref()
+        .map(|body| elektrine_core::canary_trap::scan_text(body.as_str()))
+        .unwrap_or_default();
+    let html_report = parsed
+        .html_body
+        .as_ref()
+        .map(|body| elektrine_core::canary_trap::scan_text(body.as_str()))
+        .unwrap_or_default();
+
+    let zero_width_count = text_report.invisible_chars
+        + text_report.tag_chars
+        + html_report.invisible_chars
+        + html_report.tag_chars;
+    let homoglyph_count = text_report.homoglyphs + html_report.homoglyphs;
+    let tracking_param_count = text_report.canary_url_params + html_report.canary_url_params;
+    let tracking_css_count = text_report.tracking_css + html_report.tracking_css;
+    let trailing_whitespace_count =
+        text_report.trailing_whitespace_lines + html_report.trailing_whitespace_lines;
+    let finding_count = text_report.total() + html_report.total();
+
+    json!({
+        "has_traps": finding_count > 0,
+        "zero_width_count": zero_width_count,
+        "homoglyph_count": homoglyph_count,
+        "tracking_param_count": tracking_param_count,
+        "tracking_css_count": tracking_css_count,
+        "trailing_whitespace_count": trailing_whitespace_count,
+        "finding_count": finding_count,
+    })
+}
+
+fn find_header_ci<'a>(
+    headers_map: &'a JsonMap<String, JsonValue>,
+    target: &str,
+) -> Option<&'a str> {
+    headers_map
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(target))
+        .and_then(|(_, v)| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_armored_pq_x3dh_b64(body: &str) -> Option<&str> {
+    let begin = elektrine_core::pq_x3dh_email::PQ_X3DH_ARMOR_BEGIN;
+    let end = elektrine_core::pq_x3dh_email::PQ_X3DH_ARMOR_END;
+    let start = body.find(begin)?;
+    let content_start = start + begin.len();
+    let rel_end = body[content_start..].find(end)?;
+    let end_pos = content_start + rel_end;
+    if body[end_pos + end.len()..].contains(end) {
+        return None;
+    }
+    let inner = body[content_start..end_pos].trim();
+    if inner.is_empty() { None } else { Some(inner) }
+}
+
+fn validate_pq_x3dh_b64_envelope(
+    raw_b64: &str,
+    expected_prekey_id: Option<&str>,
+    expected_epoch: Option<u32>,
+) -> bool {
+    let compact = Zeroizing::new(
+        raw_b64
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect::<String>(),
+    );
+    if compact.is_empty() {
+        return false;
+    }
+    let Ok(decoded_raw) = BASE64.decode(compact.as_bytes()) else {
+        return false;
+    };
+    let decoded = Zeroizing::new(decoded_raw);
+    let Ok(header) = elektrine_core::pq_x3dh_email::validate_pq_x3dh_envelope_structure(&decoded)
+    else {
+        return false;
+    };
+    if let Some(expected_pid) = expected_prekey_id
+        && header.prekey_id != expected_pid
+    {
+        return false;
+    }
+    if let Some(expected_ep) = expected_epoch
+        && header.epoch != expected_ep
+    {
+        return false;
+    }
+    true
+}
+
+/// Inspects `X-Elektrine-PQ-X3DH` (and `X-Elektrine-PQ-X3DH-Prekey-ID` armored
+/// bodies) for structural validity via `elektrine_core::pq_x3dh_email`.
+/// Returns `None` for legacy mail without PQ-X3DH headers.
+pub(crate) fn inspect_inbound_pq_x3dh_envelope(parsed: &ParsedInboundMime) -> Option<bool> {
+    let envelope_hdr = find_header_ci(
+        &parsed.headers_map,
+        elektrine_core::pq_x3dh_email::PQ_X3DH_HEADER_ENVELOPE,
+    );
+    let prekey_hdr = find_header_ci(
+        &parsed.headers_map,
+        elektrine_core::pq_x3dh_email::PQ_X3DH_HEADER_PREKEY_ID,
+    );
+    if envelope_hdr.is_none() && prekey_hdr.is_none() {
+        return None;
+    }
+
+    let epoch_hdr = find_header_ci(
+        &parsed.headers_map,
+        elektrine_core::pq_x3dh_email::PQ_X3DH_HEADER_RATCHET_EPOCH,
+    );
+    let expected_epoch = match epoch_hdr {
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(ep) => Some(ep),
+            Err(_) => return Some(false),
+        },
+        None => None,
+    };
+
+    if let Some(raw_env) = envelope_hdr
+        && validate_pq_x3dh_b64_envelope(raw_env, prekey_hdr, expected_epoch)
+    {
+        return Some(true);
+    }
+
+    if let Some(body) = parsed.text_body.as_ref()
+        && let Some(armored_b64) = extract_armored_pq_x3dh_b64(body.as_str())
+        && validate_pq_x3dh_b64_envelope(armored_b64, prekey_hdr, expected_epoch)
+    {
+        return Some(true);
+    }
+
+    Some(false)
 }
 
 pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
@@ -1283,19 +1455,22 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
     }
 
     if state.authenticated_user.is_some() {
-        let Ok((from_addr, sender_addr)) = validate_authenticated_raw_headers(raw_buf.as_slice())
+        let Ok((from_addr_raw, sender_addr_raw)) =
+            validate_authenticated_raw_headers(raw_buf.as_slice())
         else {
             raw_buf.clear_and_zeroize();
             compiler_fence(Ordering::SeqCst);
             return Err(AirlockError::UnauthorizedSender550);
         };
-        if !is_owned_authenticated_sender(cfg, state, &from_addr).await {
+        let from_addr = Zeroizing::new(from_addr_raw);
+        let sender_addr = sender_addr_raw.map(Zeroizing::new);
+        if !is_owned_authenticated_sender(cfg, state, from_addr.as_str()).await {
             raw_buf.clear_and_zeroize();
             compiler_fence(Ordering::SeqCst);
             return Err(AirlockError::UnauthorizedSender550);
         }
         if let Some(ref s_addr) = sender_addr
-            && !is_owned_authenticated_sender(cfg, state, s_addr).await
+            && !is_owned_authenticated_sender(cfg, state, s_addr.as_str()).await
         {
             raw_buf.clear_and_zeroize();
             compiler_fence(Ordering::SeqCst);
@@ -1388,8 +1563,11 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
         &rspamd,
     );
 
-    let mut hosted_rcpts = Vec::new();
-    let mut external_rcpts = Vec::new();
+    let canary_trap_report = build_canary_trap_report_json(&parsed);
+    let pq_x3dh_envelope_valid = inspect_inbound_pq_x3dh_envelope(&parsed);
+
+    let mut hosted_rcpts = ZeroizingStringVec::new();
+    let mut external_rcpts = ZeroizingStringVec::new();
     for rcpt in &state.recipients {
         let dom = rcpt.rsplit('@').next().unwrap_or("");
         if state.authenticated_user.is_some() && !cfg.is_hosted_domain(dom).await {
@@ -1402,7 +1580,7 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
     if !external_rcpts.is_empty() {
         let mut outbound_scrubbed = strip_ip_headers_from_raw_bytes(raw_buf.as_slice());
         let relay_res = cfg
-            .relay_authenticated_outbound(mail_from, &external_rcpts, &outbound_scrubbed)
+            .relay_authenticated_outbound(mail_from, external_rcpts.as_slice(), &outbound_scrubbed)
             .await;
         zeroize_with_fence(&mut *outbound_scrubbed);
         if relay_res.is_err() {
@@ -1462,7 +1640,7 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
     compiler_fence(Ordering::SeqCst);
 
     let mut outcomes: Vec<WebhookDeliveryOutcome> = Vec::with_capacity(hosted_rcpts.len());
-    for rcpt in &hosted_rcpts {
+    for rcpt in hosted_rcpts.as_slice() {
         let norm_rcpt = rcpt.trim().to_ascii_lowercase();
         let fetched_verification: Option<RecipientVerification> =
             if !state.recipient_edge_seals.contains_key(&norm_rcpt)
@@ -1500,15 +1678,15 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
             let seal_cfg = edge_seal.clone();
             let parsed_arc = Arc::clone(&parsed);
             let raw_b64_arc = Arc::clone(&raw_b64);
-            let mail_from_owned = mail_from.to_string();
-            let rcpt_owned = rcpt.clone();
+            let mail_from_owned = Zeroizing::new(mail_from.to_string());
+            let rcpt_owned = Zeroizing::new(rcpt.clone());
             let franking_owned = franking_stamp_json_opt.clone();
             let sealed_res = tokio::task::spawn_blocking(move || {
                 seal_parsed_mime_for_recipient_inner(
                     &seal_cfg,
                     &parsed_arc,
-                    &mail_from_owned,
-                    &rcpt_owned,
+                    mail_from_owned.as_str(),
+                    rcpt_owned.as_str(),
                     &raw_b64_arc,
                     franking_owned.as_ref(),
                     true,
@@ -1575,6 +1753,10 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
                 "from_domain_local_unauthenticated".into(),
                 JsonValue::Bool(from_domain_local_unauthenticated),
             );
+            payload.insert("canary_trap".into(), canary_trap_report.clone());
+            if let Some(pq_valid) = pq_x3dh_envelope_valid {
+                payload.insert("pq_x3dh_envelope_valid".into(), JsonValue::Bool(pq_valid));
+            }
             if let Some(ref att_id) = cfg.attestation_identity
                 && let Some(receipt) = att_id
                     .sign_seal_receipt_bucketed(&sealed.client_encrypted_payload, timestamp_bucket_secs)
@@ -1656,6 +1838,10 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
                 "from_domain_local_unauthenticated".into(),
                 JsonValue::Bool(from_domain_local_unauthenticated),
             );
+            payload.insert("canary_trap".into(), canary_trap_report.clone());
+            if let Some(pq_valid) = pq_x3dh_envelope_valid {
+                payload.insert("pq_x3dh_envelope_valid".into(), JsonValue::Bool(pq_valid));
+            }
             payload.insert(
                 "headers".into(),
                 JsonValue::Object(parsed.headers_map.clone()),
@@ -1677,9 +1863,10 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
         }
 
         let body_res = serde_json::to_vec(&payload)
+            .map(Zeroizing::new)
             .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())));
         zeroize_json_map(&mut payload);
-        let mut body_bytes = Zeroizing::new(body_res?);
+        let mut body_bytes = body_res?;
         let post_res = cfg.post_inbound_webhook(&body_bytes).await;
         zeroize_with_fence(&mut *body_bytes);
         let outcome = match post_res {
@@ -1737,4 +1924,106 @@ pub fn parse_smtp_path(raw: &str) -> String {
         .trim_start_matches('<')
         .trim_end_matches('>')
         .to_string()
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use elektrine_core::pq_x3dh_email::{
+        PQ_X3DH_ARMOR_BEGIN, PQ_X3DH_ARMOR_END, PQ_X3DH_HEADER_ENVELOPE,
+        PQ_X3DH_HEADER_PREKEY_ID, PQ_X3DH_HEADER_RATCHET_EPOCH, PqX3dhPrekeySecret,
+        ratchet_step_seal, seal_pq_x3dh_email,
+    };
+
+    #[test]
+    fn canary_trap_report_scans_decoded_text_and_html_bodies() {
+        let clean = parse_rfc5322_for_phoenix(
+            b"From: alice@example.org\r\nTo: bob@elektrine.com\r\nSubject: Hi\r\n\r\nHello Bob!\r\n",
+        );
+        let clean_report = build_canary_trap_report_json(&clean);
+        assert_eq!(clean_report["has_traps"], json!(false));
+        assert_eq!(clean_report["finding_count"], json!(0));
+        assert_eq!(clean_report["zero_width_count"], json!(0));
+        assert_eq!(clean_report["homoglyph_count"], json!(0));
+        assert_eq!(clean_report["tracking_param_count"], json!(0));
+
+        let trapped_raw = "From: leak@example.org\r\nTo: bob@elektrine.com\r\nSubject: Memo\r\n\
+             Content-Type: text/html; charset=\"utf-8\"\r\n\r\n\
+             <p>Confid\u{0435}ntial\u{200B} <a href=\"https://track.example/x?utm_source=trap&mc_eid=42\">link</a></p>\r\n";
+        let trapped = parse_rfc5322_for_phoenix(trapped_raw.as_bytes());
+        let trapped_report = build_canary_trap_report_json(&trapped);
+        assert_eq!(trapped_report["has_traps"], json!(true));
+        assert_eq!(trapped_report["zero_width_count"], json!(1));
+        assert_eq!(trapped_report["homoglyph_count"], json!(1));
+        assert_eq!(trapped_report["tracking_param_count"], json!(2));
+        assert!(trapped_report["finding_count"].as_u64().unwrap() >= 4);
+    }
+
+    #[test]
+    fn pq_x3dh_inspection_validates_envelopes_without_breaking_legacy_mail() {
+        // Legacy mail without PQ-X3DH headers returns None
+        let legacy = parse_rfc5322_for_phoenix(
+            b"From: a@example.org\r\nTo: b@elektrine.com\r\nSubject: Legacy\r\n\r\nPlain text.\r\n",
+        );
+        assert_eq!(inspect_inbound_pq_x3dh_envelope(&legacy), None);
+
+        let sk = PqX3dhPrekeySecret::generate("pk-inbound-1").unwrap();
+        let sealed = seal_pq_x3dh_email(&sk.public(), "<t1@elektrine.com>", b"secret").unwrap();
+        let env_b64 = BASE64.encode(&sealed.envelope);
+
+        // 1. Direct X-Elektrine-PQ-X3DH header carrying valid base64 EKPQX1 envelope
+        let direct_hdr_raw = format!(
+            "From: a@example.org\r\nTo: b@elektrine.com\r\nSubject: Encrypted\r\n\
+             {PQ_X3DH_HEADER_ENVELOPE}: {env_b64}\r\n\r\nCiphertext attached.\r\n"
+        );
+        let direct_parsed = parse_rfc5322_for_phoenix(direct_hdr_raw.as_bytes());
+        assert_eq!(inspect_inbound_pq_x3dh_envelope(&direct_parsed), Some(true));
+
+        // 2. Armored MIME body + X-Elektrine-PQ-X3DH-Prekey-ID & X-Elektrine-Ratchet-Epoch headers
+        let armored_raw = format!(
+            "From: a@example.org\r\nTo: b@elektrine.com\r\nSubject: Encrypted message\r\n\
+             {PQ_X3DH_HEADER_PREKEY_ID}: pk-inbound-1\r\n\
+             {PQ_X3DH_HEADER_RATCHET_EPOCH}: 0\r\n\r\n\
+             {PQ_X3DH_ARMOR_BEGIN}\r\n{env_b64}\r\n{PQ_X3DH_ARMOR_END}\r\n"
+        );
+        let armored_parsed = parse_rfc5322_for_phoenix(armored_raw.as_bytes());
+        assert_eq!(inspect_inbound_pq_x3dh_envelope(&armored_parsed), Some(true));
+
+        // 3. Ratcheted epoch 1 envelope validates cleanly
+        let ratcheted = ratchet_step_seal(
+            &sealed.next_chain_key,
+            "pk-inbound-1",
+            "<t1@elektrine.com>",
+            1,
+            b"reply",
+        )
+        .unwrap();
+        let r_b64 = BASE64.encode(&ratcheted.envelope);
+        let ratchet_raw = format!(
+            "From: a@example.org\r\nTo: b@elektrine.com\r\n\
+             {PQ_X3DH_HEADER_ENVELOPE}: 1\r\n\
+             {PQ_X3DH_HEADER_PREKEY_ID}: pk-inbound-1\r\n\
+             {PQ_X3DH_HEADER_RATCHET_EPOCH}: 1\r\n\r\n\
+             {PQ_X3DH_ARMOR_BEGIN}\r\n{r_b64}\r\n{PQ_X3DH_ARMOR_END}\r\n"
+        );
+        let ratchet_parsed = parse_rfc5322_for_phoenix(ratchet_raw.as_bytes());
+        assert_eq!(inspect_inbound_pq_x3dh_envelope(&ratchet_parsed), Some(true));
+
+        // 4. Malformed / truncated / mismatched header reports Some(false) without panicking
+        let bad_hdr_raw = format!(
+            "From: a@example.org\r\nTo: b@elektrine.com\r\n\
+             {PQ_X3DH_HEADER_ENVELOPE}: not-a-valid-ekpqx1-envelope\r\n\r\nBody.\r\n"
+        );
+        let bad_parsed = parse_rfc5322_for_phoenix(bad_hdr_raw.as_bytes());
+        assert_eq!(inspect_inbound_pq_x3dh_envelope(&bad_parsed), Some(false));
+
+        let mismatch_epoch_raw = format!(
+            "From: a@example.org\r\nTo: b@elektrine.com\r\n\
+             {PQ_X3DH_HEADER_PREKEY_ID}: pk-inbound-1\r\n\
+             {PQ_X3DH_HEADER_RATCHET_EPOCH}: 9\r\n\r\n\
+             {PQ_X3DH_ARMOR_BEGIN}\r\n{r_b64}\r\n{PQ_X3DH_ARMOR_END}\r\n"
+        );
+        let mismatch_parsed = parse_rfc5322_for_phoenix(mismatch_epoch_raw.as_bytes());
+        assert_eq!(inspect_inbound_pq_x3dh_envelope(&mismatch_parsed), Some(false));
+    }
 }

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::attest::sha256_hex;
 use crate::attested_rln::{AttestedRlnKeySet, RlnTrustedKeyEntry};
 use crate::privacy_pass::PrivacyPassKeySet;
 use crate::rules::EdgeRuleEntry;
@@ -270,34 +271,47 @@ fn normalize_host_header(host_header: &str) -> String {
 }
 
 pub fn verify_bundle_ed25519(pubkey_bytes: &[u8; 32], bundle: &ConfigBundle, sig_b64: &str) -> bool {
-    let Ok(key) = VerifyingKey::from_bytes(pubkey_bytes) else {
-        return false;
-    };
-    let Ok(sig_raw) = BASE64.decode(sig_b64.trim().as_bytes()) else {
-        return false;
-    };
-    let Ok(sig) = Signature::from_slice(&sig_raw) else {
-        return false;
-    };
     let payload = format!("{}|{}|{}", bundle.etag, bundle.exp, bundle.site_id);
-    key.verify(payload.as_bytes(), &sig).is_ok()
+    verify_ed25519_payload(pubkey_bytes, payload.as_bytes(), sig_b64)
+}
+
+pub fn verify_bundle_body_ed25519(
+    pubkey_bytes: &[u8; 32],
+    bundle: &ConfigBundle,
+    raw_body: &[u8],
+    sig_b64: &str,
+) -> bool {
+    let payload = format!(
+        "config-bundle-body-v1|{}|{}|{}|{}",
+        sha256_hex(raw_body),
+        bundle.etag,
+        bundle.exp,
+        bundle.site_id
+    );
+    verify_ed25519_payload(pubkey_bytes, payload.as_bytes(), sig_b64)
 }
 
 pub type SharedOriginTable = Arc<RwLock<OriginTable>>;
 
 pub fn verify_bundle_hmac(secret: &Zeroizing<String>, bundle: &ConfigBundle, sig_header: &str) -> bool {
-    let Some(hex_sig) = sig_header.trim().strip_prefix("v1=") else {
-        return false;
-    };
-    let Ok(provided) = hex_decode(hex_sig) else {
-        return false;
-    };
-    let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()) else {
-        return false;
-    };
     let payload = format!("{}|{}|{}", bundle.etag, bundle.exp, bundle.site_id);
-    mac.update(payload.as_bytes());
-    mac.verify_slice(&provided).is_ok()
+    verify_hmac_payload(secret, payload.as_bytes(), sig_header)
+}
+
+pub fn verify_bundle_body_hmac(
+    secret: &Zeroizing<String>,
+    bundle: &ConfigBundle,
+    raw_body: &[u8],
+    sig_header: &str,
+) -> bool {
+    let payload = format!(
+        "config-bundle-body-v1|{}|{}|{}|{}",
+        sha256_hex(raw_body),
+        bundle.etag,
+        bundle.exp,
+        bundle.site_id
+    );
+    verify_hmac_payload(secret, payload.as_bytes(), sig_header)
 }
 
 pub fn verify_platform_cert_hmac(
@@ -305,6 +319,50 @@ pub fn verify_platform_cert_hmac(
     bundle: &PlatformCertBundle,
     sig_header: &str,
 ) -> bool {
+    let payload = format!("platform-cert-v1|{}|{}", bundle.etag, bundle.site_id);
+    verify_hmac_payload(secret, payload.as_bytes(), sig_header)
+}
+
+pub fn verify_platform_cert_body_hmac(
+    secret: &Zeroizing<String>,
+    bundle: &PlatformCertBundle,
+    raw_body: &[u8],
+    sig_header: &str,
+) -> bool {
+    let payload = format!(
+        "platform-cert-body-v1|{}|{}|{}",
+        sha256_hex(raw_body),
+        bundle.etag,
+        bundle.site_id
+    );
+    verify_hmac_payload(secret, payload.as_bytes(), sig_header)
+}
+
+pub fn verify_platform_cert_ed25519(
+    pubkey_bytes: &[u8; 32],
+    bundle: &PlatformCertBundle,
+    sig_b64: &str,
+) -> bool {
+    let payload = format!("platform-cert-v1|{}|{}", bundle.etag, bundle.site_id);
+    verify_ed25519_payload(pubkey_bytes, payload.as_bytes(), sig_b64)
+}
+
+pub fn verify_platform_cert_body_ed25519(
+    pubkey_bytes: &[u8; 32],
+    bundle: &PlatformCertBundle,
+    raw_body: &[u8],
+    sig_b64: &str,
+) -> bool {
+    let payload = format!(
+        "platform-cert-body-v1|{}|{}|{}",
+        sha256_hex(raw_body),
+        bundle.etag,
+        bundle.site_id
+    );
+    verify_ed25519_payload(pubkey_bytes, payload.as_bytes(), sig_b64)
+}
+
+fn verify_hmac_payload(secret: &Zeroizing<String>, payload: &[u8], sig_header: &str) -> bool {
     let Some(hex_sig) = sig_header.trim().strip_prefix("v1=") else {
         return false;
     };
@@ -314,16 +372,11 @@ pub fn verify_platform_cert_hmac(
     let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()) else {
         return false;
     };
-    let payload = format!("platform-cert-v1|{}|{}", bundle.etag, bundle.site_id);
-    mac.update(payload.as_bytes());
+    mac.update(payload);
     mac.verify_slice(&provided).is_ok()
 }
 
-pub fn verify_platform_cert_ed25519(
-    pubkey_bytes: &[u8; 32],
-    bundle: &PlatformCertBundle,
-    sig_b64: &str,
-) -> bool {
+fn verify_ed25519_payload(pubkey_bytes: &[u8; 32], payload: &[u8], sig_b64: &str) -> bool {
     let Ok(key) = VerifyingKey::from_bytes(pubkey_bytes) else {
         return false;
     };
@@ -333,8 +386,182 @@ pub fn verify_platform_cert_ed25519(
     let Ok(sig) = Signature::from_slice(&sig_raw) else {
         return false;
     };
-    let payload = format!("platform-cert-v1|{}|{}", bundle.etag, bundle.site_id);
-    key.verify(payload.as_bytes(), &sig).is_ok()
+    key.verify(payload, &sig).is_ok()
+}
+
+/// Parses a config bundle `exp` field as either an integer UNIX epoch timestamp
+/// or an RFC 3339 / ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff]Z` or `+00:00`).
+pub fn parse_exp_unix(exp: &str) -> Option<u64> {
+    let trimmed = exp.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.parse::<u64>().ok();
+    }
+    let body = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))
+        .or_else(|| trimmed.strip_suffix("+00:00"))
+        .or_else(|| trimmed.strip_suffix("-00:00"))?;
+    let main_part = match body.split_once('.') {
+        Some((prefix, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            prefix
+        }
+        None => body,
+    };
+    let b = main_part.as_bytes();
+    if b.len() != 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = std::str::from_utf8(&b[0..4]).ok()?.parse().ok()?;
+    let month: u32 = std::str::from_utf8(&b[5..7]).ok()?.parse().ok()?;
+    let day: u32 = std::str::from_utf8(&b[8..10]).ok()?.parse().ok()?;
+    let hour: u64 = std::str::from_utf8(&b[11..13]).ok()?.parse().ok()?;
+    let minute: u64 = std::str::from_utf8(&b[14..16]).ok()?.parse().ok()?;
+    let second: u64 = std::str::from_utf8(&b[17..19]).ok()?.parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3600 + minute * 60 + second.min(59))
+}
+
+/// Returns true when the bundle `exp` is expired relative to `now_unix` or unparseable.
+/// An explicit numeric `0` is treated as non-expiring (`exp > 0 && now > exp`).
+pub fn is_bundle_expired(exp: &str, now_unix: u64) -> bool {
+    match parse_exp_unix(exp) {
+        Some(0) => false,
+        Some(exp_unix) => now_unix > exp_unix,
+        None => true,
+    }
+}
+
+fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Verifies `site_id` pin, expiration, metadata signatures, AND raw-body-bound
+/// signatures on a fetched config bundle response.
+pub fn verify_config_bundle_response(
+    bundle: &ConfigBundle,
+    raw_body: &[u8],
+    headers: &[(String, String)],
+    site_hmac_secret: Option<&Zeroizing<String>>,
+    control_plane_ed25519_pubkey: Option<&[u8; 32]>,
+    expected_site_id: Option<u64>,
+    now_unix: u64,
+) -> Result<(), String> {
+    if let Some(expected_id) = expected_site_id
+        && bundle.site_id != expected_id
+    {
+        return Err(format!(
+            "site_id mismatch (expected {expected_id}, got {})",
+            bundle.site_id
+        ));
+    }
+    if is_bundle_expired(&bundle.exp, now_unix) {
+        return Err(format!("config bundle expired or invalid exp ({})", bundle.exp));
+    }
+    if let Some(secret) = site_hmac_secret {
+        let meta_ok = find_header(headers, "x-elektrine-edge-sig")
+            .is_some_and(|sig| verify_bundle_hmac(secret, bundle, sig));
+        let body_ok = find_header(headers, "x-elektrine-edge-body-sig")
+            .is_some_and(|sig| verify_bundle_body_hmac(secret, bundle, raw_body, sig));
+        if !(meta_ok && body_ok) {
+            return Err(format!(
+                "HMAC verification failed (meta_ok={meta_ok}, body_ok={body_ok})"
+            ));
+        }
+    }
+    if let Some(pk) = control_plane_ed25519_pubkey {
+        let meta_ok = find_header(headers, "x-elektrine-edge-ed25519-sig")
+            .is_some_and(|sig| verify_bundle_ed25519(pk, bundle, sig));
+        let body_ok = find_header(headers, "x-elektrine-edge-body-ed25519-sig")
+            .is_some_and(|sig| verify_bundle_body_ed25519(pk, bundle, raw_body, sig));
+        if !(meta_ok && body_ok) {
+            return Err(format!(
+                "Ed25519 verification failed (meta_ok={meta_ok}, body_ok={body_ok})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies `site_id` pin, metadata signatures, AND raw-body-bound signatures
+/// on a fetched platform certificate bundle response.
+pub fn verify_platform_cert_response(
+    bundle: &PlatformCertBundle,
+    raw_body: &[u8],
+    headers: &[(String, String)],
+    site_hmac_secret: Option<&Zeroizing<String>>,
+    control_plane_ed25519_pubkey: Option<&[u8; 32]>,
+    expected_site_id: Option<u64>,
+) -> Result<(), String> {
+    if let Some(expected_id) = expected_site_id
+        && bundle.site_id != expected_id
+    {
+        return Err(format!(
+            "platform cert site_id mismatch (expected {expected_id}, got {})",
+            bundle.site_id
+        ));
+    }
+    if let Some(secret) = site_hmac_secret {
+        let meta_ok = find_header(headers, "x-elektrine-edge-sig")
+            .is_some_and(|sig| verify_platform_cert_hmac(secret, bundle, sig));
+        let body_ok = find_header(headers, "x-elektrine-edge-body-sig")
+            .is_some_and(|sig| verify_platform_cert_body_hmac(secret, bundle, raw_body, sig));
+        if !(meta_ok && body_ok) {
+            return Err(format!(
+                "platform cert HMAC verification failed (meta_ok={meta_ok}, body_ok={body_ok})"
+            ));
+        }
+    }
+    if let Some(pk) = control_plane_ed25519_pubkey {
+        let meta_ok = find_header(headers, "x-elektrine-edge-ed25519-sig")
+            .is_some_and(|sig| verify_platform_cert_ed25519(pk, bundle, sig));
+        let body_ok = find_header(headers, "x-elektrine-edge-body-ed25519-sig")
+            .is_some_and(|sig| verify_platform_cert_body_ed25519(pk, bundle, raw_body, sig));
+        if !(meta_ok && body_ok) {
+            return Err(format!(
+                "platform cert Ed25519 verification failed (meta_ok={meta_ok}, body_ok={body_ok})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validates and atomically writes the synced platform wildcard cert, private
@@ -379,6 +606,8 @@ pub fn write_platform_cert_and_caddy_snippet(
   log {{\n\
     output discard\n\
   }}\n\
+  @internal_edge path /_edge/tls/allow /_edge/tls/allow/*\n\
+  respond @internal_edge 403\n\
   reverse_proxy 127.0.0.1:18082 {{\n\
     header_up Host {{host}}\n\
     header_up X-Forwarded-Proto https\n\
@@ -609,8 +838,320 @@ mod tests {
         write_platform_cert_and_caddy_snippet(&tmp, &bundle).expect("write cert");
         let caddy = fs::read_to_string(tmp.join("platform-tls.caddy")).unwrap();
         assert!(caddy.contains("https://elektrine.com:18443, https://*.elektrine.com:18443"));
+        assert!(caddy.contains("respond @internal_edge 403"));
         assert!(caddy.contains("fullchain.pem"));
         assert!(caddy.contains("key.pem"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn sign_hmac_v1(secret: &Zeroizing<String>, payload: &str) -> String {
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(payload.as_bytes());
+        format!(
+            "v1={}",
+            mac.finalize()
+                .into_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    }
+
+    #[test]
+    fn body_bound_config_bundle_signatures_reject_tampered_origins_rules_missing_headers_expiry_and_site_mismatch() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let secret = Zeroizing::new("body-hmac-secret".to_string());
+        let sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let pk = sk.verifying_key().to_bytes();
+
+        let original_json = serde_json::json!({
+            "site_id": 42,
+            "exp": "2026-12-10T00:00:00Z",
+            "etag": "sha256-fixed-etag",
+            "origins": [{
+                "host": "app.example.com",
+                "type": "public",
+                "origin_scheme": "https",
+                "origin_host": "198.51.100.10",
+                "origin_port": 443,
+                "atomine_gate": true
+            }],
+            "rules": [{
+                "id": 1,
+                "zone_id": 1,
+                "zone_domain": "example.com",
+                "name": "waf",
+                "priority": 10,
+                "match": {},
+                "action": {"type": "waf_basic"}
+            }]
+        });
+        let raw_body = serde_json::to_vec(&original_json).unwrap();
+        let bundle: ConfigBundle = serde_json::from_slice(&raw_body).unwrap();
+
+        let meta_payload = format!("{}|{}|{}", bundle.etag, bundle.exp, bundle.site_id);
+        let body_payload = format!(
+            "config-bundle-body-v1|{}|{}|{}|{}",
+            sha256_hex(&raw_body),
+            bundle.etag,
+            bundle.exp,
+            bundle.site_id
+        );
+        let meta_hmac = sign_hmac_v1(&secret, &meta_payload);
+        let body_hmac = sign_hmac_v1(&secret, &body_payload);
+        let meta_ed = BASE64.encode(sk.sign(meta_payload.as_bytes()).to_bytes().as_slice());
+        let body_ed = BASE64.encode(sk.sign(body_payload.as_bytes()).to_bytes().as_slice());
+
+        let valid_headers = vec![
+            ("x-elektrine-edge-sig".to_string(), meta_hmac.clone()),
+            ("x-elektrine-edge-body-sig".to_string(), body_hmac.clone()),
+            ("x-elektrine-edge-ed25519-sig".to_string(), meta_ed.clone()),
+            ("x-elektrine-edge-body-ed25519-sig".to_string(), body_ed.clone()),
+        ];
+
+        // 2026-12-09T00:00:00Z < 2026-12-10T00:00:00Z
+        let now_before_exp = parse_exp_unix("2026-12-09T00:00:00Z").unwrap();
+        let now_after_exp = parse_exp_unix("2026-12-10T00:00:01Z").unwrap();
+
+        assert!(verify_bundle_body_hmac(&secret, &bundle, &raw_body, &body_hmac));
+        assert!(verify_bundle_body_ed25519(&pk, &bundle, &raw_body, &body_ed));
+        assert!(verify_config_bundle_response(
+            &bundle,
+            &raw_body,
+            &valid_headers,
+            Some(&secret),
+            Some(&pk),
+            Some(42),
+            now_before_exp,
+        )
+        .is_ok());
+
+        // Tampering with `origins` while preserving (etag, exp, site_id) MUST be rejected.
+        let mut tampered_origins_json = original_json.clone();
+        tampered_origins_json["origins"][0]["origin_host"] = serde_json::json!("203.0.113.99");
+        let tampered_origins_raw = serde_json::to_vec(&tampered_origins_json).unwrap();
+        let tampered_origins_bundle: ConfigBundle =
+            serde_json::from_slice(&tampered_origins_raw).unwrap();
+        assert!(verify_bundle_hmac(&secret, &tampered_origins_bundle, &meta_hmac));
+        assert!(!verify_bundle_body_hmac(
+            &secret,
+            &tampered_origins_bundle,
+            &tampered_origins_raw,
+            &body_hmac
+        ));
+        assert!(!verify_bundle_body_ed25519(
+            &pk,
+            &tampered_origins_bundle,
+            &tampered_origins_raw,
+            &body_ed
+        ));
+        assert!(verify_config_bundle_response(
+            &tampered_origins_bundle,
+            &tampered_origins_raw,
+            &valid_headers,
+            Some(&secret),
+            Some(&pk),
+            Some(42),
+            now_before_exp,
+        )
+        .is_err());
+
+        // Tampering with `rules` while preserving (etag, exp, site_id) MUST be rejected.
+        let mut tampered_rules_json = original_json.clone();
+        tampered_rules_json["rules"][0]["action"] = serde_json::json!({"type": "redirect", "location": "https://evil.example"});
+        let tampered_rules_raw = serde_json::to_vec(&tampered_rules_json).unwrap();
+        let tampered_rules_bundle: ConfigBundle =
+            serde_json::from_slice(&tampered_rules_raw).unwrap();
+        assert!(!verify_bundle_body_hmac(
+            &secret,
+            &tampered_rules_bundle,
+            &tampered_rules_raw,
+            &body_hmac
+        ));
+        assert!(!verify_bundle_body_ed25519(
+            &pk,
+            &tampered_rules_bundle,
+            &tampered_rules_raw,
+            &body_ed
+        ));
+        assert!(verify_config_bundle_response(
+            &tampered_rules_bundle,
+            &tampered_rules_raw,
+            &valid_headers,
+            Some(&secret),
+            Some(&pk),
+            Some(42),
+            now_before_exp,
+        )
+        .is_err());
+
+        // Missing body-signature headers MUST be rejected when verify keys are configured.
+        let meta_only_headers = vec![
+            ("x-elektrine-edge-sig".to_string(), meta_hmac),
+            ("x-elektrine-edge-ed25519-sig".to_string(), meta_ed),
+        ];
+        assert!(verify_config_bundle_response(
+            &bundle,
+            &raw_body,
+            &meta_only_headers,
+            Some(&secret),
+            None,
+            Some(42),
+            now_before_exp,
+        )
+        .is_err());
+        assert!(verify_config_bundle_response(
+            &bundle,
+            &raw_body,
+            &meta_only_headers,
+            None,
+            Some(&pk),
+            Some(42),
+            now_before_exp,
+        )
+        .is_err());
+
+        // Expired config bundle MUST be rejected.
+        assert!(verify_config_bundle_response(
+            &bundle,
+            &raw_body,
+            &valid_headers,
+            Some(&secret),
+            Some(&pk),
+            Some(42),
+            now_after_exp,
+        )
+        .is_err());
+
+        // Site ID mismatch MUST be rejected.
+        assert!(verify_config_bundle_response(
+            &bundle,
+            &raw_body,
+            &valid_headers,
+            Some(&secret),
+            Some(&pk),
+            Some(99),
+            now_before_exp,
+        )
+        .is_err());
+
+        // Numeric unix exp handling: exp=0 never expires; exp>0 expires when now > exp.
+        assert!(!is_bundle_expired("0", now_after_exp));
+        assert!(!is_bundle_expired("2000000000", 1_999_999_999));
+        assert!(is_bundle_expired("2000000000", 2_000_000_001));
+        assert!(is_bundle_expired("not-a-timestamp", now_before_exp));
+    }
+
+    #[test]
+    fn body_bound_platform_cert_signatures_reject_tampered_fullchain_and_key_pem() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let secret = Zeroizing::new("cert-body-secret".to_string());
+        let sk = SigningKey::from_bytes(&[0x44u8; 32]);
+        let pk = sk.verifying_key().to_bytes();
+
+        let original_json = serde_json::json!({
+            "site_id": 9,
+            "domain": "elektrine.com",
+            "etag": "sha256-cert-fixed",
+            "fullchain_pem": "-----BEGIN CERTIFICATE-----\nGOODCERT\n-----END CERTIFICATE-----\n",
+            "key_pem": "-----BEGIN PRIVATE KEY-----\nGOODKEY\n-----END PRIVATE KEY-----\n"
+        });
+        let raw_body = serde_json::to_vec(&original_json).unwrap();
+        let bundle: PlatformCertBundle = serde_json::from_slice(&raw_body).unwrap();
+
+        let meta_payload = format!("platform-cert-v1|{}|{}", bundle.etag, bundle.site_id);
+        let body_payload = format!(
+            "platform-cert-body-v1|{}|{}|{}",
+            sha256_hex(&raw_body),
+            bundle.etag,
+            bundle.site_id
+        );
+        let meta_hmac = sign_hmac_v1(&secret, &meta_payload);
+        let body_hmac = sign_hmac_v1(&secret, &body_payload);
+        let meta_ed = BASE64.encode(sk.sign(meta_payload.as_bytes()).to_bytes().as_slice());
+        let body_ed = BASE64.encode(sk.sign(body_payload.as_bytes()).to_bytes().as_slice());
+
+        let valid_headers = vec![
+            ("x-elektrine-edge-sig".to_string(), meta_hmac.clone()),
+            ("x-elektrine-edge-body-sig".to_string(), body_hmac.clone()),
+            ("x-elektrine-edge-ed25519-sig".to_string(), meta_ed.clone()),
+            ("x-elektrine-edge-body-ed25519-sig".to_string(), body_ed.clone()),
+        ];
+
+        assert!(verify_platform_cert_body_hmac(&secret, &bundle, &raw_body, &body_hmac));
+        assert!(verify_platform_cert_body_ed25519(&pk, &bundle, &raw_body, &body_ed));
+        assert!(verify_platform_cert_response(
+            &bundle,
+            &raw_body,
+            &valid_headers,
+            Some(&secret),
+            Some(&pk),
+            Some(9),
+        )
+        .is_ok());
+
+        // Tampering with `fullchain_pem` while keeping (etag, site_id) intact MUST fail.
+        let mut bad_cert_json = original_json.clone();
+        bad_cert_json["fullchain_pem"] =
+            serde_json::json!("-----BEGIN CERTIFICATE-----\nEVILCERT\n-----END CERTIFICATE-----\n");
+        let bad_cert_raw = serde_json::to_vec(&bad_cert_json).unwrap();
+        let bad_cert_bundle: PlatformCertBundle = serde_json::from_slice(&bad_cert_raw).unwrap();
+        assert!(!verify_platform_cert_body_hmac(&secret, &bad_cert_bundle, &bad_cert_raw, &body_hmac));
+        assert!(!verify_platform_cert_body_ed25519(&pk, &bad_cert_bundle, &bad_cert_raw, &body_ed));
+        assert!(verify_platform_cert_response(
+            &bad_cert_bundle,
+            &bad_cert_raw,
+            &valid_headers,
+            Some(&secret),
+            Some(&pk),
+            Some(9),
+        )
+        .is_err());
+
+        // Tampering with `key_pem` while keeping (etag, site_id) intact MUST fail.
+        let mut bad_key_json = original_json.clone();
+        bad_key_json["key_pem"] =
+            serde_json::json!("-----BEGIN PRIVATE KEY-----\nEVILKEY\n-----END PRIVATE KEY-----\n");
+        let bad_key_raw = serde_json::to_vec(&bad_key_json).unwrap();
+        let bad_key_bundle: PlatformCertBundle = serde_json::from_slice(&bad_key_raw).unwrap();
+        assert!(!verify_platform_cert_body_hmac(&secret, &bad_key_bundle, &bad_key_raw, &body_hmac));
+        assert!(!verify_platform_cert_body_ed25519(&pk, &bad_key_bundle, &bad_key_raw, &body_ed));
+        assert!(verify_platform_cert_response(
+            &bad_key_bundle,
+            &bad_key_raw,
+            &valid_headers,
+            Some(&secret),
+            Some(&pk),
+            Some(9),
+        )
+        .is_err());
+
+        // Missing body signatures MUST fail.
+        let meta_only = vec![
+            ("x-elektrine-edge-sig".to_string(), meta_hmac),
+            ("x-elektrine-edge-ed25519-sig".to_string(), meta_ed),
+        ];
+        assert!(verify_platform_cert_response(
+            &bundle,
+            &raw_body,
+            &meta_only,
+            Some(&secret),
+            Some(&pk),
+            Some(9),
+        )
+        .is_err());
+
+        // Site ID mismatch MUST fail.
+        assert!(verify_platform_cert_response(
+            &bundle,
+            &raw_body,
+            &valid_headers,
+            Some(&secret),
+            Some(&pk),
+            Some(10),
+        )
+        .is_err());
     }
 }

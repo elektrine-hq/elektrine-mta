@@ -1,6 +1,7 @@
-//! Elektrine Attested RLN (`elektrine-attested-rln-v1`):
+//! Elektrine Attested RLN (`elektrine-attested-rln-v2`):
 //! Post-quantum, zero-knowledge, hardware-attested Rate-Limiting Nullifiers
-//! over the Goldilocks field (`p = 2^64 - 2^32 + 1`).
+//! over the Goldilocks field (`p = 2^64 - 2^32 + 1`) with quadratic extension
+//! field `F_{p^2} = F_p[w]/(w^2 - 7)` DEEP-ALI + FRI soundness (>= 128-bit).
 //!
 //! Cryptographic construction (strictly standard primitives, `#![no_std]`):
 //! 1. **In-circuit algebraic hash (`Poseidon2-GL12`)**:
@@ -11,7 +12,7 @@
 //!    - 31 rounds (`R_F = 8` full rounds + `R_P = 23` partial rounds).
 //!    - External MDS block matrix `M_E` (`M_4` Horizen/Plonky2 block + outer sum)
 //!      and invertible diagonal + all-ones internal matrix `M_I`.
-//! 2. **Zero-Knowledge DEEP-ALI + FRI STARK (`TRACE_LEN = 512`, `BLOWUP = 8`)**:
+//! 2. **Zero-Knowledge `F_{p^2}` DEEP-ALI + FRI STARK (`TRACE_LEN = 512`, `BLOWUP = 8`)**:
 //!    - 14 Poseidon2 permutations × 32 rows = 448 active rows:
 //!      - `perm 0`: identity commitment `C = H(s, 0, DOMAIN_COMMIT)`
 //!      - `perm 1..=11`: 11-level Merkle inclusion proof (`2,048` leaves per
@@ -19,10 +20,15 @@
 //!      - `perm 12`: per-(domain, epoch, slot) Shamir slope `a1 = H(s, x, DOMAIN_SLOPE)`
 //!        and boundary constraint `y[j] = s[j] + a1[j] * m[j] (mod p)`
 //!      - `perm 13`: unlinkable nullifier `N = H(a1, 0, DOMAIN_NULL)`
-//!    - Rows `448..512` (64 rows > 22 queries + 2 OOD openings) are filled with
-//!      CSPRNG Goldilocks field elements for information-theoretic zero-knowledge.
-//!    - Composition quotient split into 3 degree-`< 512` chunks, DEEP-ALI OOD
-//!      check at `z`, 9 FRI rounds folding `4096 -> 8`, 22 queries + 12-bit PoW.
+//!    - Rows `448..512` (64 rows > 40 LDE queries + 4 base-field OOD equations)
+//!      are filled with CSPRNG Goldilocks field elements for information-theoretic
+//!      zero-knowledge.
+//!    - All Fiat-Shamir challenges (`alpha`, OOD point `z ∈ F_{p^2} \ F_p`,
+//!      DEEP batcher `beta`, FRI folding challenges `fri_alpha`), quotient chunks,
+//!      and FRI folding layers operate over `F_{p^2}` (~120+ bit algebraic soundness).
+//!    - 9 FRI rounds folding `4096 -> 8`, 40 distinct queries × 3 bits + 12-bit
+//!      FRI PoW grinding = 132-bit query soundness, with deduplicated Merkle
+//!      multiproofs keeping headers well under `elektrine-edge`'s 192 KiB cap.
 //! 3. **Automatic Cryptographic Slashing**:
 //!    - Any second distinct request `m2 != m1` under the same `(domain, epoch, slot)`
 //!      must emit the identical nullifier `N` and a second Shamir share `y2`.
@@ -48,8 +54,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
-pub const RLN_PROTOCOL_VERSION: &str = "elektrine-attested-rln-v1";
+pub const RLN_PROTOCOL_VERSION: &str = "elektrine-attested-rln-v2";
 pub const GOLDILOCKS_PRIME: u64 = 0xFFFF_FFFF_0000_0001; // 2^64 - 2^32 + 1
+pub const FP2_NON_RESIDUE: u64 = 7; // Quadratic non-residue mod p: 7^((p-1)/2) == p - 1
 pub const COSET_SHIFT: u64 = 7;
 pub const TWO_ADIC_ROOT_32: u64 = 0x1856_29DC_DA58_878C;
 pub const INV_2: u64 = 0x7FFF_FFFF_8000_0001;
@@ -67,14 +74,14 @@ pub const ROWS_PER_PERM: usize = 32;
 pub const ACTIVE_ROWS: usize = NUM_PERMS * ROWS_PER_PERM; // 448
 pub const TRACE_LEN: usize = 512;
 pub const TRACE_WIDTH: usize = 29; // 12 S + 12 U + 4 SEC + 1 BIT
-pub const QUOTIENT_CHUNKS: usize = 3;
+pub const QUOTIENT_CHUNKS: usize = 3; // 3 F_{p^2} chunks (6 base-field columns)
 pub const BLOWUP: usize = 8;
 pub const LDE_LEN: usize = TRACE_LEN * BLOWUP; // 4096
 pub const COMP_LEN: usize = TRACE_LEN * 4; // 2048 (> 3 * 512)
 pub const FRI_ROUNDS: usize = 9; // 4096 -> 8
-pub const NUM_QUERIES: usize = 22;
+pub const NUM_QUERIES: usize = 40; // 40 * 3 = 120 bits + 12-bit PoW = 132-bit query soundness
 pub const FRI_POW_BITS: u32 = 12;
-pub const NUM_CONSTRAINTS: usize = 94;
+pub const NUM_CONSTRAINTS: usize = 102;
 pub const NUM_DEEP_TERMS: usize = TRACE_WIDTH * 2 + QUOTIENT_CHUNKS; // 61
 
 pub const DOMAIN_COMMIT: u64 = 0x524C_4E01;
@@ -88,6 +95,10 @@ const P128: u128 = GOLDILOCKS_PRIME as u128;
 const TWO64_MOD_P: u128 = 0xFFFF_FFFF;
 
 pub type Fe4 = [u64; 4];
+pub type Fp2 = [u64; 2];
+
+pub const FP2_ZERO: Fp2 = [0, 0];
+pub const FP2_ONE: Fp2 = [1, 0];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RlnError {
@@ -249,6 +260,99 @@ fn batch_inv(values: &[u64]) -> Result<Vec<u64>, RlnError> {
 }
 
 // ---------------------------------------------------------------------------
+// Quadratic Extension Field F_{p^2} = F_p[w]/(w^2 - 7)
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub const fn fp2_from_base(x: u64) -> Fp2 {
+    [x, 0]
+}
+
+#[inline]
+pub const fn fp2_valid(a: Fp2) -> bool {
+    a[0] < GOLDILOCKS_PRIME && a[1] < GOLDILOCKS_PRIME
+}
+
+#[inline]
+pub const fn fp2_add(a: Fp2, b: Fp2) -> Fp2 {
+    [gf_add(a[0], b[0]), gf_add(a[1], b[1])]
+}
+
+#[inline]
+pub const fn fp2_add_base(a: Fp2, b: u64) -> Fp2 {
+    [gf_add(a[0], b), a[1]]
+}
+
+#[inline]
+pub const fn fp2_sub(a: Fp2, b: Fp2) -> Fp2 {
+    [gf_sub(a[0], b[0]), gf_sub(a[1], b[1])]
+}
+
+#[inline]
+pub const fn fp2_sub_base(a: Fp2, b: u64) -> Fp2 {
+    [gf_sub(a[0], b), a[1]]
+}
+
+#[inline]
+pub const fn fp2_scale(a: Fp2, s: u64) -> Fp2 {
+    [gf_mul(a[0], s), gf_mul(a[1], s)]
+}
+
+#[inline]
+pub const fn fp2_mul(a: Fp2, b: Fp2) -> Fp2 {
+    let c0 = gf_add(
+        gf_mul(a[0], b[0]),
+        gf_mul(FP2_NON_RESIDUE, gf_mul(a[1], b[1])),
+    );
+    let c1 = gf_add(gf_mul(a[0], b[1]), gf_mul(a[1], b[0]));
+    [c0, c1]
+}
+
+pub fn fp2_pow(mut base: Fp2, mut exp: u64) -> Fp2 {
+    let mut acc = FP2_ONE;
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            acc = fp2_mul(acc, base);
+        }
+        base = fp2_mul(base, base);
+        exp >>= 1;
+    }
+    acc
+}
+
+#[inline]
+pub fn fp2_inv(a: Fp2) -> Option<Fp2> {
+    let norm = gf_sub(
+        gf_mul(a[0], a[0]),
+        gf_mul(FP2_NON_RESIDUE, gf_mul(a[1], a[1])),
+    );
+    let inv_norm = gf_inv(norm)?;
+    Some([gf_mul(a[0], inv_norm), gf_mul(gf_sub(0, a[1]), inv_norm)])
+}
+
+fn fp2_batch_inv(values: &[Fp2]) -> Result<Vec<Fp2>, RlnError> {
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut prefix = Vec::with_capacity(values.len());
+    let mut acc = FP2_ONE;
+    for &v in values {
+        if v == FP2_ZERO {
+            return Err(RlnError::InvalidInput("zero inverse in fp2_batch_inv"));
+        }
+        prefix.push(acc);
+        acc = fp2_mul(acc, v);
+    }
+    let mut inv_acc = fp2_inv(acc).ok_or(RlnError::InvalidInput("zero fp2 inverse"))?;
+    let mut out = vec![FP2_ZERO; values.len()];
+    for i in (0..values.len()).rev() {
+        out[i] = fp2_mul(prefix[i], inv_acc);
+        inv_acc = fp2_mul(inv_acc, values[i]);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // NTT / Polynomial Evaluation
 // ---------------------------------------------------------------------------
 
@@ -305,10 +409,10 @@ fn interpolate_column(col: &[u64; TRACE_LEN]) -> [u64; TRACE_LEN] {
     coeffs
 }
 
-fn eval_poly(coeffs: &[u64], x: u64) -> u64 {
-    let mut acc = 0u64;
+fn eval_poly_fp2(coeffs: &[u64], x: Fp2) -> Fp2 {
+    let mut acc = FP2_ZERO;
     for &c in coeffs.iter().rev() {
-        acc = gf_add(gf_mul(acc, x), c);
+        acc = fp2_add_base(fp2_mul(acc, x), c);
     }
     acc
 }
@@ -426,6 +530,32 @@ fn sbox_cube(x: u64) -> u64 {
 #[inline]
 fn sbox_pow7_from_cube(x: u64, u_cube: u64) -> u64 {
     gf_mul(gf_mul(u_cube, u_cube), x)
+}
+
+#[inline]
+fn fp2_sbox_cube(x: Fp2) -> Fp2 {
+    fp2_mul(fp2_mul(x, x), x)
+}
+
+#[inline]
+fn fp2_sbox_pow7_from_cube(x: Fp2, u_cube: Fp2) -> Fp2 {
+    fp2_mul(fp2_mul(u_cube, u_cube), x)
+}
+
+fn fp2_apply_external_mds(state: &[Fp2; POSEIDON_WIDTH]) -> [Fp2; POSEIDON_WIDTH] {
+    let c0: [u64; POSEIDON_WIDTH] = core::array::from_fn(|i| state[i][0]);
+    let c1: [u64; POSEIDON_WIDTH] = core::array::from_fn(|i| state[i][1]);
+    let o0 = apply_external_mds(&c0);
+    let o1 = apply_external_mds(&c1);
+    core::array::from_fn(|i| [o0[i], o1[i]])
+}
+
+fn fp2_apply_internal_mds(state: &[Fp2; POSEIDON_WIDTH]) -> [Fp2; POSEIDON_WIDTH] {
+    let c0: [u64; POSEIDON_WIDTH] = core::array::from_fn(|i| state[i][0]);
+    let c1: [u64; POSEIDON_WIDTH] = core::array::from_fn(|i| state[i][1]);
+    let o0 = apply_internal_mds(&c0);
+    let o1 = apply_internal_mds(&c1);
+    core::array::from_fn(|i| [o0[i], o1[i]])
 }
 
 pub fn poseidon2_permute(state: &mut [u64; POSEIDON_WIDTH]) {
@@ -680,13 +810,13 @@ impl PreprocessedAir {
         }
     }
 
-    fn eval_at(&self, x: u64) -> PreprocessedPoint {
-        PreprocessedPoint {
-            sel_full: eval_poly(&self.sel_full, x),
-            sel_partial: eval_poly(&self.sel_partial, x),
-            sel_merkle_load: eval_poly(&self.sel_merkle_load, x),
-            sel_sec_const: eval_poly(&self.sel_sec_const, x),
-            rc: core::array::from_fn(|i| eval_poly(&self.rc[i], x)),
+    fn eval_at_fp2(&self, x: Fp2) -> PreprocessedPointFp2 {
+        PreprocessedPointFp2 {
+            sel_full: eval_poly_fp2(&self.sel_full, x),
+            sel_partial: eval_poly_fp2(&self.sel_partial, x),
+            sel_merkle_load: eval_poly_fp2(&self.sel_merkle_load, x),
+            sel_sec_const: eval_poly_fp2(&self.sel_sec_const, x),
+            rc: core::array::from_fn(|i| eval_poly_fp2(&self.rc[i], x)),
         }
     }
 }
@@ -699,8 +829,16 @@ struct PreprocessedPoint {
     rc: [u64; POSEIDON_WIDTH],
 }
 
+struct PreprocessedPointFp2 {
+    sel_full: Fp2,
+    sel_partial: Fp2,
+    sel_merkle_load: Fp2,
+    sel_sec_const: Fp2,
+    rc: [Fp2; POSEIDON_WIDTH],
+}
+
 // ---------------------------------------------------------------------------
-// SHA-256 Merkle Trees for STARK Trace / Quotient / FRI Commitments
+// SHA-256 Merkle Trees (Deduplicated Batch Multiproofs)
 // ---------------------------------------------------------------------------
 
 struct StarkMerkleTree {
@@ -727,15 +865,33 @@ impl StarkMerkleTree {
         self.nodes[1]
     }
 
-    fn open(&self, index: usize) -> Vec<[u8; 32]> {
+    /// Generates a canonical deduplicated Merkle multiproof for a strictly
+    /// ascending, unique slice of leaf indices.
+    fn open_batch(&self, sorted_indices: &[usize]) -> Vec<[u8; 32]> {
+        debug_assert!(!sorted_indices.is_empty());
         let depth = self.leaf_count.trailing_zeros() as usize;
-        let mut path = Vec::with_capacity(depth);
-        let mut node = self.leaf_count + index;
+        let mut cur_nodes: Vec<usize> = sorted_indices
+            .iter()
+            .map(|&idx| self.leaf_count + idx)
+            .collect();
+        let mut siblings = Vec::new();
         for _ in 0..depth {
-            path.push(self.nodes[node ^ 1]);
-            node >>= 1;
+            let mut next_nodes = Vec::with_capacity(cur_nodes.len());
+            let mut i = 0;
+            while i < cur_nodes.len() {
+                let node = cur_nodes[i];
+                if i + 1 < cur_nodes.len() && cur_nodes[i + 1] == (node ^ 1) {
+                    next_nodes.push(node >> 1);
+                    i += 2;
+                } else {
+                    siblings.push(self.nodes[node ^ 1]);
+                    next_nodes.push(node >> 1);
+                    i += 1;
+                }
+            }
+            cur_nodes = next_nodes;
         }
-        path
+        siblings
     }
 }
 
@@ -756,26 +912,102 @@ fn hash_u64_slice_leaf(prefix: &[u8], values: &[u64]) -> [u8; 32] {
     h.finalize().into()
 }
 
-fn verify_stark_merkle(
+fn verify_stark_merkle_batch(
     root: &[u8; 32],
-    leaf: [u8; 32],
-    mut index: usize,
-    path: &[[u8; 32]],
+    leaf_count: usize,
+    sorted_leaves: &[(usize, [u8; 32])],
+    siblings: &[[u8; 32]],
 ) -> bool {
-    let mut cur = leaf;
-    for sib in path {
-        cur = if (index & 1) == 0 {
-            hash_stark_node(&cur, sib)
-        } else {
-            hash_stark_node(sib, &cur)
-        };
-        index >>= 1;
+    if sorted_leaves.is_empty() || !leaf_count.is_power_of_two() {
+        return false;
     }
-    bool::from(cur.ct_eq(root))
+    let depth = leaf_count.trailing_zeros() as usize;
+    let mut cur: Vec<(usize, [u8; 32])> = sorted_leaves
+        .iter()
+        .map(|&(idx, hash)| (leaf_count + idx, hash))
+        .collect();
+    let mut sib_cursor = 0usize;
+    for _ in 0..depth {
+        let mut next = Vec::with_capacity(cur.len());
+        let mut i = 0;
+        while i < cur.len() {
+            let (node, h) = cur[i];
+            if i + 1 < cur.len() && cur[i + 1].0 == (node ^ 1) {
+                let parent = hash_stark_node(&h, &cur[i + 1].1);
+                next.push((node >> 1, parent));
+                i += 2;
+            } else {
+                let Some(sib_h) = siblings.get(sib_cursor) else {
+                    return false;
+                };
+                sib_cursor += 1;
+                let parent = if (node & 1) == 0 {
+                    hash_stark_node(&h, sib_h)
+                } else {
+                    hash_stark_node(sib_h, &h)
+                };
+                next.push((node >> 1, parent));
+                i += 1;
+            }
+        }
+        cur = next;
+    }
+    sib_cursor == siblings.len() && cur.len() == 1 && cur[0].0 == 1 && bool::from(cur[0].1.ct_eq(root))
+}
+
+fn encode_hashes_b64url(hashes: &[[u8; 32]]) -> String {
+    let mut buf = Vec::with_capacity(hashes.len() * 32);
+    for h in hashes {
+        buf.extend_from_slice(h);
+    }
+    BASE64URL_NOPAD.encode(&buf)
+}
+
+fn decode_hashes_b64url(b64: &str) -> Result<Vec<[u8; 32]>, RlnError> {
+    let raw = BASE64URL_NOPAD
+        .decode(b64.trim().as_bytes())
+        .map_err(|_| RlnError::InvalidProof("invalid base64url hash batch"))?;
+    if !raw.len().is_multiple_of(32) {
+        return Err(RlnError::InvalidProof("hash batch length not multiple of 32"));
+    }
+    let count = raw.len() / 32;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&raw[i * 32..(i + 1) * 32]);
+        out.push(h);
+    }
+    Ok(out)
+}
+
+fn encode_u64s_b64url(vals: &[u64]) -> String {
+    let mut buf = Vec::with_capacity(vals.len() * 8);
+    for &v in vals {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    BASE64URL_NOPAD.encode(&buf)
+}
+
+fn decode_u64s_b64url(b64: &str, expected_count: usize) -> Result<Vec<u64>, RlnError> {
+    let raw = BASE64URL_NOPAD
+        .decode(b64.trim().as_bytes())
+        .map_err(|_| RlnError::InvalidProof("invalid base64url fe array"))?;
+    if raw.len() != expected_count * 8 {
+        return Err(RlnError::InvalidProof("unexpected fe array byte length"));
+    }
+    let mut out = Vec::with_capacity(expected_count);
+    for i in 0..expected_count {
+        let v = u64::from_le_bytes(raw[i * 8..(i + 1) * 8].try_into().expect("8 bytes"));
+        if v >= GOLDILOCKS_PRIME {
+            return Err(RlnError::InvalidProof("packed field element out of range"));
+        }
+        out.push(v);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic Fiat-Shamir Transcript
+// Deterministic Fiat-Shamir Transcript (F_{p^2} challenges + 12-bit FRI PoW)
 // ---------------------------------------------------------------------------
 
 struct Transcript {
@@ -785,7 +1017,7 @@ struct Transcript {
 impl Transcript {
     fn new(pub_in: &RlnPublicInputs) -> Self {
         let mut h = Sha256::new();
-        h.update(b"elektrine-attested-rln-stark-v1\0");
+        h.update(b"elektrine-attested-rln-stark-v2\0");
         h.update(fe4_to_bytes(&pub_in.merkle_root));
         h.update(fe4_to_bytes(&pub_in.scope_x));
         h.update(fe4_to_bytes(&pub_in.msg_m));
@@ -810,6 +1042,13 @@ impl Transcript {
         self.absorb(label, &fe.to_le_bytes());
     }
 
+    fn absorb_fp2(&mut self, label: &[u8], val: Fp2) {
+        let mut buf = [0u8; 16];
+        buf[0..8].copy_from_slice(&val[0].to_le_bytes());
+        buf[8..16].copy_from_slice(&val[1].to_le_bytes());
+        self.absorb(label, &buf);
+    }
+
     fn squeeze_fe(&mut self, label: &[u8]) -> u64 {
         let mut h = Sha256::new();
         h.update(b"challenge\0");
@@ -820,17 +1059,29 @@ impl Transcript {
         digest_to_fe(&d)
     }
 
-    fn squeeze_ood_point(&mut self) -> u64 {
+    fn squeeze_fp2(&mut self, label: &[u8]) -> Fp2 {
+        let mut l0 = Vec::with_capacity(label.len() + 2);
+        l0.extend_from_slice(label);
+        l0.extend_from_slice(b":0");
+        let c0 = self.squeeze_fe(&l0);
+        let mut l1 = Vec::with_capacity(label.len() + 2);
+        l1.extend_from_slice(label);
+        l1.extend_from_slice(b":1");
+        let c1 = self.squeeze_fe(&l1);
+        [c0, c1]
+    }
+
+    /// Samples an out-of-domain point `z ∈ F_{p^2} \ F_p` (`z.c1 != 0`).
+    /// Because all roots of `X^TRACE_LEN - 1` and `(X/g)^LDE_LEN - 1` lie in `F_p`,
+    /// `z.c1 != 0` guarantees `z` and `z * w` are strictly disjoint from both `H` and `LDE`.
+    fn squeeze_ood_point_fp2(&mut self) -> Fp2 {
         let mut counter = 0u32;
-        let inv_g = gf_inv(COSET_SHIFT).expect("g nonzero");
         loop {
             let mut label = Vec::with_capacity(12);
             label.extend_from_slice(b"ood:");
             label.extend_from_slice(&counter.to_le_bytes());
-            let z = self.squeeze_fe(&label);
-            let in_h = gf_pow(z, TRACE_LEN as u64) == 1;
-            let in_lde = gf_pow(gf_mul(z, inv_g), LDE_LEN as u64) == 1;
-            if z != 0 && !in_h && !in_lde {
+            let z = self.squeeze_fp2(&label);
+            if z[1] != 0 {
                 return z;
             }
             counter = counter.wrapping_add(1);
@@ -864,17 +1115,23 @@ impl Transcript {
         true
     }
 
-    fn squeeze_query_indices(&mut self) -> [usize; NUM_QUERIES] {
-        let mut out = [0usize; NUM_QUERIES];
-        for (i, slot) in out.iter_mut().enumerate() {
+    /// Squeezes `NUM_QUERIES` distinct query positions in `[0, LDE_LEN)`.
+    fn squeeze_query_indices(&mut self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(NUM_QUERIES);
+        let mut counter = 0u32;
+        while out.len() < NUM_QUERIES {
             let mut h = Sha256::new();
             h.update(b"query\0");
             h.update(self.state);
-            h.update((i as u32).to_le_bytes());
+            h.update(counter.to_le_bytes());
             let d: [u8; 32] = h.finalize().into();
             self.state = d;
             let raw = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) as usize;
-            *slot = raw & (LDE_LEN - 1);
+            let idx = raw & (LDE_LEN - 1);
+            if !out.contains(&idx) {
+                out.push(idx);
+            }
+            counter = counter.wrapping_add(1);
         }
         out
     }
@@ -899,15 +1156,15 @@ pub struct RlnPublicInputs {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_composition_point(
+fn evaluate_composition_point_base(
     x: u64,
     cur: &[u64; TRACE_WIDTH],
     next: &[u64; TRACE_WIDTH],
     prep: &PreprocessedPoint,
     pub_in: &RlnPublicInputs,
-    alpha: u64,
+    alpha: Fp2,
     row_points: &[u64; 5], // [w^0, w^383, w^384, w^415, w^447]
-) -> Result<u64, RlnError> {
+) -> Result<Fp2, RlnError> {
     let zh = gf_sub(gf_pow(x, TRACE_LEN as u64), 1);
     let inv_zh = gf_inv(zh).ok_or(RlnError::InvalidProof("x in trace domain"))?;
 
@@ -917,11 +1174,11 @@ fn evaluate_composition_point(
             .ok_or(RlnError::InvalidProof("x on boundary row"))?;
     }
 
-    let mut trans_acc = 0u64;
-    let mut alpha_pow = 1u64;
+    let mut trans_acc = FP2_ZERO;
+    let mut alpha_pow = FP2_ONE;
     let mut push_trans = |val: u64| {
-        trans_acc = gf_add(trans_acc, gf_mul(alpha_pow, val));
-        alpha_pow = gf_mul(alpha_pow, alpha);
+        trans_acc = fp2_add(trans_acc, fp2_scale(alpha_pow, val));
+        alpha_pow = fp2_mul(alpha_pow, alpha);
     };
 
     // 1. Full round S-box helper + state transition (24 constraints)
@@ -980,13 +1237,13 @@ fn evaluate_composition_point(
         push_trans(gf_mul(prep.sel_sec_const, gf_sub(next[24 + j], cur[24 + j])));
     }
 
-    let mut total = gf_mul(trans_acc, inv_zh);
+    let mut total = fp2_scale(trans_acc, inv_zh);
 
-    // 5. Single-point boundary constraints (40 constraints)
+    // 5. Single-point boundary constraints (48 constraints)
     let mut push_bound = |bound_idx: usize, val: u64| {
-        let term = gf_mul(gf_mul(alpha_pow, val), inv_bounds[bound_idx]);
-        total = gf_add(total, term);
-        alpha_pow = gf_mul(alpha_pow, alpha);
+        let term = fp2_scale(alpha_pow, gf_mul(val, inv_bounds[bound_idx]));
+        total = fp2_add(total, term);
+        alpha_pow = fp2_mul(alpha_pow, alpha);
     };
 
     // row = 0 (idx 0): identity commitment input S = [SEC, 0, DOMAIN_COMMIT, 0, 0, 0]
@@ -1043,6 +1300,150 @@ fn evaluate_composition_point(
     Ok(total)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn evaluate_composition_point_fp2(
+    x: Fp2,
+    cur: &[Fp2; TRACE_WIDTH],
+    next: &[Fp2; TRACE_WIDTH],
+    prep: &PreprocessedPointFp2,
+    pub_in: &RlnPublicInputs,
+    alpha: Fp2,
+    row_points: &[u64; 5],
+) -> Result<Fp2, RlnError> {
+    let zh = fp2_sub_base(fp2_pow(x, TRACE_LEN as u64), 1);
+    let inv_zh = fp2_inv(zh).ok_or(RlnError::InvalidProof("x in trace domain"))?;
+
+    let mut inv_bounds = [FP2_ZERO; 5];
+    for i in 0..5 {
+        inv_bounds[i] = fp2_inv(fp2_sub_base(x, row_points[i]))
+            .ok_or(RlnError::InvalidProof("x on boundary row"))?;
+    }
+
+    let mut trans_acc = FP2_ZERO;
+    let mut alpha_pow = FP2_ONE;
+    let mut push_trans = |val: Fp2| {
+        trans_acc = fp2_add(trans_acc, fp2_mul(alpha_pow, val));
+        alpha_pow = fp2_mul(alpha_pow, alpha);
+    };
+
+    // 1. Full round S-box helper + state transition (24 constraints)
+    let mut full_sbox = [FP2_ZERO; POSEIDON_WIDTH];
+    for i in 0..POSEIDON_WIDTH {
+        let s_rc = fp2_add(cur[i], prep.rc[i]);
+        let cube = fp2_sbox_cube(s_rc);
+        let u_i = cur[12 + i];
+        push_trans(fp2_mul(prep.sel_full, fp2_sub(u_i, cube)));
+        full_sbox[i] = fp2_sbox_pow7_from_cube(s_rc, u_i);
+    }
+    let full_expected = fp2_apply_external_mds(&full_sbox);
+    for i in 0..POSEIDON_WIDTH {
+        push_trans(fp2_mul(prep.sel_full, fp2_sub(next[i], full_expected[i])));
+    }
+
+    // 2. Partial round S-box helper + state transition (13 constraints)
+    let s0_rc = fp2_add(cur[0], prep.rc[0]);
+    let cube0 = fp2_sbox_cube(s0_rc);
+    let u0 = cur[12];
+    push_trans(fp2_mul(prep.sel_partial, fp2_sub(u0, cube0)));
+    let mut part_sbox = [FP2_ZERO; POSEIDON_WIDTH];
+    part_sbox[0] = fp2_sbox_pow7_from_cube(s0_rc, u0);
+    part_sbox[1..POSEIDON_WIDTH].copy_from_slice(&cur[1..POSEIDON_WIDTH]);
+    let part_expected = fp2_apply_internal_mds(&part_sbox);
+    for i in 0..POSEIDON_WIDTH {
+        push_trans(fp2_mul(prep.sel_partial, fp2_sub(next[i], part_expected[i])));
+    }
+
+    // 3. Merkle level transitions (13 constraints)
+    let bit = cur[28];
+    let one_minus_bit = fp2_sub(FP2_ONE, bit);
+    push_trans(fp2_mul(prep.sel_merkle_load, fp2_mul(bit, one_minus_bit)));
+    for j in 0..4 {
+        push_trans(fp2_mul(
+            prep.sel_merkle_load,
+            fp2_mul(one_minus_bit, fp2_sub(next[j], cur[j])),
+        ));
+    }
+    for j in 0..4 {
+        push_trans(fp2_mul(
+            prep.sel_merkle_load,
+            fp2_mul(bit, fp2_sub(next[4 + j], cur[j])),
+        ));
+    }
+    push_trans(fp2_mul(
+        prep.sel_merkle_load,
+        fp2_sub_base(next[8], DOMAIN_MERKLE),
+    ));
+    push_trans(fp2_mul(prep.sel_merkle_load, next[9]));
+    push_trans(fp2_mul(prep.sel_merkle_load, next[10]));
+    push_trans(fp2_mul(prep.sel_merkle_load, next[11]));
+
+    // 4. Secret constancy across all active rows (4 constraints)
+    for j in 0..4 {
+        push_trans(fp2_mul(prep.sel_sec_const, fp2_sub(next[24 + j], cur[24 + j])));
+    }
+
+    let mut total = fp2_mul(trans_acc, inv_zh);
+
+    // 5. Single-point boundary constraints (48 constraints)
+    let mut push_bound = |bound_idx: usize, val: Fp2| {
+        let term = fp2_mul(fp2_mul(alpha_pow, val), inv_bounds[bound_idx]);
+        total = fp2_add(total, term);
+        alpha_pow = fp2_mul(alpha_pow, alpha);
+    };
+
+    // row = 0 (idx 0)
+    for j in 0..4 {
+        push_bound(0, fp2_sub(cur[j], cur[24 + j]));
+    }
+    for j in 0..4 {
+        push_bound(0, cur[4 + j]);
+    }
+    push_bound(0, fp2_sub_base(cur[8], DOMAIN_COMMIT));
+    push_bound(0, cur[9]);
+    push_bound(0, cur[10]);
+    push_bound(0, cur[11]);
+
+    // row = 383 (idx 1)
+    for (j, &c_val) in cur.iter().enumerate().take(4) {
+        push_bound(1, fp2_sub_base(c_val, pub_in.merkle_root[j]));
+    }
+
+    // row = 384 (idx 2)
+    for j in 0..4 {
+        push_bound(2, fp2_sub(cur[j], cur[24 + j]));
+    }
+    for j in 0..4 {
+        push_bound(2, fp2_sub_base(cur[4 + j], pub_in.scope_x[j]));
+    }
+    push_bound(2, fp2_sub_base(cur[8], DOMAIN_SLOPE));
+    push_bound(2, cur[9]);
+    push_bound(2, cur[10]);
+    push_bound(2, cur[11]);
+
+    // row = 415 (idx 3)
+    for j in 0..4 {
+        let lhs = fp2_add(cur[24 + j], fp2_scale(cur[j], pub_in.msg_m[j]));
+        push_bound(3, fp2_sub_base(lhs, pub_in.share_y[j]));
+    }
+    for j in 0..4 {
+        push_bound(3, fp2_sub(next[j], cur[j]));
+    }
+    for j in 0..4 {
+        push_bound(3, next[4 + j]);
+    }
+    push_bound(3, fp2_sub_base(next[8], DOMAIN_NULLIFIER));
+    push_bound(3, next[9]);
+    push_bound(3, next[10]);
+    push_bound(3, next[11]);
+
+    // row = 447 (idx 4)
+    for (j, &c_val) in cur.iter().enumerate().take(4) {
+        push_bound(4, fp2_sub_base(c_val, pub_in.nullifier[j]));
+    }
+
+    Ok(total)
+}
+
 fn boundary_row_points() -> [u64; 5] {
     let w = gf_root_of_unity(TRACE_LEN);
     [
@@ -1081,20 +1482,19 @@ mod serde_fe {
     }
 }
 
-mod serde_fe_vec {
-    use super::{String, Vec};
+mod serde_fp2 {
+    use super::{Fp2, String, Vec};
     use alloc::string::ToString;
     use serde::{Deserialize, Deserializer, Serializer, de, ser::SerializeSeq};
 
-    pub fn serialize<S: Serializer>(vals: &[u64], s: S) -> Result<S::Ok, S::Error> {
-        let mut seq = s.serialize_seq(Some(vals.len()))?;
-        for v in vals {
-            seq.serialize_element(&v.to_string())?;
-        }
+    pub fn serialize<S: Serializer>(val: &Fp2, s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(2))?;
+        seq.serialize_element(&val[0].to_string())?;
+        seq.serialize_element(&val[1].to_string())?;
         seq.end()
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Fp2, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum StrOrU64 {
@@ -1102,11 +1502,57 @@ mod serde_fe_vec {
             Num(u64),
         }
         let items = Vec::<StrOrU64>::deserialize(d)?;
-        items
+        if items.len() != 2 {
+            return Err(de::Error::custom("expected 2 field elements for Fp2"));
+        }
+        let c0 = match &items[0] {
+            StrOrU64::Str(s) => s.trim().parse::<u64>().map_err(de::Error::custom)?,
+            StrOrU64::Num(n) => *n,
+        };
+        let c1 = match &items[1] {
+            StrOrU64::Str(s) => s.trim().parse::<u64>().map_err(de::Error::custom)?,
+            StrOrU64::Num(n) => *n,
+        };
+        Ok([c0, c1])
+    }
+}
+
+mod serde_fp2_vec {
+    use super::{Fp2, String, Vec};
+    use alloc::string::ToString;
+    use serde::{Deserialize, Deserializer, Serializer, de, ser::SerializeSeq};
+
+    pub fn serialize<S: Serializer>(vals: &[Fp2], s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(vals.len()))?;
+        for v in vals {
+            seq.serialize_element(&[v[0].to_string(), v[1].to_string()])?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Fp2>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum StrOrU64 {
+            Str(String),
+            Num(u64),
+        }
+        let outer = Vec::<Vec<StrOrU64>>::deserialize(d)?;
+        outer
             .into_iter()
-            .map(|item| match item {
-                StrOrU64::Str(s) => s.trim().parse::<u64>().map_err(de::Error::custom),
-                StrOrU64::Num(n) => Ok(n),
+            .map(|pair| {
+                if pair.len() != 2 {
+                    return Err(de::Error::custom("expected 2 field elements for Fp2"));
+                }
+                let c0 = match &pair[0] {
+                    StrOrU64::Str(s) => s.trim().parse::<u64>().map_err(de::Error::custom)?,
+                    StrOrU64::Num(n) => *n,
+                };
+                let c1 = match &pair[1] {
+                    StrOrU64::Str(s) => s.trim().parse::<u64>().map_err(de::Error::custom)?,
+                    StrOrU64::Num(n) => *n,
+                };
+                Ok([c0, c1])
             })
             .collect()
     }
@@ -1148,27 +1594,16 @@ mod serde_fe4 {
 }
 
 // ---------------------------------------------------------------------------
-// STARK Proof Wire Types
+// STARK Proof Wire Types (v2: F_{p^2} DEEP-ALI + FRI + Deduplicated Multiproofs)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FriRoundOpening {
-    #[serde(with = "serde_fe")]
-    pub v0: u64,
-    #[serde(with = "serde_fe")]
-    pub v1: u64,
-    pub path: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RlnQueryOpening {
-    #[serde(with = "serde_fe_vec")]
-    pub trace_values: Vec<u64>,
-    pub trace_path: Vec<String>,
-    #[serde(with = "serde_fe_vec")]
-    pub quotient_values: Vec<u64>,
-    pub quotient_path: Vec<String>,
-    pub fri_layers: Vec<FriRoundOpening>,
+pub struct FriLayerBatchOpening {
+    /// Little-endian packed `[v0.c0, v0.c1, v1.c0, v1.c1]` for each unique
+    /// sorted `pair_idx` queried in this FRI round, base64url-encoded.
+    pub pairs_b64: String,
+    /// Deduplicated SHA-256 Merkle multiproof sibling hashes for those pairs.
+    pub proof: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1177,18 +1612,28 @@ pub struct AttestedRlnProof {
     pub public_inputs: RlnPublicInputs,
     pub trace_root: String,
     pub quotient_root: String,
-    #[serde(with = "serde_fe_vec")]
-    pub ood_trace_cur: Vec<u64>,
-    #[serde(with = "serde_fe_vec")]
-    pub ood_trace_next: Vec<u64>,
-    #[serde(with = "serde_fe_vec")]
-    pub ood_quotient: Vec<u64>,
+    #[serde(with = "serde_fp2_vec")]
+    pub ood_trace_cur: Vec<Fp2>,
+    #[serde(with = "serde_fp2_vec")]
+    pub ood_trace_next: Vec<Fp2>,
+    #[serde(with = "serde_fp2_vec")]
+    pub ood_quotient: Vec<Fp2>,
     pub fri_roots: Vec<String>,
-    #[serde(with = "serde_fe")]
-    pub fri_final: u64,
+    #[serde(with = "serde_fp2")]
+    pub fri_final: Fp2,
     #[serde(with = "serde_fe")]
     pub pow_nonce: u64,
-    pub queries: Vec<RlnQueryOpening>,
+    /// Little-endian packed `NUM_QUERIES * TRACE_WIDTH` base-field elements
+    /// ordered by sorted unique query positions, base64url-encoded.
+    pub trace_values_b64: String,
+    /// Deduplicated SHA-256 Merkle multiproof for `trace_tree`.
+    pub trace_proof: String,
+    /// Little-endian packed `NUM_QUERIES * (QUOTIENT_CHUNKS * 2)` base-field
+    /// elements ordered by sorted unique query positions, base64url-encoded.
+    pub quotient_values_b64: String,
+    /// Deduplicated SHA-256 Merkle multiproof for `quotient_tree`.
+    pub quotient_proof: String,
+    pub fri_openings: Vec<FriLayerBatchOpening>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1368,9 +1813,9 @@ pub fn prove_rln(
 
     let mut transcript = Transcript::new(&public_inputs);
     transcript.absorb(b"trace_root", &trace_root);
-    let alpha = transcript.squeeze_fe(b"alpha");
+    let alpha = transcript.squeeze_fp2(b"alpha");
 
-    // Evaluate composition quotient Q(X) on coset g * H_{2048} (stride 2 in LDE_LEN = 4096)
+    // Evaluate composition quotient Q(X) ∈ F_{p^2}[X] on coset g * H_{2048}
     let prep = PreprocessedAir::build();
     let prep_sel_full = evaluate_coset(&prep.sel_full, COMP_LEN, COSET_SHIFT);
     let prep_sel_partial = evaluate_coset(&prep.sel_partial, COMP_LEN, COSET_SHIFT);
@@ -1381,11 +1826,10 @@ pub fn prove_rln(
 
     let w_comp = gf_root_of_unity(COMP_LEN);
     let row_pts = boundary_row_points();
-    let mut comp_evals = vec![0u64; COMP_LEN];
+    let mut comp_c0 = vec![0u64; COMP_LEN];
+    let mut comp_c1 = vec![0u64; COMP_LEN];
     let mut x = COSET_SHIFT;
     for pos in 0..COMP_LEN {
-        // On LDE_LEN = 4096, index 2*pos has point g * w_4096^(2*pos) = g * w_2048^pos = x,
-        // and x * w_512 = g * w_4096^(2*pos + 8) = index (2*pos + BLOWUP) mod LDE_LEN.
         let lde_cur = pos * 2;
         let lde_next = (lde_cur + BLOWUP) & (LDE_LEN - 1);
         let cur_vals: [u64; TRACE_WIDTH] = core::array::from_fn(|c| trace_lde[c][lde_cur]);
@@ -1397,7 +1841,7 @@ pub fn prove_rln(
             sel_sec_const: prep_sel_sec[pos],
             rc: core::array::from_fn(|i| prep_rc[i][pos]),
         };
-        comp_evals[pos] = evaluate_composition_point(
+        let val = evaluate_composition_point_base(
             x,
             &cur_vals,
             &next_vals,
@@ -1406,31 +1850,51 @@ pub fn prove_rln(
             alpha,
             &row_pts,
         )?;
+        comp_c0[pos] = val[0];
+        comp_c1[pos] = val[1];
         x = gf_mul(x, w_comp);
     }
 
-    let q_coeffs = interpolate_coset(&comp_evals, COSET_SHIFT);
-    // Prover degree self-check: deg(Q) must be strictly < 3 * TRACE_LEN
-    if q_coeffs[QUOTIENT_CHUNKS * TRACE_LEN..]
+    let q_coeffs_c0 = interpolate_coset(&comp_c0, COSET_SHIFT);
+    let q_coeffs_c1 = interpolate_coset(&comp_c1, COSET_SHIFT);
+    // Prover degree self-check: deg(Q) must be strictly < 3 * TRACE_LEN in both limbs
+    if q_coeffs_c0[QUOTIENT_CHUNKS * TRACE_LEN..]
         .iter()
         .any(|&c| c != 0)
+        || q_coeffs_c1[QUOTIENT_CHUNKS * TRACE_LEN..]
+            .iter()
+            .any(|&c| c != 0)
     {
         return Err(RlnError::InvalidWitness(
             "composition quotient exceeded degree bound",
         ));
     }
 
-    let q_chunk_coeffs: [[u64; TRACE_LEN]; QUOTIENT_CHUNKS] = core::array::from_fn(|c| {
+    let q_c0_chunks: [[u64; TRACE_LEN]; QUOTIENT_CHUNKS] = core::array::from_fn(|c| {
         let mut arr = [0u64; TRACE_LEN];
-        arr.copy_from_slice(&q_coeffs[c * TRACE_LEN..(c + 1) * TRACE_LEN]);
+        arr.copy_from_slice(&q_coeffs_c0[c * TRACE_LEN..(c + 1) * TRACE_LEN]);
         arr
     });
-    let q_lde: [Vec<u64>; QUOTIENT_CHUNKS] =
-        core::array::from_fn(|c| evaluate_coset(&q_chunk_coeffs[c], LDE_LEN, COSET_SHIFT));
+    let q_c1_chunks: [[u64; TRACE_LEN]; QUOTIENT_CHUNKS] = core::array::from_fn(|c| {
+        let mut arr = [0u64; TRACE_LEN];
+        arr.copy_from_slice(&q_coeffs_c1[c * TRACE_LEN..(c + 1) * TRACE_LEN]);
+        arr
+    });
+    let q_lde_c0: [Vec<u64>; QUOTIENT_CHUNKS] =
+        core::array::from_fn(|c| evaluate_coset(&q_c0_chunks[c], LDE_LEN, COSET_SHIFT));
+    let q_lde_c1: [Vec<u64>; QUOTIENT_CHUNKS] =
+        core::array::from_fn(|c| evaluate_coset(&q_c1_chunks[c], LDE_LEN, COSET_SHIFT));
 
     let q_leaves: Vec<[u8; 32]> = (0..LDE_LEN)
         .map(|pos| {
-            let vals: [u64; QUOTIENT_CHUNKS] = core::array::from_fn(|c| q_lde[c][pos]);
+            let vals: [u64; QUOTIENT_CHUNKS * 2] = [
+                q_lde_c0[0][pos],
+                q_lde_c1[0][pos],
+                q_lde_c0[1][pos],
+                q_lde_c1[1][pos],
+                q_lde_c0[2][pos],
+                q_lde_c1[2][pos],
+            ];
             hash_u64_slice_leaf(b"rln-quotient-leaf\0", &vals)
         })
         .collect();
@@ -1438,84 +1902,87 @@ pub fn prove_rln(
     let quotient_root = q_tree.root();
 
     transcript.absorb(b"quotient_root", &quotient_root);
-    let z = transcript.squeeze_ood_point();
+    let z = transcript.squeeze_ood_point_fp2();
     let w_trace = gf_root_of_unity(TRACE_LEN);
-    let z_next = gf_mul(z, w_trace);
+    let z_next = fp2_scale(z, w_trace);
 
-    let ood_trace_cur: [u64; TRACE_WIDTH] =
-        core::array::from_fn(|c| eval_poly(&trace_coeffs[c], z));
-    let ood_trace_next: [u64; TRACE_WIDTH] =
-        core::array::from_fn(|c| eval_poly(&trace_coeffs[c], z_next));
-    let ood_quotient: [u64; QUOTIENT_CHUNKS] =
-        core::array::from_fn(|c| eval_poly(&q_chunk_coeffs[c], z));
+    let ood_trace_cur: [Fp2; TRACE_WIDTH] =
+        core::array::from_fn(|c| eval_poly_fp2(&trace_coeffs[c], z));
+    let ood_trace_next: [Fp2; TRACE_WIDTH] =
+        core::array::from_fn(|c| eval_poly_fp2(&trace_coeffs[c], z_next));
+    let ood_quotient: [Fp2; QUOTIENT_CHUNKS] = core::array::from_fn(|c| {
+        let e0 = eval_poly_fp2(&q_c0_chunks[c], z);
+        let e1 = eval_poly_fp2(&q_c1_chunks[c], z);
+        fp2_add(e0, fp2_mul([0, 1], e1))
+    });
 
-    let mut ood_bytes = Vec::with_capacity(NUM_DEEP_TERMS * 8);
+    let mut ood_bytes = Vec::with_capacity(NUM_DEEP_TERMS * 16);
     for &v in &ood_trace_cur {
-        ood_bytes.extend_from_slice(&v.to_le_bytes());
+        ood_bytes.extend_from_slice(&v[0].to_le_bytes());
+        ood_bytes.extend_from_slice(&v[1].to_le_bytes());
     }
     for &v in &ood_trace_next {
-        ood_bytes.extend_from_slice(&v.to_le_bytes());
+        ood_bytes.extend_from_slice(&v[0].to_le_bytes());
+        ood_bytes.extend_from_slice(&v[1].to_le_bytes());
     }
     for &v in &ood_quotient {
-        ood_bytes.extend_from_slice(&v.to_le_bytes());
+        ood_bytes.extend_from_slice(&v[0].to_le_bytes());
+        ood_bytes.extend_from_slice(&v[1].to_le_bytes());
     }
     transcript.absorb(b"ood_evals", &ood_bytes);
-    let beta = transcript.squeeze_fe(b"beta");
+    let beta = transcript.squeeze_fp2(b"beta");
 
-    // Precompute beta powers
-    let mut beta_pows = [0u64; NUM_DEEP_TERMS];
-    let mut bp = 1u64;
+    // Precompute beta powers in F_{p^2}
+    let mut beta_pows = [FP2_ZERO; NUM_DEEP_TERMS];
+    let mut bp = FP2_ONE;
     for slot in beta_pows.iter_mut() {
         *slot = bp;
-        bp = gf_mul(bp, beta);
+        bp = fp2_mul(bp, beta);
     }
 
-    // Build DEEP polynomial evaluations on LDE_LEN = 4096
+    // Build DEEP polynomial evaluations on LDE_LEN = 4096 in F_{p^2}
     let w_lde = gf_root_of_unity(LDE_LEN);
-    let mut xs = Vec::with_capacity(LDE_LEN);
     let mut denom_z = Vec::with_capacity(LDE_LEN);
     let mut denom_z_next = Vec::with_capacity(LDE_LEN);
     let mut cur_x = COSET_SHIFT;
     for _ in 0..LDE_LEN {
-        xs.push(cur_x);
-        denom_z.push(gf_sub(cur_x, z));
-        denom_z_next.push(gf_sub(cur_x, z_next));
+        denom_z.push(fp2_sub(fp2_from_base(cur_x), z));
+        denom_z_next.push(fp2_sub(fp2_from_base(cur_x), z_next));
         cur_x = gf_mul(cur_x, w_lde);
     }
-    let inv_z = batch_inv(&denom_z)?;
-    let inv_z_next = batch_inv(&denom_z_next)?;
+    let inv_z = fp2_batch_inv(&denom_z)?;
+    let inv_z_next = fp2_batch_inv(&denom_z_next)?;
 
-    let mut fri_layer = vec![0u64; LDE_LEN];
+    let mut fri_layer = vec![FP2_ZERO; LDE_LEN];
     for pos in 0..LDE_LEN {
-        let mut num_z = 0u64;
-        let mut num_z_next = 0u64;
+        let mut num_z = FP2_ZERO;
+        let mut num_z_next = FP2_ZERO;
         for c in 0..TRACE_WIDTH {
-            num_z = gf_add(
-                num_z,
-                gf_mul(beta_pows[c], gf_sub(trace_lde[c][pos], ood_trace_cur[c])),
-            );
-            num_z_next = gf_add(
+            let tv = fp2_from_base(trace_lde[c][pos]);
+            num_z = fp2_add(num_z, fp2_mul(beta_pows[c], fp2_sub(tv, ood_trace_cur[c])));
+            num_z_next = fp2_add(
                 num_z_next,
-                gf_mul(
+                fp2_mul(
                     beta_pows[TRACE_WIDTH + c],
-                    gf_sub(trace_lde[c][pos], ood_trace_next[c]),
+                    fp2_sub(tv, ood_trace_next[c]),
                 ),
             );
         }
         for c in 0..QUOTIENT_CHUNKS {
-            num_z = gf_add(
+            let qv: Fp2 = [q_lde_c0[c][pos], q_lde_c1[c][pos]];
+            num_z = fp2_add(
                 num_z,
-                gf_mul(
-                    beta_pows[TRACE_WIDTH * 2 + c],
-                    gf_sub(q_lde[c][pos], ood_quotient[c]),
-                ),
+                fp2_mul(beta_pows[TRACE_WIDTH * 2 + c], fp2_sub(qv, ood_quotient[c])),
             );
         }
-        fri_layer[pos] = gf_add(gf_mul(num_z, inv_z[pos]), gf_mul(num_z_next, inv_z_next[pos]));
+        fri_layer[pos] = fp2_add(
+            fp2_mul(num_z, inv_z[pos]),
+            fp2_mul(num_z_next, inv_z_next[pos]),
+        );
     }
 
-    // FRI commit phase (9 rounds: 4096 -> 8)
-    let mut fri_layers_evals: Vec<Vec<u64>> = Vec::with_capacity(FRI_ROUNDS);
+    // FRI commit phase over F_{p^2} (9 rounds: 4096 -> 8)
+    let mut fri_layers_evals: Vec<Vec<Fp2>> = Vec::with_capacity(FRI_ROUNDS);
     let mut fri_trees: Vec<StarkMerkleTree> = Vec::with_capacity(FRI_ROUNDS);
     let mut fri_roots: Vec<[u8; 32]> = Vec::with_capacity(FRI_ROUNDS);
 
@@ -1524,14 +1991,17 @@ pub fn prove_rln(
         let len = fri_layer.len();
         let half = len / 2;
         let pair_leaves: Vec<[u8; 32]> = (0..half)
-            .map(|i| hash_u64_slice_leaf(b"rln-fri-pair\0", &[fri_layer[i], fri_layer[i + half]]))
+            .map(|i| {
+                let v0 = fri_layer[i];
+                let v1 = fri_layer[i + half];
+                hash_u64_slice_leaf(b"rln-fri-pair\0", &[v0[0], v0[1], v1[0], v1[1]])
+            })
             .collect();
         let tree = StarkMerkleTree::from_leaves(pair_leaves);
         let root = tree.root();
         transcript.absorb(format!("fri_root:{r}").as_bytes(), &root);
-        let fri_alpha = transcript.squeeze_fe(format!("fri_alpha:{r}").as_bytes());
+        let fri_alpha = transcript.squeeze_fp2(format!("fri_alpha:{r}").as_bytes());
 
-        // Precompute x_i = domain_offset * w_len^i for i in 0..half
         let w_r = gf_root_of_unity(len);
         let mut rx = Vec::with_capacity(half);
         let mut x_i = domain_offset;
@@ -1541,13 +2011,13 @@ pub fn prove_rln(
         }
         let inv_rx = batch_inv(&rx)?;
 
-        let mut next_layer = vec![0u64; half];
+        let mut next_layer = vec![FP2_ZERO; half];
         for i in 0..half {
             let v0 = fri_layer[i];
             let v1 = fri_layer[i + half];
-            let f_even = gf_mul(gf_add(v0, v1), INV_2);
-            let f_odd = gf_mul(gf_mul(gf_sub(v0, v1), INV_2), inv_rx[i]);
-            next_layer[i] = gf_add(f_even, gf_mul(fri_alpha, f_odd));
+            let f_even = fp2_scale(fp2_add(v0, v1), INV_2);
+            let f_odd = fp2_scale(fp2_sub(v0, v1), gf_mul(INV_2, inv_rx[i]));
+            next_layer[i] = fp2_add(f_even, fp2_mul(fri_alpha, f_odd));
         }
 
         fri_layers_evals.push(fri_layer);
@@ -1563,50 +2033,49 @@ pub fn prove_rln(
             "FRI final polynomial is not constant",
         ));
     }
-    transcript.absorb_fe(b"fri_final", fri_final);
+    transcript.absorb_fp2(b"fri_final", fri_final);
 
     let pow_nonce = transcript.grind_pow();
-    let query_positions = transcript.squeeze_query_indices();
+    let mut sorted_positions = transcript.squeeze_query_indices();
+    sorted_positions.sort_unstable();
 
-    let mut queries = Vec::with_capacity(NUM_QUERIES);
-    for pos in query_positions {
-        let trace_values: Vec<u64> = (0..TRACE_WIDTH).map(|c| trace_lde[c][pos]).collect();
-        let trace_path: Vec<String> = trace_tree
-            .open(pos)
-            .into_iter()
-            .map(|h| BASE64URL_NOPAD.encode(&h))
-            .collect();
-
-        let quotient_values: Vec<u64> = (0..QUOTIENT_CHUNKS).map(|c| q_lde[c][pos]).collect();
-        let quotient_path: Vec<String> = q_tree
-            .open(pos)
-            .into_iter()
-            .map(|h| BASE64URL_NOPAD.encode(&h))
-            .collect();
-
-        let mut fri_openings = Vec::with_capacity(FRI_ROUNDS);
-        let mut idx = pos;
-        for r in 0..FRI_ROUNDS {
-            let half = fri_layers_evals[r].len() / 2;
-            let pair_idx = idx % half;
-            let v0 = fri_layers_evals[r][pair_idx];
-            let v1 = fri_layers_evals[r][pair_idx + half];
-            let path = fri_trees[r]
-                .open(pair_idx)
-                .into_iter()
-                .map(|h| BASE64URL_NOPAD.encode(&h))
-                .collect();
-            fri_openings.push(FriRoundOpening { v0, v1, path });
-            idx = pair_idx;
+    let mut trace_packed = Vec::with_capacity(NUM_QUERIES * TRACE_WIDTH);
+    let mut quotient_packed = Vec::with_capacity(NUM_QUERIES * QUOTIENT_CHUNKS * 2);
+    for &pos in &sorted_positions {
+        for c in 0..TRACE_WIDTH {
+            trace_packed.push(trace_lde[c][pos]);
         }
+        for c in 0..QUOTIENT_CHUNKS {
+            quotient_packed.push(q_lde_c0[c][pos]);
+            quotient_packed.push(q_lde_c1[c][pos]);
+        }
+    }
+    let trace_proof = encode_hashes_b64url(&trace_tree.open_batch(&sorted_positions));
+    let quotient_proof = encode_hashes_b64url(&q_tree.open_batch(&sorted_positions));
 
-        queries.push(RlnQueryOpening {
-            trace_values,
-            trace_path,
-            quotient_values,
-            quotient_path,
-            fri_layers: fri_openings,
+    let mut fri_openings = Vec::with_capacity(FRI_ROUNDS);
+    let mut active_indices = sorted_positions;
+    for r in 0..FRI_ROUNDS {
+        let half = fri_layers_evals[r].len() / 2;
+        let mut pair_indices: Vec<usize> = active_indices.iter().map(|&idx| idx % half).collect();
+        pair_indices.sort_unstable();
+        pair_indices.dedup();
+
+        let mut pairs_packed = Vec::with_capacity(pair_indices.len() * 4);
+        for &pidx in &pair_indices {
+            let v0 = fri_layers_evals[r][pidx];
+            let v1 = fri_layers_evals[r][pidx + half];
+            pairs_packed.push(v0[0]);
+            pairs_packed.push(v0[1]);
+            pairs_packed.push(v1[0]);
+            pairs_packed.push(v1[1]);
+        }
+        let proof = encode_hashes_b64url(&fri_trees[r].open_batch(&pair_indices));
+        fri_openings.push(FriLayerBatchOpening {
+            pairs_b64: encode_u64s_b64url(&pairs_packed),
+            proof,
         });
+        active_indices = pair_indices;
     }
 
     Ok(AttestedRlnProof {
@@ -1623,7 +2092,11 @@ pub fn prove_rln(
             .collect(),
         fri_final,
         pow_nonce,
-        queries,
+        trace_values_b64: encode_u64s_b64url(&trace_packed),
+        trace_proof,
+        quotient_values_b64: encode_u64s_b64url(&quotient_packed),
+        quotient_proof,
+        fri_openings,
     })
 }
 
@@ -1639,18 +2112,8 @@ fn decode_hash32(b64: &str) -> Result<[u8; 32], RlnError> {
         .map_err(|_| RlnError::InvalidProof("hash must be 32 bytes"))
 }
 
-fn decode_path(encoded: &[String], expected_len: usize) -> Result<Vec<[u8; 32]>, RlnError> {
-    if encoded.len() != expected_len {
-        return Err(RlnError::InvalidProof("unexpected merkle path depth"));
-    }
-    let mut out = Vec::with_capacity(expected_len);
-    for item in encoded {
-        out.push(decode_hash32(item)?);
-    }
-    Ok(out)
-}
-
-/// Verifies an `AttestedRlnProof` completely offline in O(log N) time.
+/// Verifies an `AttestedRlnProof` completely offline in O(log N) time with
+/// >= 128-bit `F_{p^2}` DEEP-ALI + FRI soundness (40 queries + 12-bit PoW).
 pub fn verify_rln(proof: &AttestedRlnProof) -> Result<(), RlnError> {
     if proof.version != RLN_PROTOCOL_VERSION {
         return Err(RlnError::InvalidProof("unsupported protocol version"));
@@ -1661,7 +2124,7 @@ pub fn verify_rln(proof: &AttestedRlnProof) -> Result<(), RlnError> {
         || !fe4_valid(&pub_in.msg_m)
         || !fe4_valid(&pub_in.share_y)
         || !fe4_valid(&pub_in.nullifier)
-        || proof.fri_final >= GOLDILOCKS_PRIME
+        || !fp2_valid(proof.fri_final)
     {
         return Err(RlnError::InvalidProof("public input out of range"));
     }
@@ -1669,13 +2132,13 @@ pub fn verify_rln(proof: &AttestedRlnProof) -> Result<(), RlnError> {
         || proof.ood_trace_next.len() != TRACE_WIDTH
         || proof.ood_quotient.len() != QUOTIENT_CHUNKS
         || proof.fri_roots.len() != FRI_ROUNDS
-        || proof.queries.len() != NUM_QUERIES
+        || proof.fri_openings.len() != FRI_ROUNDS
     {
         return Err(RlnError::InvalidProof("malformed proof dimensions"));
     }
-    if proof.ood_trace_cur.iter().any(|&v| v >= GOLDILOCKS_PRIME)
-        || proof.ood_trace_next.iter().any(|&v| v >= GOLDILOCKS_PRIME)
-        || proof.ood_quotient.iter().any(|&v| v >= GOLDILOCKS_PRIME)
+    if proof.ood_trace_cur.iter().any(|&v| !fp2_valid(v))
+        || proof.ood_trace_next.iter().any(|&v| !fp2_valid(v))
+        || proof.ood_quotient.iter().any(|&v| !fp2_valid(v))
     {
         return Err(RlnError::InvalidProof("OOD value out of range"));
     }
@@ -1689,177 +2152,206 @@ pub fn verify_rln(proof: &AttestedRlnProof) -> Result<(), RlnError> {
 
     let mut transcript = Transcript::new(pub_in);
     transcript.absorb(b"trace_root", &trace_root);
-    let alpha = transcript.squeeze_fe(b"alpha");
+    let alpha = transcript.squeeze_fp2(b"alpha");
     transcript.absorb(b"quotient_root", &quotient_root);
-    let z = transcript.squeeze_ood_point();
+    let z = transcript.squeeze_ood_point_fp2();
     let w_trace = gf_root_of_unity(TRACE_LEN);
-    let z_next = gf_mul(z, w_trace);
+    let z_next = fp2_scale(z, w_trace);
 
-    // Verify DEEP-ALI out-of-domain AIR constraint identity at z
-    let ood_cur: [u64; TRACE_WIDTH] = proof
+    // Verify DEEP-ALI out-of-domain AIR constraint identity at z ∈ F_{p^2} \ F_p
+    let ood_cur: [Fp2; TRACE_WIDTH] = proof
         .ood_trace_cur
         .as_slice()
         .try_into()
         .expect("checked length");
-    let ood_next: [u64; TRACE_WIDTH] = proof
+    let ood_next: [Fp2; TRACE_WIDTH] = proof
         .ood_trace_next
         .as_slice()
         .try_into()
         .expect("checked length");
-    let ood_q: [u64; QUOTIENT_CHUNKS] = proof
+    let ood_q: [Fp2; QUOTIENT_CHUNKS] = proof
         .ood_quotient
         .as_slice()
         .try_into()
         .expect("checked length");
 
     let prep = PreprocessedAir::build();
-    let prep_z = prep.eval_at(z);
+    let prep_z = prep.eval_at_fp2(z);
     let row_pts = boundary_row_points();
     let expected_comp_z =
-        evaluate_composition_point(z, &ood_cur, &ood_next, &prep_z, pub_in, alpha, &row_pts)?;
+        evaluate_composition_point_fp2(z, &ood_cur, &ood_next, &prep_z, pub_in, alpha, &row_pts)?;
 
-    let z_n = gf_pow(z, TRACE_LEN as u64);
-    let z_2n = gf_mul(z_n, z_n);
-    let claimed_comp_z = gf_add(
-        gf_add(ood_q[0], gf_mul(z_n, ood_q[1])),
-        gf_mul(z_2n, ood_q[2]),
+    let z_n = fp2_pow(z, TRACE_LEN as u64);
+    let z_2n = fp2_mul(z_n, z_n);
+    let claimed_comp_z = fp2_add(
+        fp2_add(ood_q[0], fp2_mul(z_n, ood_q[1])),
+        fp2_mul(z_2n, ood_q[2]),
     );
     if expected_comp_z != claimed_comp_z {
         return Err(RlnError::InvalidProof("OOD composition mismatch"));
     }
 
-    let mut ood_bytes = Vec::with_capacity(NUM_DEEP_TERMS * 8);
+    let mut ood_bytes = Vec::with_capacity(NUM_DEEP_TERMS * 16);
     for &v in &ood_cur {
-        ood_bytes.extend_from_slice(&v.to_le_bytes());
+        ood_bytes.extend_from_slice(&v[0].to_le_bytes());
+        ood_bytes.extend_from_slice(&v[1].to_le_bytes());
     }
     for &v in &ood_next {
-        ood_bytes.extend_from_slice(&v.to_le_bytes());
+        ood_bytes.extend_from_slice(&v[0].to_le_bytes());
+        ood_bytes.extend_from_slice(&v[1].to_le_bytes());
     }
     for &v in &ood_q {
-        ood_bytes.extend_from_slice(&v.to_le_bytes());
+        ood_bytes.extend_from_slice(&v[0].to_le_bytes());
+        ood_bytes.extend_from_slice(&v[1].to_le_bytes());
     }
     transcript.absorb(b"ood_evals", &ood_bytes);
-    let beta = transcript.squeeze_fe(b"beta");
+    let beta = transcript.squeeze_fp2(b"beta");
 
-    let mut beta_pows = [0u64; NUM_DEEP_TERMS];
-    let mut bp = 1u64;
+    let mut beta_pows = [FP2_ZERO; NUM_DEEP_TERMS];
+    let mut bp = FP2_ONE;
     for slot in beta_pows.iter_mut() {
         *slot = bp;
-        bp = gf_mul(bp, beta);
+        bp = fp2_mul(bp, beta);
     }
 
-    let mut fri_alphas = [0u64; FRI_ROUNDS];
+    let mut fri_alphas = [FP2_ZERO; FRI_ROUNDS];
     for (r, root) in fri_roots.iter().enumerate() {
         transcript.absorb(format!("fri_root:{r}").as_bytes(), root);
-        fri_alphas[r] = transcript.squeeze_fe(format!("fri_alpha:{r}").as_bytes());
+        fri_alphas[r] = transcript.squeeze_fp2(format!("fri_alpha:{r}").as_bytes());
     }
-    transcript.absorb_fe(b"fri_final", proof.fri_final);
+    transcript.absorb_fp2(b"fri_final", proof.fri_final);
 
     if !transcript.verify_pow(proof.pow_nonce) {
         return Err(RlnError::InvalidProof("invalid FRI PoW nonce"));
     }
-    let query_positions = transcript.squeeze_query_indices();
+    let mut sorted_positions = transcript.squeeze_query_indices();
+    sorted_positions.sort_unstable();
 
+    // Verify deduplicated trace and quotient Merkle multiproofs
+    let trace_packed = decode_u64s_b64url(&proof.trace_values_b64, NUM_QUERIES * TRACE_WIDTH)?;
+    let trace_siblings = decode_hashes_b64url(&proof.trace_proof)?;
+    let trace_leaves: Vec<(usize, [u8; 32])> = sorted_positions
+        .iter()
+        .enumerate()
+        .map(|(i, &pos)| {
+            let row = &trace_packed[i * TRACE_WIDTH..(i + 1) * TRACE_WIDTH];
+            (pos, hash_u64_slice_leaf(b"rln-trace-leaf\0", row))
+        })
+        .collect();
+    if !verify_stark_merkle_batch(&trace_root, LDE_LEN, &trace_leaves, &trace_siblings) {
+        return Err(RlnError::InvalidProof("invalid trace merkle path"));
+    }
+
+    let q_width = QUOTIENT_CHUNKS * 2;
+    let quotient_packed = decode_u64s_b64url(&proof.quotient_values_b64, NUM_QUERIES * q_width)?;
+    let quotient_siblings = decode_hashes_b64url(&proof.quotient_proof)?;
+    let quotient_leaves: Vec<(usize, [u8; 32])> = sorted_positions
+        .iter()
+        .enumerate()
+        .map(|(i, &pos)| {
+            let row = &quotient_packed[i * q_width..(i + 1) * q_width];
+            (pos, hash_u64_slice_leaf(b"rln-quotient-leaf\0", row))
+        })
+        .collect();
+    if !verify_stark_merkle_batch(&quotient_root, LDE_LEN, &quotient_leaves, &quotient_siblings) {
+        return Err(RlnError::InvalidProof("invalid quotient merkle path"));
+    }
+
+    // Compute initial DEEP polynomial evaluations in F_{p^2} at all 40 sorted query points
     let w_lde = gf_root_of_unity(LDE_LEN);
-    let lde_depth = LDE_LEN.trailing_zeros() as usize; // 12
-
-    for (q_idx, pos) in query_positions.into_iter().enumerate() {
-        let q = &proof.queries[q_idx];
-        if q.trace_values.len() != TRACE_WIDTH
-            || q.quotient_values.len() != QUOTIENT_CHUNKS
-            || q.fri_layers.len() != FRI_ROUNDS
-        {
-            return Err(RlnError::InvalidProof("malformed query opening"));
-        }
-        if q.trace_values.iter().any(|&v| v >= GOLDILOCKS_PRIME)
-            || q.quotient_values.iter().any(|&v| v >= GOLDILOCKS_PRIME)
-        {
-            return Err(RlnError::InvalidProof("query value out of range"));
-        }
-
-        let t_path = decode_path(&q.trace_path, lde_depth)?;
-        let t_leaf = hash_u64_slice_leaf(b"rln-trace-leaf\0", &q.trace_values);
-        if !verify_stark_merkle(&trace_root, t_leaf, pos, &t_path) {
-            return Err(RlnError::InvalidProof("invalid trace merkle path"));
-        }
-
-        let q_path = decode_path(&q.quotient_path, lde_depth)?;
-        let q_leaf = hash_u64_slice_leaf(b"rln-quotient-leaf\0", &q.quotient_values);
-        if !verify_stark_merkle(&quotient_root, q_leaf, pos, &q_path) {
-            return Err(RlnError::InvalidProof("invalid quotient merkle path"));
-        }
-
-        // Compute expected DEEP polynomial value at x = g * w_lde^pos
+    let mut active_map: Vec<(usize, Fp2)> = Vec::with_capacity(NUM_QUERIES);
+    for (i, &pos) in sorted_positions.iter().enumerate() {
+        let t_row = &trace_packed[i * TRACE_WIDTH..(i + 1) * TRACE_WIDTH];
+        let q_row = &quotient_packed[i * q_width..(i + 1) * q_width];
         let x = gf_mul(COSET_SHIFT, gf_pow(w_lde, pos as u64));
-        let inv_x_z =
-            gf_inv(gf_sub(x, z)).ok_or(RlnError::InvalidProof("query point collided with z"))?;
-        let inv_x_zn = gf_inv(gf_sub(x, z_next))
+        let inv_x_z = fp2_inv(fp2_sub(fp2_from_base(x), z))
+            .ok_or(RlnError::InvalidProof("query point collided with z"))?;
+        let inv_x_zn = fp2_inv(fp2_sub(fp2_from_base(x), z_next))
             .ok_or(RlnError::InvalidProof("query point collided with z*w"))?;
 
-        let mut num_z = 0u64;
-        let mut num_zn = 0u64;
+        let mut num_z = FP2_ZERO;
+        let mut num_zn = FP2_ZERO;
         for c in 0..TRACE_WIDTH {
-            num_z = gf_add(
-                num_z,
-                gf_mul(beta_pows[c], gf_sub(q.trace_values[c], ood_cur[c])),
-            );
-            num_zn = gf_add(
+            let tv = fp2_from_base(t_row[c]);
+            num_z = fp2_add(num_z, fp2_mul(beta_pows[c], fp2_sub(tv, ood_cur[c])));
+            num_zn = fp2_add(
                 num_zn,
-                gf_mul(
-                    beta_pows[TRACE_WIDTH + c],
-                    gf_sub(q.trace_values[c], ood_next[c]),
-                ),
+                fp2_mul(beta_pows[TRACE_WIDTH + c], fp2_sub(tv, ood_next[c])),
             );
         }
         for c in 0..QUOTIENT_CHUNKS {
-            num_z = gf_add(
+            let qv: Fp2 = [q_row[c * 2], q_row[c * 2 + 1]];
+            num_z = fp2_add(
                 num_z,
-                gf_mul(
-                    beta_pows[TRACE_WIDTH * 2 + c],
-                    gf_sub(q.quotient_values[c], ood_q[c]),
-                ),
+                fp2_mul(beta_pows[TRACE_WIDTH * 2 + c], fp2_sub(qv, ood_q[c])),
             );
         }
-        let mut expected_val = gf_add(gf_mul(num_z, inv_x_z), gf_mul(num_zn, inv_x_zn));
+        let deep_val = fp2_add(fp2_mul(num_z, inv_x_z), fp2_mul(num_zn, inv_x_zn));
+        active_map.push((pos, deep_val));
+    }
 
-        // Verify all 9 FRI folding rounds down to fri_final
-        let mut idx = pos;
-        let mut domain_offset = COSET_SHIFT;
-        let mut layer_len = LDE_LEN;
-        for r in 0..FRI_ROUNDS {
-            let half = layer_len / 2;
-            let pair_idx = idx % half;
-            let is_second = idx >= half;
-            let layer = &q.fri_layers[r];
-            if layer.v0 >= GOLDILOCKS_PRIME || layer.v1 >= GOLDILOCKS_PRIME {
-                return Err(RlnError::InvalidProof("FRI value out of range"));
-            }
+    // Verify all 9 FRI folding rounds over F_{p^2} down to fri_final
+    let mut domain_offset = COSET_SHIFT;
+    let mut layer_len = LDE_LEN;
+    for r in 0..FRI_ROUNDS {
+        let half = layer_len / 2;
+        let mut pair_indices: Vec<usize> = active_map.iter().map(|&(idx, _)| idx % half).collect();
+        pair_indices.sort_unstable();
+        pair_indices.dedup();
 
-            let pair_depth = half.trailing_zeros() as usize;
-            let f_path = decode_path(&layer.path, pair_depth)?;
-            let f_leaf = hash_u64_slice_leaf(b"rln-fri-pair\0", &[layer.v0, layer.v1]);
-            if !verify_stark_merkle(&fri_roots[r], f_leaf, pair_idx, &f_path) {
-                return Err(RlnError::InvalidProof("invalid FRI merkle path"));
-            }
+        let opening = &proof.fri_openings[r];
+        let pairs_packed = decode_u64s_b64url(&opening.pairs_b64, pair_indices.len() * 4)?;
+        let fri_siblings = decode_hashes_b64url(&opening.proof)?;
 
-            let actual_val = if is_second { layer.v1 } else { layer.v0 };
-            if actual_val != expected_val {
-                return Err(RlnError::InvalidProof("FRI consistency mismatch"));
-            }
-
-            let w_r = gf_root_of_unity(layer_len);
-            let x_i = gf_mul(domain_offset, gf_pow(w_r, pair_idx as u64));
-            let inv_xi = gf_inv(x_i).ok_or(RlnError::InvalidProof("zero domain point"))?;
-            let f_even = gf_mul(gf_add(layer.v0, layer.v1), INV_2);
-            let f_odd = gf_mul(gf_mul(gf_sub(layer.v0, layer.v1), INV_2), inv_xi);
-            expected_val = gf_add(f_even, gf_mul(fri_alphas[r], f_odd));
-
-            idx = pair_idx;
-            domain_offset = gf_mul(domain_offset, domain_offset);
-            layer_len = half;
+        let fri_leaves: Vec<(usize, [u8; 32])> = pair_indices
+            .iter()
+            .enumerate()
+            .map(|(k, &pidx)| {
+                let slice = &pairs_packed[k * 4..(k + 1) * 4];
+                (pidx, hash_u64_slice_leaf(b"rln-fri-pair\0", slice))
+            })
+            .collect();
+        if !verify_stark_merkle_batch(&fri_roots[r], half, &fri_leaves, &fri_siblings) {
+            return Err(RlnError::InvalidProof("invalid FRI merkle path"));
         }
 
-        if expected_val != proof.fri_final {
+        // Check consistency for every active index against opened (v0, v1)
+        for &(idx, exp_val) in &active_map {
+            let pair_idx = idx % half;
+            let k = pair_indices
+                .binary_search(&pair_idx)
+                .map_err(|_| RlnError::InvalidProof("missing FRI pair opening"))?;
+            let actual_val: Fp2 = if idx >= half {
+                [pairs_packed[k * 4 + 2], pairs_packed[k * 4 + 3]]
+            } else {
+                [pairs_packed[k * 4], pairs_packed[k * 4 + 1]]
+            };
+            if actual_val != exp_val {
+                return Err(RlnError::InvalidProof("FRI consistency mismatch"));
+            }
+        }
+
+        // Fold each unique opened pair into the next FRI round
+        let w_r = gf_root_of_unity(layer_len);
+        let mut next_active = Vec::with_capacity(pair_indices.len());
+        for (k, &pidx) in pair_indices.iter().enumerate() {
+            let v0: Fp2 = [pairs_packed[k * 4], pairs_packed[k * 4 + 1]];
+            let v1: Fp2 = [pairs_packed[k * 4 + 2], pairs_packed[k * 4 + 3]];
+            let x_i = gf_mul(domain_offset, gf_pow(w_r, pidx as u64));
+            let inv_xi = gf_inv(x_i).ok_or(RlnError::InvalidProof("zero domain point"))?;
+            let f_even = fp2_scale(fp2_add(v0, v1), INV_2);
+            let f_odd = fp2_scale(fp2_sub(v0, v1), gf_mul(INV_2, inv_xi));
+            let folded = fp2_add(f_even, fp2_mul(fri_alphas[r], f_odd));
+            next_active.push((pidx, folded));
+        }
+
+        active_map = next_active;
+        domain_offset = gf_mul(domain_offset, domain_offset);
+        layer_len = half;
+    }
+
+    for &(_, final_val) in &active_map {
+        if final_val != proof.fri_final {
             return Err(RlnError::InvalidProof("FRI final constant mismatch"));
         }
     }
@@ -1990,6 +2482,24 @@ mod tests {
     }
 
     #[test]
+    fn fp2_quadratic_extension_invariants() {
+        // Verify 7 is a quadratic non-residue mod Goldilocks prime p
+        assert_eq!(
+            gf_pow(FP2_NON_RESIDUE, (GOLDILOCKS_PRIME - 1) / 2),
+            GOLDILOCKS_PRIME - 1
+        );
+        let a: Fp2 = [123456789012345, 987654321098765];
+        let b: Fp2 = [555555555555555, 777777777777777];
+        let inv_a = fp2_inv(a).expect("nonzero Fp2 element is invertible");
+        assert_eq!(fp2_mul(a, inv_a), FP2_ONE);
+        assert_eq!(fp2_inv(FP2_ZERO), None);
+        // (a * b) * a^-1 == b
+        assert_eq!(fp2_mul(fp2_mul(a, b), inv_a), b);
+        // w^2 == 7
+        assert_eq!(fp2_mul([0, 1], [0, 1]), [FP2_NON_RESIDUE, 0]);
+    }
+
+    #[test]
     fn end_to_end_zk_stark_prove_verify_and_tamper_rejection() {
         let s0 = sample_secret(10);
         let s1 = sample_secret(11);
@@ -2011,7 +2521,22 @@ mod tests {
         };
 
         let proof = prove_rln(&witness, &root, &scope, &msg).expect("prove_rln");
+        assert_eq!(proof.version, RLN_PROTOCOL_VERSION);
         verify_rln(&proof).expect("verify_rln");
+
+        // Verify compact batch multiproof + FRI round count stay within compact budget
+        assert_eq!(proof.fri_roots.len(), FRI_ROUNDS);
+        assert_eq!(proof.fri_openings.len(), FRI_ROUNDS);
+        assert!(
+            proof.trace_values_b64.len() < 40_000,
+            "v2 AttestedRln trace values exceeded compact budget: {}",
+            proof.trace_values_b64.len()
+        );
+        assert!(
+            proof.trace_proof.len() < 40_000,
+            "v2 AttestedRln trace Merkle batch exceeded compact budget: {}",
+            proof.trace_proof.len()
+        );
 
         // Tamper nullifier -> must fail
         let mut bad_null = proof.clone();
@@ -2028,15 +2553,33 @@ mod tests {
         bad_root.public_inputs.merkle_root[0] = gf_add(bad_root.public_inputs.merkle_root[0], 1);
         assert!(verify_rln(&bad_root).is_err());
 
-        // Tamper OOD evaluation -> must fail
-        let mut bad_ood = proof.clone();
-        bad_ood.ood_trace_cur[0] = gf_add(bad_ood.ood_trace_cur[0], 1);
-        assert!(verify_rln(&bad_ood).is_err());
+        // Tamper OOD evaluation (both real and imaginary limbs) -> must fail
+        let mut bad_ood0 = proof.clone();
+        bad_ood0.ood_trace_cur[0][0] = gf_add(bad_ood0.ood_trace_cur[0][0], 1);
+        assert!(verify_rln(&bad_ood0).is_err());
+
+        let mut bad_ood1 = proof.clone();
+        bad_ood1.ood_trace_cur[0][1] = gf_add(bad_ood1.ood_trace_cur[0][1], 1);
+        assert!(verify_rln(&bad_ood1).is_err());
+
+        // Tamper FRI final constant -> must fail
+        let mut bad_final = proof.clone();
+        bad_final.fri_final[1] = gf_add(bad_final.fri_final[1], 1);
+        assert!(verify_rln(&bad_final).is_err());
 
         // Tamper FRI PoW nonce -> must fail
         let mut bad_pow = proof.clone();
         bad_pow.pow_nonce = bad_pow.pow_nonce.wrapping_add(1);
         assert!(verify_rln(&bad_pow).is_err());
+
+        // Tamper FRI batch Merkle proof -> must fail
+        let mut bad_fri = proof.clone();
+        let mut raw_p = BASE64URL_NOPAD
+            .decode(bad_fri.fri_openings[0].proof.as_bytes())
+            .unwrap();
+        raw_p[0] ^= 0x01;
+        bad_fri.fri_openings[0].proof = BASE64URL_NOPAD.encode(&raw_p);
+        assert!(verify_rln(&bad_fri).is_err());
     }
 
     #[test]

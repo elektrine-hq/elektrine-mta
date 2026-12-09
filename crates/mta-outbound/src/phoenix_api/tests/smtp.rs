@@ -90,7 +90,6 @@ async fn phoenix_api_status_metrics_dkim_and_starttls_send_e2e() {
         bind_ipv4: None,
         bind_ipv6: None,
         smtp_port_override: Some(mx_port),
-        allow_primary_ephemeral_dkim_rotation: false,
     })
     .unwrap();
 
@@ -217,7 +216,6 @@ async fn phoenix_api_http11_keep_alive_reuses_single_tcp_stream() {
         bind_ipv4: None,
         bind_ipv6: None,
         smtp_port_override: None,
-        allow_primary_ephemeral_dkim_rotation: false,
     })
     .unwrap();
 
@@ -368,7 +366,6 @@ async fn phoenix_api_send_flushes_large_html_over_starttls() {
         bind_ipv4: None,
         bind_ipv6: None,
         smtp_port_override: Some(mx_port),
-        allow_primary_ephemeral_dkim_rotation: false,
     })
     .unwrap();
 
@@ -421,7 +418,6 @@ async fn deliver_to_mx_blocks_non_public_ips() {
         bind_ipv4: None,
         bind_ipv6: None,
         smtp_port_override: None,
-        allow_primary_ephemeral_dkim_rotation: false,
     })
     .unwrap();
 
@@ -1264,6 +1260,35 @@ fn dane_dnssec_proof_secure_and_ehlo_starttls() {
 
     let valid_last = vec!["250-mx.example.com".to_string(), "250 starttls".to_string()];
     assert!(ehlo_advertises_starttls(&valid_last));
+
+    // Implicit MX absence MUST NOT blindly set AD=true without local DNSSEC proof.
+    use hickory_resolver::net::{DnsError, NetError, NoRecords};
+    use hickory_resolver::proto::op::{Query, ResponseCode};
+    use hickory_resolver::proto::rr::rdata::SOA;
+    let query = Query::query(Name::from_ascii("implicit.example.").unwrap(), RecordType::MX);
+    let mut nr = NoRecords::new(query.clone(), ResponseCode::NoError);
+    let unsigned_err = NetError::from(DnsError::NoRecordsFound(nr.clone()));
+    assert!(!implicit_mx_absence_dnssec_authenticated(&unsigned_err, false));
+    assert!(!implicit_mx_absence_dnssec_authenticated(&unsigned_err, true));
+
+    let mut secure_soa = Record::from_rdata(
+        Name::from_ascii("implicit.example.").unwrap(),
+        300,
+        SOA::new(
+            Name::from_ascii("ns1.implicit.example.").unwrap(),
+            Name::from_ascii("hostmaster.implicit.example.").unwrap(),
+            1,
+            3600,
+            600,
+            86400,
+            300,
+        ),
+    );
+    secure_soa.proof = Proof::Secure;
+    nr.soa = Some(Box::new(secure_soa));
+    let proven_err = NetError::from(DnsError::NoRecordsFound(nr));
+    assert!(implicit_mx_absence_dnssec_authenticated(&proven_err, true));
+    assert!(!implicit_mx_absence_dnssec_authenticated(&proven_err, false));
 }
 
 #[tokio::test]
@@ -1755,6 +1780,11 @@ async fn med2_null_mx_returns_5xx_and_implicit_mx_enforces_dane_tlsa() {
                     // Empty MX (implicit-MX) with AD=1.
                     resp.metadata.response_code = ResponseCode::NoError;
                     resp.metadata.authentic_data = true;
+                } else if qname == "implicit-unsigned.example." && q.query_type() == RecordType::MX
+                {
+                    // Empty MX (implicit-MX) with AD=0 MUST NOT be treated as DNSSEC-authenticated.
+                    resp.metadata.response_code = ResponseCode::NoError;
+                    resp.metadata.authentic_data = false;
                 } else if qname == "_25._tcp.implicit-dane.example."
                     && q.query_type() == RecordType::TLSA
                 {
@@ -1809,6 +1839,10 @@ async fn med2_null_mx_returns_5xx_and_implicit_mx_enforces_dane_tlsa() {
         matches!(implicit_res, Err(DispatcherError::RemoteTempDeferral4xx(ref m)) if m.contains("TLSA lookup")),
         "expected implicit-MX TLSA SERVFAIL fail-closed deferral, got: {implicit_res:?}"
     );
+
+    // 3. Unsigned empty MX (AD=0) MUST NOT fabricate implicit_ad=true, whereas AD=1 is verified.
+    assert!(probe_mx_negative_ad_bit(&[dns_addr], "implicit-dane.example").await);
+    assert!(!probe_mx_negative_ad_bit(&[dns_addr], "implicit-unsigned.example").await);
 
     dns_task.abort();
 }

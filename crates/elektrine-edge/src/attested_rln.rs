@@ -1,4 +1,4 @@
-//! Offline Attested RLN (`elektrine-attested-rln-v1`) edge verifier with
+//! Offline Attested RLN (`elektrine-attested-rln-v2`) edge verifier with
 //! bounded in-RAM per-epoch nullifier tracking and automatic Shamir secret
 //! extraction / global commitment slashing.
 //!
@@ -15,7 +15,8 @@
 //! ```
 //! Verifies completely offline inside SEV-SNP edge RAM with zero calls to
 //! origin: checks Ed25519 root-bundle witness signatures, verifies the
-//! Goldilocks Poseidon2-GL12 DEEP-ALI FRI STARK proof (~1.5 ms), binds
+//! >= 128-bit `F_{p^2}` Goldilocks Poseidon2-GL12 DEEP-ALI FRI STARK proof
+//! (40 queries × 3 bits + 12-bit PoW = 132-bit query soundness), binds
 //! `(host, epoch, slot)` and `message`, and automatically recovers the
 //! spammer's 256-bit secret `s` on any same-epoch double-spend.
 
@@ -450,10 +451,14 @@ mod tests {
             slot: 0,
             message: "GET /article/1".to_string(),
         };
-        let hdr1 = format!(
-            "AttestedRLN token=\"{}\"",
-            BASE64URL_NOPAD.encode(serde_json::to_vec(&env1).unwrap().as_slice())
+        let token_b64 = BASE64URL_NOPAD.encode(serde_json::to_vec(&env1).unwrap().as_slice());
+        assert!(
+            token_b64.len() <= MAX_TOKEN_B64_LEN,
+            "v2 AttestedRLN token {} exceeded MAX_TOKEN_B64_LEN ({})",
+            token_b64.len(),
+            MAX_TOKEN_B64_LEN
         );
+        let hdr1 = format!("AttestedRLN token=\"{token_b64}\"");
 
         let verifier = AttestedRlnVerifier::new();
         match verifier.verify_authorization_header(&hdr1, "acme.com", &key_set, now) {

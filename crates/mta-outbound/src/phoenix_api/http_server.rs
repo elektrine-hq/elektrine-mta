@@ -533,20 +533,15 @@ where
                         struct DkimPutReq {
                             selector: String,
                             private_key: String,
-                            #[serde(default)]
-                            #[zeroize(skip)]
-                            ephemeral_rotation: bool,
                         }
                         match serde_json::from_slice::<DkimPutReq>(&body) {
                             Ok(mut put_req) => {
                                 zeroize_with_fence(&mut *body);
-                                let is_ephemeral_rotation = put_req.ephemeral_rotation;
                                 let res = srv
-                                    .upsert_dkim_domain_with_options(
+                                    .upsert_dkim_domain(
                                         &decoded_dom,
                                         &put_req.selector,
                                         &put_req.private_key,
-                                        is_ephemeral_rotation,
                                     )
                                     .await;
                                 put_req.zeroize();
@@ -565,7 +560,6 @@ where
                                                 "host": format!("{}._domainkey.{}", dkim.selector, dkim.domain),
                                                 "public_key": dkim.public_key_pem,
                                                 "value": dkim.dns_txt_value,
-                                                "ephemeral_rotation": is_ephemeral_rotation,
                                             }),
                                             keep_alive,
                                         )
@@ -881,22 +875,6 @@ pub(crate) fn sanitize_selector_name(raw: &str) -> Result<String, String> {
         return Err("invalid DKIM selector".into());
     }
     Ok(s)
-}
-
-/// Validates a daily ephemeral DKIM selector matching `^d[0-9]{8}(-r[0-9]+)?$`.
-pub fn is_valid_ephemeral_dkim_selector(selector: &str) -> bool {
-    let bytes = selector.as_bytes();
-    if bytes.len() < 9 || bytes.len() > 63 || bytes[0] != b'd' {
-        return false;
-    }
-    if !bytes[1..9].iter().all(u8::is_ascii_digit) {
-        return false;
-    }
-    let rest = &bytes[9..];
-    if rest.is_empty() {
-        return true;
-    }
-    rest.len() >= 3 && rest[0] == b'-' && rest[1] == b'r' && rest[2..].iter().all(u8::is_ascii_digit)
 }
 
 pub(crate) fn percent_decode_str(input: &str) -> String {

@@ -66,9 +66,10 @@ services:
     depends_on:
       host-swap-guard:
         condition: service_completed_successfully
+    # Point at a local DoT-capable resolver via ELEKTRINE_DNS_PRIMARY/SECONDARY when available.
     dns:
-      - 1.1.1.1
-      - 9.9.9.9
+      - ${ELEKTRINE_DNS_PRIMARY:-9.9.9.9}
+      - ${ELEKTRINE_DNS_SECONDARY:-1.1.1.1}
     networks:
       - mta_egress
     tmpfs:
@@ -124,7 +125,8 @@ services:
       ELEKTRINE_LEGACY_DKIM_DIRS: /etc/elektrine/legacy-dkim
       ELEKTRINE_DKIM_SELECTOR: ${ELEKTRINE_DKIM_SELECTOR:-default}
       ELEKTRINE_RSPAMD_SOCKET: /run/elektrine/rspamd.sock
-      ELEKTRINE_DNS_SERVERS: ${ELEKTRINE_DNS_SERVERS:-1.1.1.1:53,9.9.9.9:53}
+      # Prefer host systemd-resolved DoT stub (127.0.0.53:53, DNSOverTLS=yes); override in mta-outbound.env if running without local DoT stub.
+      ELEKTRINE_DNS_SERVERS: ${ELEKTRINE_DNS_SERVERS:-127.0.0.53:53}
       ELEKTRINE_DNSSEC_VALIDATE: ${ELEKTRINE_DNSSEC_VALIDATE:-1}
     tmpfs:
       - /tmp:size=16m,mode=1777,nosuid,nodev,noexec

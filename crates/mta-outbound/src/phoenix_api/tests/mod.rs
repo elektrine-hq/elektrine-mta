@@ -170,7 +170,6 @@ pub(super) fn base_test_outbound_cfg(api_key: &str) -> PhoenixOutboundConfig {
         bind_ipv4: None,
         bind_ipv6: None,
         smtp_port_override: None,
-        allow_primary_ephemeral_dkim_rotation: false,
     }
 }
 

@@ -29,9 +29,12 @@ pub const PQ_X3DH_DEFAULT_PAD_FLOOR: usize = 512;
 pub const PQ_X3DH_MAX_PREKEY_ID_LEN: usize = 128;
 pub const PQ_X3DH_MAX_THREAD_ID_LEN: usize = 256;
 
+pub const PQ_X3DH_HEADER_ENVELOPE: &str = "X-Elektrine-PQ-X3DH";
 pub const PQ_X3DH_HEADER_PREKEY_ID: &str = "X-Elektrine-PQ-X3DH-Prekey-ID";
 pub const PQ_X3DH_HEADER_RATCHET_EPOCH: &str = "X-Elektrine-Ratchet-Epoch";
 pub const PQ_X3DH_HEADER_THREAD_ID: &str = "X-Elektrine-Thread-ID";
+pub const PQ_X3DH_ARMOR_BEGIN: &str = "-----BEGIN ELEKTRINE PQ-X3DH MESSAGE-----";
+pub const PQ_X3DH_ARMOR_END: &str = "-----END ELEKTRINE PQ-X3DH MESSAGE-----";
 
 const PQ_X3DH_AAD_DOMAIN: &[u8] = b"elektrine-pq-x3dh-email-aad-v1|";
 const PQ_X3DH_ROOT_SALT: &[u8] = b"elektrine-pq-x3dh-email-salt-v1";
@@ -474,6 +477,35 @@ pub fn inspect_pq_x3dh_envelope(envelope: &[u8]) -> Result<PqX3dhEnvelopeHeader,
         epoch,
         prekey_id,
     })
+}
+
+/// Validates the full unencrypted structural layout of an `EKPQX1` envelope
+/// (header magic, suite kind, epoch invariant, valid `prekey_id`, and minimum
+/// cryptographic header + framed AEAD ciphertext/tag byte length).
+pub fn validate_pq_x3dh_envelope_structure(
+    envelope: &[u8],
+) -> Result<PqX3dhEnvelopeHeader, CoreError> {
+    let header = inspect_pq_x3dh_envelope(envelope)?;
+    let pid_end = 13 + header.prekey_id.len();
+    let min_len = match header.kind {
+        PQ_X3DH_ENVELOPE_KIND_INITIAL => {
+            if header.epoch != 0 {
+                return Err(CoreError::MalformedEnvelope);
+            }
+            pid_end + X25519_KEY_LEN + MLKEM768_CT_LEN + XCHACHA_NONCE_LEN + 4 + AEAD_TAG_LEN
+        }
+        PQ_X3DH_ENVELOPE_KIND_RATCHET => {
+            if header.epoch == 0 {
+                return Err(CoreError::InvalidKeyEpoch);
+            }
+            pid_end + XCHACHA_NONCE_LEN + 4 + AEAD_TAG_LEN
+        }
+        other => return Err(CoreError::UnsupportedSuite(other)),
+    };
+    if envelope.len() < min_len {
+        return Err(CoreError::MalformedEnvelope);
+    }
+    Ok(header)
 }
 
 /// First-contact PQ-X3DH email sealing against a recipient's one-time
@@ -1182,6 +1214,36 @@ mod tests {
         assert_eq!(
             seal_pq_x3dh_email(&bad_pub, "<t>", b"hi"),
             Err(CoreError::LowOrderSharedSecret)
+        );
+    }
+
+    #[test]
+    fn validates_pq_x3dh_envelope_structure_and_rejects_truncated_headers() {
+        let sk = PqX3dhPrekeySecret::generate("pk-struct-01").unwrap();
+        let sealed = seal_pq_x3dh_email(&sk.public(), "<t>", b"payload").unwrap();
+        let hdr = validate_pq_x3dh_envelope_structure(&sealed.envelope).unwrap();
+        assert_eq!(hdr.kind, PQ_X3DH_ENVELOPE_KIND_INITIAL);
+        assert_eq!(hdr.epoch, 0);
+        assert_eq!(hdr.prekey_id, "pk-struct-01");
+
+        // Truncating below initial KEM + nonce + AEAD tag length must fail
+        assert_eq!(
+            validate_pq_x3dh_envelope_structure(&sealed.envelope[..32]),
+            Err(CoreError::MalformedEnvelope)
+        );
+
+        let ratcheted =
+            ratchet_step_seal(&sealed.next_chain_key, "pk-struct-01", "<t>", 1, b"reply").unwrap();
+        let rhdr = validate_pq_x3dh_envelope_structure(&ratcheted.envelope).unwrap();
+        assert_eq!(rhdr.kind, PQ_X3DH_ENVELOPE_KIND_RATCHET);
+        assert_eq!(rhdr.epoch, 1);
+
+        // Ratchet envelope claiming epoch 0 must fail
+        let mut bad_epoch = ratcheted.envelope.clone();
+        bad_epoch[7..11].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            validate_pq_x3dh_envelope_structure(&bad_epoch),
+            Err(CoreError::InvalidKeyEpoch)
         );
     }
 }

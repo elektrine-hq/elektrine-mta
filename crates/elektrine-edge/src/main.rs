@@ -8,11 +8,12 @@ use elektrine_edge::atomine::AtomineEdgeGate;
 use elektrine_edge::attest::{load_tls_spki_sha256, EdgeRuntimeIdentity};
 use elektrine_edge::cache::DEFAULT_CACHE_MAX_BYTES;
 use elektrine_edge::config_sync::{
-    verify_bundle_ed25519, verify_bundle_hmac, verify_platform_cert_ed25519,
-    verify_platform_cert_hmac, write_platform_cert_and_caddy_snippet, ConfigBundle, EdgeMetrics,
-    OriginTable, PlatformCertBundle,
+    is_bundle_expired, verify_config_bundle_response, verify_platform_cert_response,
+    write_platform_cert_and_caddy_snippet, ConfigBundle, EdgeMetrics, OriginTable,
+    PlatformCertBundle,
 };
 use elektrine_edge::ech::load_validated_ech_b64;
+use elektrine_edge::masque::{serve_masque_udp_listener, MasqueConfig};
 use elektrine_edge::proxy::{build_tls_connector, forward_http, serve, EdgeProxyState};
 use elektrine_edge::sni_router::{serve_sni_router, SniRouterState};
 use elektrine_edge::source_token::{
@@ -22,7 +23,7 @@ use elektrine_edge::tcp_proxy::{
     bind_tcp_forward_listener, parse_tcp_forwards, serve_tcp_forward, TcpFloodGuard,
     TcpForwardState,
 };
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use zeroize::Zeroizing;
 
 #[tokio::main]
@@ -60,6 +61,18 @@ async fn main() {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(Zeroizing::new);
+    let expected_site_id: Option<u64> = match env::var("EDGE_SITE_ID") {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
+            Ok(id) if id > 0 => Some(id),
+            _ => {
+                eprintln!(
+                    "ERROR: [elektrine-edge] invalid EDGE_SITE_ID (must be a positive integer)"
+                );
+                std::process::exit(1);
+            }
+        },
+        _ => None,
+    };
     let site_hmac_secret = env::var("EDGE_SITE_HMAC_SECRET")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -138,17 +151,25 @@ async fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_CACHE_MAX_BYTES);
 
+    let tcp_forwards_raw = env::var("EDGE_TCP_FORWARDS").unwrap_or_default();
+    let tcp_forward_rules = parse_tcp_forwards(&tcp_forwards_raw);
+    let masque_cfg = Arc::new(MasqueConfig::from_env());
+
     let xdp_enabled = env::var("EDGE_XDP_ENABLED")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     if xdp_enabled {
-        let xdp_iface = env::var("EDGE_XDP_INTERFACE").unwrap_or_else(|_| "ens18".to_string());
-        match elektrine_edge::xdp::try_attach_xdp(&xdp_iface, &elektrine_edge::xdp::XdpPolicy::default()) {
-            Ok(fd) => eprintln!("[elektrine-edge] attached eBPF/XDP DDoS guard to {xdp_iface} (fd={fd})"),
+        let xdp_iface = env::var("EDGE_XDP_INTERFACE").unwrap_or_else(|_| "eth0".to_string());
+        let xdp_policy = elektrine_edge::xdp::XdpPolicy::default()
+            .with_extra_tcp_ports(tcp_forward_rules.iter().map(|r| r.listen_port))
+            .with_extra_udp_ports(masque_cfg.listen_port());
+        match elektrine_edge::xdp::try_attach_xdp_with_mode(&xdp_iface, &xdp_policy) {
+            Ok((fd, mode)) => {
+                eprintln!("[elektrine-edge] attached eBPF/XDP DDoS guard to {xdp_iface} (fd={fd}, mode={mode})")
+            }
             Err(err) => eprintln!("[elektrine-edge] eBPF/XDP attach skipped on {xdp_iface} (falling back to nftables): {err}"),
         }
     }
-    let tcp_forwards_raw = env::var("EDGE_TCP_FORWARDS").unwrap_or_default();
     let tcp_max_conns_per_ip: usize = env::var("EDGE_TCP_MAX_CONNS_PER_IP")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -194,7 +215,7 @@ async fn main() {
     ));
     let conn_sources = Arc::new(ConnSourceMap::default());
 
-    if let (Some(cp_url), Some(token)) = (control_plane_url.clone(), site_token) {
+    if let (Some(cp_url), Some(token)) = (control_plane_url.clone(), site_token.clone()) {
         let id_store = shared_identity.clone();
         let origins_cloned = origins.clone();
         let metrics_cloned = metrics.clone();
@@ -272,31 +293,25 @@ async fn main() {
                     && resp.status == 200
                     && let Ok(bundle) = serde_json::from_slice::<ConfigBundle>(&resp.body)
                 {
+                    let now_unix = AtomineEdgeGate::unix_now();
                     let bundle_sig_ok = if has_any_config_verify_key {
-                        let hmac_ok = match site_hmac_secret {
-                            Some(ref secret) => resp
-                                .headers
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case("x-elektrine-edge-sig"))
-                                .is_some_and(|(_, sig)| verify_bundle_hmac(secret, &bundle, sig)),
-                            None => true,
-                        };
-                        let ed25519_ok = match control_plane_ed25519_pubkey {
-                            Some(ref pk) => resp
-                                .headers
-                                .iter()
-                                .find(|(k, _)| {
-                                    k.eq_ignore_ascii_case("x-elektrine-edge-ed25519-sig")
-                                })
-                                .is_some_and(|(_, sig)| verify_bundle_ed25519(pk, &bundle, sig)),
-                            None => true,
-                        };
-                        if !(hmac_ok && ed25519_ok) {
-                            eprintln!(
-                                "ERROR: [elektrine-edge] rejected config bundle: signature verification failed (hmac_ok={hmac_ok}, ed25519_ok={ed25519_ok})"
-                            );
+                        match verify_config_bundle_response(
+                            &bundle,
+                            &resp.body,
+                            &resp.headers,
+                            site_hmac_secret.as_ref(),
+                            control_plane_ed25519_pubkey.as_ref(),
+                            expected_site_id,
+                            now_unix,
+                        ) {
+                            Ok(()) => true,
+                            Err(err) => {
+                                eprintln!(
+                                    "ERROR: [elektrine-edge] rejected config bundle: {err}"
+                                );
+                                false
+                            }
                         }
-                        hmac_ok && ed25519_ok
                     } else if require_signed_config {
                         if !warned_unsigned_reject {
                             warned_unsigned_reject = true;
@@ -304,6 +319,18 @@ async fn main() {
                                 "ERROR: [elektrine-edge] refusing unsigned control-plane config/cert: EDGE_REQUIRE_SIGNED_CONFIG is enabled but neither EDGE_SITE_HMAC_SECRET nor EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX is configured"
                             );
                         }
+                        false
+                    } else if expected_site_id.is_some_and(|id| bundle.site_id != id) {
+                        eprintln!(
+                            "ERROR: [elektrine-edge] rejected config bundle: site_id mismatch (got {})",
+                            bundle.site_id
+                        );
+                        false
+                    } else if is_bundle_expired(&bundle.exp, now_unix) {
+                        eprintln!(
+                            "ERROR: [elektrine-edge] rejected expired config bundle (exp={})",
+                            bundle.exp
+                        );
                         false
                     } else {
                         if !warned_unsigned_dev {
@@ -347,34 +374,22 @@ async fn main() {
                             serde_json::from_slice::<PlatformCertBundle>(&resp.body)
                     {
                         let cert_sig_ok = if has_any_config_verify_key {
-                            let cert_hmac_ok = match site_hmac_secret {
-                                Some(ref secret) => resp
-                                    .headers
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case("x-elektrine-edge-sig"))
-                                    .is_some_and(|(_, sig)| {
-                                        verify_platform_cert_hmac(secret, &cert_bundle, sig)
-                                    }),
-                                None => true,
-                            };
-                            let cert_ed_ok = match control_plane_ed25519_pubkey {
-                                Some(ref pk) => resp
-                                    .headers
-                                    .iter()
-                                    .find(|(k, _)| {
-                                        k.eq_ignore_ascii_case("x-elektrine-edge-ed25519-sig")
-                                    })
-                                    .is_some_and(|(_, sig)| {
-                                        verify_platform_cert_ed25519(pk, &cert_bundle, sig)
-                                    }),
-                                None => true,
-                            };
-                            if !(cert_hmac_ok && cert_ed_ok) {
-                                eprintln!(
-                                    "ERROR: [elektrine-edge] rejected platform cert bundle: signature verification failed (hmac_ok={cert_hmac_ok}, ed25519_ok={cert_ed_ok})"
-                                );
+                            match verify_platform_cert_response(
+                                &cert_bundle,
+                                &resp.body,
+                                &resp.headers,
+                                site_hmac_secret.as_ref(),
+                                control_plane_ed25519_pubkey.as_ref(),
+                                expected_site_id,
+                            ) {
+                                Ok(()) => true,
+                                Err(err) => {
+                                    eprintln!(
+                                        "ERROR: [elektrine-edge] rejected platform cert bundle: {err}"
+                                    );
+                                    false
+                                }
                             }
-                            cert_hmac_ok && cert_ed_ok
                         } else if require_signed_config {
                             if !warned_unsigned_reject {
                                 warned_unsigned_reject = true;
@@ -382,6 +397,12 @@ async fn main() {
                                     "ERROR: [elektrine-edge] refusing unsigned control-plane config/cert: EDGE_REQUIRE_SIGNED_CONFIG is enabled but neither EDGE_SITE_HMAC_SECRET nor EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX is configured"
                                 );
                             }
+                            false
+                        } else if expected_site_id.is_some_and(|id| cert_bundle.site_id != id) {
+                            eprintln!(
+                                "ERROR: [elektrine-edge] rejected platform cert bundle: site_id mismatch (got {})",
+                                cert_bundle.site_id
+                            );
                             false
                         } else {
                             if !warned_unsigned_dev {
@@ -423,7 +444,29 @@ async fn main() {
         });
     }
 
-    for rule in parse_tcp_forwards(&tcp_forwards_raw) {
+    if masque_cfg.is_enabled()
+        && let Some(ref masque_addr) = masque_cfg.listen_addr
+    {
+        let masque_socket = UdpSocket::bind(masque_addr)
+            .await
+            .unwrap_or_else(|err| {
+                eprintln!("failed to bind EDGE_MASQUE_LISTEN_ADDR ({masque_addr}): {err}");
+                std::process::exit(1);
+            });
+        eprintln!("[elektrine-edge] direct UDP MASQUE listener bound on {masque_addr}");
+        let masque_cfg_cloned = Arc::clone(&masque_cfg);
+        tokio::spawn(async move {
+            if let Err(err) =
+                serve_masque_udp_listener(masque_socket, masque_cfg_cloned, stream_idle_timeout)
+                    .await
+            {
+                eprintln!("elektrine-edge UDP MASQUE listener exited with error: {err}");
+                std::process::exit(1);
+            }
+        });
+    }
+
+    for rule in tcp_forward_rules {
         let tcp_listener = bind_tcp_forward_listener(rule.listen_port)
             .await
             .unwrap_or_else(|err| {
@@ -458,6 +501,7 @@ async fn main() {
         EdgeProxyState::with_shared_identity(shared_identity, origins, metrics, default_ohttp_upstream)
             .with_ohttp_gateway_url(ohttp_gateway_url)
             .with_control_plane_url(control_plane_url)
+            .with_site_token(site_token)
             .with_atomine_gate(atomine_gate_enabled, atomine_gate)
             .with_source_tracking(source_hasher, conn_sources)
             .with_extra_tls_domains(extra_tls_domains)

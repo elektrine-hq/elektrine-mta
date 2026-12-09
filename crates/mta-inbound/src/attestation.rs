@@ -195,6 +195,8 @@ impl AttestationIdentity {
 
     fn sign_measurements(&self, live: LiveMeasurements) -> JsonValue {
         let invariants_digest = live.runtime_invariants.invariants_digest_hex.clone();
+        let ram_only =
+            live.readonly_root && live.swap_bytes == 0 && live.runtime_invariants.all_passed;
 
         let mut canonical_fields = BTreeMap::new();
         canonical_fields.insert("attested_at".to_string(), live.attested_at.clone());
@@ -214,7 +216,7 @@ impl AttestationIdentity {
             "mlockall_active".to_string(),
             self.mlockall_active.to_string(),
         );
-        canonical_fields.insert("ram_only".to_string(), "true".to_string());
+        canonical_fields.insert("ram_only".to_string(), ram_only.to_string());
         canonical_fields.insert("readonly_root".to_string(), live.readonly_root.to_string());
         canonical_fields.insert(
             "rlimit_core_zero".to_string(),
@@ -245,7 +247,7 @@ impl AttestationIdentity {
         if let Some(ref cc) = self.country_code {
             measurements.insert("country_code".into(), json!(cc));
         }
-        measurements.insert("ram_only".into(), json!(true));
+        measurements.insert("ram_only".into(), json!(ram_only));
         measurements.insert("readonly_root".into(), json!(live.readonly_root));
         measurements.insert("mlockall_active".into(), json!(self.mlockall_active));
         measurements.insert("rlimit_core_zero".into(), json!(live.rlimit_core_zero));
@@ -1078,5 +1080,72 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
+    }
+
+    #[test]
+    fn ram_only_reflects_readonly_root_zero_swap_and_passing_invariants() {
+        let identity = AttestationIdentity::capture(
+            "mx.elektrine.com".to_string(),
+            "primary".to_string(),
+            Some("BG".to_string()),
+            true,
+        )
+        .expect("capture attestation identity");
+
+        let clean_net = "  sl local rem st\n   0: 00000000:0019 00000000:0000 0A 0:0 0:0 0 0 0 1\n";
+        let clean_inv = RuntimeInvariants::from_inputs(
+            "tmpfs /run tmpfs rw 0 0\n",
+            "SwapTotal: 0 kB\n",
+            &[],
+            &[clean_net],
+        );
+        assert!(clean_inv.all_passed);
+
+        let ok_payload = identity.sign_measurements(LiveMeasurements {
+            attested_at: "2026-12-08T00:00:00Z".to_string(),
+            swap_bytes: 0,
+            readonly_root: true,
+            rlimit_core_zero: true,
+            sev_snp_report: None,
+            runtime_invariants: clean_inv.clone(),
+        });
+        assert_eq!(ok_payload["measurements"]["ram_only"], json!(true));
+
+        let writable_root_payload = identity.sign_measurements(LiveMeasurements {
+            attested_at: "2026-12-08T00:00:00Z".to_string(),
+            swap_bytes: 0,
+            readonly_root: false,
+            rlimit_core_zero: true,
+            sev_snp_report: None,
+            runtime_invariants: clean_inv.clone(),
+        });
+        assert_eq!(writable_root_payload["measurements"]["ram_only"], json!(false));
+
+        let nonzero_swap_payload = identity.sign_measurements(LiveMeasurements {
+            attested_at: "2026-12-08T00:00:00Z".to_string(),
+            swap_bytes: 4096,
+            readonly_root: true,
+            rlimit_core_zero: true,
+            sev_snp_report: None,
+            runtime_invariants: clean_inv,
+        });
+        assert_eq!(nonzero_swap_payload["measurements"]["ram_only"], json!(false));
+
+        let dirty_inv = RuntimeInvariants::from_inputs(
+            "/dev/vda1 / ext4 rw 0 0\n",
+            "SwapTotal: 0 kB\n",
+            &[],
+            &[clean_net],
+        );
+        assert!(!dirty_inv.all_passed);
+        let dirty_inv_payload = identity.sign_measurements(LiveMeasurements {
+            attested_at: "2026-12-08T00:00:00Z".to_string(),
+            swap_bytes: 0,
+            readonly_root: true,
+            rlimit_core_zero: true,
+            sev_snp_report: None,
+            runtime_invariants: dirty_inv,
+        });
+        assert_eq!(dirty_inv_payload["measurements"]["ram_only"], json!(false));
     }
 }

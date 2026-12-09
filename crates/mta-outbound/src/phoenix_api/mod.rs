@@ -561,7 +561,6 @@ mod mime_builder;
 mod mta_sts;
 
 pub(crate) use http_server::*;
-pub use http_server::is_valid_ephemeral_dkim_selector;
 pub(crate) use mime_builder::*;
 pub use monarch::{
     DEFAULT_BLIND_ORACLE_BURST, DEFAULT_BLIND_ORACLE_RPS, MAX_BLIND_EVAL_BATCH_SIZE,
@@ -589,11 +588,11 @@ pub struct PhoenixOutboundServer {
     dkim_dir: Option<PathBuf>,
     dkim_keys: RwLock<HashMap<String, Arc<LoadedDomainDkim>>>,
     dkim_write_mutex: Mutex<()>,
-    allow_primary_ephemeral_dkim_rotation: bool,
     rspamd_socket_path: Option<PathBuf>,
     outbound_rspamd_fail_open: bool,
     resolver: TokioResolver,
     dane_resolver: Option<TokioResolver>,
+    dns_servers: Vec<SocketAddr>,
     trust_dnssec_ad: bool,
     bind_ipv4: Option<IpAddr>,
     bind_ipv6: Option<IpAddr>,
@@ -663,16 +662,6 @@ pub fn parse_dnssec_validate_env(val: Option<&str>) -> bool {
     !matches!(
         trimmed.to_ascii_lowercase().as_str(),
         "0" | "false" | "no" | "off"
-    )
-}
-
-pub fn parse_allow_primary_ephemeral_dkim_env(val: Option<&str>) -> bool {
-    let Some(raw) = val else {
-        return false;
-    };
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
     )
 }
 
@@ -827,7 +816,6 @@ pub struct PhoenixOutboundConfig {
     pub bind_ipv4: Option<IpAddr>,
     pub bind_ipv6: Option<IpAddr>,
     pub smtp_port_override: Option<u16>,
-    pub allow_primary_ephemeral_dkim_rotation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -870,7 +858,6 @@ impl PhoenixOutboundServer {
                 bind_ipv4: None,
                 bind_ipv6: None,
                 smtp_port_override: None,
-                allow_primary_ephemeral_dkim_rotation: false,
             },
             monarch,
         )
@@ -902,7 +889,7 @@ impl PhoenixOutboundServer {
         let trust_dnssec_ad =
             cfg.dnssec_validate || server_addrs.iter().all(|addr| addr.ip().is_loopback());
         let mut name_servers = Vec::with_capacity(server_addrs.len());
-        for addr in server_addrs {
+        for &addr in &server_addrs {
             let mut ns = NameServerConfig::udp_and_tcp(addr.ip());
             for conn in &mut ns.connections {
                 conn.port = addr.port();
@@ -1031,16 +1018,11 @@ impl PhoenixOutboundServer {
             dkim_dir: effective_dkim_dir,
             dkim_keys: RwLock::new(initial_keys),
             dkim_write_mutex: Mutex::new(()),
-            allow_primary_ephemeral_dkim_rotation: cfg.allow_primary_ephemeral_dkim_rotation
-                || parse_allow_primary_ephemeral_dkim_env(
-                    std::env::var("ELEKTRINE_ALLOW_PRIMARY_EPHEMERAL_DKIM_ROTATION")
-                        .ok()
-                        .as_deref(),
-                ),
             rspamd_socket_path: effective_rspamd_socket,
             outbound_rspamd_fail_open,
             resolver,
             dane_resolver,
+            dns_servers: server_addrs,
             trust_dnssec_ad,
             bind_ipv4: cfg.bind_ipv4,
             bind_ipv6: cfg.bind_ipv6,
@@ -1232,25 +1214,8 @@ impl PhoenixOutboundServer {
         selector: &str,
         private_key_pem: &str,
     ) -> Result<Arc<LoadedDomainDkim>, DkimDomainError> {
-        self.upsert_dkim_domain_with_options(domain, selector, private_key_pem, false)
-            .await
-    }
-
-    pub async fn upsert_dkim_domain_with_options(
-        &self,
-        domain: &str,
-        selector: &str,
-        private_key_pem: &str,
-        ephemeral_rotation: bool,
-    ) -> Result<Arc<LoadedDomainDkim>, DkimDomainError> {
         let clean_domain = sanitize_domain_name(domain).map_err(DkimDomainError::Invalid)?;
         let clean_selector = sanitize_selector_name(selector).map_err(DkimDomainError::Invalid)?;
-        if ephemeral_rotation && !is_valid_ephemeral_dkim_selector(&clean_selector) {
-            return Err(DkimDomainError::Invalid(
-                "ephemeral_rotation requires daily selector matching ^d[0-9]{8}(-r[0-9]+)?$"
-                    .to_string(),
-            ));
-        }
         let loaded = Arc::new(
             parse_loaded_dkim_key(&clean_domain, &clean_selector, private_key_pem.as_bytes())
                 .map_err(DkimDomainError::Invalid)?,
@@ -1271,11 +1236,9 @@ impl PhoenixOutboundServer {
                 {
                     return Ok(existing);
                 }
-                if !(ephemeral_rotation && self.allow_primary_ephemeral_dkim_rotation) {
-                    return Err(DkimDomainError::Forbidden(
-                        "cannot overwrite primary domain DKIM key".to_string(),
-                    ));
-                }
+                return Err(DkimDomainError::Forbidden(
+                    "cannot overwrite primary domain DKIM key".to_string(),
+                ));
             }
         }
 
@@ -2416,10 +2379,14 @@ impl PhoenixOutboundServer {
             Err(e) if is_dns_record_absent(&e) => {
                 // MED-2 (RFC 7672 §2.2.1): When MX absence is DNSSEC-proven,
                 // enforce `_25._tcp.<rcpt_domain>` TLSA records on the implicit MX.
+                // Never blindly trust `self.trust_dnssec_ad` without a verified
+                // DNSSEC proof or explicit wire AD=1 bit on the negative response.
                 let implicit_ad = if mx_local_dnssec {
-                    is_dns_record_absent_dnssec_proven(&e)
+                    implicit_mx_absence_dnssec_authenticated(&e, true)
+                } else if self.trust_dnssec_ad {
+                    probe_mx_negative_ad_bit(&self.dns_servers, rcpt_domain).await
                 } else {
-                    self.trust_dnssec_ad
+                    false
                 };
                 (Vec::new(), implicit_ad)
             }
@@ -3007,6 +2974,97 @@ where
     } else {
         Err(DispatcherError::RemoteHardBounce5xx(last))
     }
+}
+
+pub(crate) fn implicit_mx_absence_dnssec_authenticated(
+    err: &hickory_resolver::net::NetError,
+    mx_local_dnssec: bool,
+) -> bool {
+    // Only treat MX absence as DNSSEC-authenticated when local DNSSEC
+    // validation cryptographically proved the negative answer (NSEC/NSEC3 or
+    // Proof::Secure SOA/authorities). Hickory's `NoRecords` error does not carry
+    // the upstream AD flag, so callers without local DNSSEC validation MUST verify
+    // the wire AD=1 bit explicitly via `probe_mx_negative_ad_bit`.
+    mx_local_dnssec && is_dns_record_absent_dnssec_proven(err)
+}
+
+pub(crate) async fn probe_mx_negative_ad_bit(
+    dns_servers: &[SocketAddr],
+    rcpt_domain: &str,
+) -> bool {
+    use hickory_resolver::proto::op::{Message, MessageType, Query, ResponseCode};
+    use hickory_resolver::proto::rr::Name;
+
+    let fqdn = if rcpt_domain.ends_with('.') {
+        rcpt_domain.to_string()
+    } else {
+        format!("{rcpt_domain}.")
+    };
+    let Ok(name) = Name::from_utf8(&fqdn) else {
+        return false;
+    };
+
+    let mut id_bytes = [0u8; 2];
+    if getrandom::fill(&mut id_bytes).is_err() {
+        return false;
+    }
+    let tx_id = u16::from_be_bytes(id_bytes);
+    let mut query_msg = Message::query();
+    query_msg.metadata.id = tx_id;
+    query_msg.metadata.recursion_desired = true;
+    query_msg.metadata.authentic_data = true;
+    query_msg.add_query(Query::query(name, RecordType::MX));
+    let Ok(wire) = query_msg.to_vec() else {
+        return false;
+    };
+
+    for &server in dns_servers {
+        let bind_addr: SocketAddr = match server {
+            SocketAddr::V4(v4) if v4.ip().is_loopback() => SocketAddr::from(([127, 0, 0, 1], 0)),
+            SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
+            SocketAddr::V6(v6) if v6.ip().is_loopback() => {
+                SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0))
+            }
+            SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+        };
+        let Ok(sock) = tokio::net::UdpSocket::bind(bind_addr).await else {
+            continue;
+        };
+        if sock.connect(server).await.is_err() {
+            continue;
+        }
+        if tokio::time::timeout(Duration::from_secs(2), sock.send(&wire))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .is_none()
+        {
+            continue;
+        }
+        let mut buf = [0u8; 4096];
+        let Ok(Ok(len)) = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut buf)).await
+        else {
+            continue;
+        };
+        let Ok(resp) = Message::from_vec(&buf[..len]) else {
+            continue;
+        };
+        if resp.metadata.id != tx_id
+            || resp.metadata.message_type != MessageType::Response
+            || resp.metadata.truncation
+            || !matches!(
+                resp.metadata.response_code,
+                ResponseCode::NoError | ResponseCode::NXDomain
+            )
+        {
+            continue;
+        }
+        if resp.answers.iter().any(|r| r.record_type() == RecordType::MX) {
+            return false;
+        }
+        return resp.metadata.authentic_data;
+    }
+    false
 }
 
 #[cfg(test)]

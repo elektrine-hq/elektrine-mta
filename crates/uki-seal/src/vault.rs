@@ -3,6 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305,
@@ -23,6 +24,87 @@ pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_VAULT_BYTES: usize = 16 * 1024 * 1024;
 
 const KDF_CONTEXT: &[u8] = b"elektrine-uki-seal-v1:aead-key\0";
+const DOMAIN_LEGACY_UNSPECIFIED: u8 = 0;
+const DOMAIN_TAG_SECRETS: u8 = 1;
+const DOMAIN_TAG_CADDY_CACHE: u8 = 2;
+const DOMAIN_TAG_KT_WITNESS_STATE: u8 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultDomain {
+    Secrets,
+    CaddyCache,
+    KtWitnessState,
+}
+
+impl VaultDomain {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "secrets" | "boot-secrets" => Ok(Self::Secrets),
+            "caddy-cache" | "caddy" => Ok(Self::CaddyCache),
+            "kt-witness-state" | "kt-witness" => Ok(Self::KtWitnessState),
+            other => Err(format!(
+                "unsupported vault domain '{other}' (expected secrets, caddy-cache, or kt-witness-state)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Secrets => "secrets",
+            Self::CaddyCache => "caddy-cache",
+            Self::KtWitnessState => "kt-witness-state",
+        }
+    }
+
+    pub fn tag_byte(self) -> u8 {
+        match self {
+            Self::Secrets => DOMAIN_TAG_SECRETS,
+            Self::CaddyCache => DOMAIN_TAG_CADDY_CACHE,
+            Self::KtWitnessState => DOMAIN_TAG_KT_WITNESS_STATE,
+        }
+    }
+
+    pub fn kdf_info(self) -> &'static [u8] {
+        match self {
+            Self::Secrets => b"elektrine-uki-seal-v2:domain:secrets\0",
+            Self::CaddyCache => b"elektrine-uki-seal-v2:domain:caddy-cache\0",
+            Self::KtWitnessState => b"elektrine-uki-seal-v2:domain:kt-witness-state\0",
+        }
+    }
+
+    pub fn allows_legacy_v1_fallback(self) -> bool {
+        matches!(self, Self::Secrets | Self::CaddyCache)
+    }
+
+    pub fn allows_path(self, rel: &str) -> bool {
+        if !is_allowed_secret_path(rel) {
+            return false;
+        }
+        match self {
+            Self::Secrets => true,
+            Self::CaddyCache => rel.starts_with("run/caddy/"),
+            Self::KtWitnessState => rel.starts_with("var/lib/kt-witness/"),
+        }
+    }
+}
+
+/// Hardens the `uki-seal` process against core dumps and ptrace memory inspection.
+pub fn harden_process_memory() {
+    #[cfg(unix)]
+    {
+        let rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `setrlimit(RLIMIT_CORE, 0)` takes a valid POD `libc::rlimit`.
+        let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &rlim) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `prctl(PR_SET_DUMPABLE, 0)` takes plain scalar arguments.
+        let _ = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    }
+}
 const BOOTSTRAP_MARKER_FILE: &str = "elektrine-uki-seal-bootstrap";
 const BOOTSTRAP_MANIFEST_FILE: &str = "elektrine-uki-bootstrap.sig.json";
 pub const BOOTSTRAP_MANIFEST_VERSION: &str = "elektrine-uki-bootstrap-v1";
@@ -124,10 +206,42 @@ pub fn derive_aead_key(
     Zeroizing::new(*out.as_bytes())
 }
 
+pub fn derive_aead_key_for_domain(
+    hw_key: &[u8; 32],
+    kdf_salt: &[u8; 32],
+    header_prefix: &[u8; 20],
+    domain: VaultDomain,
+) -> Zeroizing<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new_keyed(hw_key);
+    hasher.update(KDF_CONTEXT);
+    hasher.update(domain.kdf_info());
+    hasher.update(kdf_salt);
+    hasher.update(header_prefix);
+    let out = hasher.finalize();
+    Zeroizing::new(*out.as_bytes())
+}
+
 pub fn encrypt_payload_with_key(
     payload: &VaultPayload,
     hw: &HardwareSealingKey,
 ) -> Result<Vec<u8>, String> {
+    encrypt_payload_with_key_and_domain(payload, hw, VaultDomain::Secrets)
+}
+
+pub fn encrypt_payload_with_key_and_domain(
+    payload: &VaultPayload,
+    hw: &HardwareSealingKey,
+    domain: VaultDomain,
+) -> Result<Vec<u8>, String> {
+    for entry in &payload.files {
+        if !domain.allows_path(&entry.path) {
+            return Err(format!(
+                "path {} is not permitted in vault domain '{}'",
+                entry.path,
+                domain.as_str()
+            ));
+        }
+    }
     let plaintext =
         Zeroizing::new(serde_json::to_vec(payload).map_err(|e| format!("JSON encode error: {e}"))?);
     if plaintext.len() > MAX_VAULT_BYTES {
@@ -146,7 +260,8 @@ pub fn encrypt_payload_with_key(
     header[0..8].copy_from_slice(VAULT_MAGIC);
     header[8] = VAULT_VERSION;
     header[9] = BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT;
-    header[10..12].copy_from_slice(&[0u8; 2]);
+    header[10] = domain.tag_byte();
+    header[11] = 0;
     header[12..20].copy_from_slice(&hw.measurement[0..8]);
     header[20..52].copy_from_slice(&kdf_salt);
     header[52..76].copy_from_slice(&nonce);
@@ -154,7 +269,7 @@ pub fn encrypt_payload_with_key(
     let header_prefix: [u8; 20] = header[0..20]
         .try_into()
         .map_err(|_| "header prefix slice error".to_string())?;
-    let aead_key = derive_aead_key(&hw.key, &kdf_salt, &header_prefix);
+    let aead_key = derive_aead_key_for_domain(&hw.key, &kdf_salt, &header_prefix, domain);
     let cipher = XChaCha20Poly1305::new((&*aead_key).into());
     let ciphertext = cipher
         .encrypt(
@@ -183,6 +298,14 @@ pub fn decrypt_payload_with_key(
     vault_bytes: &[u8],
     hw: &HardwareSealingKey,
 ) -> Result<VaultPayload, String> {
+    decrypt_payload_with_key_and_domain(vault_bytes, hw, VaultDomain::Secrets)
+}
+
+pub fn decrypt_payload_with_key_and_domain(
+    vault_bytes: &[u8],
+    hw: &HardwareSealingKey,
+    expected_domain: VaultDomain,
+) -> Result<VaultPayload, String> {
     if vault_bytes.len() > MAX_VAULT_BYTES {
         return Err(format!(
             "vault size ({} bytes) exceeds MAX_VAULT_BYTES ({MAX_VAULT_BYTES})",
@@ -206,6 +329,7 @@ pub fn decrypt_payload_with_key(
         return Err(format!("unsupported vault binding mode {}", header[9]));
     }
 
+    let header_domain_tag = header[10];
     let header_prefix: [u8; 20] = header[0..20]
         .try_into()
         .map_err(|_| "header prefix slice error".to_string())?;
@@ -216,7 +340,21 @@ pub fn decrypt_payload_with_key(
         .try_into()
         .map_err(|_| "nonce slice error".to_string())?;
 
-    let aead_key = derive_aead_key(&hw.key, &kdf_salt, &header_prefix);
+    let aead_key = if header_domain_tag == expected_domain.tag_byte() {
+        derive_aead_key_for_domain(&hw.key, &kdf_salt, &header_prefix, expected_domain)
+    } else if header_domain_tag == DOMAIN_LEGACY_UNSPECIFIED
+        && expected_domain.allows_legacy_v1_fallback()
+    {
+        derive_aead_key(&hw.key, &kdf_salt, &header_prefix)
+    } else {
+        return Err(format!(
+            "vault domain mismatch: expected '{}' (tag {}), found tag {}",
+            expected_domain.as_str(),
+            expected_domain.tag_byte(),
+            header_domain_tag
+        ));
+    };
+
     let cipher = XChaCha20Poly1305::new((&*aead_key).into());
     let vault_meas_prefix = &header[12..20];
     let cur_meas_prefix = &hw.measurement[0..8];
@@ -252,9 +390,10 @@ pub fn decrypt_payload_with_key(
 
     let mut seen_paths = BTreeSet::new();
     for entry in &payload.files {
-        if !is_allowed_secret_path(&entry.path) {
+        if !expected_domain.allows_path(&entry.path) {
             return Err(format!(
-                "unsealed vault contains disallowed path: {}",
+                "unsealed vault contains path disallowed for domain '{}': {}",
+                expected_domain.as_str(),
                 entry.path
             ));
         }
@@ -502,16 +641,44 @@ pub struct SignedBootstrapFile {
 #[derive(Serialize, Deserialize)]
 pub struct SignedBootstrapManifest {
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uki_measurement: Option<String>,
     pub files: Vec<SignedBootstrapFile>,
     pub signature: String,
 }
 
 pub fn bootstrap_manifest_canonical_payload(files: &[(String, String)]) -> String {
+    bootstrap_manifest_canonical_payload_with_meta(files, None, None, None)
+}
+
+pub fn bootstrap_manifest_canonical_payload_with_meta(
+    files: &[(String, String)],
+    node_id: Option<&str>,
+    expires_at: Option<u64>,
+    uki_measurement: Option<&str>,
+) -> String {
     let mut sorted = files.to_vec();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = String::with_capacity(256);
     out.push_str(BOOTSTRAP_MANIFEST_VERSION);
     out.push('\n');
+    if let Some(nid) = node_id {
+        out.push_str("meta.node_id=");
+        out.push_str(nid.trim());
+        out.push('\n');
+    }
+    if let Some(exp) = expires_at {
+        out.push_str(&format!("meta.expires_at={exp}\n"));
+    }
+    if let Some(meas) = uki_measurement {
+        out.push_str("meta.uki_measurement=");
+        out.push_str(&meas.trim().to_ascii_lowercase());
+        out.push('\n');
+    }
     for (path, digest) in sorted {
         out.push_str(&path);
         out.push('=');
@@ -519,6 +686,51 @@ pub fn bootstrap_manifest_canonical_payload(files: &[(String, String)]) -> Strin
         out.push('\n');
     }
     out
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_valid_node_id(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn extract_staged_node_id(src_dir: &Path) -> Option<String> {
+    for rel in ["run/elektrine/node.env", "etc/elektrine-node/node.env"] {
+        let p = src_dir.join(rel);
+        if let Ok((bytes, _)) = read_regular_file_bounded(&p)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            for line in text.lines() {
+                if let Some(val) = line.trim().strip_prefix("NODE_PUBLIC_ID=") {
+                    let clean = val.trim().trim_matches('"').trim_matches('\'');
+                    if !clean.is_empty() {
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub fn parse_ed25519_pubkey_file(pubkey_path: &Path) -> Result<VerifyingKey, String> {
@@ -553,6 +765,26 @@ pub fn verify_signed_bootstrap_manifest(
     manifest_path: &Path,
     pubkey_path: &Path,
 ) -> Result<usize, String> {
+    verify_signed_bootstrap_manifest_with_context(
+        src_dir,
+        manifest_path,
+        pubkey_path,
+        None,
+        None,
+        current_unix_secs(),
+    )
+}
+
+/// Verifies an offline-signed bootstrap manifest including optional `node_id`,
+/// `expires_at`, and `uki_measurement` bindings when present in the manifest.
+pub fn verify_signed_bootstrap_manifest_with_context(
+    src_dir: &Path,
+    manifest_path: &Path,
+    pubkey_path: &Path,
+    expected_node_id: Option<&str>,
+    current_measurement: Option<&[u8; 48]>,
+    now_unix: u64,
+) -> Result<usize, String> {
     let vk = parse_ed25519_pubkey_file(pubkey_path)?;
     let (raw_manifest, _) = read_regular_file_bounded(manifest_path)?;
     let manifest: SignedBootstrapManifest = serde_json::from_slice(&raw_manifest)
@@ -566,6 +798,36 @@ pub fn verify_signed_bootstrap_manifest(
     if manifest.files.is_empty() {
         return Err("signed bootstrap manifest contains no files".to_string());
     }
+
+    if let Some(exp) = manifest.expires_at
+        && (exp == 0 || now_unix > exp)
+    {
+        return Err(format!(
+            "signed bootstrap manifest expired (expires_at={exp}, now={now_unix})"
+        ));
+    }
+
+    let manifest_node_id = match manifest.node_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !is_valid_node_id(trimmed) {
+                return Err(format!("invalid node_id in bootstrap manifest: {trimmed}"));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    let manifest_measurement = match manifest.uki_measurement.as_deref() {
+        Some(raw) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            if norm.len() != 96 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("invalid uki_measurement in bootstrap manifest (expected 96 hex chars)".to_string());
+            }
+            Some(norm)
+        }
+        None => None,
+    };
 
     let mut manifest_pairs: Vec<(String, String)> = Vec::with_capacity(manifest.files.len());
     let mut seen_paths = BTreeSet::new();
@@ -596,9 +858,40 @@ pub fn verify_signed_bootstrap_manifest(
         .try_into()
         .map_err(|_| "bootstrap manifest Ed25519 signature must be 64 bytes".to_string())?;
     let sig = Signature::from_bytes(&sig_arr);
-    let canonical = bootstrap_manifest_canonical_payload(&manifest_pairs);
+    let canonical = bootstrap_manifest_canonical_payload_with_meta(
+        &manifest_pairs,
+        manifest_node_id,
+        manifest.expires_at,
+        manifest_measurement.as_deref(),
+    );
     vk.verify(canonical.as_bytes(), &sig)
         .map_err(|_| "bootstrap manifest Ed25519 signature verification failed".to_string())?;
+
+    if let Some(expected_meas) = manifest_measurement.as_deref()
+        && let Some(actual_meas) = current_measurement
+    {
+        let actual_hex = HEXLOWER.encode(actual_meas);
+        if !constant_time_eq_bytes(expected_meas.as_bytes(), actual_hex.as_bytes()) {
+            return Err(format!(
+                "bootstrap manifest uki_measurement mismatch (expected {expected_meas}, current guest {actual_hex})"
+            ));
+        }
+    }
+
+    if let Some(manifest_nid) = manifest_node_id {
+        let actual_nid = expected_node_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| extract_staged_node_id(src_dir));
+        if let Some(actual) = actual_nid
+            && actual != manifest_nid
+        {
+            return Err(format!(
+                "bootstrap manifest node_id mismatch (expected {manifest_nid}, got {actual})"
+            ));
+        }
+    }
 
     let payload = collect_allowlisted_files(src_dir)?;
     let mut actual_pairs: Vec<(String, String)> = Vec::with_capacity(payload.files.len());
@@ -627,6 +920,15 @@ pub fn seal_directory_with_key(
     out_path: &Path,
     hw: &HardwareSealingKey,
 ) -> Result<usize, String> {
+    seal_directory_with_key_and_domain(src_dir, out_path, hw, VaultDomain::Secrets)
+}
+
+pub fn seal_directory_with_key_and_domain(
+    src_dir: &Path,
+    out_path: &Path,
+    hw: &HardwareSealingKey,
+    domain: VaultDomain,
+) -> Result<usize, String> {
     if let Ok(meta) = fs::symlink_metadata(out_path)
         && meta.file_type().is_symlink()
     {
@@ -637,13 +939,13 @@ pub fn seal_directory_with_key(
     }
     let payload = collect_allowlisted_files(src_dir)?;
     let count = payload.files.len();
-    let sealed_bytes = encrypt_payload_with_key(&payload, hw)?;
+    let sealed_bytes = encrypt_payload_with_key_and_domain(&payload, hw, domain)?;
     write_atomic_file_0600(out_path, &sealed_bytes)?;
 
     // Read back from disk and verify AEAD decryption + file count before declaring success.
     let read_back = fs::read(out_path)
         .map_err(|e| format!("verification read of {} failed: {e}", out_path.display()))?;
-    let verified = decrypt_payload_with_key(&read_back, hw)?;
+    let verified = decrypt_payload_with_key_and_domain(&read_back, hw, domain)?;
     if verified.files.len() != count {
         return Err(format!(
             "verification mismatch: sealed {count} files, read back {}",
@@ -674,6 +976,15 @@ pub fn unseal_to_directory_with_key(
     dest_dir: &Path,
     hw: &HardwareSealingKey,
 ) -> Result<usize, String> {
+    unseal_to_directory_with_key_and_domain(vault_path, dest_dir, hw, VaultDomain::Secrets)
+}
+
+pub fn unseal_to_directory_with_key_and_domain(
+    vault_path: &Path,
+    dest_dir: &Path,
+    hw: &HardwareSealingKey,
+    expected_domain: VaultDomain,
+) -> Result<usize, String> {
     let meta = fs::symlink_metadata(vault_path)
         .map_err(|e| format!("failed to stat {}: {e}", vault_path.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -697,7 +1008,7 @@ pub fn unseal_to_directory_with_key(
         .read_to_end(&mut raw)
         .map_err(|e| format!("failed reading {}: {e}", vault_path.display()))?;
 
-    let payload = decrypt_payload_with_key(&raw, hw)?;
+    let payload = decrypt_payload_with_key_and_domain(&raw, hw, expected_domain)?;
 
     if !dest_dir.exists() {
         fs::create_dir_all(dest_dir)
@@ -1031,6 +1342,9 @@ mod tests {
         let sig = signing_key.sign(canonical.as_bytes());
         let manifest = SignedBootstrapManifest {
             version: BOOTSTRAP_MANIFEST_VERSION.to_string(),
+            node_id: None,
+            expires_at: None,
+            uki_measurement: None,
             files: pairs
                 .into_iter()
                 .map(|(path, blake3)| SignedBootstrapFile { path, blake3 })
@@ -1079,6 +1393,211 @@ mod tests {
         let shredded = shred_plaintext_secrets(&src).expect("shred ok");
         assert_eq!(shredded, 3);
         assert!(!manifest_path.exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn domain_separation_isolates_vaults_while_preserving_legacy_v1_read_fallback() {
+        let hw = fake_hw_key(0x55, 0xEE);
+
+        let caddy_payload = VaultPayload {
+            version: VAULT_VERSION,
+            files: vec![VaultFile {
+                path: "run/caddy/state.json".to_string(),
+                mode: 0o600,
+                data_b64: BASE64.encode(b"{\"acme\":true}"),
+            }],
+        };
+        let kt_payload = VaultPayload {
+            version: VAULT_VERSION,
+            files: vec![VaultFile {
+                path: "var/lib/kt-witness/state.json".to_string(),
+                mode: 0o600,
+                data_b64: BASE64.encode(b"{\"logs\":{}}"),
+            }],
+        };
+
+        let caddy_blob =
+            encrypt_payload_with_key_and_domain(&caddy_payload, &hw, VaultDomain::CaddyCache)
+                .expect("seal caddy");
+        let kt_blob =
+            encrypt_payload_with_key_and_domain(&kt_payload, &hw, VaultDomain::KtWitnessState)
+                .expect("seal kt");
+
+        // Each vault decrypts cleanly under its own domain.
+        assert!(
+            decrypt_payload_with_key_and_domain(&caddy_blob, &hw, VaultDomain::CaddyCache).is_ok()
+        );
+        assert!(
+            decrypt_payload_with_key_and_domain(&kt_blob, &hw, VaultDomain::KtWitnessState).is_ok()
+        );
+
+        // Cross-domain unseal MUST fail closed (blocks vault-swap attacks).
+        assert!(
+            decrypt_payload_with_key_and_domain(&caddy_blob, &hw, VaultDomain::Secrets).is_err()
+        );
+        assert!(
+            decrypt_payload_with_key_and_domain(&caddy_blob, &hw, VaultDomain::KtWitnessState)
+                .is_err()
+        );
+        assert!(decrypt_payload_with_key_and_domain(&kt_blob, &hw, VaultDomain::Secrets).is_err());
+        assert!(
+            decrypt_payload_with_key_and_domain(&kt_blob, &hw, VaultDomain::CaddyCache).is_err()
+        );
+
+        // Sealing secrets path into CaddyCache or KtWitnessState domain MUST fail.
+        let mta_payload = VaultPayload {
+            version: VAULT_VERSION,
+            files: vec![VaultFile {
+                path: "opt/elektrine-mta/mta.env".to_string(),
+                mode: 0o600,
+                data_b64: BASE64.encode(b"SECRET=1\n"),
+            }],
+        };
+        assert!(
+            encrypt_payload_with_key_and_domain(&mta_payload, &hw, VaultDomain::CaddyCache)
+                .is_err()
+        );
+        assert!(
+            encrypt_payload_with_key_and_domain(&mta_payload, &hw, VaultDomain::KtWitnessState)
+                .is_err()
+        );
+
+        // Legacy v1 vault (header[10] == 0, legacy KDF) still unseals under Secrets & CaddyCache,
+        // but NEVER under KtWitnessState.
+        let plaintext = serde_json::to_vec(&mta_payload).unwrap();
+        let kdf_salt = [0x12u8; 32];
+        let nonce = [0x34u8; 24];
+        let mut header = [0u8; VAULT_HEADER_LEN];
+        header[0..8].copy_from_slice(VAULT_MAGIC);
+        header[8] = VAULT_VERSION;
+        header[9] = BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT;
+        header[10] = DOMAIN_LEGACY_UNSPECIFIED;
+        header[12..20].copy_from_slice(&hw.measurement[0..8]);
+        header[20..52].copy_from_slice(&kdf_salt);
+        header[52..76].copy_from_slice(&nonce);
+        let prefix: [u8; 20] = header[0..20].try_into().unwrap();
+        let legacy_key = derive_aead_key(&hw.key, &kdf_salt, &prefix);
+        let cipher = XChaCha20Poly1305::new((&*legacy_key).into());
+        let ct = cipher
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: &plaintext,
+                    aad: &header,
+                },
+            )
+            .unwrap();
+        let mut legacy_blob = Vec::new();
+        legacy_blob.extend_from_slice(&header);
+        legacy_blob.extend_from_slice(&ct);
+
+        assert!(
+            decrypt_payload_with_key_and_domain(&legacy_blob, &hw, VaultDomain::Secrets).is_ok()
+        );
+        assert!(
+            decrypt_payload_with_key_and_domain(&legacy_blob, &hw, VaultDomain::KtWitnessState)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn signed_bootstrap_manifest_validates_node_id_expires_at_and_uki_measurement() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let root = temp_dir("signed_bootstrap_meta");
+        let src = root.join("src");
+        fs::create_dir_all(src.join("run/elektrine")).unwrap();
+        let node_env_bytes = b"NODE_PUBLIC_ID=nod_deadbeef1234\n";
+        fs::write(src.join("run/elektrine/node.env"), node_env_bytes).unwrap();
+
+        let signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
+        let pubkey_path = root.join("uki-bootstrap-pubkey.ed25519");
+        fs::write(
+            &pubkey_path,
+            BASE64.encode(signing_key.verifying_key().as_bytes()),
+        )
+        .unwrap();
+
+        let meas = [0xABu8; 48];
+        let meas_hex = HEXLOWER.encode(&meas);
+        let pairs = vec![(
+            "run/elektrine/node.env".to_string(),
+            HEXLOWER.encode(blake3::hash(node_env_bytes).as_bytes()),
+        )];
+        let canonical = bootstrap_manifest_canonical_payload_with_meta(
+            &pairs,
+            Some("nod_deadbeef1234"),
+            Some(2_000_000_000),
+            Some(&meas_hex),
+        );
+        let sig = signing_key.sign(canonical.as_bytes());
+        let manifest = SignedBootstrapManifest {
+            version: BOOTSTRAP_MANIFEST_VERSION.to_string(),
+            node_id: Some("nod_deadbeef1234".to_string()),
+            expires_at: Some(2_000_000_000),
+            uki_measurement: Some(meas_hex),
+            files: pairs
+                .into_iter()
+                .map(|(path, blake3)| SignedBootstrapFile { path, blake3 })
+                .collect(),
+            signature: BASE64.encode(&sig.to_bytes()),
+        };
+        let manifest_path = root.join("manifest.sig.json");
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        assert!(
+            verify_signed_bootstrap_manifest_with_context(
+                &src,
+                &manifest_path,
+                &pubkey_path,
+                Some("nod_deadbeef1234"),
+                Some(&meas),
+                1_999_999_000,
+            )
+            .is_ok()
+        );
+
+        // Expired manifest MUST fail closed.
+        assert!(
+            verify_signed_bootstrap_manifest_with_context(
+                &src,
+                &manifest_path,
+                &pubkey_path,
+                Some("nod_deadbeef1234"),
+                Some(&meas),
+                2_000_000_001,
+            )
+            .is_err()
+        );
+
+        // Mismatched UKI launch measurement MUST fail closed.
+        let wrong_meas = [0xCDu8; 48];
+        assert!(
+            verify_signed_bootstrap_manifest_with_context(
+                &src,
+                &manifest_path,
+                &pubkey_path,
+                Some("nod_deadbeef1234"),
+                Some(&wrong_meas),
+                1_999_999_000,
+            )
+            .is_err()
+        );
+
+        // Mismatched node_id MUST fail closed.
+        assert!(
+            verify_signed_bootstrap_manifest_with_context(
+                &src,
+                &manifest_path,
+                &pubkey_path,
+                Some("nod_other_node"),
+                Some(&meas),
+                1_999_999_000,
+            )
+            .is_err()
+        );
 
         fs::remove_dir_all(&root).unwrap();
     }

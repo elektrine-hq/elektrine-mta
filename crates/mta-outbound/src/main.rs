@@ -107,12 +107,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let dnssec_validate = mta_outbound::phoenix_api::parse_dnssec_validate_env(
         env::var("ELEKTRINE_DNSSEC_VALIDATE").ok().as_deref(),
     );
-    let allow_primary_ephemeral_dkim_rotation =
-        mta_outbound::phoenix_api::parse_allow_primary_ephemeral_dkim_env(
-            env::var("ELEKTRINE_ALLOW_PRIMARY_EPHEMERAL_DKIM_ROTATION")
-                .ok()
-                .as_deref(),
-        );
 
     let smtp_port_override = if oracle_only {
         None
@@ -144,7 +138,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             bind_ipv4,
             bind_ipv6,
             smtp_port_override,
-            allow_primary_ephemeral_dkim_rotation,
         },
         monarch_cfg,
     )?;
