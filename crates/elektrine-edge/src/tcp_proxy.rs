@@ -391,9 +391,10 @@ mod tests {
         let origin_port = origin.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (mut sock, _) = origin.accept().await.unwrap();
-            let mut buf = vec![0u8; 256];
-            let n = sock.read(&mut buf).await.unwrap();
-            sock.write_all(&buf[..n]).await.unwrap();
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).await.unwrap();
+            sock.write_all(&buf).await.unwrap();
+            let _ = sock.shutdown().await;
         });
 
         let hasher = Arc::new(EdgeSourceHasher::from_seed_for_test(
@@ -422,9 +423,10 @@ mod tests {
 
         let mut client = TcpStream::connect(edge_addr).await.unwrap();
         client.write_all(b"HELLO_TLS").await.unwrap();
-        let mut echoed = vec![0u8; 256];
-        let n = client.read(&mut echoed).await.unwrap();
-        let got = String::from_utf8_lossy(&echoed[..n]);
+        client.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        client.read_to_end(&mut echoed).await.unwrap();
+        let got = String::from_utf8_lossy(&echoed);
         let expected_prefix = format!("EES1 {expected_tok} {expected_auth}\r\n");
         assert!(got.starts_with(&expected_prefix), "got={got}");
         assert!(got.ends_with("HELLO_TLS"), "got={got}");
@@ -436,9 +438,10 @@ mod tests {
         let origin_port = origin.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (mut sock, _) = origin.accept().await.unwrap();
-            let mut buf = vec![0u8; 128];
-            let n = sock.read(&mut buf).await.unwrap();
-            sock.write_all(&buf[..n]).await.unwrap();
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).await.unwrap();
+            sock.write_all(&buf).await.unwrap();
+            let _ = sock.shutdown().await;
         });
 
         let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -460,11 +463,12 @@ mod tests {
 
         let mut client = TcpStream::connect(edge_addr).await.unwrap();
         client.write_all(b"IRC_TLS").await.unwrap();
-        let mut echoed = vec![0u8; 128];
-        let n = client.read(&mut echoed).await.unwrap();
-        assert!(echoed[..n].starts_with(&PROXY_V2_SIG));
+        client.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        client.read_to_end(&mut echoed).await.unwrap();
+        assert!(echoed.starts_with(&PROXY_V2_SIG));
         assert_eq!(echoed[12], 0x21);
         assert_eq!(echoed[13], 0x11);
-        assert!(echoed[..n].ends_with(b"IRC_TLS"));
+        assert!(echoed.ends_with(b"IRC_TLS"));
     }
 }

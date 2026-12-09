@@ -1475,15 +1475,17 @@ async fn proxy_http_stream(
     {
         let cookie_hdr = join_headers(&head.headers, "cookie", "; ");
         let auth_hdr = first_header(&head.headers, "authorization").unwrap_or("");
-        let (shared_secret, pp_keys, pp_first_b64, rln_keys) = match state.origins.read() {
-            Ok(t) => (
-                t.atomine_secret().copied(),
-                t.privacy_pass_keys().clone(),
-                t.first_privacy_pass_key_b64url().map(str::to_string),
-                t.attested_rln_keys().clone(),
-            ),
-            Err(_) => (None, Default::default(), None, Default::default()),
-        };
+        let (shared_secret, pp_keys, pp_first_b64, rln_keys, wasm_integrity_json) =
+            match state.origins.read() {
+                Ok(t) => (
+                    t.atomine_secret().copied(),
+                    t.privacy_pass_keys().clone(),
+                    t.first_privacy_pass_key_b64url().map(str::to_string),
+                    t.attested_rln_keys().clone(),
+                    t.wasm_integrity_json().map(str::to_string),
+                ),
+                Err(_) => (None, Default::default(), None, Default::default(), None),
+            };
         let privacy_pass_ok = !auth_hdr.is_empty()
             && state
                 .privacy_pass
@@ -1605,7 +1607,12 @@ async fn proxy_http_stream(
                 now,
                 shared_secret.as_ref(),
             );
-            let html = state.atomine_gate.render_challenge_html(host, &head.path, &chal);
+            let html = state.atomine_gate.render_challenge_html_with_meta(
+                host,
+                &head.path,
+                &chal,
+                wasm_integrity_json.as_deref(),
+            );
             let www_auth_hdr = match pp_first_b64.as_deref() {
                 Some(key_b64) => format!(
                     "WWW-Authenticate: {}\r\n",

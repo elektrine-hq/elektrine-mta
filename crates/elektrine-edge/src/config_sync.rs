@@ -121,6 +121,8 @@ pub struct ConfigBundle {
     pub privacy_pass_keys: Vec<String>,
     #[serde(default)]
     pub attested_rln_keys: Vec<RlnTrustedKeyEntry>,
+    #[serde(default)]
+    pub wasm_integrity_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -141,6 +143,7 @@ pub struct OriginTable {
     privacy_pass_keys: PrivacyPassKeySet,
     privacy_pass_keys_b64url: Vec<String>,
     attested_rln_keys: AttestedRlnKeySet,
+    wasm_integrity_json: Option<String>,
     pub etag: Option<String>,
 }
 
@@ -166,6 +169,12 @@ impl OriginTable {
             .and_then(parse_secret_32);
         let privacy_pass_keys = PrivacyPassKeySet::from_spki_b64url_list(&bundle.privacy_pass_keys);
         let attested_rln_keys = AttestedRlnKeySet::from_entries(&bundle.attested_rln_keys, 1);
+        let wasm_integrity_json = bundle
+            .wasm_integrity_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "{}")
+            .map(str::to_string);
         Self {
             by_host,
             rules,
@@ -174,6 +183,7 @@ impl OriginTable {
             privacy_pass_keys,
             privacy_pass_keys_b64url: bundle.privacy_pass_keys.clone(),
             attested_rln_keys,
+            wasm_integrity_json,
             etag: Some(bundle.etag.clone()),
         }
     }
@@ -236,6 +246,18 @@ impl OriginTable {
         min_signatures: usize,
     ) {
         self.attested_rln_keys = AttestedRlnKeySet::from_entries(&entries, min_signatures);
+    }
+
+    pub fn wasm_integrity_json(&self) -> Option<&str> {
+        self.wasm_integrity_json.as_deref()
+    }
+
+    pub fn set_wasm_integrity_json_for_test(&mut self, json: Option<String>) {
+        self.wasm_integrity_json = json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "{}")
+            .map(str::to_string);
     }
 
     pub fn allows_l7_tls(&self, host: &str) -> bool {
@@ -673,6 +695,7 @@ mod tests {
             atomine_secret_hex: Some("ab".repeat(32)),
             privacy_pass_keys: Vec::new(),
             attested_rln_keys: Vec::new(),
+            wasm_integrity_json: None,
             rules: Vec::new(),
             origins: vec![OriginEntry {
                 host: "app.example.com".to_string(),
@@ -728,6 +751,7 @@ mod tests {
             atomine_secret_hex: None,
             privacy_pass_keys: Vec::new(),
             attested_rln_keys: Vec::new(),
+            wasm_integrity_json: None,
             rules: Vec::new(),
             origins: vec![OriginEntry {
                 host: "blind.example.com".to_string(),
@@ -1153,5 +1177,32 @@ mod tests {
             Some(10),
         )
         .is_err());
+    }
+
+    #[test]
+    fn config_bundle_parses_optional_wasm_integrity_json() {
+        let json_with_meta = r#"{
+            "site_id": 1,
+            "exp": "2099-01-01T00:00:00Z",
+            "etag": "sha256-abc",
+            "origins": [],
+            "wasm_integrity_json": "{\"\/wasm\/elektrine_wasm_bg.wasm\":\"sha384-ABC\"}"
+        }"#;
+        let bundle: ConfigBundle = serde_json::from_str(json_with_meta).unwrap();
+        let table = OriginTable::from_bundle(&bundle);
+        assert_eq!(
+            table.wasm_integrity_json(),
+            Some(r#"{"/wasm/elektrine_wasm_bg.wasm":"sha384-ABC"}"#)
+        );
+
+        let json_without_meta = r#"{
+            "site_id": 1,
+            "exp": "2099-01-01T00:00:00Z",
+            "etag": "sha256-def",
+            "origins": []
+        }"#;
+        let bundle_empty: ConfigBundle = serde_json::from_str(json_without_meta).unwrap();
+        let table_empty = OriginTable::from_bundle(&bundle_empty);
+        assert_eq!(table_empty.wasm_integrity_json(), None);
     }
 }
