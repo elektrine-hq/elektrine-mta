@@ -1,0 +1,977 @@
+//! Zero-disk, RAM-locked authoritative-only DNSSEC mirror for Elektrine Grid
+//! `dns_secondary` co-op UKI nodes.
+//!
+//! Pulls Ed25519 + HMAC-SHA256 signed authoritative snapshots (RFC 1035 wire
+//! AXFR messages with pre-signed DNSSEC `DNSKEY`/`NSEC`/`RRSIG` RRsets) from
+//! `GET /_edge/dns/v1/snapshot` and serves UDP + TCP port 53 (`AA=1`, `RA=0`,
+//! never recursive).
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use data_encoding::{BASE64, HEXLOWER};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use hickory_resolver::proto::dnssec::rdata::DNSSECRData;
+use hickory_resolver::proto::op::{Edns, Message, MessageType, Metadata, OpCode, ResponseCode};
+use hickory_resolver::proto::rr::{LowerName, Name, RData, Record, RecordType};
+use hickory_resolver::proto::serialize::binary::{BinDecodable, BinEncodable};
+use rustls::ClientConfig;
+use rustls_pki_types::ServerName;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio_rustls::TlsConnector;
+
+const MAX_UDP_PACKET: usize = 4096;
+const DEFAULT_UDP_PAYLOAD: usize = 512;
+const MAX_EDNS_UDP_PAYLOAD: usize = 1232;
+const MAX_TCP_MSG_LEN: usize = 65_535;
+const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+const SYNC_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone)]
+struct Config {
+    control_plane_url: String,
+    node_public_id: String,
+    node_api_key: String,
+    ed25519_pubkey_hex: Option<String>,
+    listen_v4: Option<String>,
+    listen_v6: Option<String>,
+    poll_interval_secs: u64,
+    require_signed: bool,
+}
+
+impl Config {
+    fn from_env() -> Result<Self, String> {
+        let control_plane_url = env_trimmed("DNS_MIRROR_CONTROL_PLANE_URL")
+            .or_else(|| env_trimmed("ELEKTRINE_API_BASE_URL"))
+            .unwrap_or_else(|| "https://elektrine.com".to_string());
+        let node_public_id = env_trimmed("DNS_MIRROR_NODE_PUBLIC_ID")
+            .or_else(|| env_trimmed("NODE_PUBLIC_ID"))
+            .ok_or_else(|| "DNS_MIRROR_NODE_PUBLIC_ID is required".to_string())?;
+        let node_api_key = env_trimmed("DNS_MIRROR_API_KEY")
+            .or_else(|| env_trimmed("NODE_API_KEY"))
+            .ok_or_else(|| "DNS_MIRROR_API_KEY is required".to_string())?;
+        let ed25519_pubkey_hex = env_trimmed("DNS_MIRROR_ED25519_PUBKEY_HEX")
+            .or_else(|| env_trimmed("EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX"));
+        let listen_v4 = env_trimmed("DNS_MIRROR_LISTEN_V4");
+        let listen_v6 = env_trimmed("DNS_MIRROR_LISTEN_V6");
+        if listen_v4.is_none() && listen_v6.is_none() {
+            return Err("At least one of DNS_MIRROR_LISTEN_V4 or DNS_MIRROR_LISTEN_V6 must be set".to_string());
+        }
+        let poll_interval_secs = env_trimmed("DNS_MIRROR_POLL_INTERVAL_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30)
+            .clamp(5, 600);
+        let require_signed = env_bool("DNS_MIRROR_PRODUCTION", true)
+            || env_bool("DNS_MIRROR_REQUIRE_SIGNED", false);
+
+        Ok(Self {
+            control_plane_url: control_plane_url.trim_end_matches('/').to_string(),
+            node_public_id,
+            node_api_key,
+            ed25519_pubkey_hex,
+            listen_v4,
+            listen_v6,
+            poll_interval_secs,
+            require_signed,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapshotPayload {
+    version: String,
+    etag: String,
+    exp: String,
+    zones: Vec<SnapshotZone>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapshotZone {
+    domain: String,
+    axfr_messages_b64: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct ZoneData {
+    soa: Option<Record>,
+    by_owner: HashMap<LowerName, Vec<Record>>,
+    nsec_records: Vec<Record>,
+}
+
+#[derive(Debug, Default)]
+struct ZoneTable {
+    etag: Option<String>,
+    zones: BTreeMap<LowerName, Arc<ZoneData>>,
+}
+
+impl ZoneTable {
+    fn from_snapshot(snap: &SnapshotPayload) -> Result<Self, String> {
+        if snap.version != "dns-mirror-snapshot-v1" {
+            return Err(format!("unsupported snapshot version: {}", snap.version));
+        }
+
+        let mut zones = BTreeMap::new();
+        for z in &snap.zones {
+            let apex = parse_fqdn(&z.domain)?;
+            let mut data = ZoneData::default();
+            let mut seen_soa = false;
+
+            for msg_b64 in &z.axfr_messages_b64 {
+                let raw = BASE64
+                    .decode(msg_b64.as_bytes())
+                    .map_err(|e| format!("invalid base64 AXFR message for {}: {e}", z.domain))?;
+                let msg = Message::from_bytes(&raw)
+                    .map_err(|e| format!("invalid wire AXFR message for {}: {e}", z.domain))?;
+
+                for rr in &msg.answers {
+                    let rr_type = rr.record_type();
+                    if rr_type == RecordType::SOA {
+                        if seen_soa {
+                            // AXFR closes with a duplicate trailing SOA.
+                            continue;
+                        }
+                        seen_soa = true;
+                        data.soa = Some(rr.clone());
+                    }
+                    if rr_type == RecordType::NSEC {
+                        data.nsec_records.push(rr.clone());
+                    }
+                    let owner = LowerName::from(rr.name.clone());
+                    data.by_owner.entry(owner).or_default().push(rr.clone());
+                }
+            }
+
+            zones.insert(LowerName::from(apex), Arc::new(data));
+        }
+
+        Ok(Self {
+            etag: Some(snap.etag.clone()),
+            zones,
+        })
+    }
+
+    fn find_zone(&self, qname: &LowerName) -> Option<(LowerName, Arc<ZoneData>)> {
+        let mut candidate = Name::from(qname.clone());
+        loop {
+            let lower = LowerName::from(candidate.clone());
+            if let Some(zone) = self.zones.get(&lower) {
+                return Some((lower, Arc::clone(zone)));
+            }
+            if candidate.is_root() {
+                return None;
+            }
+            candidate = candidate.base_name();
+        }
+    }
+
+    fn answer_query(&self, request: &Message) -> Message {
+        let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+        let mut metadata = Metadata::response_from_request(&request.metadata);
+        metadata.message_type = MessageType::Response;
+        metadata.recursion_available = false;
+        metadata.authoritative = false;
+        response.metadata = metadata;
+
+        let Some(query) = request.queries.first().cloned() else {
+            response.metadata.response_code = ResponseCode::FormErr;
+            return response;
+        };
+
+        response.add_query(query.clone());
+
+        if request.metadata.op_code != OpCode::Query {
+            response.metadata.response_code = ResponseCode::NotImp;
+            return response;
+        }
+
+        let want_dnssec = request
+            .edns
+            .as_ref()
+            .is_some_and(|edns| edns.flags().dnssec_ok);
+
+        if let Some(req_edns) = &request.edns {
+            let mut resp_edns = Edns::new();
+            let capped = req_edns.max_payload().min(MAX_EDNS_UDP_PAYLOAD as u16).max(512);
+            resp_edns.set_max_payload(capped);
+            resp_edns.flags_mut().dnssec_ok = want_dnssec;
+            response.set_edns(resp_edns);
+        }
+
+        let qname = LowerName::from(query.name().clone());
+        let qtype = query.query_type();
+
+        let Some((_zone_apex, zone)) = self.find_zone(&qname) else {
+            response.metadata.response_code = ResponseCode::Refused;
+            return response;
+        };
+
+        response.metadata.authoritative = true;
+
+        if matches!(qtype, RecordType::AXFR | RecordType::IXFR) {
+            response.metadata.response_code = ResponseCode::Refused;
+            return response;
+        }
+
+        let exact_rrs = zone.by_owner.get(&qname);
+        let wildcard_rrs = if exact_rrs.is_none() {
+            find_wildcard(&qname, &zone)
+        } else {
+            None
+        };
+
+        let matched_owner_rrs = exact_rrs.or(wildcard_rrs);
+
+        match matched_owner_rrs {
+            None => {
+                // Check for Empty Non-Terminal (any child under qname exists).
+                let is_ent = zone.by_owner.keys().any(|k| qname.zone_of(k) && k != &qname);
+                if is_ent {
+                    response.metadata.response_code = ResponseCode::NoError;
+                } else {
+                    response.metadata.response_code = ResponseCode::NXDomain;
+                }
+                if let Some(soa) = &zone.soa {
+                    response.authorities.push(soa.clone());
+                    if want_dnssec {
+                        add_covering_rrsigs(
+                            &mut response,
+                            &zone,
+                            &LowerName::from(soa.name.clone()),
+                            RecordType::SOA,
+                            true,
+                        );
+                        for nsec in zone.nsec_records.iter().take(2) {
+                            response.authorities.push(nsec.clone());
+                            add_covering_rrsigs(
+                                &mut response,
+                                &zone,
+                                &LowerName::from(nsec.name.clone()),
+                                RecordType::NSEC,
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+            Some(owner_rrs) => {
+                let mut answers = Vec::new();
+                let mut answered_types = Vec::new();
+                let target_name = query.name().clone();
+
+                for rr in owner_rrs {
+                    let rt = rr.record_type();
+                    if rt == RecordType::RRSIG {
+                        continue;
+                    }
+                    let matches_qtype = qtype == RecordType::ANY || rt == qtype;
+                    let is_cname = rt == RecordType::CNAME && qtype != RecordType::CNAME;
+                    if matches_qtype || is_cname {
+                        let mut out = rr.clone();
+                        out.name = target_name.clone();
+                        answers.push(out);
+                        if !answered_types.contains(&rt) {
+                            answered_types.push(rt);
+                        }
+                    }
+                }
+
+                if answers.is_empty() {
+                    // NODATA
+                    response.metadata.response_code = ResponseCode::NoError;
+                    if let Some(soa) = &zone.soa {
+                        response.authorities.push(soa.clone());
+                        if want_dnssec {
+                            add_covering_rrsigs(
+                                &mut response,
+                                &zone,
+                                &LowerName::from(soa.name.clone()),
+                                RecordType::SOA,
+                                true,
+                            );
+                            for rr in owner_rrs
+                                .iter()
+                                .filter(|r| r.record_type() == RecordType::NSEC)
+                            {
+                                response.authorities.push(rr.clone());
+                                add_covering_rrsigs(
+                                    &mut response,
+                                    &zone,
+                                    &LowerName::from(rr.name.clone()),
+                                    RecordType::NSEC,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    response.metadata.response_code = ResponseCode::NoError;
+                    for ans in answers {
+                        response.add_answer(ans);
+                    }
+                    if want_dnssec {
+                        let sig_owner = owner_rrs
+                            .first()
+                            .map(|r| LowerName::from(r.name.clone()))
+                            .unwrap_or_else(|| qname.clone());
+                        for rt in answered_types {
+                            add_covering_rrsigs(&mut response, &zone, &sig_owner, rt, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        response
+    }
+}
+
+fn find_wildcard<'a>(qname: &LowerName, zone: &'a ZoneData) -> Option<&'a Vec<Record>> {
+    let mut parent = Name::from(qname.clone());
+    while !parent.is_root() {
+        parent = parent.base_name();
+        if let Ok(wild) = Name::from_ascii(format!("*.{parent}")) {
+            let key = LowerName::from(wild);
+            if let Some(rrs) = zone.by_owner.get(&key) {
+                return Some(rrs);
+            }
+        }
+    }
+    None
+}
+
+fn add_covering_rrsigs(
+    response: &mut Message,
+    zone: &ZoneData,
+    owner: &LowerName,
+    covered: RecordType,
+    in_authority: bool,
+) {
+    let Some(rrs) = zone.by_owner.get(owner) else {
+        return;
+    };
+    for rr in rrs {
+        if rr.record_type() == RecordType::RRSIG
+            && let RData::DNSSEC(DNSSECRData::RRSIG(sig)) = &rr.data
+            && sig.input().type_covered == covered
+        {
+            if in_authority {
+                response.authorities.push(rr.clone());
+            } else {
+                response.add_answer(rr.clone());
+            }
+        }
+    }
+}
+
+fn parse_fqdn(domain: &str) -> Result<Name, String> {
+    let trimmed = domain.trim().trim_end_matches('.');
+    Name::from_ascii(format!("{trimmed}.")).map_err(|e| format!("invalid domain {domain}: {e}"))
+}
+
+fn hmac_sha256_hex(secret: &[u8], payload: &[u8]) -> String {
+    // RFC 2104 HMAC-SHA256 using sha2 directly (zero extra dependencies).
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if secret.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(secret);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(payload);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    HEXLOWER.encode(&outer.finalize())
+}
+
+fn verify_snapshot_signatures(
+    cfg: &Config,
+    body: &[u8],
+    snap: &SnapshotPayload,
+    hmac_hdr: Option<&str>,
+    ed25519_hdr: Option<&str>,
+) -> Result<(), String> {
+    let body_sha256 = HEXLOWER.encode(&Sha256::digest(body));
+    let canonical = format!("dns-mirror-body-v1|{body_sha256}|{}|{}", snap.etag, snap.exp);
+
+    if let Some(provided) = hmac_hdr {
+        let expected = hmac_sha256_hex(cfg.node_api_key.as_bytes(), canonical.as_bytes());
+        if !bool::from(expected.as_bytes().ct_eq(provided.trim().to_ascii_lowercase().as_bytes())) {
+            return Err("invalid x-elektrine-dns-sig HMAC".to_string());
+        }
+    } else if cfg.require_signed {
+        return Err("missing x-elektrine-dns-sig header".to_string());
+    }
+
+    if let Some(ref pub_hex) = cfg.ed25519_pubkey_hex {
+        let sig_b64 = ed25519_hdr
+            .ok_or_else(|| "missing x-elektrine-dns-ed25519-sig header".to_string())?;
+        let pub_bytes = HEXLOWER
+            .decode(pub_hex.trim().to_ascii_lowercase().as_bytes())
+            .map_err(|_| "invalid DNS_MIRROR_ED25519_PUBKEY_HEX".to_string())?;
+        let pub_arr: [u8; 32] = pub_bytes
+            .try_into()
+            .map_err(|_| "DNS_MIRROR_ED25519_PUBKEY_HEX must be 32 bytes".to_string())?;
+        let vk = VerifyingKey::from_bytes(&pub_arr)
+            .map_err(|e| format!("invalid Ed25519 pubkey: {e}"))?;
+        let sig_bytes = BASE64
+            .decode(sig_b64.trim().as_bytes())
+            .map_err(|_| "invalid base64 x-elektrine-dns-ed25519-sig".to_string())?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| "x-elektrine-dns-ed25519-sig must be 64 bytes".to_string())?;
+        let sig = Signature::from_bytes(&sig_arr);
+        vk.verify(canonical.as_bytes(), &sig)
+            .map_err(|e| format!("Ed25519 snapshot signature verification failed: {e}"))?;
+    }
+
+    Ok(())
+}
+
+fn build_tls_connector() -> TlsConnector {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(config))
+}
+
+async fn fetch_snapshot(
+    cfg: &Config,
+    tls: &TlsConnector,
+    current_etag: Option<&str>,
+) -> Result<Option<ZoneTable>, String> {
+    let url = format!("{}/_edge/dns/v1/snapshot", cfg.control_plane_url);
+    let (use_tls, host, port, path) = split_url(&url)?;
+    let addr = format!("{host}:{port}");
+    let tcp = tokio::time::timeout(SYNC_TIMEOUT, TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("timeout connecting to {addr}"))?
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nX-Elektrine-Node-Id: {}\r\nAccept: application/json\r\nConnection: close\r\n",
+        cfg.node_api_key, cfg.node_public_id
+    );
+    if let Some(etag) = current_etag {
+        req.push_str(&format!("If-None-Match: \"{etag}\"\r\n"));
+    }
+    req.push_str("\r\n");
+
+    let raw_resp = if use_tls {
+        let server_name = ServerName::try_from(host.clone())
+            .map_err(|_| format!("invalid TLS SNI host: {host}"))?;
+        let mut stream = tokio::time::timeout(SYNC_TIMEOUT, tls.connect(server_name, tcp))
+            .await
+            .map_err(|_| "TLS handshake timeout".to_string())?
+            .map_err(|e| format!("TLS handshake failed: {e}"))?;
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("write request: {e}"))?;
+        read_bounded(&mut stream, MAX_SNAPSHOT_BYTES).await?
+    } else {
+        let mut stream = tcp;
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("write request: {e}"))?;
+        read_bounded(&mut stream, MAX_SNAPSHOT_BYTES).await?
+    };
+
+    let mut headers_buf = [httparse::EMPTY_HEADER; 64];
+    let mut parsed = httparse::Response::new(&mut headers_buf);
+    let body_offset = match parsed
+        .parse(&raw_resp)
+        .map_err(|e| format!("invalid HTTP response: {e}"))?
+    {
+        httparse::Status::Complete(n) => n,
+        httparse::Status::Partial => return Err("truncated HTTP response headers".to_string()),
+    };
+
+    let status = parsed.code.unwrap_or(0);
+    if status == 304 {
+        return Ok(None);
+    }
+    if status != 200 {
+        return Err(format!("snapshot endpoint returned HTTP {status}"));
+    }
+
+    let mut hmac_hdr: Option<String> = None;
+    let mut ed25519_hdr: Option<String> = None;
+    let mut is_chunked = false;
+    for h in parsed.headers.iter() {
+        let name = h.name.to_ascii_lowercase();
+        let val = String::from_utf8_lossy(h.value).trim().to_string();
+        match name.as_str() {
+            "x-elektrine-dns-sig" => hmac_hdr = Some(val),
+            "x-elektrine-dns-ed25519-sig" => ed25519_hdr = Some(val),
+            "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
+                is_chunked = true;
+            }
+            _ => {}
+        }
+    }
+
+    let raw_body = &raw_resp[body_offset..];
+    let body = if is_chunked {
+        decode_chunked(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+
+    let snap: SnapshotPayload =
+        serde_json::from_slice(&body).map_err(|e| format!("invalid snapshot JSON: {e}"))?;
+    verify_snapshot_signatures(
+        cfg,
+        &body,
+        &snap,
+        hmac_hdr.as_deref(),
+        ed25519_hdr.as_deref(),
+    )?;
+
+    let table = ZoneTable::from_snapshot(&snap)?;
+    Ok(Some(table))
+}
+
+async fn read_bounded<S: AsyncReadExt + Unpin>(
+    stream: &mut S,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16_384];
+    loop {
+        let n = tokio::time::timeout(SYNC_TIMEOUT, stream.read(&mut buf))
+            .await
+            .map_err(|_| "snapshot read timeout".to_string())?
+            .map_err(|e| format!("snapshot read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > max_bytes {
+            return Err("snapshot exceeded maximum size".to_string());
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("malformed chunked encoding".to_string());
+        };
+        let size_str = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .map_err(|_| "invalid utf-8 chunk size".to_string())?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_str, 16)
+            .map_err(|_| format!("invalid hex chunk size: {size_str}"))?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len + 2 > raw.len() {
+            return Err("truncated chunk body".to_string());
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+    Ok(out)
+}
+
+fn split_url(url: &str) -> Result<(bool, String, u16, String), String> {
+    let (use_tls, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!("unsupported URL scheme: {url}"));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    let default_port = if use_tls { 443 } else { 80 };
+    let (host, port) = if let Some(bracket_end) = authority.strip_prefix('[').and_then(|s| s.find(']')) {
+        let h = authority[1..=bracket_end].to_string();
+        let p = authority[bracket_end + 2..]
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (h, p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str.parse::<u16>().map_err(|_| format!("invalid port in {url}"))?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    Ok((use_tls, host, port, path))
+}
+
+fn encode_udp_response(req: &Message, resp: Message) -> Option<Vec<u8>> {
+    let max_udp = req
+        .edns
+        .as_ref()
+        .map(|e| (e.max_payload() as usize).clamp(DEFAULT_UDP_PAYLOAD, MAX_EDNS_UDP_PAYLOAD))
+        .unwrap_or(DEFAULT_UDP_PAYLOAD);
+
+    let bytes = resp.to_bytes().ok()?;
+    if bytes.len() <= max_udp {
+        return Some(bytes);
+    }
+
+    // Truncate cleanly (TC=1) so resolvers retry over TCP.
+    resp.truncate().to_bytes().ok()
+}
+
+async fn serve_udp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Result<(), String> {
+    let sock = Arc::new(
+        UdpSocket::bind(bind_addr)
+            .await
+            .map_err(|e| format!("UDP bind {bind_addr}: {e}"))?,
+    );
+    eprintln!("elektrine-dns-mirror: UDP listening on {bind_addr}");
+
+    let mut buf = [0u8; MAX_UDP_PACKET];
+    loop {
+        let Ok((len, peer)) = sock.recv_from(&mut buf).await else {
+            continue;
+        };
+        let packet = buf[..len].to_vec();
+        let sock_c = Arc::clone(&sock);
+        let table_c = Arc::clone(&table);
+        tokio::spawn(async move {
+            let Ok(req) = Message::from_bytes(&packet) else {
+                return;
+            };
+            let resp = {
+                let guard = table_c.read().unwrap_or_else(|e| e.into_inner());
+                guard.answer_query(&req)
+            };
+            if let Some(wire) = encode_udp_response(&req, resp) {
+                let _ = sock_c.send_to(&wire, peer).await;
+            }
+        });
+    }
+}
+
+async fn serve_tcp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Result<(), String> {
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| format!("TCP bind {bind_addr}: {e}"))?;
+    eprintln!("elektrine-dns-mirror: TCP listening on {bind_addr}");
+
+    loop {
+        let Ok((mut stream, _peer)) = listener.accept().await else {
+            continue;
+        };
+        let table_c = Arc::clone(&table);
+        tokio::spawn(async move {
+            let mut len_buf = [0u8; 2];
+            for _ in 0..16 {
+                let read_res =
+                    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut len_buf))
+                        .await;
+                if !matches!(read_res, Ok(Ok(_))) {
+                    break;
+                }
+                let msg_len = u16::from_be_bytes(len_buf) as usize;
+                if msg_len == 0 || msg_len > MAX_TCP_MSG_LEN {
+                    break;
+                }
+                let mut packet = vec![0u8; msg_len];
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut packet))
+                        .await,
+                    Ok(Ok(_))
+                ) {
+                    break;
+                }
+                let Ok(req) = Message::from_bytes(&packet) else {
+                    break;
+                };
+                let resp = {
+                    let guard = table_c.read().unwrap_or_else(|e| e.into_inner());
+                    guard.answer_query(&req)
+                };
+                let Ok(wire) = resp.to_bytes() else {
+                    break;
+                };
+                if wire.len() > MAX_TCP_MSG_LEN {
+                    break;
+                }
+                let frame_len = (wire.len() as u16).to_be_bytes();
+                if stream.write_all(&frame_len).await.is_err()
+                    || stream.write_all(&wire).await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn harden_ram_only() -> Result<(), String> {
+    if env_bool("ELEKTRINE_ALLOW_UNHARDENED_RAM", false) {
+        return Ok(());
+    }
+    unsafe {
+        let rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::setrlimit(libc::RLIMIT_CORE, &rlim) != 0 {
+            return Err("setrlimit(RLIMIT_CORE=0) failed".to_string());
+        }
+        let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        if libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) != 0 {
+            return Err("mlockall(MCL_CURRENT | MCL_FUTURE) failed".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn harden_ram_only() -> Result<(), String> {
+    Ok(())
+}
+
+fn env_trimmed(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    match env_trimmed(name) {
+        Some(v) => matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"),
+        None => default,
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = harden_ram_only() {
+        eprintln!("elektrine-dns-mirror: FATAL RAM hardening failed: {err}");
+        std::process::exit(1);
+    }
+
+    let cfg = match Config::from_env() {
+        Ok(c) => Arc::new(c),
+        Err(err) => {
+            eprintln!("elektrine-dns-mirror: FATAL config error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let table = Arc::new(RwLock::new(ZoneTable::default()));
+    let tls = build_tls_connector();
+
+    let cfg_sync = Arc::clone(&cfg);
+    let table_sync = Arc::clone(&table);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(cfg_sync.poll_interval_secs));
+        loop {
+            ticker.tick().await;
+            let etag = {
+                let guard = table_sync.read().unwrap_or_else(|e| e.into_inner());
+                guard.etag.clone()
+            };
+            match fetch_snapshot(&cfg_sync, &tls, etag.as_deref()).await {
+                Ok(Some(new_table)) => {
+                    let count = new_table.zones.len();
+                    let mut guard = table_sync.write().unwrap_or_else(|e| e.into_inner());
+                    *guard = new_table;
+                    eprintln!("elektrine-dns-mirror: loaded {count} authoritative zones");
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("elektrine-dns-mirror: WARN snapshot sync failed: {err}");
+                }
+            }
+        }
+    });
+
+    let mut handles = Vec::new();
+    for raw_addr in [cfg.listen_v4.as_ref(), cfg.listen_v6.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let bind_addr: SocketAddr = match raw_addr.parse() {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("elektrine-dns-mirror: FATAL invalid listen addr {raw_addr}: {err}");
+                std::process::exit(1);
+            }
+        };
+        let t1 = Arc::clone(&table);
+        handles.push(tokio::spawn(async move {
+            if let Err(err) = serve_udp(bind_addr, t1).await {
+                eprintln!("elektrine-dns-mirror: UDP error: {err}");
+            }
+        }));
+        let t2 = Arc::clone(&table);
+        handles.push(tokio::spawn(async move {
+            if let Err(err) = serve_tcp(bind_addr, t2).await {
+                eprintln!("elektrine-dns-mirror: TCP error: {err}");
+            }
+        }));
+    }
+
+    let _ = tokio::signal::ctrl_c().await;
+    for h in handles {
+        h.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use hickory_resolver::proto::op::Query;
+    use hickory_resolver::proto::rr::RData;
+    use hickory_resolver::proto::rr::rdata::{A, SOA};
+    use std::net::Ipv4Addr;
+
+    fn sample_snapshot() -> SnapshotPayload {
+        let apex = Name::from_ascii("example.test.").unwrap();
+        let mut axfr = Message::response(1, OpCode::Query);
+        axfr.add_answer(Record::from_rdata(
+            apex.clone(),
+            300,
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns1.elektrine.com.").unwrap(),
+                Name::from_ascii("admin.elektrine.com.").unwrap(),
+                42,
+                3600,
+                600,
+                1_209_600,
+                300,
+            )),
+        ));
+        axfr.add_answer(Record::from_rdata(
+            Name::from_ascii("www.example.test.").unwrap(),
+            300,
+            RData::A(A(Ipv4Addr::new(198, 51, 100, 42))),
+        ));
+        axfr.add_answer(Record::from_rdata(
+            apex,
+            300,
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns1.elektrine.com.").unwrap(),
+                Name::from_ascii("admin.elektrine.com.").unwrap(),
+                42,
+                3600,
+                600,
+                1_209_600,
+                300,
+            )),
+        ));
+
+        SnapshotPayload {
+            version: "dns-mirror-snapshot-v1".to_string(),
+            etag: "etag1234".to_string(),
+            exp: "2027-01-01T00:00:00Z".to_string(),
+            zones: vec![SnapshotZone {
+                domain: "example.test".to_string(),
+                axfr_messages_b64: vec![BASE64.encode(&axfr.to_bytes().unwrap())],
+            }],
+        }
+    }
+
+    #[test]
+    fn answers_authoritative_queries_nxdomain_and_refuses_unknown_zones() {
+        let table = ZoneTable::from_snapshot(&sample_snapshot()).unwrap();
+
+        let mut q = Message::new(101, MessageType::Query, OpCode::Query);
+        q.metadata.recursion_desired = true;
+        q.add_query(Query::query(
+            Name::from_ascii("www.example.test.").unwrap(),
+            RecordType::A,
+        ));
+
+        let resp = table.answer_query(&q);
+        assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
+        assert!(resp.metadata.authoritative);
+        assert!(!resp.metadata.recursion_available);
+        assert_eq!(resp.answers.len(), 1);
+        assert_eq!(
+            &resp.answers[0].data,
+            &RData::A(A(Ipv4Addr::new(198, 51, 100, 42)))
+        );
+
+        let mut nx = Message::new(102, MessageType::Query, OpCode::Query);
+        nx.add_query(Query::query(
+            Name::from_ascii("missing.example.test.").unwrap(),
+            RecordType::A,
+        ));
+        let nx_resp = table.answer_query(&nx);
+        assert_eq!(nx_resp.metadata.response_code, ResponseCode::NXDomain);
+        assert!(nx_resp.metadata.authoritative);
+        assert_eq!(nx_resp.authorities.len(), 1);
+
+        let mut refused = Message::new(103, MessageType::Query, OpCode::Query);
+        refused.add_query(Query::query(
+            Name::from_ascii("google.com.").unwrap(),
+            RecordType::A,
+        ));
+        let ref_resp = table.answer_query(&refused);
+        assert_eq!(ref_resp.metadata.response_code, ResponseCode::Refused);
+        assert!(!ref_resp.metadata.authoritative);
+        assert!(!ref_resp.metadata.recursion_available);
+    }
+
+    #[test]
+    fn verifies_hmac_and_ed25519_snapshot_signatures_and_rejects_tampering() {
+        let snap = sample_snapshot();
+        let body = b"{\"version\":\"dns-mirror-snapshot-v1\",\"etag\":\"etag1234\",\"exp\":\"2027-01-01T00:00:00Z\",\"zones\":[]}";
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk_hex = HEXLOWER.encode(sk.verifying_key().as_bytes());
+        let cfg = Config {
+            control_plane_url: "https://elektrine.com".to_string(),
+            node_public_id: "nod_dns01".to_string(),
+            node_api_key: "super-secret-node-key".to_string(),
+            ed25519_pubkey_hex: Some(pk_hex),
+            listen_v4: Some("127.0.0.1:5353".to_string()),
+            listen_v6: None,
+            poll_interval_secs: 30,
+            require_signed: true,
+        };
+
+        let body_sha256 = HEXLOWER.encode(&Sha256::digest(body));
+        let canonical = format!("dns-mirror-body-v1|{body_sha256}|{}|{}", snap.etag, snap.exp);
+        let hmac = hmac_sha256_hex(cfg.node_api_key.as_bytes(), canonical.as_bytes());
+        let ed_sig = BASE64.encode(&sk.sign(canonical.as_bytes()).to_bytes());
+
+        assert!(verify_snapshot_signatures(&cfg, body, &snap, Some(&hmac), Some(&ed_sig)).is_ok());
+        assert!(verify_snapshot_signatures(&cfg, body, &snap, Some("deadbeef"), Some(&ed_sig)).is_err());
+        assert!(verify_snapshot_signatures(&cfg, body, &snap, Some(&hmac), None).is_err());
+    }
+}

@@ -1825,7 +1825,7 @@ mod tests {
             false,
             true,
         );
-        // Unsigned mesh admin request is REJECTED (401) — HMAC is mandatory on mesh control.
+        // Unsigned mesh admin request is REJECTED (401) - HMAC is mandatory on mesh control.
         assert_eq!(
             run_stream(
                 Arc::clone(&srv_mesh),

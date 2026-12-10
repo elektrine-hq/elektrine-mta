@@ -104,6 +104,12 @@ pub struct EdgeIps {
     pub ipv6: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OhttpRelayEntry {
+    pub hostname: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConfigBundle {
     pub site_id: u64,
@@ -123,6 +129,8 @@ pub struct ConfigBundle {
     pub attested_rln_keys: Vec<RlnTrustedKeyEntry>,
     #[serde(default)]
     pub wasm_integrity_json: Option<String>,
+    #[serde(default)]
+    pub ohttp_relays: Vec<OhttpRelayEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,6 +152,7 @@ pub struct OriginTable {
     privacy_pass_keys_b64url: Vec<String>,
     attested_rln_keys: AttestedRlnKeySet,
     wasm_integrity_json: Option<String>,
+    ohttp_relays: HashMap<String, String>,
     pub etag: Option<String>,
 }
 
@@ -175,6 +184,14 @@ impl OriginTable {
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "{}")
             .map(str::to_string);
+        let mut ohttp_relays = HashMap::with_capacity(bundle.ohttp_relays.len());
+        for relay in &bundle.ohttp_relays {
+            let host = normalize_host_header(&relay.hostname);
+            let url = relay.url.trim();
+            if !host.is_empty() && !url.is_empty() {
+                ohttp_relays.insert(host, url.to_string());
+            }
+        }
         Self {
             by_host,
             rules,
@@ -184,6 +201,7 @@ impl OriginTable {
             privacy_pass_keys_b64url: bundle.privacy_pass_keys.clone(),
             attested_rln_keys,
             wasm_integrity_json,
+            ohttp_relays,
             etag: Some(bundle.etag.clone()),
         }
     }
@@ -238,6 +256,17 @@ impl OriginTable {
 
     pub fn attested_rln_keys(&self) -> &AttestedRlnKeySet {
         &self.attested_rln_keys
+    }
+
+    pub fn lookup_ohttp_relay(&self, authority: &str) -> Option<&str> {
+        let host = normalize_host_header(authority);
+        self.ohttp_relays.get(&host).map(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub fn insert_ohttp_relay_for_test(&mut self, hostname: &str, url: &str) {
+        self.ohttp_relays
+            .insert(normalize_host_header(hostname), url.trim().to_string());
     }
 
     pub fn set_attested_rln_keys_for_test(
@@ -696,6 +725,7 @@ mod tests {
             privacy_pass_keys: Vec::new(),
             attested_rln_keys: Vec::new(),
             wasm_integrity_json: None,
+            ohttp_relays: Vec::new(),
             rules: Vec::new(),
             origins: vec![OriginEntry {
                 host: "app.example.com".to_string(),
@@ -752,6 +782,7 @@ mod tests {
             privacy_pass_keys: Vec::new(),
             attested_rln_keys: Vec::new(),
             wasm_integrity_json: None,
+            ohttp_relays: Vec::new(),
             rules: Vec::new(),
             origins: vec![OriginEntry {
                 host: "blind.example.com".to_string(),

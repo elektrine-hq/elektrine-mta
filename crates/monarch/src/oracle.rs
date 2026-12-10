@@ -987,8 +987,26 @@ impl MonarchBlindOracleConfig {
         } else {
             parse_monarch_keys_from_inputs(node_id, scalar_hex, blind_half_b, alias_siv_hex)?
         };
+        let ephemeral_r255 = lookup("ELEKTRINE_MONARCH_EPHEMERAL_R255")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+            .unwrap_or(false);
+
         let oracle_key = parsed.oracle_key;
-        let r255_key = parsed.r255_key;
+        let r255_key = match parsed.r255_key {
+            Some(k) => Some(k),
+            None if ephemeral_r255 => {
+                let mut seed = [0u8; 32];
+                getrandom::fill(&mut seed).map_err(|err| {
+                    MonarchError::Io(io::Error::other(format!(
+                        "failed to generate ephemeral Ristretto255 seed: {err}"
+                    )))
+                })?;
+                let rk = Arc::new(RistrettoOracleNodeKey::from_secret_seed(&seed, node_id));
+                zeroize_with_fence(&mut seed);
+                Some(rk)
+            }
+            None => None,
+        };
         let alias_siv_key = parsed.alias_siv_key;
 
         let blind_rps = match lookup("ELEKTRINE_BLIND_RPS") {
@@ -2021,6 +2039,34 @@ mod status_tests {
         assert_eq!(
             status["runtime_invariants_digest"].as_str(),
             Some(inv.invariants_digest_hex.as_str())
+        );
+    }
+
+    #[test]
+    fn ephemeral_r255_boots_unsealed_with_random_pubkey() {
+        let cfg1 = MonarchBlindOracleConfig::from_lookup(|k| match k {
+            "ELEKTRINE_MONARCH_EPHEMERAL_R255" => Some("1".to_string()),
+            _ => None,
+        })
+        .expect("ephemeral r255 config");
+        let cfg2 = MonarchBlindOracleConfig::from_lookup(|k| match k {
+            "ELEKTRINE_MONARCH_EPHEMERAL_R255" => Some("1".to_string()),
+            _ => None,
+        })
+        .expect("ephemeral r255 config 2");
+
+        let k1 = cfg1.r255_key.as_ref().expect("r255 key 1 generated");
+        let k2 = cfg2.r255_key.as_ref().expect("r255 key 2 generated");
+        assert_ne!(k1.public_key_bytes(), k2.public_key_bytes());
+
+        let expected_hex = HEXLOWER.encode(k1.public_key_bytes());
+        let state = MonarchOracleState::new(&cfg1);
+        let mut status = json!({"ok": true});
+        state.populate_status_fields(&mut status);
+        assert_eq!(status["monarch_r255_enabled"], json!(true));
+        assert_eq!(
+            status["monarch_r255_pubkey_hex"].as_str(),
+            Some(expected_hex.as_str())
         );
     }
 }

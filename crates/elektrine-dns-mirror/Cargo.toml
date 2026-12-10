@@ -1,0 +1,28 @@
+[package]
+name = "elektrine-dns-mirror"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Zero-disk RAM-locked authoritative DNSSEC zone mirror for Elektrine Grid co-op UKIs"
+
+[[bin]]
+name = "elektrine-dns-mirror"
+path = "src/main.rs"
+
+[dependencies]
+data-encoding = { workspace = true, features = ["std"] }
+ed25519-dalek = { workspace = true }
+hickory-resolver = { workspace = true }
+httparse = { workspace = true }
+libc = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }

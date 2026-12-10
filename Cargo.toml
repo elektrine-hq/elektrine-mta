@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/elektrine-core",
+    "crates/elektrine-dns-mirror",
     "crates/elektrine-edge",
     "crates/monarch",
     "crates/mta-inbound",

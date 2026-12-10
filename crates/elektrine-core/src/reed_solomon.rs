@@ -793,7 +793,7 @@ mod tests {
         let shards = encode_shards(&payload, 16, 16).expect("encode 16-of-32");
         assert_eq!(shards.len(), 32);
 
-        // Reconstruct using ALL 16 parity shards (indices 16..32) — worst-case inversion!
+        // Reconstruct using ALL 16 parity shards (indices 16..32) - worst-case inversion!
         let all_parity: Vec<_> = (16..32).map(|i| (i, shards[i].clone())).collect();
         let recovered =
             reconstruct_shards(&all_parity, 16, 16, payload.len()).expect("reconstruct all parity");

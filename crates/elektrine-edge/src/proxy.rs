@@ -580,6 +580,19 @@ async fn handle_connection(
         ("POST", "/ohttp/relay") => {
             handle_ohttp_relay_connection(&mut stream, &state, &head, leftover).await
         }
+        (_, "/ohttp/relay") => {
+            let body =
+                b"Elektrine Blind OHTTP Relay (RFC 9458): POST message/ohttp-req to this endpoint.\n";
+            state.metrics.record_response(405, body.len());
+            write_ohttp_cors_response(
+                &mut stream,
+                405,
+                "text/plain",
+                if head.method == "HEAD" { b"" } else { body },
+                "POST, OPTIONS",
+            )
+            .await
+        }
         ("OPTIONS", "/ohttp") => {
             state.metrics.record_response(204, 0);
             write_ohttp_preflight_response(&mut stream, "POST, OPTIONS").await
@@ -595,6 +608,19 @@ async fn handle_connection(
                 status,
                 content_type,
                 &resp_body,
+                "POST, OPTIONS",
+            )
+            .await
+        }
+        (_, "/ohttp") => {
+            let body =
+                b"Elektrine OHTTP Gateway (RFC 9458): POST message/ohttp-req to this endpoint.\n";
+            state.metrics.record_response(405, body.len());
+            write_ohttp_cors_response(
+                &mut stream,
+                405,
+                "text/plain",
+                if head.method == "HEAD" { b"" } else { body },
                 "POST, OPTIONS",
             )
             .await
@@ -1128,6 +1154,96 @@ async fn handle_ohttp_request(
 
     let bare_inner_path = inner.path.split('?').next().unwrap_or(inner.path.as_str());
     let inner_res = if inner.method.eq_ignore_ascii_case("POST")
+        && bare_inner_path == "/ohttp/relay"
+    {
+        // 2-Hop Nested RFC 9458 OHTTP: Hop 1 decapsulates outer HPKE+BHTTP,
+        // validates the target peer relay is in the signed `OriginTable.ohttp_relays`
+        // allowlist (and != self), strips ALL headers, and forwards the opaque
+        // inner `message/ohttp-req` ONLY to the peer's single-hop `/ohttp/relay`
+        // endpoint (mathematically bounding relay chains to 2 hops).
+        let peer_url = state
+            .origins
+            .read()
+            .ok()
+            .and_then(|table| table.lookup_ohttp_relay(&inner.authority).map(str::to_string));
+        let self_host = normalize_authority_host(&identity.site_name);
+        let target_host = normalize_authority_host(&inner.authority);
+        let valid_ct = first_header(&inner.headers, "content-type")
+            .and_then(|ct| ct.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("message/ohttp-req"));
+
+        if !valid_ct || inner.body.is_empty() || inner.body.len() > MAX_OHTTP_BODY_BYTES {
+            BhttpResponse {
+                status: 400,
+                headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                body: b"Invalid nested OHTTP inner request\n".to_vec(),
+            }
+        } else if target_host.is_empty() || target_host == self_host {
+            BhttpResponse {
+                status: 403,
+                headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                body: b"Self-relay loop forbidden\n".to_vec(),
+            }
+        } else if let Some(ref relay_url) = peer_url {
+            match split_url_base_path(relay_url) {
+                Ok((peer_base, peer_path, peer_host)) if peer_path == "/ohttp/relay" => {
+                    let forward_headers = vec![
+                        ("content-type".to_string(), "message/ohttp-req".to_string()),
+                        ("accept".to_string(), "message/ohttp-res".to_string()),
+                    ];
+                    match timeout(
+                        UPSTREAM_HEAD_TIMEOUT,
+                        forward_http(
+                            &state.tls_connector,
+                            peer_base,
+                            "POST",
+                            peer_path,
+                            peer_host,
+                            &forward_headers,
+                            &inner.body,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) => {
+                            let resp_ct = first_header(&resp.headers, "content-type")
+                                .filter(|v| !v.contains(['\r', '\n']) && !v.trim().is_empty())
+                                .unwrap_or("message/ohttp-res");
+                            BhttpResponse {
+                                status: resp.status,
+                                headers: vec![
+                                    ("content-type".to_string(), resp_ct.to_string()),
+                                    ("cache-control".to_string(), "no-store".to_string()),
+                                ],
+                                body: resp.body,
+                            }
+                        }
+                        Ok(Err(_)) => BhttpResponse {
+                            status: 502,
+                            headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                            body: b"Next-hop OHTTP relay unreachable\n".to_vec(),
+                        },
+                        Err(_) => BhttpResponse {
+                            status: 504,
+                            headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                            body: b"Next-hop OHTTP relay timeout\n".to_vec(),
+                        },
+                    }
+                }
+                _ => BhttpResponse {
+                    status: 502,
+                    headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                    body: b"Invalid next-hop OHTTP relay URL\n".to_vec(),
+                },
+            }
+        } else {
+            BhttpResponse {
+                status: 403,
+                headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                body: b"Disallowed next-hop OHTTP relay\n".to_vec(),
+            }
+        }
+    } else if inner.method.eq_ignore_ascii_case("POST")
         && bare_inner_path == "/_edge/unfurl"
     {
         if !state.rate_limiter.check_and_increment(
@@ -3765,6 +3881,23 @@ mod tests {
             Some("no-store")
         );
 
+        // 1b. GET /ohttp/relay returns 405 Method Not Allowed instead of 404 Unknown host
+        let mut get_client = TcpStream::connect(edge_addr).await.unwrap();
+        get_client
+            .write_all(
+                b"GET /ohttp/relay HTTP/1.1\r\nHost: relay.example\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let get_raw = read_raw_http_response(&mut get_client).await;
+        let get_resp = parse_http_response(&get_raw).unwrap();
+        assert_eq!(get_resp.status, 405);
+        assert!(
+            String::from_utf8_lossy(&get_resp.body).contains("Blind OHTTP Relay (RFC 9458)"),
+            "unexpected body: {}",
+            String::from_utf8_lossy(&get_resp.body)
+        );
+
         // 2. Reject invalid Content-Type with 415 + CORS
         let mut bad_ct_client = TcpStream::connect(edge_addr).await.unwrap();
         bad_ct_client
@@ -4290,5 +4423,120 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn nested_two_hop_ohttp_forwards_to_allowlisted_peer_relay_and_rejects_unlisted() {
+        // Mock Hop 2 (/ohttp/relay) that echoes back a fake message/ohttp-res
+        // and verifies zero client identifying headers leaked across hops.
+        let hop2_hits = Arc::new(AtomicUsize::new(0));
+        let hop2_hits_bg = hop2_hits.clone();
+        let hop2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop2_port = hop2_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = hop2_listener.accept().await {
+                let (head, leftover) =
+                    read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                        .await
+                        .unwrap();
+                let body = read_bounded_body(&mut sock, &head.headers, leftover, 65536)
+                    .await
+                    .unwrap();
+                assert_eq!(head.method, "POST");
+                assert_eq!(head.path, "/ohttp/relay");
+                assert!(first_header(&head.headers, "x-forwarded-for").is_none());
+                assert!(first_header(&head.headers, "x-secret-client-leak").is_none());
+                assert_eq!(body, b"INNER_OPAQUE_OHTTP_REQ");
+                hop2_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = write_http_response(
+                    &mut sock,
+                    200,
+                    "message/ohttp-res",
+                    b"INNER_OPAQUE_OHTTP_RES",
+                )
+                .await;
+            }
+        });
+
+        let mut table = OriginTable::default();
+        table.insert_ohttp_relay_for_test(
+            "hop2.nodes.elektrine.net",
+            &format!("http://127.0.0.1:{hop2_port}/ohttp/relay"),
+        );
+
+        let hop1_identity = Arc::new(EdgeRuntimeIdentity::generate(
+            "hop1.nodes.elektrine.net",
+            9,
+            None,
+        ));
+        let hop1_state = EdgeProxyState::new(
+            hop1_identity.clone(),
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        );
+
+        let hop1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop1_addr = hop1_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(hop1_listener, hop1_state).await;
+        });
+
+        let send_nested = |target_authority: &str, seed: u8| {
+            let id = hop1_identity.clone();
+            let auth = target_authority.to_string();
+            async move {
+                let bhttp_req = encode_bhttp_request(&BhttpRequest {
+                    method: "POST".to_string(),
+                    scheme: "https".to_string(),
+                    authority: auth,
+                    path: "/ohttp/relay".to_string(),
+                    headers: vec![
+                        ("content-type".to_string(), "message/ohttp-req".to_string()),
+                        ("x-secret-client-leak".to_string(), "must-strip".to_string()),
+                    ],
+                    body: b"INNER_OPAQUE_OHTTP_REQ".to_vec(),
+                })
+                .unwrap();
+                let (enc_req, client_ctx) =
+                    encapsulate_request_deterministic(&id.ohttp_key_config, &[seed; 32], &bhttp_req)
+                        .unwrap();
+                let mut c = TcpStream::connect(hop1_addr).await.unwrap();
+                let req = format!(
+                    "POST /ohttp HTTP/1.1\r\nHost: hop1.nodes.elektrine.net\r\nContent-Type: message/ohttp-req\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    enc_req.len()
+                );
+                c.write_all(req.as_bytes()).await.unwrap();
+                c.write_all(&enc_req).await.unwrap();
+                let resp = parse_http_response(&read_raw_http_response(&mut c).await).unwrap();
+                (resp, client_ctx)
+            }
+        };
+
+        // 1. Allowlisted peer relay succeeds and strips client headers.
+        let (outer_ok, ctx_ok) = send_nested("hop2.nodes.elektrine.net", 0x41).await;
+        assert_eq!(outer_ok.status, 200);
+        let inner_ok =
+            decode_bhttp_response(&decapsulate_response(&ctx_ok, &outer_ok.body).unwrap()).unwrap();
+        assert_eq!(inner_ok.status, 200);
+        assert_eq!(inner_ok.body, b"INNER_OPAQUE_OHTTP_RES");
+        assert_eq!(hop2_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Unlisted relay authority is strictly rejected (403) with 0 outbound hits.
+        let (outer_bad, ctx_bad) = send_nested("evil.attacker.example", 0x42).await;
+        assert_eq!(outer_bad.status, 200);
+        let inner_bad =
+            decode_bhttp_response(&decapsulate_response(&ctx_bad, &outer_bad.body).unwrap())
+                .unwrap();
+        assert_eq!(inner_bad.status, 403);
+        assert_eq!(hop2_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Self-looping to own hostname is strictly rejected (403).
+        let (outer_self, ctx_self) = send_nested("hop1.nodes.elektrine.net", 0x43).await;
+        assert_eq!(outer_self.status, 200);
+        let inner_self =
+            decode_bhttp_response(&decapsulate_response(&ctx_self, &outer_self.body).unwrap())
+                .unwrap();
+        assert_eq!(inner_self.status, 403);
     }
 }

@@ -634,6 +634,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "elektrine-dns-mirror"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "ed25519-dalek",
+ "hickory-resolver",
+ "httparse",
+ "libc",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+]
+
+[[package]]
 name = "elektrine-edge"
 version = "0.1.0"
 dependencies = [
