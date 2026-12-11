@@ -7,7 +7,7 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::config_sync::{EdgeMetrics, OriginEntry, SharedOriginTable};
-use crate::proxy::copy_bidirectional_with_idle_timeout;
+use crate::proxy::{accept_next, copy_bidirectional_with_idle_timeout};
 use crate::source_token::{ConnSourceMap, EdgeSourceHasher};
 use crate::ssrf;
 
@@ -79,7 +79,7 @@ impl SniRouterState {
 pub async fn serve_sni_router(listener: TcpListener, state: SniRouterState) -> std::io::Result<()> {
     let semaphore = Arc::new(Semaphore::new(state.max_connections.max(1)));
     loop {
-        let (stream, peer_addr) = listener.accept().await?;
+        let (stream, peer_addr) = accept_next(&listener, "sni router").await?;
         let _ = stream.set_nodelay(true);
         let Ok(permit) = semaphore.clone().try_acquire_owned() else {
             drop(stream);

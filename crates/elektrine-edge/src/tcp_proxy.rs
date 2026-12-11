@@ -9,7 +9,7 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::config_sync::EdgeMetrics;
-use crate::proxy::copy_bidirectional_with_idle_timeout;
+use crate::proxy::{accept_next, copy_bidirectional_with_idle_timeout};
 use crate::source_token::EdgeSourceHasher;
 
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -225,7 +225,7 @@ pub async fn serve_tcp_forward(
 ) -> std::io::Result<()> {
     let semaphore = Arc::new(Semaphore::new(state.max_connections.max(1)));
     loop {
-        let (stream, peer_addr) = listener.accept().await?;
+        let (stream, peer_addr) = accept_next(&listener, "tcp forward").await?;
         let _ = stream.set_nodelay(true);
         let Ok(global_permit) = semaphore.clone().try_acquire_owned() else {
             drop(stream);

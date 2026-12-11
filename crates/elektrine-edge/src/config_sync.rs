@@ -647,9 +647,6 @@ pub fn write_platform_cert_and_caddy_snippet(
     let key_path = cert_dir.join("key.pem");
     let caddy_path = cert_dir.join("platform-tls.caddy");
 
-    atomic_write(&cert_path, bundle.fullchain_pem.as_bytes(), 0o644)?;
-    atomic_write(&key_path, bundle.key_pem.as_bytes(), 0o640)?;
-
     let snippet = format!(
         "https://{domain}:18443, https://*.{domain}:18443 {{\n\
   bind 127.0.0.1\n\
@@ -671,6 +668,16 @@ pub fn write_platform_cert_and_caddy_snippet(
         cert_path.display(),
         key_path.display()
     );
+
+    if fs::read(&cert_path).ok().as_deref() == Some(bundle.fullchain_pem.as_bytes())
+        && fs::read(&key_path).ok().as_deref() == Some(bundle.key_pem.as_bytes())
+        && fs::read(&caddy_path).ok().as_deref() == Some(snippet.as_bytes())
+    {
+        return Ok(());
+    }
+
+    atomic_write(&cert_path, bundle.fullchain_pem.as_bytes(), 0o644)?;
+    atomic_write(&key_path, bundle.key_pem.as_bytes(), 0o640)?;
     atomic_write(&caddy_path, snippet.as_bytes(), 0o644)?;
     Ok(())
 }
@@ -891,11 +898,23 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp);
         write_platform_cert_and_caddy_snippet(&tmp, &bundle).expect("write cert");
-        let caddy = fs::read_to_string(tmp.join("platform-tls.caddy")).unwrap();
+        let caddy_path = tmp.join("platform-tls.caddy");
+        let caddy = fs::read_to_string(&caddy_path).unwrap();
         assert!(caddy.contains("https://elektrine.com:18443, https://*.elektrine.com:18443"));
         assert!(caddy.contains("respond @internal_edge 403"));
         assert!(caddy.contains("fullchain.pem"));
         assert!(caddy.contains("key.pem"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ino_before = fs::metadata(&caddy_path).unwrap().ino();
+            write_platform_cert_and_caddy_snippet(&tmp, &bundle).expect("idempotent write");
+            let ino_after = fs::metadata(&caddy_path).unwrap().ino();
+            assert_eq!(
+                ino_before, ino_after,
+                "unchanged cert bundle must not rewrite platform-tls.caddy and trigger Caddy restart"
+            );
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 

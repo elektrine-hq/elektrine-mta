@@ -450,10 +450,68 @@ where
     tokio::try_join!(client_to_upstream, upstream_to_client)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptErrorAction {
+    RetryImmediate,
+    RetryWithBackoff,
+    Fatal,
+}
+
+pub(crate) fn classify_accept_error(err: &std::io::Error) -> AcceptErrorAction {
+    match err.kind() {
+        std::io::ErrorKind::ConnectionRefused
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::Interrupted
+        | std::io::ErrorKind::WouldBlock => return AcceptErrorAction::RetryImmediate,
+        std::io::ErrorKind::OutOfMemory => return AcceptErrorAction::RetryWithBackoff,
+        _ => {}
+    }
+
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        match code {
+            libc::ECONNABORTED
+            | libc::ECONNRESET
+            | libc::ECONNREFUSED
+            | libc::EINTR
+            | libc::EWOULDBLOCK
+            | libc::EPROTO
+            | libc::EPERM => return AcceptErrorAction::RetryImmediate,
+            libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM => {
+                return AcceptErrorAction::RetryWithBackoff;
+            }
+            _ => {}
+        }
+    }
+
+    AcceptErrorAction::Fatal
+}
+
+pub(crate) async fn accept_next(
+    listener: &TcpListener,
+    label: &str,
+) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    loop {
+        match listener.accept().await {
+            Ok(pair) => return Ok(pair),
+            Err(err) => match classify_accept_error(&err) {
+                AcceptErrorAction::RetryImmediate => continue,
+                AcceptErrorAction::RetryWithBackoff => {
+                    eprintln!("[elektrine-edge] {label} accept resource pressure: {err}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                AcceptErrorAction::Fatal => return Err(err),
+            },
+        }
+    }
+}
+
 pub async fn serve(listener: TcpListener, state: EdgeProxyState) -> std::io::Result<()> {
     let semaphore = Arc::new(Semaphore::new(state.max_connections.max(1)));
     loop {
-        let (mut stream, peer_addr) = listener.accept().await?;
+        let (mut stream, peer_addr) = accept_next(&listener, "http proxy").await?;
         let _ = stream.set_nodelay(true);
         let Ok(permit) = semaphore.clone().try_acquire_owned() else {
             let _ = timeout(
@@ -4538,5 +4596,48 @@ mod tests {
             decode_bhttp_response(&decapsulate_response(&ctx_self, &outer_self.body).unwrap())
                 .unwrap();
         assert_eq!(inner_self.status, 403);
+    }
+
+    #[test]
+    fn transient_accept_errors_do_not_crash_edge_listeners() {
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::ConnectionAborted)),
+            AcceptErrorAction::RetryImmediate
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            AcceptErrorAction::RetryImmediate
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            AcceptErrorAction::RetryImmediate
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                classify_accept_error(&std::io::Error::from_raw_os_error(libc::EMFILE)),
+                AcceptErrorAction::RetryWithBackoff
+            );
+            assert_eq!(
+                classify_accept_error(&std::io::Error::from_raw_os_error(libc::ENFILE)),
+                AcceptErrorAction::RetryWithBackoff
+            );
+            assert_eq!(
+                classify_accept_error(&std::io::Error::from_raw_os_error(libc::ENOBUFS)),
+                AcceptErrorAction::RetryWithBackoff
+            );
+            assert_eq!(
+                classify_accept_error(&std::io::Error::from_raw_os_error(libc::EPROTO)),
+                AcceptErrorAction::RetryImmediate
+            );
+            assert_eq!(
+                classify_accept_error(&std::io::Error::from_raw_os_error(libc::EPERM)),
+                AcceptErrorAction::RetryImmediate
+            );
+            assert_eq!(
+                classify_accept_error(&std::io::Error::from_raw_os_error(libc::EBADF)),
+                AcceptErrorAction::Fatal
+            );
+        }
     }
 }
