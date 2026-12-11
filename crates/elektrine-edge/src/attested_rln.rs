@@ -15,7 +15,7 @@
 //! ```
 //! Verifies completely offline inside SEV-SNP edge RAM with zero calls to
 //! origin: checks Ed25519 root-bundle witness signatures, verifies the
-//! >= 128-bit `F_{p^2}` Goldilocks Poseidon2-GL12 DEEP-ALI FRI STARK proof
+//! \>= 128-bit `F_{p^2}` Goldilocks Poseidon2-GL12 DEEP-ALI FRI STARK proof
 //! (40 queries × 3 bits + 12-bit PoW = 132-bit query soundness), binds
 //! `(host, epoch, slot)` and `message`, and automatically recovers the
 //! spammer's 256-bit secret `s` on any same-epoch double-spend.

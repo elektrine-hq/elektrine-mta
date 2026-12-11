@@ -2042,8 +2042,8 @@ pub fn prove_rln(
     let mut trace_packed = Vec::with_capacity(NUM_QUERIES * TRACE_WIDTH);
     let mut quotient_packed = Vec::with_capacity(NUM_QUERIES * QUOTIENT_CHUNKS * 2);
     for &pos in &sorted_positions {
-        for c in 0..TRACE_WIDTH {
-            trace_packed.push(trace_lde[c][pos]);
+        for col in trace_lde.iter().take(TRACE_WIDTH) {
+            trace_packed.push(col[pos]);
         }
         for c in 0..QUOTIENT_CHUNKS {
             quotient_packed.push(q_lde_c0[c][pos]);

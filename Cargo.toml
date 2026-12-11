@@ -23,10 +23,12 @@ elektrine-core = { path = "crates/elektrine-core", default-features = false }
 monarch = { path = "crates/monarch" }
 
 # Cryptography & Memory Zeroization
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 blake3 = { version = "1.8.7", default-features = false, features = ["pure", "zeroize"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "fast", "rand_core", "zeroize"] }
 getrandom = { version = "0.4.3", default-features = false }
+hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 rsa = { version = "0.10.0", default-features = false, features = ["encoding", "hazmat"] }
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc", "oid", "zeroize"] }
 subtle = { version = "2.6.1", default-features = false }

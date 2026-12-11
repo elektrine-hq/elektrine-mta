@@ -565,6 +565,87 @@ pub fn derive_hardware_sealing_key() -> Result<HardwareSealingKey, String> {
     Ok(HardwareSealingKey { key, measurement })
 }
 
+/// Fetches a hardware-signed 1184-byte AMD SEV-SNP attestation report bound to
+/// `report_data` from `/dev/sev-guest`, verifying policy, VMPL, TCB floor, and
+/// exact `REPORT_DATA` echo before returning `(report_bytes, measurement)`.
+pub fn fetch_attestation_report(report_data: &[u8; 64]) -> Result<(Vec<u8>, [u8; 48]), String> {
+    fetch_attestation_report_from_dev(std::path::Path::new("/dev/sev-guest"), report_data)
+}
+
+#[cfg(target_os = "linux")]
+pub fn fetch_attestation_report_from_dev(
+    dev_path: &std::path::Path,
+    report_data: &[u8; 64],
+) -> Result<(Vec<u8>, [u8; 48]), String> {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dev_path)
+        .map_err(|err| format!("failed to open {}: {err}", dev_path.display()))?;
+
+    let report_req = SnpReportReq {
+        user_data: *report_data,
+        vmpl: 0,
+        rsvd: [0u8; 28],
+    };
+    let mut report_resp = SnpReportResp { data: [0u8; 4000] };
+    let mut report_ioctl = SnpGuestRequestIoctl {
+        msg_version: 1,
+        req_data: (&report_req as *const SnpReportReq) as u64,
+        resp_data: (&mut report_resp as *mut SnpReportResp) as u64,
+        exitinfo2: 0,
+    };
+
+    // SAFETY: Standard Linux `/dev/sev-guest` `SNP_GET_REPORT` ioctl with properly
+    // sized and initialized UAPI buffers held valid on the stack for the duration.
+    let rc_report = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            SNP_GET_REPORT as libc::Ioctl,
+            &mut report_ioctl as *mut SnpGuestRequestIoctl,
+        )
+    };
+    if rc_report != 0 {
+        let err = std::io::Error::last_os_error();
+        report_resp.data.zeroize();
+        return Err(format!(
+            "{} SNP_GET_REPORT ioctl failed ({err}, exitinfo2=0x{:x})",
+            dev_path.display(),
+            report_ioctl.exitinfo2
+        ));
+    }
+
+    let report_gen = detect_amd_generation_from_report_resp(&report_resp.data);
+    let generation = if report_gen != AmdCpuGeneration::Unknown {
+        report_gen
+    } else {
+        std::fs::read_to_string("/proc/cpuinfo")
+            .map(|s| detect_amd_generation_from_cpuinfo(&s))
+            .unwrap_or(AmdCpuGeneration::Unknown)
+    };
+    let (_policy, measurement, _tcb) = parse_report_and_verify_tcb_with_challenge(
+        &report_resp.data,
+        generation,
+        Some(report_data),
+    )?;
+    let raw_report = report_resp.data
+        [SEV_SNP_RESP_HEADER_BYTES..SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES]
+        .to_vec();
+    report_resp.data.zeroize();
+    Ok((raw_report, measurement))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn fetch_attestation_report_from_dev(
+    _dev_path: &std::path::Path,
+    _report_data: &[u8; 64],
+) -> Result<(Vec<u8>, [u8; 48]), String> {
+    Err("/dev/sev-guest is only available on Linux AMD SEV-SNP guests".to_string())
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn derive_hardware_sealing_key() -> Result<HardwareSealingKey, String> {
     Err("/dev/sev-guest is only available on Linux AMD SEV-SNP guests".to_string())

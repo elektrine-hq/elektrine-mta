@@ -148,6 +148,19 @@ pub fn x25519_public_key_from_secret(sk: &[u8; 32]) -> [u8; 32] {
     X25519PublicKey::from(&secret).to_bytes()
 }
 
+pub fn x25519_diffie_hellman(
+    sk: &[u8; 32],
+    peer_pk: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>, OhttpError> {
+    let secret = X25519StaticSecret::from(*sk);
+    let peer = X25519PublicKey::from(*peer_pk);
+    let shared = secret.diffie_hellman(&peer);
+    if shared.as_bytes().iter().all(|&b| b == 0) {
+        return Err(OhttpError::DecapsulationFailed);
+    }
+    Ok(Zeroizing::new(*shared.as_bytes()))
+}
+
 pub fn pad_to_bucket(data: &[u8], min_bucket: usize) -> Vec<u8> {
     let min_b = min_bucket.max(64).next_power_of_two();
     let target = data.len().max(min_b).next_power_of_two();

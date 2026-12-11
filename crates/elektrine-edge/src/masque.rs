@@ -488,18 +488,15 @@ pub async fn serve_masque_udp_listener(
         let upstream_rx = Arc::clone(&upstream);
         tokio::spawn(async move {
             let mut reply_buf = vec![0u8; MAX_CAPSULE_PAYLOAD_BYTES];
-            loop {
-                match tokio::time::timeout(idle_timeout, upstream_rx.recv(&mut reply_buf)).await {
-                    Ok(Ok(rn)) => {
-                        *last_active.lock().await = Instant::now();
-                        if let Some(tok) = cfg_ref.auth_token.as_deref()
-                            && let Ok(frame) =
-                                encode_masque_udp_packet(tok, target, &reply_buf[..rn])
-                        {
-                            let _ = listener_tx.send_to(&frame, client_addr).await;
-                        }
-                    }
-                    _ => break,
+            while let Ok(Ok(rn)) =
+                tokio::time::timeout(idle_timeout, upstream_rx.recv(&mut reply_buf)).await
+            {
+                *last_active.lock().await = Instant::now();
+                if let Some(tok) = cfg_ref.auth_token.as_deref()
+                    && let Ok(frame) =
+                        encode_masque_udp_packet(tok, target, &reply_buf[..rn])
+                {
+                    let _ = listener_tx.send_to(&frame, client_addr).await;
                 }
             }
             sessions_ref.lock().await.remove(&(client_addr, target));

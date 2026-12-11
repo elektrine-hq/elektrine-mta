@@ -1,10 +1,26 @@
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use data_encoding::HEXLOWER;
-use zeroize::Zeroize;
+use serde::Deserialize;
+use zeroize::{Zeroize, Zeroizing};
 
+use uki_seal::bootstrap::{
+    BootstrapSecretBundle, create_signed_bootstrap_envelope, parse_ed25519_signing_key,
+    run_bootstrap_listener,
+};
+use uki_seal::edge_helpers::{acme_dns, export_ech};
+use uki_seal::import_network::write_network_units;
+use uki_seal::import_wireguard::import_wireguard_config;
+use uki_seal::node_helpers::{
+    build_attestation_json_from_env, build_heartbeat_json_from_env,
+    compute_dedicated_node_report_data, compute_node_bootstrap_report_data,
+    detect_managed_daemons_mlockall, detect_rlimit_core_zero, fetch_kt_witness_pubkey,
+    fetch_monarch_r255_pubkey, generate_uuid_v4, post_json_bearer,
+    run_node_attested_bootstrap_from_env, run_node_legacy_bootstrap_from_env,
+};
 use uki_seal::sev_snp::derive_hardware_sealing_key;
 use uki_seal::vault::{
     VaultDomain, harden_process_memory, seal_directory_with_key_and_domain,
@@ -18,7 +34,25 @@ fn usage() -> &'static str {
   uki-seal seal --src-dir <dir> --out <vault_path> [--domain <secrets|caddy-cache|kt-witness-state>] [--bootstrap-pubkey <path> --bootstrap-manifest <path>] [--node-id <id>]
   uki-seal verify-bootstrap --src-dir <dir> --bootstrap-pubkey <path> --bootstrap-manifest <path> [--node-id <id>]
   uki-seal unseal --vault <vault_path> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state>]
-  uki-seal shred --root <mount_dir>"
+  uki-seal shred --root <mount_dir>
+  uki-seal bootstrap-listen --node-id <id> --bootstrap-pubkey <path> --out-vault <vault_path> --dest-dir <dir> [--listen [::]:8449] [--timeout-secs 300]
+  uki-seal bootstrap-encrypt   (reads JSON {signing_key, guest_x25519_pub_b64, node_id, challenge_nonce_hex, expected_measurement, exp, bundle} on stdin)
+  uki-seal import-network <mount_dir> <out_dir>
+  uki-seal import-wireguard <wg_conf_path> <network_out_dir> <key_out_dir>
+  uki-seal export-ech [--ech-dir <dir>] [--out-dir <dir>]
+  uki-seal acme-dns <add|remove> <fqdn> <value> [--env-file <path>]
+  uki-seal node-report-data <pub_b64> <hostname> <boot_id> <role_mask_digest>
+  uki-seal node-bootstrap-report-data <node_id> <bootstrap_nonce> <x25519_pub_b64>
+  uki-seal node-check-mlockall [proc_root]
+  uki-seal node-check-rlimit-core [proc_root]
+  uki-seal node-uuid
+  uki-seal node-build-attestation
+  uki-seal node-build-heartbeat
+  uki-seal node-attested-bootstrap
+  uki-seal node-legacy-bootstrap
+  uki-seal node-fetch-kt-pubkey <url>
+  uki-seal node-fetch-monarch-pubkey <url> <api_key>
+  uki-seal node-http-post <url> <bearer_token> [timeout_secs]"
 }
 
 fn take_optional_str_flag(args: &[String], flag: &str) -> Result<Option<String>, String> {
@@ -50,54 +84,62 @@ fn take_optional_flag(args: &[String], flag: &str) -> Result<Option<PathBuf>, St
 }
 
 fn take_flag(args: &[String], flag: &str) -> Result<PathBuf, String> {
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == flag {
-            let val = args
-                .get(i + 1)
-                .ok_or_else(|| format!("missing value for {flag}"))?;
-            return Ok(PathBuf::from(val));
-        }
-        i += 1;
-    }
-    Err(format!("missing required flag {flag}"))
+    take_optional_flag(args, flag)?.ok_or_else(|| format!("missing required flag {flag}"))
 }
 
-fn run() -> Result<(), String> {
+fn take_str_flag(args: &[String], flag: &str) -> Result<String, String> {
+    take_optional_str_flag(args, flag)?.ok_or_else(|| format!("missing required flag {flag}"))
+}
+
+#[derive(Deserialize)]
+struct BootstrapEncryptInput {
+    signing_key: String,
+    guest_x25519_pub_b64: String,
+    node_id: String,
+    challenge_nonce_hex: String,
+    expected_measurement: String,
+    exp: u64,
+    bundle: BootstrapSecretBundle,
+}
+
+fn run() -> Result<(), (u8, String)> {
     let args: Vec<String> = std::env::args().collect();
     let Some(cmd) = args.get(1).map(String::as_str) else {
-        return Err(usage().to_string());
+        return Err((1, usage().to_string()));
     };
     let rest = &args[2..];
+
+    let map_err = |e: String| (1u8, e);
 
     match cmd {
         "check-hardware" => {
             if !rest.is_empty() {
-                return Err(usage().to_string());
+                return Err((1, usage().to_string()));
             }
-            let mut hw = derive_hardware_sealing_key()?;
+            let mut hw = derive_hardware_sealing_key().map_err(map_err)?;
             let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
             hw.zeroize();
             println!("sev_snp_vault_ready=true measurement_prefix={prefix}");
             Ok(())
         }
         "seal" => {
-            let src_dir = take_flag(rest, "--src-dir")?;
-            let out_path = take_flag(rest, "--out")?;
-            let domain = match take_optional_str_flag(rest, "--domain")? {
-                Some(raw) => VaultDomain::parse(&raw)?,
+            let src_dir = take_flag(rest, "--src-dir").map_err(map_err)?;
+            let out_path = take_flag(rest, "--out").map_err(map_err)?;
+            let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
+                Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
                 None => VaultDomain::Secrets,
             };
-            let node_id = take_optional_str_flag(rest, "--node-id")?;
-            let pubkey = take_optional_flag(rest, "--bootstrap-pubkey")?;
-            let manifest = take_optional_flag(rest, "--bootstrap-manifest")?;
+            let node_id = take_optional_str_flag(rest, "--node-id").map_err(map_err)?;
+            let pubkey = take_optional_flag(rest, "--bootstrap-pubkey").map_err(map_err)?;
+            let manifest = take_optional_flag(rest, "--bootstrap-manifest").map_err(map_err)?;
             if pubkey.is_some() != manifest.is_some() {
-                return Err(
+                return Err((
+                    1,
                     "--bootstrap-pubkey and --bootstrap-manifest must be provided together"
                         .to_string(),
-                );
+                ));
             }
-            let mut hw = derive_hardware_sealing_key()?;
+            let mut hw = derive_hardware_sealing_key().map_err(map_err)?;
             if let (Some(pk), Some(mf)) = (pubkey, manifest) {
                 let now_unix = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -112,13 +154,13 @@ fn run() -> Result<(), String> {
                     now_unix,
                 ) {
                     hw.zeroize();
-                    return Err(err);
+                    return Err((1, err));
                 }
             }
             let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
             let res = seal_directory_with_key_and_domain(&src_dir, &out_path, &hw, domain);
             hw.zeroize();
-            let count = res?;
+            let count = res.map_err(map_err)?;
             println!(
                 "sealed_files={count} domain={} measurement_prefix={prefix}",
                 domain.as_str()
@@ -126,10 +168,10 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "verify-bootstrap" => {
-            let src_dir = take_flag(rest, "--src-dir")?;
-            let pk = take_flag(rest, "--bootstrap-pubkey")?;
-            let mf = take_flag(rest, "--bootstrap-manifest")?;
-            let node_id = take_optional_str_flag(rest, "--node-id")?;
+            let src_dir = take_flag(rest, "--src-dir").map_err(map_err)?;
+            let pk = take_flag(rest, "--bootstrap-pubkey").map_err(map_err)?;
+            let mf = take_flag(rest, "--bootstrap-manifest").map_err(map_err)?;
+            let node_id = take_optional_str_flag(rest, "--node-id").map_err(map_err)?;
             let now_unix = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -141,22 +183,23 @@ fn run() -> Result<(), String> {
                 node_id.as_deref(),
                 None,
                 now_unix,
-            )?;
+            )
+            .map_err(map_err)?;
             println!("verified_bootstrap_files={count}");
             Ok(())
         }
         "unseal" => {
-            let vault_path = take_flag(rest, "--vault")?;
-            let dest_dir = take_flag(rest, "--dest-dir")?;
-            let domain = match take_optional_str_flag(rest, "--domain")? {
-                Some(raw) => VaultDomain::parse(&raw)?,
+            let vault_path = take_flag(rest, "--vault").map_err(map_err)?;
+            let dest_dir = take_flag(rest, "--dest-dir").map_err(map_err)?;
+            let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
+                Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
                 None => VaultDomain::Secrets,
             };
-            let mut hw = derive_hardware_sealing_key()?;
+            let mut hw = derive_hardware_sealing_key().map_err(map_err)?;
             let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
             let res = unseal_to_directory_with_key_and_domain(&vault_path, &dest_dir, &hw, domain);
             hw.zeroize();
-            let count = res?;
+            let count = res.map_err(map_err)?;
             println!(
                 "unsealed_files={count} domain={} measurement_prefix={prefix}",
                 domain.as_str()
@@ -164,16 +207,231 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "shred" => {
-            let root = take_flag(rest, "--root")?;
-            let count = shred_plaintext_secrets(&root)?;
+            let root = take_flag(rest, "--root").map_err(map_err)?;
+            let count = shred_plaintext_secrets(&root).map_err(map_err)?;
             println!("shredded_files={count}");
             Ok(())
+        }
+        "bootstrap-listen" => {
+            let node_id = take_str_flag(rest, "--node-id").map_err(map_err)?;
+            let pubkey = take_flag(rest, "--bootstrap-pubkey").map_err(map_err)?;
+            let out_vault = take_flag(rest, "--out-vault").map_err(map_err)?;
+            let dest_dir = take_flag(rest, "--dest-dir").map_err(map_err)?;
+            let listen = take_optional_str_flag(rest, "--listen")
+                .map_err(map_err)?
+                .unwrap_or_else(|| "[::]:8449".to_string());
+            let timeout_secs = take_optional_str_flag(rest, "--timeout-secs")
+                .map_err(map_err)?
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(300);
+            let count = run_bootstrap_listener(
+                &node_id,
+                &pubkey,
+                &out_vault,
+                &dest_dir,
+                &listen,
+                timeout_secs,
+            )
+            .map_err(map_err)?;
+            println!("attested_bootstrap_sealed_files={count}");
+            Ok(())
+        }
+        "bootstrap-encrypt" => {
+            let mut raw = Zeroizing::new(String::new());
+            std::io::stdin()
+                .read_to_string(&mut raw)
+                .map_err(|e| (1, format!("failed to read stdin: {e}")))?;
+            let inp: BootstrapEncryptInput = serde_json::from_str(&raw)
+                .map_err(|e| (1, format!("invalid JSON input: {e}")))?;
+            let signing_key = parse_ed25519_signing_key(&inp.signing_key).map_err(map_err)?;
+            let env = create_signed_bootstrap_envelope(
+                &inp.bundle,
+                &inp.guest_x25519_pub_b64,
+                &inp.node_id,
+                &inp.challenge_nonce_hex,
+                &inp.expected_measurement,
+                inp.exp,
+                &signing_key,
+            )
+            .map_err(map_err)?;
+            let json = serde_json::to_string(&env)
+                .map_err(|e| (1, format!("failed to serialize envelope: {e}")))?;
+            println!("{json}");
+            Ok(())
+        }
+        "import-network" => {
+            if rest.len() < 2 {
+                return Err((1, "usage: uki-seal import-network <mount_dir> <out_dir>".to_string()));
+            }
+            let written = write_network_units(Path::new(&rest[0]), Path::new(&rest[1]))
+                .map_err(map_err)?;
+            for p in written {
+                println!("{}", p.display());
+            }
+            Ok(())
+        }
+        "import-wireguard" => {
+            if rest.len() < 3 {
+                return Err((
+                    1,
+                    "usage: uki-seal import-wireguard <wg_conf_path> <network_out_dir> <key_out_dir>"
+                        .to_string(),
+                ));
+            }
+            import_wireguard_config(
+                Path::new(&rest[0]),
+                Path::new(&rest[1]),
+                Path::new(&rest[2]),
+            )
+            .map_err(map_err)?;
+            Ok(())
+        }
+        "export-ech" => {
+            let ech_dir = take_optional_flag(rest, "--ech-dir")
+                .map_err(map_err)?
+                .unwrap_or_else(|| PathBuf::from("/run/caddy/ech/configs"));
+            let out_dir = take_optional_flag(rest, "--out-dir")
+                .map_err(map_err)?
+                .unwrap_or_else(|| PathBuf::from("/run/elektrine-edge"));
+            export_ech(&ech_dir, &out_dir).map_err(map_err)
+        }
+        "acme-dns" => {
+            let env_file = take_optional_flag(rest, "--env-file")
+                .map_err(map_err)?
+                .unwrap_or_else(|| {
+                    std::env::var("EDGE_ENV_FILE")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| PathBuf::from("/etc/elektrine-edge/env"))
+                });
+            let mut pos: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                if rest[i] == "--env-file" {
+                    i += 2;
+                    continue;
+                }
+                pos.push(rest[i].as_str());
+                i += 1;
+            }
+            if pos.len() < 3 {
+                return Err((
+                    1,
+                    "usage: uki-seal acme-dns <add|remove> <fqdn> <value> [--env-file <path>]"
+                        .to_string(),
+                ));
+            }
+            acme_dns(pos[0], pos[1], pos[2], &env_file).map_err(map_err)
+        }
+        "node-report-data" => {
+            if rest.len() < 4 {
+                return Err((
+                    1,
+                    "usage: uki-seal node-report-data <pub_b64> <hostname> <boot_id> <role_mask_digest>"
+                        .to_string(),
+                ));
+            }
+            let rd = compute_dedicated_node_report_data(&rest[0], &rest[1], &rest[2], &rest[3]);
+            println!("{}", HEXLOWER.encode(&rd));
+            Ok(())
+        }
+        "node-bootstrap-report-data" => {
+            if rest.len() < 3 {
+                return Err((
+                    1,
+                    "usage: uki-seal node-bootstrap-report-data <node_id> <bootstrap_nonce> <x25519_pub_b64>"
+                        .to_string(),
+                ));
+            }
+            let rd = compute_node_bootstrap_report_data(&rest[0], &rest[1], &rest[2]);
+            println!("{}", HEXLOWER.encode(&rd));
+            Ok(())
+        }
+        "node-check-mlockall" => {
+            let proc_root = rest.first().map(String::as_str).unwrap_or("/proc");
+            println!(
+                "{}",
+                if detect_managed_daemons_mlockall(Path::new(proc_root)) {
+                    "true"
+                } else {
+                    "false"
+                }
+            );
+            Ok(())
+        }
+        "node-check-rlimit-core" => {
+            let proc_root = rest.first().map(String::as_str).unwrap_or("/proc");
+            println!("{}", detect_rlimit_core_zero(Path::new(proc_root)));
+            Ok(())
+        }
+        "node-uuid" => {
+            println!("{}", generate_uuid_v4().map_err(map_err)?);
+            Ok(())
+        }
+        "node-build-attestation" => {
+            let json = build_attestation_json_from_env().map_err(map_err)?;
+            println!("{json}");
+            Ok(())
+        }
+        "node-build-heartbeat" => {
+            let json = build_heartbeat_json_from_env().map_err(map_err)?;
+            println!("{json}");
+            Ok(())
+        }
+        "node-attested-bootstrap" => {
+            let env_text = run_node_attested_bootstrap_from_env()?;
+            print!("{env_text}");
+            Ok(())
+        }
+        "node-legacy-bootstrap" => {
+            let env_text = run_node_legacy_bootstrap_from_env()?;
+            print!("{env_text}");
+            Ok(())
+        }
+        "node-fetch-kt-pubkey" => {
+            let url = rest
+                .first()
+                .ok_or_else(|| (1, "usage: uki-seal node-fetch-kt-pubkey <url>".to_string()))?;
+            let pk = fetch_kt_witness_pubkey(url).map_err(map_err)?;
+            if !pk.is_empty() {
+                println!("{pk}");
+            }
+            Ok(())
+        }
+        "node-fetch-monarch-pubkey" => {
+            if rest.len() < 2 {
+                return Err((
+                    1,
+                    "usage: uki-seal node-fetch-monarch-pubkey <url> <api_key>".to_string(),
+                ));
+            }
+            let pk = fetch_monarch_r255_pubkey(&rest[0], &rest[1]).map_err(map_err)?;
+            if !pk.is_empty() {
+                println!("{pk}");
+            }
+            Ok(())
+        }
+        "node-http-post" => {
+            if rest.len() < 2 {
+                return Err((
+                    1,
+                    "usage: uki-seal node-http-post <url> <bearer_token> [timeout_secs]".to_string(),
+                ));
+            }
+            let timeout = rest
+                .get(2)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(20);
+            let mut body = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut body)
+                .map_err(|e| (1, format!("failed to read stdin: {e}")))?;
+            post_json_bearer(&rest[0], &rest[1], &body, timeout).map_err(map_err)
         }
         "-h" | "--help" | "help" => {
             println!("{}", usage());
             Ok(())
         }
-        other => Err(format!("unknown subcommand: {other}\n{}", usage())),
+        other => Err((1, format!("unknown subcommand: {other}\n{}", usage()))),
     }
 }
 
@@ -181,9 +439,9 @@ fn main() -> ExitCode {
     harden_process_memory();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
+        Err((code, err)) => {
             eprintln!("uki-seal: {err}");
-            ExitCode::FAILURE
+            ExitCode::from(code)
         }
     }
 }

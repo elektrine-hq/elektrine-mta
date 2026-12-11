@@ -963,6 +963,77 @@ pub fn seal_directory_with_key_and_domain(
     Ok(count)
 }
 
+/// Seals allowlisted `(path, mode, raw_bytes)` entries purely from RAM into an
+/// atomic `0600` hardware-bound vault without writing plaintext to any staging directory.
+pub fn seal_entries_in_memory(
+    entries: &[(String, u32, Zeroizing<Vec<u8>>)],
+    out_path: &Path,
+    hw: &HardwareSealingKey,
+    domain: VaultDomain,
+) -> Result<usize, String> {
+    if let Ok(meta) = fs::symlink_metadata(out_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing symlink vault output path: {}",
+            out_path.display()
+        ));
+    }
+    if entries.is_empty() {
+        return Err("refusing to seal empty secret set".to_string());
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut total_bytes = 0usize;
+    let mut files = Vec::with_capacity(entries.len());
+    for (path, mode, data) in entries {
+        if !domain.allows_path(path) {
+            return Err(format!(
+                "path disallowed for domain '{}': {path}",
+                domain.as_str()
+            ));
+        }
+        if !seen.insert(path.as_str()) {
+            return Err(format!("duplicate secret path: {path}"));
+        }
+        if data.len() > MAX_FILE_BYTES {
+            return Err(format!(
+                "file {path} ({} bytes) exceeds MAX_FILE_BYTES",
+                data.len()
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(data.len());
+        if total_bytes > MAX_VAULT_BYTES {
+            return Err("total boot secret size exceeds MAX_VAULT_BYTES".to_string());
+        }
+        files.push(VaultFile {
+            path: path.clone(),
+            mode: mode & 0o644,
+            data_b64: BASE64.encode(data.as_slice()),
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let payload = VaultPayload {
+        version: VAULT_VERSION,
+        files,
+    };
+    let count = payload.files.len();
+    let sealed_bytes = encrypt_payload_with_key_and_domain(&payload, hw, domain)?;
+    write_atomic_file_0600(out_path, &sealed_bytes)?;
+
+    let read_back = fs::read(out_path)
+        .map_err(|e| format!("verification read of {} failed: {e}", out_path.display()))?;
+    let verified = decrypt_payload_with_key_and_domain(&read_back, hw, domain)?;
+    if verified.files.len() != count {
+        return Err(format!(
+            "verification mismatch: sealed {count} files, read back {}",
+            verified.files.len()
+        ));
+    }
+    Ok(count)
+}
+
 fn create_dir_all_0700_no_symlinks(dest_dir: &Path, rel_dir: &Path) -> Result<(), String> {
     ensure_no_symlink_components(dest_dir, rel_dir)?;
     let mut cur = dest_dir.to_path_buf();

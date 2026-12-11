@@ -26,8 +26,89 @@ use elektrine_edge::tcp_proxy::{
 use tokio::net::{TcpListener, UdpSocket};
 use zeroize::Zeroizing;
 
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
+    #[repr(C)]
+    struct SockFprog {
+        len: u16,
+        filter: *const elektrine_core::runtime_invariants::SockFilter,
+    }
+
+    const SECCOMP_SET_MODE_FILTER: libc::c_long = 1;
+    const SECCOMP_FILTER_FLAG_TSYNC: libc::c_long = 1;
+
+    #[cfg(target_arch = "x86_64")]
+    const ARCH_AND_SYSCALLS: (u32, u32, libc::c_long) = (0xC000_003E, 16, 317);
+    #[cfg(target_arch = "aarch64")]
+    const ARCH_AND_SYSCALLS: (u32, u32, libc::c_long) = (0xC000_00B7, 29, 277);
+
+    let (audit_arch, sys_ioctl, sys_seccomp) = ARCH_AND_SYSCALLS;
+    let filter = elektrine_core::runtime_invariants::build_sev_snp_derived_key_seccomp_filter(
+        audit_arch, sys_ioctl,
+    );
+    let prog = SockFprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr(),
+    };
+
+    // SAFETY: PR_SET_NO_NEW_PRIVS takes scalar arguments only.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_NO_NEW_PRIVS,
+            1 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    } != 0
+    {
+        return Err(format!(
+            "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // SAFETY: `prog` references the valid stack-allocated 9-instruction cBPF filter for the syscall duration.
+    let rc = unsafe {
+        libc::syscall(
+            sys_seccomp,
+            SECCOMP_SET_MODE_FILTER,
+            SECCOMP_FILTER_FLAG_TSYNC,
+            std::ptr::addr_of!(prog) as libc::c_long,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+
+    // SAFETY: `prog` remains valid for the prctl fallback.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+            std::ptr::addr_of!(prog) as libc::c_ulong,
+        )
+    } == 0
+    {
+        return Ok(());
+    }
+
+    Err(format!(
+        "failed to install seccomp SNP_GET_DERIVED_KEY filter: {}",
+        std::io::Error::last_os_error()
+    ))
+}
+
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
+    if let Err(err) = block_sev_snp_derived_key_ioctl() {
+        eprintln!("WARN: {err}");
+    }
     let site_name = env::var("EDGE_SITE_NAME").unwrap_or_else(|_| "edge-1".to_string());
     let listen_addr =
         env::var("EDGE_LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:18082".to_string());

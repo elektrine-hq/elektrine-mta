@@ -1,0 +1,232 @@
+//! Minimal audited synchronous HTTP/HTTPS client using `rustls` + `webpki-roots`
+//! + `httparse`, eliminating `curl` from sealed Measured Boot UKIs.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls_pki_types::ServerName;
+
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+fn parse_url(url: &str) -> Result<(&str, &str, u16, &str), String> {
+    let (scheme, rest) = url
+        .trim()
+        .split_once("://")
+        .ok_or_else(|| format!("invalid URL (missing scheme): {url}"))?;
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("unsupported URL scheme: {scheme}"));
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let (h, tail) = after
+            .split_once(']')
+            .ok_or_else(|| "invalid IPv6 host in URL".to_string())?;
+        let p = match tail.strip_prefix(':') {
+            Some(ps) => ps
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in URL: {ps}"))?,
+            None => default_port,
+        };
+        (h, p)
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        let p = ps
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port in URL: {ps}"))?;
+        (h, p)
+    } else {
+        (authority, default_port)
+    };
+    if host.is_empty() {
+        return Err("empty host in URL".to_string());
+    }
+    Ok((scheme, host, port, path))
+}
+
+fn read_response<R: Read>(stream: &mut R) -> Result<HttpResponse, String> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len() + n > MAX_RESPONSE_BYTES {
+                    return Err("HTTP response exceeded 4 MiB limit".to_string());
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                // rustls may return UnexpectedEof on close_notify-less close after full body.
+                if !raw.is_empty() && err.kind() == std::io::ErrorKind::UnexpectedEof {
+                    break;
+                }
+                return Err(format!("HTTP read failed: {err}"));
+            }
+        }
+    }
+
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut resp = httparse::Response::new(&mut headers);
+    let header_len = match resp.parse(&raw) {
+        Ok(httparse::Status::Complete(n)) => n,
+        _ => return Err("malformed HTTP response headers".to_string()),
+    };
+    let status = resp.code.unwrap_or(502);
+    let is_chunked = resp.headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case("transfer-encoding")
+            && String::from_utf8_lossy(h.value)
+                .to_ascii_lowercase()
+                .contains("chunked")
+    });
+    let raw_body = &raw[header_len..];
+    let body = if is_chunked {
+        decode_chunked(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    Ok(HttpResponse { status, body })
+}
+
+fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < raw.len() {
+        let rel = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "truncated chunk header".to_string())?;
+        let line = std::str::from_utf8(&raw[pos..pos + rel])
+            .map_err(|_| "non-UTF-8 chunk size".to_string())?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid chunk size: {size_hex}"))?;
+        pos += rel + 2;
+        if len == 0 {
+            return Ok(out);
+        }
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| "chunk overflow".to_string())?;
+        if end + 2 > raw.len() {
+            return Err("truncated chunk body".to_string());
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end + 2;
+    }
+    Err("missing terminal zero chunk".to_string())
+}
+
+pub fn http_request(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<HttpResponse, String> {
+    let (scheme, host, port, path) = parse_url(url)?;
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for {host}:{port}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no addresses resolved for {host}:{port}"));
+    }
+
+    let mut tcp = None;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| {
+        format!(
+            "TCP connect to {host}:{port} failed: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        )
+    })?;
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    let _ = tcp.set_nodelay(true);
+
+    let host_hdr = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+        if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        }
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    if !body.is_empty() {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+
+    if scheme == "https" {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg = Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+        let server_name = ServerName::try_from(host.to_string())
+            .map_err(|_| format!("invalid TLS SNI host: {host}"))?;
+        let conn = ClientConnection::new(tls_cfg, server_name)
+            .map_err(|e| format!("TLS init failed: {e}"))?;
+        let mut tls_stream = StreamOwned::new(conn, tcp);
+        tls_stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("TLS write failed: {e}"))?;
+        if !body.is_empty() {
+            tls_stream
+                .write_all(body)
+                .map_err(|e| format!("TLS body write failed: {e}"))?;
+        }
+        tls_stream
+            .flush()
+            .map_err(|e| format!("TLS flush failed: {e}"))?;
+        read_response(&mut tls_stream)
+    } else {
+        let mut tcp = tcp;
+        tcp.write_all(req.as_bytes())
+            .map_err(|e| format!("TCP write failed: {e}"))?;
+        if !body.is_empty() {
+            tcp.write_all(body)
+                .map_err(|e| format!("TCP body write failed: {e}"))?;
+        }
+        tcp.flush()
+            .map_err(|e| format!("TCP flush failed: {e}"))?;
+        read_response(&mut tcp)
+    }
+}

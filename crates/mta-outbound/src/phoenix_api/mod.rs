@@ -28,7 +28,7 @@ use mail_auth::dkim::DkimSigner;
 use mail_auth::headers::HeaderWriter;
 use monarch::http::{
     ControlPeerKind, HmacReplayVerifier, hmac_sha256_bytes, is_monarch_control_path,
-    load_monarch_admin_allow_netbird_mesh_from_env, load_monarch_admin_api_key_from_env,
+    load_monarch_admin_allow_mesh_from_env, load_monarch_admin_api_key_from_env,
     peer_is_netbird_cgnat,
 };
 use rsa::PrivateKey as RsaPrivateKey;
@@ -581,7 +581,7 @@ pub struct PhoenixOutboundServer {
     admin_hmac_verifier: Option<HmacReplayVerifier>,
     admin_mesh_hmac_verifier: Option<HmacReplayVerifier>,
     admin_key_distinct_from_oracle: bool,
-    allow_netbird_mesh_admin: bool,
+    allow_wg_mesh_admin: bool,
     started_at_iso: String,
     started_instant: Instant,
     pub metrics: HttpApiMetrics,
@@ -981,7 +981,7 @@ impl PhoenixOutboundServer {
                 .unwrap_or(DEFAULT_HTTP_SEND_DELIVERY_DEADLINE_SECS),
         );
         let require_hmac = hmac_verifier.is_hmac_required();
-        let allow_netbird_mesh_admin = load_monarch_admin_allow_netbird_mesh_from_env();
+        let allow_wg_mesh_admin = load_monarch_admin_allow_mesh_from_env();
         let (
             admin_api_key_sha256,
             admin_hmac_verifier,
@@ -1011,7 +1011,7 @@ impl PhoenixOutboundServer {
             admin_hmac_verifier,
             admin_mesh_hmac_verifier,
             admin_key_distinct_from_oracle,
-            allow_netbird_mesh_admin,
+            allow_wg_mesh_admin,
             started_at_iso: format_iso8601_utc_now(),
             started_instant: Instant::now(),
             metrics: HttpApiMetrics::default(),
@@ -1147,7 +1147,7 @@ impl PhoenixOutboundServer {
     ) -> Option<(&'a HmacReplayVerifier, bool)> {
         if is_monarch_control_path(path) {
             if peer_kind == ControlPeerKind::NetbirdMesh {
-                if self.allow_netbird_mesh_admin
+                if self.allow_wg_mesh_admin
                     && self.admin_key_distinct_from_oracle
                     && let Some(ref mesh_verifier) = self.admin_mesh_hmac_verifier
                     && self.verify_admin_api_key(candidate_api_key)
@@ -1184,7 +1184,7 @@ impl PhoenixOutboundServer {
     pub(crate) fn with_monarch_admin_options_for_test(
         self: Arc<Self>,
         admin_key: Option<&str>,
-        allow_netbird_mesh_admin: bool,
+        allow_wg_mesh_admin: bool,
     ) -> Arc<Self> {
         let mut inner = Arc::try_unwrap(self)
             .unwrap_or_else(|_| panic!("with_monarch_admin_options_for_test requires unique Arc"));
@@ -1204,7 +1204,7 @@ impl PhoenixOutboundServer {
         inner.admin_hmac_verifier = verifier;
         inner.admin_mesh_hmac_verifier = mesh_verifier;
         inner.admin_key_distinct_from_oracle = distinct;
-        inner.allow_netbird_mesh_admin = allow_netbird_mesh_admin;
+        inner.allow_wg_mesh_admin = allow_wg_mesh_admin;
         Arc::new(inner)
     }
 

@@ -2309,14 +2309,23 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 name = "uki-seal"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "blake3",
  "chacha20poly1305",
  "data-encoding",
  "ed25519-dalek",
+ "elektrine-core",
  "getrandom 0.4.3",
+ "hmac",
+ "httparse",
  "libc",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2",
+ "subtle",
+ "webpki-roots",
  "zeroize",
 ]
 

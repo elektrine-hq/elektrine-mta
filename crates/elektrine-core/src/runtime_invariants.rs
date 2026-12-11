@@ -503,6 +503,104 @@ pub fn collect_live_runtime_invariants() -> RuntimeInvariants {
     )
 }
 
+/// Linux `/dev/sev-guest` `SNP_GET_DERIVED_KEY` ioctl command (`_IOWR('S', 0x01, struct snp_guest_request_ioctl)`).
+pub const SNP_GET_DERIVED_KEY_IOCTL: u32 = 0xC020_5301;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+/// Builds an irreversible 9-instruction cBPF seccomp filter that:
+/// 1. Rejects non-native syscall ABIs (preventing 32-bit compat syscall bypasses).
+/// 2. Rejects `ioctl(_, SNP_GET_DERIVED_KEY, _)` (`0xC0205301`) with `EPERM`,
+///    preventing any non-root daemon that holds `/dev/sev-guest` access for
+///    `SNP_GET_REPORT` (`0xC0205300`) from deriving the VCEK vault sealing key.
+/// 3. Allows all other syscalls and ioctls (including `SNP_GET_REPORT`).
+pub const fn build_sev_snp_derived_key_seccomp_filter(
+    audit_arch: u32,
+    sys_ioctl: u32,
+) -> [SockFilter; 9] {
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_RET_K: u16 = 0x06;
+    const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM (1)
+    const OFF_NR: u32 = 0;
+    const OFF_ARCH: u32 = 4;
+    const OFF_ARG1_LO: u32 = 24; // offsetof(seccomp_data, args[1]) on little-endian
+
+    [
+        // 0: load seccomp_data.arch
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_ARCH,
+        },
+        // 1: if arch == native -> pc+1+1 = 3, else pc+1+0 = 2 (EPERM)
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 1,
+            jf: 0,
+            k: audit_arch,
+        },
+        // 2: reject non-native ABI
+        SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO_EPERM,
+        },
+        // 3: load seccomp_data.nr
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_NR,
+        },
+        // 4: if nr == SYS_ioctl -> pc+1+0 = 5, else pc+1+3 = 8 (ALLOW)
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 3,
+            k: sys_ioctl,
+        },
+        // 5: load low 32 bits of ioctl cmd (args[1])
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_ARG1_LO,
+        },
+        // 6: if cmd == SNP_GET_DERIVED_KEY -> pc+1+0 = 7 (EPERM), else pc+1+1 = 8 (ALLOW)
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 1,
+            k: SNP_GET_DERIVED_KEY_IOCTL,
+        },
+        // 7: block SNP_GET_DERIVED_KEY with EPERM
+        SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO_EPERM,
+        },
+        // 8: allow everything else (including SNP_GET_REPORT 0xC0205300)
+        SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,5 +880,15 @@ overlay / overlay rw,relatime,lowerdir=/newroot/.uki/ro,upperdir=/newroot/.uki/u
         let inv = collect_live_runtime_invariants();
         assert_eq!(inv.version, RUNTIME_INVARIANTS_VERSION);
         assert!(inv.verify_digest());
+    }
+
+    #[test]
+    fn seccomp_sev_snp_derived_key_filter_has_valid_bounds_and_opcodes() {
+        let filter = build_sev_snp_derived_key_seccomp_filter(0xC000_003E, 16);
+        assert_eq!(filter.len(), 9);
+        // Verify SNP_GET_DERIVED_KEY constant (0xC020_5301) is matched and rejected with EPERM.
+        assert_eq!(filter[6].k, SNP_GET_DERIVED_KEY_IOCTL);
+        assert_eq!(filter[7].k, 0x0005_0001); // SECCOMP_RET_ERRNO | EPERM
+        assert_eq!(filter[8].k, 0x7FFF_0000); // SECCOMP_RET_ALLOW
     }
 }

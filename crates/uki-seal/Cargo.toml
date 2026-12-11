@@ -16,12 +16,21 @@ name = "uki-seal"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm.workspace = true
 blake3 = { workspace = true, features = ["std"] }
 chacha20poly1305.workspace = true
 data-encoding = { workspace = true, features = ["std"] }
 ed25519-dalek.workspace = true
+elektrine-core = { workspace = true, features = ["std"] }
 getrandom = { workspace = true, features = ["std"] }
+hmac.workspace = true
+httparse.workspace = true
 libc.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
+sha2.workspace = true
+subtle.workspace = true
+webpki-roots.workspace = true
 zeroize = { workspace = true, features = ["std"] }

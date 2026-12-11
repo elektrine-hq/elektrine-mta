@@ -723,21 +723,13 @@ pub fn load_monarch_admin_api_key_from_env() -> Option<Zeroizing<String>> {
         .map(Zeroizing::new)
 }
 
-pub fn resolve_allow_mesh_admin(wg_mesh: Option<&str>, netbird_mesh: Option<&str>) -> bool {
-    if let Some(val) = wg_mesh.map(str::trim).filter(|s| !s.is_empty()) {
-        return parse_http_require_hmac_env(Some(val));
-    }
-    parse_http_require_hmac_env(netbird_mesh)
+pub fn resolve_allow_mesh_admin(wg_mesh: Option<&str>) -> bool {
+    parse_http_require_hmac_env(wg_mesh.map(str::trim).filter(|s| !s.is_empty()))
 }
 
 pub fn load_monarch_admin_allow_mesh_from_env() -> bool {
     let wg_mesh = std::env::var("MONARCH_ADMIN_ALLOW_WG_MESH").ok();
-    let netbird_mesh = std::env::var("MONARCH_ADMIN_ALLOW_NETBIRD_MESH").ok();
-    resolve_allow_mesh_admin(wg_mesh.as_deref(), netbird_mesh.as_deref())
-}
-
-pub fn load_monarch_admin_allow_netbird_mesh_from_env() -> bool {
-    load_monarch_admin_allow_mesh_from_env()
+    resolve_allow_mesh_admin(wg_mesh.as_deref())
 }
 
 pub struct MonarchServer {
@@ -748,7 +740,7 @@ pub struct MonarchServer {
     admin_mesh_hmac_verifier: Option<HmacReplayVerifier>,
     admin_key_distinct_from_oracle: bool,
     disable_tcp_loopback_control: bool,
-    allow_netbird_mesh_admin: bool,
+    allow_wg_mesh_admin: bool,
     started_at_iso: String,
     started_instant: Instant,
     requests_total: AtomicU64,
@@ -766,14 +758,14 @@ impl MonarchServer {
                 .ok()
                 .as_deref(),
         );
-        let allow_netbird_mesh_admin = load_monarch_admin_allow_mesh_from_env();
+        let allow_wg_mesh_admin = load_monarch_admin_allow_mesh_from_env();
         Self::new_with_full_options(
             api_key,
             cfg,
             hmac_verifier,
             admin_key,
             disable_tcp_loopback_control,
-            allow_netbird_mesh_admin,
+            allow_wg_mesh_admin,
         )
     }
 
@@ -808,7 +800,7 @@ impl MonarchServer {
         hmac_verifier: HmacReplayVerifier,
         admin_api_key: Option<Zeroizing<String>>,
         disable_tcp_loopback_control: bool,
-        allow_netbird_mesh_admin: bool,
+        allow_wg_mesh_admin: bool,
     ) -> Arc<Self> {
         let api_key_sha256: [u8; 32] = Sha256::digest(api_key.trim().as_bytes()).into();
         let require_hmac = hmac_verifier.require_hmac;
@@ -840,7 +832,7 @@ impl MonarchServer {
             admin_mesh_hmac_verifier,
             admin_key_distinct_from_oracle,
             disable_tcp_loopback_control,
-            allow_netbird_mesh_admin,
+            allow_wg_mesh_admin,
             started_at_iso: format_iso8601_utc_now(),
             started_instant: Instant::now(),
             requests_total: AtomicU64::new(0),
@@ -885,7 +877,7 @@ impl MonarchServer {
     ) -> Option<(&'a HmacReplayVerifier, bool)> {
         if is_monarch_control_path(path) {
             if peer_kind == ControlPeerKind::NetbirdMesh {
-                if self.allow_netbird_mesh_admin
+                if self.allow_wg_mesh_admin
                     && self.admin_key_distinct_from_oracle
                     && let Some(ref mesh_verifier) = self.admin_mesh_hmac_verifier
                     && self.verify_admin_api_key(candidate_api_key)
@@ -1868,12 +1860,11 @@ mod tests {
     }
 
     #[test]
-    fn wg_mesh_env_takes_precedence_over_legacy_netbird_env() {
-        assert!(!resolve_allow_mesh_admin(None, None));
-        assert!(resolve_allow_mesh_admin(Some("1"), None));
-        assert!(resolve_allow_mesh_admin(None, Some("true")));
-        assert!(!resolve_allow_mesh_admin(Some("0"), Some("1")));
-        assert!(resolve_allow_mesh_admin(Some(""), Some("1")));
-        assert!(resolve_allow_mesh_admin(Some("1"), Some("0")));
+    fn wg_mesh_env_controls_mesh_admin_access() {
+        assert!(!resolve_allow_mesh_admin(None));
+        assert!(!resolve_allow_mesh_admin(Some("")));
+        assert!(!resolve_allow_mesh_admin(Some("0")));
+        assert!(resolve_allow_mesh_admin(Some("1")));
+        assert!(resolve_allow_mesh_admin(Some("true")));
     }
 }
