@@ -231,10 +231,13 @@ async fn main() {
                 .unwrap_or("elektrine.com")
                 .to_string();
             let mut interval = tokio::time::interval(Duration::from_secs(15));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_cert_etag: Option<String> = None;
             let mut warned_cp_loop = false;
             let mut warned_unsigned_dev = false;
             let mut warned_unsigned_reject = false;
+            let mut consecutive_hb_failures: u32 = 0;
+            const CONTROL_PLANE_REQ_TIMEOUT: Duration = Duration::from_secs(12);
 
             loop {
                 interval.tick().await;
@@ -269,25 +272,71 @@ async fn main() {
                     ("authorization".to_string(), format!("Bearer {}", *token)),
                     ("content-type".to_string(), "application/json".to_string()),
                 ];
-                let _ = forward_http(
-                    &tls,
-                    cp_url.trim_end_matches('/'),
-                    "POST",
-                    "/_edge/site/v1/heartbeat",
-                    &host_header,
-                    &auth_headers,
-                    &hb_body,
+                match tokio::time::timeout(
+                    CONTROL_PLANE_REQ_TIMEOUT,
+                    forward_http(
+                        &tls,
+                        cp_url.trim_end_matches('/'),
+                        "POST",
+                        "/_edge/site/v1/heartbeat",
+                        &host_header,
+                        &auth_headers,
+                        &hb_body,
+                    ),
                 )
-                .await;
+                .await
+                {
+                    Ok(Ok(resp)) if resp.status == 200 => {
+                        if consecutive_hb_failures > 0 {
+                            eprintln!(
+                                "[elektrine-edge] control-plane heartbeat recovered after {consecutive_hb_failures} failure(s)"
+                            );
+                            consecutive_hb_failures = 0;
+                        }
+                    }
+                    Ok(Ok(resp)) => {
+                        consecutive_hb_failures = consecutive_hb_failures.saturating_add(1);
+                        if consecutive_hb_failures <= 3 || consecutive_hb_failures.is_multiple_of(20)
+                        {
+                            eprintln!(
+                                "WARNING: [elektrine-edge] control-plane heartbeat returned HTTP {} (failures={})",
+                                resp.status, consecutive_hb_failures
+                            );
+                        }
+                    }
+                    Ok(Err(_)) => {
+                        consecutive_hb_failures = consecutive_hb_failures.saturating_add(1);
+                        if consecutive_hb_failures <= 3 || consecutive_hb_failures.is_multiple_of(20)
+                        {
+                            eprintln!(
+                                "WARNING: [elektrine-edge] control-plane heartbeat transport error (failures={consecutive_hb_failures})"
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        consecutive_hb_failures = consecutive_hb_failures.saturating_add(1);
+                        if consecutive_hb_failures <= 3 || consecutive_hb_failures.is_multiple_of(20)
+                        {
+                            eprintln!(
+                                "WARNING: [elektrine-edge] control-plane heartbeat timed out after {}s (failures={})",
+                                CONTROL_PLANE_REQ_TIMEOUT.as_secs(),
+                                consecutive_hb_failures
+                            );
+                        }
+                    }
+                }
 
-                if let Ok(resp) = forward_http(
-                    &tls,
-                    cp_url.trim_end_matches('/'),
-                    "GET",
-                    "/_edge/config/v1/bundle",
-                    &host_header,
-                    &[("authorization".to_string(), format!("Bearer {}", *token))],
-                    &[],
+                if let Ok(Ok(resp)) = tokio::time::timeout(
+                    CONTROL_PLANE_REQ_TIMEOUT,
+                    forward_http(
+                        &tls,
+                        cp_url.trim_end_matches('/'),
+                        "GET",
+                        "/_edge/config/v1/bundle",
+                        &host_header,
+                        &[("authorization".to_string(), format!("Bearer {}", *token))],
+                        &[],
+                    ),
                 )
                 .await
                     && resp.status == 200
@@ -359,14 +408,17 @@ async fn main() {
                     if let Some(ref etag) = last_cert_etag {
                         cert_headers.push(("if-none-match".to_string(), format!("\"{etag}\"")));
                     }
-                    if let Ok(resp) = forward_http(
-                        &tls,
-                        cp_url.trim_end_matches('/'),
-                        "GET",
-                        "/_edge/site/v1/platform-cert",
-                        &host_header,
-                        &cert_headers,
-                        &[],
+                    if let Ok(Ok(resp)) = tokio::time::timeout(
+                        CONTROL_PLANE_REQ_TIMEOUT,
+                        forward_http(
+                            &tls,
+                            cp_url.trim_end_matches('/'),
+                            "GET",
+                            "/_edge/site/v1/platform-cert",
+                            &host_header,
+                            &cert_headers,
+                            &[],
+                        ),
                     )
                     .await
                         && resp.status == 200
@@ -429,7 +481,7 @@ async fn main() {
     }
 
     if let Some(sni_addr) = sni_listen_addr {
-        let sni_listener = TcpListener::bind(&sni_addr)
+        let sni_listener = bind_tcp_listener_with_v4_fallback(&sni_addr)
             .await
             .expect("failed to bind EDGE_SNI_LISTEN_ADDR");
         let sni_state = SniRouterState::new(origins.clone(), metrics.clone(), l7_tls_backend)
@@ -447,7 +499,7 @@ async fn main() {
     if masque_cfg.is_enabled()
         && let Some(ref masque_addr) = masque_cfg.listen_addr
     {
-        let masque_socket = UdpSocket::bind(masque_addr)
+        let masque_socket = bind_udp_socket_with_v4_fallback(masque_addr)
             .await
             .unwrap_or_else(|err| {
                 eprintln!("failed to bind EDGE_MASQUE_LISTEN_ADDR ({masque_addr}): {err}");
@@ -510,5 +562,37 @@ async fn main() {
     if let Err(err) = serve(listener, state).await {
         eprintln!("elektrine-edge exited with error: {err}");
         std::process::exit(1);
+    }
+}
+
+async fn bind_tcp_listener_with_v4_fallback(addr: &str) -> std::io::Result<TcpListener> {
+    match TcpListener::bind(addr).await {
+        Ok(listener) => Ok(listener),
+        Err(err) => {
+            if let Some(port) = addr.strip_prefix("[::]:") {
+                eprintln!(
+                    "WARNING: [elektrine-edge] dual-stack TCP bind on {addr} failed ({err}); falling back to 0.0.0.0:{port}"
+                );
+                TcpListener::bind(format!("0.0.0.0:{port}")).await
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+async fn bind_udp_socket_with_v4_fallback(addr: &str) -> std::io::Result<UdpSocket> {
+    match UdpSocket::bind(addr).await {
+        Ok(socket) => Ok(socket),
+        Err(err) => {
+            if let Some(port) = addr.strip_prefix("[::]:") {
+                eprintln!(
+                    "WARNING: [elektrine-edge] dual-stack UDP bind on {addr} failed ({err}); falling back to 0.0.0.0:{port}"
+                );
+                UdpSocket::bind(format!("0.0.0.0:{port}")).await
+            } else {
+                Err(err)
+            }
+        }
     }
 }

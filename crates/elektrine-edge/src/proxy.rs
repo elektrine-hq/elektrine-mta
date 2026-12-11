@@ -2227,11 +2227,13 @@ async fn connect_origin_upstream(
                 host.to_string()
             };
             let sni = ServerName::try_from(sni_target).map_err(|_| EdgeProxyError)?;
-            let tls_stream = state
-                .tls_connector
-                .connect(sni, tcp)
-                .await
-                .map_err(|_| EdgeProxyError)?;
+            let tls_stream = timeout(
+                UPSTREAM_CONNECT_TIMEOUT,
+                state.tls_connector.connect(sni, tcp),
+            )
+            .await
+            .map_err(|_| EdgeProxyError)?
+            .map_err(|_| EdgeProxyError)?;
             Ok(UpstreamStream::Tls(Box::new(tls_stream)))
         } else {
             Ok(UpstreamStream::Plain(tcp))
@@ -2272,7 +2274,10 @@ async fn connect_public_upstream(
     if scheme == "https" {
         let bare_sni = ssrf::normalize_host(sni_host);
         let sni = ServerName::try_from(bare_sni).map_err(|_| EdgeProxyError)?;
-        let tls_stream = tls.connect(sni, tcp).await.map_err(|_| EdgeProxyError)?;
+        let tls_stream = timeout(UPSTREAM_CONNECT_TIMEOUT, tls.connect(sni, tcp))
+            .await
+            .map_err(|_| EdgeProxyError)?
+            .map_err(|_| EdgeProxyError)?;
         Ok(UpstreamStream::Tls(Box::new(tls_stream)))
     } else {
         Ok(UpstreamStream::Plain(tcp))
@@ -2605,6 +2610,32 @@ pub async fn forward_http(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<BhttpResponse, EdgeProxyError> {
+    forward_http_with_timeouts(
+        tls,
+        base_url,
+        method,
+        path,
+        host_header,
+        headers,
+        body,
+        UPSTREAM_CONNECT_TIMEOUT,
+        UPSTREAM_HEAD_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn forward_http_with_timeouts(
+    tls: &TlsConnector,
+    base_url: &str,
+    method: &str,
+    path: &str,
+    host_header: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<BhttpResponse, EdgeProxyError> {
     let (scheme, host, port) = parse_base_url(base_url)?;
 
     let mut req_bytes =
@@ -2624,7 +2655,7 @@ pub async fn forward_http(
     }
     req_bytes.push_str("\r\n");
 
-    let tcp = timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+    let tcp = timeout(connect_timeout, TcpStream::connect((host, port)))
         .await
         .map_err(|_| EdgeProxyError)?
         .map_err(|_| EdgeProxyError)?;
@@ -2632,39 +2663,35 @@ pub async fn forward_http(
 
     let raw_resp = if scheme == "https" {
         let sni = ServerName::try_from(host.to_string()).map_err(|_| EdgeProxyError)?;
-        let mut tls_stream = tls.connect(sni, tcp).await.map_err(|_| EdgeProxyError)?;
-        tls_stream
-            .write_all(req_bytes.as_bytes())
+        let mut tls_stream = timeout(connect_timeout, tls.connect(sni, tcp))
             .await
+            .map_err(|_| EdgeProxyError)?
             .map_err(|_| EdgeProxyError)?;
-        if !body.is_empty() {
-            tls_stream
-                .write_all(body)
-                .await
-                .map_err(|_| EdgeProxyError)?;
-        }
-        tls_stream.flush().await.map_err(|_| EdgeProxyError)?;
-        read_bounded_upstream_response(
-            &mut tls_stream,
-            MAX_UPSTREAM_RESPONSE_BYTES,
-            UPSTREAM_HEAD_TIMEOUT,
-        )
-        .await?
+        timeout(connect_timeout, async {
+            tls_stream.write_all(req_bytes.as_bytes()).await?;
+            if !body.is_empty() {
+                tls_stream.write_all(body).await?;
+            }
+            tls_stream.flush().await
+        })
+        .await
+        .map_err(|_| EdgeProxyError)?
+        .map_err(|_| EdgeProxyError)?;
+        read_bounded_upstream_response(&mut tls_stream, MAX_UPSTREAM_RESPONSE_BYTES, read_timeout)
+            .await?
     } else {
         let mut tcp = tcp;
-        tcp.write_all(req_bytes.as_bytes())
-            .await
-            .map_err(|_| EdgeProxyError)?;
-        if !body.is_empty() {
-            tcp.write_all(body).await.map_err(|_| EdgeProxyError)?;
-        }
-        tcp.flush().await.map_err(|_| EdgeProxyError)?;
-        read_bounded_upstream_response(
-            &mut tcp,
-            MAX_UPSTREAM_RESPONSE_BYTES,
-            UPSTREAM_HEAD_TIMEOUT,
-        )
-        .await?
+        timeout(connect_timeout, async {
+            tcp.write_all(req_bytes.as_bytes()).await?;
+            if !body.is_empty() {
+                tcp.write_all(body).await?;
+            }
+            tcp.flush().await
+        })
+        .await
+        .map_err(|_| EdgeProxyError)?
+        .map_err(|_| EdgeProxyError)?;
+        read_bounded_upstream_response(&mut tcp, MAX_UPSTREAM_RESPONSE_BYTES, read_timeout).await?
     };
 
     parse_http_response(&raw_resp).map_err(|()| EdgeProxyError)
@@ -4639,5 +4666,37 @@ mod tests {
                 AcceptErrorAction::Fatal
             );
         }
+    }
+
+    #[tokio::test]
+    async fn forward_http_times_out_on_stalled_tls_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold_server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let tls = build_tls_connector();
+        let started = std::time::Instant::now();
+        let res = forward_http_with_timeouts(
+            &tls,
+            &format!("https://127.0.0.1:{}", addr.port()),
+            "POST",
+            "/_edge/site/v1/heartbeat",
+            "elektrine.com",
+            &[],
+            b"{}",
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stalled TLS handshake should fail promptly, took {:?}",
+            started.elapsed()
+        );
+        hold_server.abort();
     }
 }

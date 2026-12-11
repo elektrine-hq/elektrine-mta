@@ -352,6 +352,42 @@ pub fn audit_proc_net_outbound_sockets(proc_net_contents: &[&str]) -> (bool, Vec
         return (false, alloc::vec![514]);
     }
 
+    // Collect TCP listening ports (`0x0A`) across the supplied `/proc/net/*`
+    // tables so inbound client connections accepted on server ports (e.g. :443)
+    // whose ephemeral client source port happens to equal a forbidden port
+    // (such as 5044, 9090, or 24224) do not trigger false positives.
+    let mut listen_ports = Vec::new();
+    for content in proc_net_contents {
+        for line in content.lines() {
+            let mut cols = line.split_whitespace();
+            let Some(sl) = cols.next() else { continue };
+            if !sl.ends_with(':') {
+                continue;
+            }
+            let Some(local_addr) = cols.next() else {
+                continue;
+            };
+            let Some(_rem_addr) = cols.next() else {
+                continue;
+            };
+            let Some(st_hex) = cols.next() else {
+                continue;
+            };
+            let Ok(state) = u8::from_str_radix(st_hex, 16) else {
+                continue;
+            };
+            if state == 0x0A
+                && let Some((_local_ip, local_port_hex)) = local_addr.rsplit_once(':')
+                && let Ok(local_port) = u16::from_str_radix(local_port_hex, 16)
+                && local_port != 0
+            {
+                listen_ports.push(local_port);
+            }
+        }
+    }
+    listen_ports.sort_unstable();
+    listen_ports.dedup();
+
     let mut ports = Vec::new();
     for content in proc_net_contents {
         for line in content.lines() {
@@ -360,13 +396,19 @@ pub fn audit_proc_net_outbound_sockets(proc_net_contents: &[&str]) -> (bool, Vec
             if !sl.ends_with(':') {
                 continue;
             }
-            let Some(_local_addr) = cols.next() else {
+            let Some(local_addr) = cols.next() else {
                 continue;
             };
             let Some(rem_addr) = cols.next() else {
                 continue;
             };
             let Some(st_hex) = cols.next() else {
+                continue;
+            };
+            let Some((_local_ip, local_port_hex)) = local_addr.rsplit_once(':') else {
+                continue;
+            };
+            let Ok(local_port) = u16::from_str_radix(local_port_hex, 16) else {
                 continue;
             };
             let Some((_rem_ip, rem_port_hex)) = rem_addr.rsplit_once(':') else {
@@ -378,6 +420,12 @@ pub fn audit_proc_net_outbound_sockets(proc_net_contents: &[&str]) -> (bool, Vec
             let Ok(state) = u8::from_str_radix(st_hex, 16) else {
                 continue;
             };
+            // An ESTABLISHED socket bound locally to a listening server port is an
+            // accepted inbound client connection; its remote port is the peer's
+            // ephemeral source port, not an outbound telemetry destination.
+            if state == 0x01 && listen_ports.binary_search(&local_port).is_ok() {
+                continue;
+            }
             // 0x01 = ESTABLISHED (TCP or connected UDP), 0x02 = SYN_SENT, 0x07 = UDP with remote port
             if rem_port != 0
                 && matches!(state, 0x01 | 0x02 | 0x07)
@@ -657,6 +705,32 @@ overlay / overlay rw,relatime,lowerdir=/newroot/.uki/ro,upperdir=/newroot/.uki/u
         let (empty_ok, empty_ports) = audit_proc_net_outbound_sockets(&[]);
         assert!(!empty_ok);
         assert!(!empty_ports.is_empty());
+    }
+
+    #[test]
+    fn audit_proc_net_ignores_inbound_clients_using_ephemeral_ports_matching_telemetry_ports() {
+        // Listening on :443 (0x01BB), accepting inbound HTTPS clients whose source ports
+        // happen to be 9090 (0x2382), 5044 (0x13B4), and 24224 (0x5EA0).
+        let tcp = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 100 1
+   1: 44A40593:01BB C0A8010A:2382 01 00000000:00000000 00:00000000 00000000     0        0 101 1
+   2: 44A40593:01BB C0A8010B:13B4 01 00000000:00000000 00:00000000 00000000     0        0 102 1
+   3: 44A40593:01BB C0A8010C:5EA0 01 00000000:00000000 00:00000000 00:00000000 0        0 103 1
+";
+        let (ok, ports) = audit_proc_net_outbound_sockets(&[tcp]);
+        assert!(ok, "expected inbound client sockets on :443 to pass, got {ports:?}");
+        assert!(ports.is_empty());
+
+        // An outbound connection from an ephemeral local port to remote :9090 is still caught.
+        let tcp_with_outbound = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 100 1
+   1: 44A40593:B001 C0A8010A:2382 01 00000000:00000000 00:00000000 00000000     0        0 104 1
+";
+        let (ok2, ports2) = audit_proc_net_outbound_sockets(&[tcp_with_outbound]);
+        assert!(!ok2);
+        assert_eq!(ports2, alloc::vec![9090]);
     }
 
     #[cfg(feature = "std")]
