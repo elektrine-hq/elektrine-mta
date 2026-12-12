@@ -9,8 +9,11 @@ pub const GUEST_FIELD_MEASUREMENT: u64 = 1 << 3;
 pub const GUEST_FIELD_TCB_VERSION: u64 = 1 << 5;
 pub const SEALING_FIELD_SELECT: u64 =
     GUEST_FIELD_GUEST_POLICY | GUEST_FIELD_MEASUREMENT | GUEST_FIELD_TCB_VERSION;
+pub const POLICY_SMT_BIT: u64 = 1 << 16;
 pub const POLICY_MIGRATE_MA_BIT: u64 = 1 << 18;
 pub const POLICY_DEBUG_BIT: u64 = 1 << 19;
+pub const PLATFORM_INFO_SMT_BIT: u64 = 1 << 0;
+const REPORT_PLATFORM_INFO_OFFSET: usize = 72;
 
 pub const SEV_SNP_REPORT_BYTES: usize = 1184;
 pub const SEV_SNP_RESP_HEADER_BYTES: usize = 32;
@@ -405,6 +408,15 @@ fn parse_report_security_fields(
             "refusing SEV-SNP key derivation: guest POLICY.MIGRATE_MA bit is set".to_string(),
         );
     }
+    let require_smt_disabled = std::env::var("UKI_REQUIRE_SMT_DISABLED")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let platform_info = u64::from_le_bytes(
+        report[REPORT_PLATFORM_INFO_OFFSET..REPORT_PLATFORM_INFO_OFFSET + 8]
+            .try_into()
+            .map_err(|_| "invalid report platform_info slice".to_string())?,
+    );
+    check_smt_disabled_policy(policy, platform_info, require_smt_disabled)?;
 
     let vmpl = u32::from_le_bytes(
         report[REPORT_VMPL_OFFSET..REPORT_VMPL_OFFSET + 4]
@@ -436,6 +448,22 @@ fn parse_report_security_fields(
     )?;
 
     Ok((policy, measurement, tcb, committed_tcb, launch_tcb))
+}
+
+pub fn check_smt_disabled_policy(
+    policy: u64,
+    platform_info: u64,
+    require_smt_disabled: bool,
+) -> Result<(), String> {
+    if require_smt_disabled
+        && ((policy & POLICY_SMT_BIT) != 0 || (platform_info & PLATFORM_INFO_SMT_BIT) != 0)
+    {
+        return Err(
+            "refusing SEV-SNP key derivation: SMT is enabled (UKI_REQUIRE_SMT_DISABLED=1)"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Validates a 64-byte `MSG_KEY_RSP` buffer returned by `SNP_GET_DERIVED_KEY`.
@@ -875,5 +903,16 @@ mod tests {
 
         let zero_resp = [0u8; 64];
         assert!(parse_derived_key_response(&zero_resp).is_err());
+    }
+
+    #[test]
+    fn smt_disabled_policy_enforces_both_guest_policy_and_platform_info() {
+        // Default (not required) permits SMT=1 (e.g. Servury Milan policy 0x30000).
+        assert!(check_smt_disabled_policy(0x30000, 1, false).is_ok());
+        // Required: rejects guest POLICY.SMT=1 or host PLATFORM_INFO.SMT_EN=1.
+        assert!(check_smt_disabled_policy(0x30000, 0, true).is_err());
+        assert!(check_smt_disabled_policy(0x20000, 1, true).is_err());
+        // Required: accepts SMT=0 on both policy and platform_info.
+        assert!(check_smt_disabled_policy(0x20000, 0, true).is_ok());
     }
 }

@@ -1087,7 +1087,16 @@ pub fn unseal_to_directory_with_key_and_domain(
         .read_to_end(&mut raw)
         .map_err(|e| format!("failed reading {}: {e}", vault_path.display()))?;
 
-    let payload = decrypt_payload_with_key_and_domain(&raw, hw, expected_domain)?;
+    unseal_bytes_to_directory_with_key_and_domain(&raw, dest_dir, hw, expected_domain)
+}
+
+pub fn unseal_bytes_to_directory_with_key_and_domain(
+    raw: &[u8],
+    dest_dir: &Path,
+    hw: &HardwareSealingKey,
+    expected_domain: VaultDomain,
+) -> Result<usize, String> {
+    let payload = decrypt_payload_with_key_and_domain(raw, hw, expected_domain)?;
 
     if !dest_dir.exists() {
         fs::create_dir_all(dest_dir)

@@ -4,5 +4,6 @@ pub mod http_client;
 pub mod import_network;
 pub mod import_wireguard;
 pub mod node_helpers;
+pub mod raw_store;
 pub mod sev_snp;
 pub mod vault;

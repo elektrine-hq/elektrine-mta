@@ -21,6 +21,10 @@ use uki_seal::node_helpers::{
     fetch_monarch_r255_pubkey, generate_uuid_v4, post_json_bearer,
     run_node_attested_bootstrap_from_env, run_node_legacy_bootstrap_from_env,
 };
+use uki_seal::raw_store::{
+    RawNetworkUnit, RawNodeMeta, init_raw_store, probe_raw_store, read_raw_meta,
+    seal_directory_to_raw_store, unseal_from_raw_store, write_raw_meta, write_raw_vault_bytes,
+};
 use uki_seal::sev_snp::derive_hardware_sealing_key;
 use uki_seal::vault::{
     VaultDomain, harden_process_memory, seal_directory_with_key_and_domain,
@@ -34,6 +38,13 @@ fn usage() -> &'static str {
   uki-seal seal --src-dir <dir> --out <vault_path> [--domain <secrets|caddy-cache|kt-witness-state>] [--bootstrap-pubkey <path> --bootstrap-manifest <path>] [--node-id <id>]
   uki-seal verify-bootstrap --src-dir <dir> --bootstrap-pubkey <path> --bootstrap-manifest <path> [--node-id <id>]
   uki-seal unseal --vault <vault_path> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state>]
+  uki-seal raw-probe --device <dev>
+  uki-seal raw-init --device <dev> [--force]
+  uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state>]
+  uki-seal raw-write-vault --device <dev> --vault <vault_path> [--domain <secrets|caddy-cache|kt-witness-state>]
+  uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state>]
+  uki-seal raw-meta-get --device <dev> [--out-network-dir <dir>]
+  uki-seal raw-meta-set --device <dev> [--node-id <id>] [--network-dir <dir>]
   uki-seal shred --root <mount_dir>
   uki-seal bootstrap-listen --node-id <id> --bootstrap-pubkey <path> --out-vault <vault_path> --dest-dir <dir> [--listen [::]:8449] [--timeout-secs 300]
   uki-seal bootstrap-encrypt   (reads JSON {signing_key, guest_x25519_pub_b64, node_id, challenge_nonce_hex, expected_measurement, exp, bundle} on stdin)
@@ -204,6 +215,129 @@ fn run() -> Result<(), (u8, String)> {
                 "unsealed_files={count} domain={} measurement_prefix={prefix}",
                 domain.as_str()
             );
+            Ok(())
+        }
+        "raw-probe" => {
+            let device = take_flag(rest, "--device").map_err(map_err)?;
+            probe_raw_store(&device).map_err(map_err)?;
+            println!("raw_vault=ELKRAW01 device={}", device.display());
+            Ok(())
+        }
+        "raw-init" => {
+            let device = take_flag(rest, "--device").map_err(map_err)?;
+            let force = rest.iter().any(|a| a == "--force");
+            init_raw_store(&device, force).map_err(map_err)?;
+            println!("raw_vault_initialized=ELKRAW01 device={}", device.display());
+            Ok(())
+        }
+        "raw-seal" => {
+            let device = take_flag(rest, "--device").map_err(map_err)?;
+            let src_dir = take_flag(rest, "--src-dir").map_err(map_err)?;
+            let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
+                Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
+                None => VaultDomain::Secrets,
+            };
+            let mut hw = derive_hardware_sealing_key().map_err(map_err)?;
+            let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
+            let res = seal_directory_to_raw_store(&src_dir, &device, &hw, domain);
+            hw.zeroize();
+            let (count, seq) = res.map_err(map_err)?;
+            println!(
+                "raw_sealed_files={count} seq={seq} domain={} measurement_prefix={prefix}",
+                domain.as_str()
+            );
+            Ok(())
+        }
+        "raw-write-vault" => {
+            let device = take_flag(rest, "--device").map_err(map_err)?;
+            let vault_path = take_flag(rest, "--vault").map_err(map_err)?;
+            let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
+                Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
+                None => VaultDomain::Secrets,
+            };
+            let bytes = std::fs::read(&vault_path)
+                .map_err(|e| (1, format!("failed reading {}: {e}", vault_path.display())))?;
+            let seq = write_raw_vault_bytes(&device, domain, &bytes).map_err(map_err)?;
+            println!("raw_written_seq={seq} domain={}", domain.as_str());
+            Ok(())
+        }
+        "raw-unseal" => {
+            let device = take_flag(rest, "--device").map_err(map_err)?;
+            let dest_dir = take_flag(rest, "--dest-dir").map_err(map_err)?;
+            let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
+                Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
+                None => VaultDomain::Secrets,
+            };
+            let mut hw = derive_hardware_sealing_key().map_err(map_err)?;
+            let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
+            let res = unseal_from_raw_store(&device, &dest_dir, &hw, domain);
+            hw.zeroize();
+            let (count, seq) = res.map_err(map_err)?;
+            println!(
+                "raw_unsealed_files={count} seq={seq} domain={} measurement_prefix={prefix}",
+                domain.as_str()
+            );
+            Ok(())
+        }
+        "raw-meta-get" => {
+            let device = take_flag(rest, "--device").map_err(map_err)?;
+            let out_net_dir = take_optional_flag(rest, "--out-network-dir").map_err(map_err)?;
+            let meta = read_raw_meta(&device).map_err(map_err)?;
+            if let Some(dir) = out_net_dir {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| (1, format!("mkdir {} failed: {e}", dir.display())))?;
+                for unit in &meta.network_units {
+                    if unit.filename.starts_with("10-elektrine-disk-")
+                        && unit.filename.ends_with(".network")
+                        && !unit.filename.contains('/')
+                        && !unit.filename.contains("..")
+                    {
+                        let dest = dir.join(&unit.filename);
+                        std::fs::write(&dest, unit.content.as_bytes()).map_err(|e| {
+                            (1, format!("write {} failed: {e}", dest.display()))
+                        })?;
+                    }
+                }
+            }
+            if let Some(nid) = &meta.node_id {
+                println!("{nid}");
+            }
+            Ok(())
+        }
+        "raw-meta-set" => {
+            let device = take_flag(rest, "--device").map_err(map_err)?;
+            let node_id = take_optional_str_flag(rest, "--node-id").map_err(map_err)?;
+            let net_dir = take_optional_flag(rest, "--network-dir").map_err(map_err)?;
+            let mut meta = read_raw_meta(&device).unwrap_or_else(|_| RawNodeMeta::default());
+            if let Some(nid) = node_id {
+                let clean = nid.trim().to_string();
+                if !clean.is_empty() {
+                    meta.node_id = Some(clean);
+                }
+            }
+            if let Some(dir) = net_dir
+                && let Ok(rd) = std::fs::read_dir(&dir)
+            {
+                let mut units = Vec::new();
+                for entry in rd.flatten() {
+                    if let Ok(name) = entry.file_name().into_string()
+                        && name.starts_with("10-elektrine-disk-")
+                        && name.ends_with(".network")
+                        && let Ok(content) = std::fs::read_to_string(entry.path())
+                    {
+                        units.push(RawNetworkUnit {
+                            filename: name,
+                            content,
+                        });
+                    }
+                }
+                units.sort_by(|a, b| a.filename.cmp(&b.filename));
+                if !units.is_empty() {
+                    meta.network_units = units;
+                }
+            }
+            write_raw_meta(&device, &meta).map_err(map_err)?;
+            println!("raw_meta_updated=true");
             Ok(())
         }
         "shred" => {
