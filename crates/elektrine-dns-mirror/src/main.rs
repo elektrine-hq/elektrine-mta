@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use data_encoding::{BASE64, HEXLOWER};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use hickory_resolver::proto::dnssec::rdata::DNSSECRData;
 use hickory_resolver::proto::op::{Edns, Message, MessageType, Metadata, OpCode, ResponseCode};
 use hickory_resolver::proto::rr::{LowerName, Name, RData, Record, RecordType};
@@ -107,6 +107,7 @@ struct ZoneData {
 #[derive(Debug, Default)]
 struct ZoneTable {
     etag: Option<String>,
+    exp_unix: Option<u64>,
     zones: BTreeMap<LowerName, Arc<ZoneData>>,
 }
 
@@ -152,8 +153,31 @@ impl ZoneTable {
 
         Ok(Self {
             etag: Some(snap.etag.clone()),
+            exp_unix: parse_exp_unix(&snap.exp),
             zones,
         })
+    }
+
+    fn verify_not_rolled_back(&self, candidate: &ZoneTable) -> Result<(), String> {
+        if let (Some(prev_exp), Some(next_exp)) = (self.exp_unix, candidate.exp_unix)
+            && next_exp < prev_exp
+        {
+            return Err(format!(
+                "snapshot exp rolled back ({next_exp} < {prev_exp})"
+            ));
+        }
+        for (zone_name, next_data) in &candidate.zones {
+            if let Some(prev_data) = self.zones.get(zone_name)
+                && let (Some(prev_serial), Some(next_serial)) =
+                    (zone_soa_serial(prev_data), zone_soa_serial(next_data))
+                && serial_is_older(next_serial, prev_serial)
+            {
+                return Err(format!(
+                    "zone {zone_name} SOA serial rolled back ({next_serial} < {prev_serial})"
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn find_zone(&self, qname: &LowerName) -> Option<(LowerName, Arc<ZoneData>)> {
@@ -403,6 +427,81 @@ fn hmac_sha256_hex(secret: &[u8], payload: &[u8]) -> String {
     HEXLOWER.encode(&outer.finalize())
 }
 
+fn zone_soa_serial(data: &ZoneData) -> Option<u32> {
+    match data.soa.as_ref().map(|r| &r.data) {
+        Some(RData::SOA(soa)) => Some(soa.serial),
+        _ => None,
+    }
+}
+
+/// RFC 1982 serial number arithmetic: returns true if `candidate` is strictly older than `current`.
+fn serial_is_older(candidate: u32, current: u32) -> bool {
+    candidate != current && (current.wrapping_sub(candidate) as i32) > 0
+}
+
+fn parse_exp_unix(exp: &str) -> Option<u64> {
+    let trimmed = exp.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.parse::<u64>().ok();
+    }
+    let body = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))
+        .or_else(|| trimmed.strip_suffix("+00:00"))
+        .or_else(|| trimmed.strip_suffix("-00:00"))?;
+    let main_part = match body.split_once('.') {
+        Some((lhs, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            lhs
+        }
+        None => body,
+    };
+    let (date_part, time_part) = main_part
+        .split_once('T')
+        .or_else(|| main_part.split_once('t'))?;
+    let mut d = date_part.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let mut t = time_part.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let minute: u64 = t.next()?.parse().ok()?;
+    let second: u64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3600 + minute * 60 + second.min(59))
+}
+
 fn verify_snapshot_signatures(
     cfg: &Config,
     body: &[u8],
@@ -410,6 +509,28 @@ fn verify_snapshot_signatures(
     hmac_hdr: Option<&str>,
     ed25519_hdr: Option<&str>,
 ) -> Result<(), String> {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    verify_snapshot_signatures_at(cfg, body, snap, hmac_hdr, ed25519_hdr, now_unix)
+}
+
+fn verify_snapshot_signatures_at(
+    cfg: &Config,
+    body: &[u8],
+    snap: &SnapshotPayload,
+    hmac_hdr: Option<&str>,
+    ed25519_hdr: Option<&str>,
+    now_unix: u64,
+) -> Result<(), String> {
+    match parse_exp_unix(&snap.exp) {
+        Some(exp_unix) if exp_unix > 0 && now_unix <= exp_unix => {}
+        _ => {
+            return Err(format!("snapshot expired or invalid exp ({})", snap.exp));
+        }
+    }
+
     let body_sha256 = HEXLOWER.encode(&Sha256::digest(body));
     let canonical = format!("dns-mirror-body-v1|{body_sha256}|{}|{}", snap.etag, snap.exp);
 
@@ -440,8 +561,10 @@ fn verify_snapshot_signatures(
             .try_into()
             .map_err(|_| "x-elektrine-dns-ed25519-sig must be 64 bytes".to_string())?;
         let sig = Signature::from_bytes(&sig_arr);
-        vk.verify(canonical.as_bytes(), &sig)
+        vk.verify_strict(canonical.as_bytes(), &sig)
             .map_err(|e| format!("Ed25519 snapshot signature verification failed: {e}"))?;
+    } else if cfg.require_signed {
+        return Err("DNS_MIRROR_ED25519_PUBKEY_HEX is required when DNS_MIRROR_PRODUCTION/DNS_MIRROR_REQUIRE_SIGNED is enabled".to_string());
     }
 
     Ok(())
@@ -808,8 +931,12 @@ async fn main() {
                 Ok(Some(new_table)) => {
                     let count = new_table.zones.len();
                     let mut guard = table_sync.write().unwrap_or_else(|e| e.into_inner());
-                    *guard = new_table;
-                    eprintln!("elektrine-dns-mirror: loaded {count} authoritative zones");
+                    if let Err(err) = guard.verify_not_rolled_back(&new_table) {
+                        eprintln!("elektrine-dns-mirror: WARN rejected rolled-back snapshot: {err}");
+                    } else {
+                        *guard = new_table;
+                        eprintln!("elektrine-dns-mirror: loaded {count} authoritative zones");
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -970,8 +1097,14 @@ mod tests {
         let hmac = hmac_sha256_hex(cfg.node_api_key.as_bytes(), canonical.as_bytes());
         let ed_sig = BASE64.encode(&sk.sign(canonical.as_bytes()).to_bytes());
 
-        assert!(verify_snapshot_signatures(&cfg, body, &snap, Some(&hmac), Some(&ed_sig)).is_ok());
-        assert!(verify_snapshot_signatures(&cfg, body, &snap, Some("deadbeef"), Some(&ed_sig)).is_err());
-        assert!(verify_snapshot_signatures(&cfg, body, &snap, Some(&hmac), None).is_err());
+        assert!(verify_snapshot_signatures_at(&cfg, body, &snap, Some(&hmac), Some(&ed_sig), 1_790_000_000).is_ok());
+        assert!(verify_snapshot_signatures_at(&cfg, body, &snap, Some("deadbeef"), Some(&ed_sig), 1_790_000_000).is_err());
+        assert!(verify_snapshot_signatures_at(&cfg, body, &snap, Some(&hmac), None, 1_790_000_000).is_err());
+        // Expired snapshot MUST fail closed.
+        assert!(verify_snapshot_signatures_at(&cfg, body, &snap, Some(&hmac), Some(&ed_sig), 1_850_000_000).is_err());
+        // Missing Ed25519 pubkey in require_signed mode MUST fail closed.
+        let mut cfg_no_ed = cfg;
+        cfg_no_ed.ed25519_pubkey_hex = None;
+        assert!(verify_snapshot_signatures_at(&cfg_no_ed, body, &snap, Some(&hmac), None, 1_790_000_000).is_err());
     }
 }

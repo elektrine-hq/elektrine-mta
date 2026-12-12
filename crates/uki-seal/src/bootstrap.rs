@@ -29,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use data_encoding::{BASE64, HEXLOWER};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use elektrine_core::ohttp::{x25519_diffie_hellman, x25519_public_key_from_secret};
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use serde::{Deserialize, Serialize};
@@ -370,7 +370,7 @@ pub fn verify_and_decrypt_bootstrap_envelope(
         &ciphertext,
     );
     verifying_key
-        .verify(canonical.as_bytes(), &sig)
+        .verify_strict(canonical.as_bytes(), &sig)
         .map_err(|_| "bootstrap Ed25519 signature verification failed".to_string())?;
 
     let sender_pub_vec = BASE64

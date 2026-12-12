@@ -249,6 +249,13 @@ pub fn build_xdp_program(policy: &XdpPolicy) -> Vec<BpfInsn> {
     a.lsh_imm(7, 2);
     a.jmp_imm(BPF_JLT, 7, IPV4_MIN_HLEN, "drop");
 
+    // Non-initial IPv4 fragments do not carry L4 headers; pass to kernel stack/nftables
+    // rather than inspecting fragment payload bytes as TCP/UDP ports or flags.
+    // frag_off is big-endian at offset 20 (ETH_HLEN + 6); fragment offset bits are 0x1fff -> 0xff1f in LE.
+    a.ldx(BPF_H, 5, 2, (ETH_HLEN + 6) as i16);
+    a.and_imm(5, 0xff1f);
+    a.jmp_imm(BPF_JNE, 5, 0, "pass");
+
     // r6 = proto = *(u8 *)(data + 23)
     a.ldx(BPF_B, 6, 2, (ETH_HLEN + 9) as i16);
 

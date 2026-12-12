@@ -68,7 +68,7 @@ fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
         ));
     }
 
-    // SAFETY: `prog` references the valid stack-allocated 9-instruction cBPF filter for the syscall duration.
+    // SAFETY: `prog` references the valid stack-allocated 11-instruction cBPF filter for the syscall duration.
     let rc = unsafe {
         libc::syscall(
             sys_seccomp,
@@ -80,35 +80,56 @@ fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
     if rc == 0 {
         return Ok(());
     }
+    let tsync_err = std::io::Error::last_os_error();
 
-    // SAFETY: `prog` remains valid for the prctl fallback.
-    if unsafe {
-        libc::prctl(
-            libc::PR_SET_SECCOMP,
-            libc::SECCOMP_MODE_FILTER as libc::c_ulong,
-            std::ptr::addr_of!(prog) as libc::c_ulong,
-        )
-    } == 0
-    {
-        return Ok(());
+    if elektrine_core::runtime_invariants::is_single_threaded_linux() {
+        // SAFETY: `prog` remains valid for the prctl fallback while single-threaded.
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                std::ptr::addr_of!(prog) as libc::c_ulong,
+            )
+        } == 0
+        {
+            return Ok(());
+        }
     }
 
     Err(format!(
-        "failed to install seccomp SNP_GET_DERIVED_KEY filter: {}",
-        std::io::Error::last_os_error()
+        "failed to install seccomp SNP_GET_DERIVED_KEY filter (tsync rc={rc}, err={tsync_err})"
     ))
 }
 
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
+    Err("unsupported Linux architecture for SEV-SNP seccomp filter".to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
 fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     if let Err(err) = block_sev_snp_derived_key_ioctl() {
+        if std::path::Path::new("/dev/sev-guest").exists() {
+            eprintln!("FATAL: [elektrine-edge] refusing startup on SEV-SNP host: {err}");
+            std::process::exit(1);
+        }
         eprintln!("WARN: {err}");
     }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime");
+    runtime.block_on(async_main());
+}
+
+async fn async_main() {
     let site_name = env::var("EDGE_SITE_NAME").unwrap_or_else(|_| "edge-1".to_string());
     let listen_addr =
         env::var("EDGE_LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:18082".to_string());
@@ -314,6 +335,8 @@ async fn main() {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut last_cert_etag: Option<String> = None;
+            let mut last_config_exp_unix: Option<u64> = None;
+            let mut last_cert_exp_unix: Option<u64> = None;
             let mut warned_cp_loop = false;
             let mut warned_unsigned_dev = false;
             let mut warned_unsigned_reject = false;
@@ -471,15 +494,27 @@ async fn main() {
                         }
                         true
                     };
-                    if bundle_sig_ok && let Ok(mut guard) = origins_cloned.write() {
-                        let new_table = OriginTable::from_bundle(&bundle);
-                        if !warned_cp_loop && new_table.lookup(&host_header).is_some() {
-                            warned_cp_loop = true;
+                    let bundle_exp_unix = elektrine_edge::config_sync::parse_exp_unix(&bundle.exp);
+                    if bundle_sig_ok {
+                        if let (Some(prev), Some(curr)) = (last_config_exp_unix, bundle_exp_unix)
+                            && curr < prev
+                        {
                             eprintln!(
-                                "WARNING: EDGE_CONTROL_PLANE_URL host ({host_header}) is in proxied origins; use an unproxied origin hostname or WireGuard IP to avoid self-routing loops after DNS cutover"
+                                "ERROR: [elektrine-edge] rejected rolled-back config bundle (exp={curr} < last={prev})"
                             );
+                        } else if let Ok(mut guard) = origins_cloned.write() {
+                            let new_table = OriginTable::from_bundle(&bundle);
+                            if !warned_cp_loop && new_table.lookup(&host_header).is_some() {
+                                warned_cp_loop = true;
+                                eprintln!(
+                                    "WARNING: EDGE_CONTROL_PLANE_URL host ({host_header}) is in proxied origins; use an unproxied origin hostname or WireGuard IP to avoid self-routing loops after DNS cutover"
+                                );
+                            }
+                            *guard = new_table;
+                            if let Some(curr) = bundle_exp_unix {
+                                last_config_exp_unix = Some(curr);
+                            }
                         }
-                        *guard = new_table;
                     }
                 }
 
@@ -506,6 +541,10 @@ async fn main() {
                         && let Ok(cert_bundle) =
                             serde_json::from_slice::<PlatformCertBundle>(&resp.body)
                     {
+                        let cert_now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
                         let cert_sig_ok = if has_any_config_verify_key {
                             match verify_platform_cert_response(
                                 &cert_bundle,
@@ -514,6 +553,7 @@ async fn main() {
                                 site_hmac_secret.as_ref(),
                                 control_plane_ed25519_pubkey.as_ref(),
                                 expected_site_id,
+                                cert_now_unix,
                             ) {
                                 Ok(()) => true,
                                 Err(err) => {
@@ -537,6 +577,15 @@ async fn main() {
                                 cert_bundle.site_id
                             );
                             false
+                        } else if cert_bundle
+                            .exp
+                            .as_deref()
+                            .is_none_or(|e| is_bundle_expired(e, cert_now_unix))
+                        {
+                            eprintln!(
+                                "ERROR: [elektrine-edge] rejected expired or missing-exp platform cert bundle"
+                            );
+                            false
                         } else {
                             if !warned_unsigned_dev {
                                 warned_unsigned_dev = true;
@@ -546,13 +595,26 @@ async fn main() {
                             }
                             true
                         };
+                        let cert_exp_unix = cert_bundle
+                            .exp
+                            .as_deref()
+                            .and_then(elektrine_edge::config_sync::parse_exp_unix);
                         if cert_sig_ok {
-                            if let Err(err) =
+                            if let (Some(prev), Some(curr)) = (last_cert_exp_unix, cert_exp_unix)
+                                && curr < prev
+                            {
+                                eprintln!(
+                                    "ERROR: [elektrine-edge] rejected rolled-back platform cert bundle (exp={curr} < last={prev})"
+                                );
+                            } else if let Err(err) =
                                 write_platform_cert_and_caddy_snippet(cert_dir, &cert_bundle)
                             {
                                 eprintln!("elektrine-edge platform cert write failed: {err}");
                             } else {
                                 last_cert_etag = Some(cert_bundle.etag);
+                                if let Some(curr) = cert_exp_unix {
+                                    last_cert_exp_unix = Some(curr);
+                                }
                             }
                         }
                     }

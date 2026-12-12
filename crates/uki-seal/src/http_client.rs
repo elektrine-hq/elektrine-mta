@@ -18,8 +18,11 @@ pub struct HttpResponse {
 }
 
 fn parse_url(url: &str) -> Result<(&str, &str, u16, &str), String> {
-    let (scheme, rest) = url
-        .trim()
+    let trimmed = url.trim();
+    if trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err("URL contains disallowed whitespace or control characters".to_string());
+    }
+    let (scheme, rest) = trimmed
         .split_once("://")
         .ok_or_else(|| format!("invalid URL (missing scheme): {url}"))?;
     if scheme != "http" && scheme != "https" {
@@ -55,10 +58,13 @@ fn parse_url(url: &str) -> Result<(&str, &str, u16, &str), String> {
     Ok((scheme, host, port, path))
 }
 
-fn read_response<R: Read>(stream: &mut R) -> Result<HttpResponse, String> {
+fn read_response<R: Read>(stream: &mut R, deadline: std::time::Instant) -> Result<HttpResponse, String> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
+        if std::time::Instant::now() > deadline {
+            return Err("HTTP response read exceeded total deadline".to_string());
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -180,6 +186,10 @@ pub fn http_request(
         format!("{host}:{port}")
     };
 
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(format!("invalid HTTP method: {method}"));
+    }
+    let deadline = std::time::Instant::now() + timeout;
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n");
     for (k, v) in headers {
         if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
@@ -216,7 +226,7 @@ pub fn http_request(
         tls_stream
             .flush()
             .map_err(|e| format!("TLS flush failed: {e}"))?;
-        read_response(&mut tls_stream)
+        read_response(&mut tls_stream, deadline)
     } else {
         let mut tcp = tcp;
         tcp.write_all(req.as_bytes())
@@ -227,6 +237,6 @@ pub fn http_request(
         }
         tcp.flush()
             .map_err(|e| format!("TCP flush failed: {e}"))?;
-        read_response(&mut tcp)
+        read_response(&mut tcp, deadline)
     }
 }

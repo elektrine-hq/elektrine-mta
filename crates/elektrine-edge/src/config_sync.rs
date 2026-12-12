@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use data_encoding::{BASE64, HEXLOWER_PERMISSIVE};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -138,6 +138,8 @@ pub struct PlatformCertBundle {
     pub site_id: u64,
     pub domain: String,
     pub etag: String,
+    #[serde(default)]
+    pub exp: Option<String>,
     pub fullchain_pem: String,
     pub key_pem: String,
 }
@@ -437,7 +439,7 @@ fn verify_ed25519_payload(pubkey_bytes: &[u8; 32], payload: &[u8], sig_b64: &str
     let Ok(sig) = Signature::from_slice(&sig_raw) else {
         return false;
     };
-    key.verify(payload, &sig).is_ok()
+    key.verify_strict(payload, &sig).is_ok()
 }
 
 /// Parses a config bundle `exp` field as either an integer UNIX epoch timestamp
@@ -508,13 +510,11 @@ pub fn parse_exp_unix(exp: &str) -> Option<u64> {
     Some((days as u64) * 86_400 + hour * 3600 + minute * 60 + second.min(59))
 }
 
-/// Returns true when the bundle `exp` is expired relative to `now_unix` or unparseable.
-/// An explicit numeric `0` is treated as non-expiring (`exp > 0 && now > exp`).
+/// Returns true when the bundle `exp` is expired relative to `now_unix`, zero, or unparseable.
 pub fn is_bundle_expired(exp: &str, now_unix: u64) -> bool {
     match parse_exp_unix(exp) {
-        Some(0) => false,
-        Some(exp_unix) => now_unix > exp_unix,
-        None => true,
+        Some(exp_unix) if exp_unix > 0 => now_unix > exp_unix,
+        _ => true,
     }
 }
 
@@ -572,8 +572,8 @@ pub fn verify_config_bundle_response(
     Ok(())
 }
 
-/// Verifies `site_id` pin, metadata signatures, AND raw-body-bound signatures
-/// on a fetched platform certificate bundle response.
+/// Verifies `site_id` pin, expiration (`exp`), metadata signatures, AND raw-body-bound
+/// signatures on a fetched platform certificate bundle response.
 pub fn verify_platform_cert_response(
     bundle: &PlatformCertBundle,
     raw_body: &[u8],
@@ -581,6 +581,7 @@ pub fn verify_platform_cert_response(
     site_hmac_secret: Option<&Zeroizing<String>>,
     control_plane_ed25519_pubkey: Option<&[u8; 32]>,
     expected_site_id: Option<u64>,
+    now_unix: u64,
 ) -> Result<(), String> {
     if let Some(expected_id) = expected_site_id
         && bundle.site_id != expected_id
@@ -589,6 +590,18 @@ pub fn verify_platform_cert_response(
             "platform cert site_id mismatch (expected {expected_id}, got {})",
             bundle.site_id
         ));
+    }
+    let exp = bundle
+        .exp
+        .as_deref()
+        .ok_or_else(|| "platform cert bundle missing exp".to_string())?;
+    match parse_exp_unix(exp) {
+        Some(exp_unix) if exp_unix > 0 && now_unix <= exp_unix => {}
+        _ => {
+            return Err(format!(
+                "platform cert bundle expired or invalid exp ({exp})"
+            ));
+        }
     }
     if let Some(secret) = site_hmac_secret {
         let meta_ok = find_header(headers, "x-elektrine-edge-sig")
@@ -641,7 +654,7 @@ pub fn write_platform_cert_and_caddy_snippet(
 
     fs::create_dir_all(cert_dir).map_err(|e| e.to_string())?;
     #[cfg(unix)]
-    let _ = fs::set_permissions(cert_dir, fs::Permissions::from_mode(0o750));
+    fs::set_permissions(cert_dir, fs::Permissions::from_mode(0o750)).map_err(|e| e.to_string())?;
 
     let cert_path = cert_dir.join("fullchain.pem");
     let key_path = cert_dir.join("key.pem");
@@ -683,11 +696,55 @@ pub fn write_platform_cert_and_caddy_snippet(
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "atomic_write path missing parent".to_string())?;
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "atomic_write path missing filename".to_string())?;
+    let mut rand_bytes = [0u8; 8];
+    getrandom::fill(&mut rand_bytes).map_err(|e| format!("getrandom failed: {e}"))?;
+    let mut suffix = String::with_capacity(16);
+    for b in rand_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    let tmp = parent.join(format!(".{base_name}.tmp.{suffix}"));
+
     #[cfg(unix)]
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?
+    };
+    #[cfg(not(unix))]
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+
+    if let Err(err) = file.write_all(bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    #[cfg(unix)]
+    if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
     Ok(())
 }
 
@@ -870,6 +927,7 @@ mod tests {
             site_id: 9,
             domain: "elektrine.com".to_string(),
             etag: "sha256-cert123".to_string(),
+            exp: Some("2026-12-10T00:00:00Z".to_string()),
             fullchain_pem: "-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n"
                 .to_string(),
             key_pem: "-----BEGIN PRIVATE KEY-----\nBBB\n-----END PRIVATE KEY-----\n".to_string(),
@@ -1111,7 +1169,7 @@ mod tests {
         .is_err());
 
         // Numeric unix exp handling: exp=0 never expires; exp>0 expires when now > exp.
-        assert!(!is_bundle_expired("0", now_after_exp));
+        assert!(is_bundle_expired("0", now_after_exp));
         assert!(!is_bundle_expired("2000000000", 1_999_999_999));
         assert!(is_bundle_expired("2000000000", 2_000_000_001));
         assert!(is_bundle_expired("not-a-timestamp", now_before_exp));
@@ -1129,11 +1187,14 @@ mod tests {
             "site_id": 9,
             "domain": "elektrine.com",
             "etag": "sha256-cert-fixed",
+            "exp": "2026-12-10T00:00:00Z",
             "fullchain_pem": "-----BEGIN CERTIFICATE-----\nGOODCERT\n-----END CERTIFICATE-----\n",
             "key_pem": "-----BEGIN PRIVATE KEY-----\nGOODKEY\n-----END PRIVATE KEY-----\n"
         });
         let raw_body = serde_json::to_vec(&original_json).unwrap();
         let bundle: PlatformCertBundle = serde_json::from_slice(&raw_body).unwrap();
+        let now_before_exp = parse_exp_unix("2026-12-09T23:30:00Z").unwrap();
+        let now_after_exp = parse_exp_unix("2026-12-10T00:00:01Z").unwrap();
 
         let meta_payload = format!("platform-cert-v1|{}|{}", bundle.etag, bundle.site_id);
         let body_payload = format!(
@@ -1163,8 +1224,65 @@ mod tests {
             Some(&secret),
             Some(&pk),
             Some(9),
+            now_before_exp,
         )
         .is_ok());
+
+        // Expired platform cert bundle MUST fail to prevent replay of revoked/old certs.
+        assert!(verify_platform_cert_response(
+            &bundle,
+            &raw_body,
+            &valid_headers,
+            Some(&secret),
+            Some(&pk),
+            Some(9),
+            now_after_exp,
+        )
+        .is_err());
+
+        // Missing or zero `exp` MUST fail even if signed.
+        for bad_exp_val in [None, Some("0")] {
+            let mut no_exp_json = original_json.clone();
+            if let Some(v) = bad_exp_val {
+                no_exp_json["exp"] = serde_json::json!(v);
+            } else {
+                no_exp_json.as_object_mut().unwrap().remove("exp");
+            }
+            let no_exp_raw = serde_json::to_vec(&no_exp_json).unwrap();
+            let no_exp_bundle: PlatformCertBundle = serde_json::from_slice(&no_exp_raw).unwrap();
+            let no_exp_body_payload = format!(
+                "platform-cert-body-v1|{}|{}|{}",
+                sha256_hex(&no_exp_raw),
+                no_exp_bundle.etag,
+                no_exp_bundle.site_id
+            );
+            let no_exp_headers = vec![
+                ("x-elektrine-edge-sig".to_string(), meta_hmac.clone()),
+                (
+                    "x-elektrine-edge-body-sig".to_string(),
+                    sign_hmac_v1(&secret, &no_exp_body_payload),
+                ),
+                ("x-elektrine-edge-ed25519-sig".to_string(), meta_ed.clone()),
+                (
+                    "x-elektrine-edge-body-ed25519-sig".to_string(),
+                    BASE64.encode(
+                        sk.sign(no_exp_body_payload.as_bytes())
+                            .to_bytes()
+                            .as_slice(),
+                    ),
+                ),
+            ];
+            assert!(verify_platform_cert_response(
+                &no_exp_bundle,
+                &no_exp_raw,
+                &no_exp_headers,
+                Some(&secret),
+                Some(&pk),
+                Some(9),
+                now_before_exp,
+            )
+            .is_err());
+        }
 
         // Tampering with `fullchain_pem` while keeping (etag, site_id) intact MUST fail.
         let mut bad_cert_json = original_json.clone();
@@ -1181,6 +1299,7 @@ mod tests {
             Some(&secret),
             Some(&pk),
             Some(9),
+            now_before_exp,
         )
         .is_err());
 
@@ -1199,6 +1318,7 @@ mod tests {
             Some(&secret),
             Some(&pk),
             Some(9),
+            now_before_exp,
         )
         .is_err());
 
@@ -1214,6 +1334,7 @@ mod tests {
             Some(&secret),
             Some(&pk),
             Some(9),
+            now_before_exp,
         )
         .is_err());
 
@@ -1225,6 +1346,7 @@ mod tests {
             Some(&secret),
             Some(&pk),
             Some(10),
+            now_before_exp,
         )
         .is_err());
     }

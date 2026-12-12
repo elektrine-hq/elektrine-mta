@@ -8,7 +8,11 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-const VIRTUAL_PREFIXES: &[&str] = &["wg", "wt", "docker", "br-", "veth", "virbr", "tun", "tap"];
+const VIRTUAL_PREFIXES: &[&str] = &[
+    "wg", "wt", "docker", "br-", "veth", "virbr", "tun", "tap", "gre", "sit", "dummy",
+];
+const MAX_NETWORK_FILE_BYTES: usize = 256 * 1024;
+const MAX_YAML_DEPTH: usize = 16;
 const IGNORED_IFUPDOWN_KEYS: &[&str] = &[
     "pre-up",
     "up",
@@ -101,11 +105,29 @@ fn is_ignored_iface(name: &str) -> bool {
 }
 
 fn safe_read_text(path: &Path) -> Option<String> {
+    use std::io::Read;
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_NETWORK_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_NETWORK_FILE_BYTES {
+        return None;
+    }
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -211,6 +233,23 @@ fn validate_cidr(value: &str, netmask: Option<&str>) -> Option<String> {
     Some(format!("{ip}/{pfx}"))
 }
 
+fn validate_interface_address_cidr(value: &str, netmask: Option<&str>) -> Option<String> {
+    let cidr = validate_cidr(value, netmask)?;
+    let (ip, pfx) = parse_cidr(&cidr)?;
+    // Reject /0, unspecified, loopback, multicast, or any interface address overlapping
+    // protected ranges (CGNAT 100.64.0.0/10 WireGuard mesh, loopback, link-local, or DoT
+    // resolvers) so an unauthenticated ELKMTA01/disk unit cannot hijack wg-mesh traffic onto eth0.
+    if pfx == 0
+        || ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || is_protected_route(ip, pfx)
+    {
+        return None;
+    }
+    Some(cidr)
+}
+
 fn mask_ipv4(ip: Ipv4Addr, prefix: u8) -> u32 {
     if prefix == 0 {
         0
@@ -309,10 +348,20 @@ fn parse_bool(raw: &str) -> Option<bool> {
     }
 }
 
+fn is_disallowed_gateway_ip(ip: IpAddr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || matches!(ip, IpAddr::V4(v4) if (u32::from(v4) & 0xFFC0_0000) == 0x6440_0000)
+}
+
 fn add_gateway(cfg: &mut InterfaceConfig, gw: &str, on_link: bool) {
     let Some(ip) = validate_ip(gw) else {
         return;
     };
+    if is_disallowed_gateway_ip(ip) {
+        return;
+    }
     let ip_str = ip.to_string();
     for (existing, existing_onlink) in &mut cfg.gateways {
         if *existing == ip_str {
@@ -329,6 +378,9 @@ fn add_route(cfg: &mut InterfaceConfig, dest: Option<&str>, gw: &str, on_link: b
     let Some(gw_ip) = validate_ip(gw) else {
         return;
     };
+    if is_disallowed_gateway_ip(gw_ip) {
+        return;
+    }
     let gw_str = gw_ip.to_string();
     let Some(d) = dest else {
         add_gateway(cfg, &gw_str, on_link);
@@ -342,6 +394,10 @@ fn add_route(cfg: &mut InterfaceConfig, dest: Option<&str>, gw: &str, on_link: b
     let Some((ip, pfx)) = parse_cidr(d) else {
         return;
     };
+    if pfx == 0 {
+        add_gateway(cfg, &gw_str, on_link);
+        return;
+    }
     if is_protected_route(ip, pfx) {
         return;
     }
@@ -418,7 +474,7 @@ fn parse_systemd_network_unit_text(stem: &str, text: &str) -> Option<InterfaceCo
                     }
                 }
                 "Address" => {
-                    if let Some(c) = validate_cidr(val, None)
+                    if let Some(c) = validate_interface_address_cidr(val, None)
                         && !cfg.addresses.contains(&c)
                     {
                         cfg.addresses.push(c);
@@ -433,7 +489,7 @@ fn parse_systemd_network_unit_text(stem: &str, text: &str) -> Option<InterfaceCo
                 _ => {}
             },
             "Address" if key == "Address" => {
-                if let Some(c) = validate_cidr(val, None)
+                if let Some(c) = validate_interface_address_cidr(val, None)
                     && !cfg.addresses.contains(&c)
                 {
                     cfg.addresses.push(c);
@@ -597,8 +653,13 @@ fn split_yaml_kv(text: &str) -> Option<(String, String)> {
     None
 }
 
-fn parse_yaml_block(lines: &[(usize, String)], mut idx: usize, min_indent: usize) -> (YamlVal, usize) {
-    if idx >= lines.len() {
+fn parse_yaml_block(
+    lines: &[(usize, String)],
+    mut idx: usize,
+    min_indent: usize,
+    depth: usize,
+) -> (YamlVal, usize) {
+    if idx >= lines.len() || depth >= MAX_YAML_DEPTH {
         return (YamlVal::Map(BTreeMap::new()), idx);
     }
     if lines[idx].1.starts_with("- ") {
@@ -661,7 +722,7 @@ fn parse_yaml_block(lines: &[(usize, String)], mut idx: usize, min_indent: usize
             && (lines[idx].0 > indent
                 || (lines[idx].0 == indent && lines[idx].1.starts_with("- ")))
         {
-            let (child, next_idx) = parse_yaml_block(lines, idx, lines[idx].0);
+            let (child, next_idx) = parse_yaml_block(lines, idx, lines[idx].0, depth + 1);
             mapping.insert(key, child);
             idx = next_idx;
         } else {
@@ -685,7 +746,7 @@ fn parse_yaml_map(text: &str) -> BTreeMap<String, YamlVal> {
     if lines.is_empty() {
         return BTreeMap::new();
     }
-    let (val, _) = parse_yaml_block(&lines, 0, lines[0].0);
+    let (val, _) = parse_yaml_block(&lines, 0, lines[0].0, 0);
     match val {
         YamlVal::Map(m) => m,
         _ => BTreeMap::new(),
@@ -755,7 +816,7 @@ fn parse_netplan_files(mount_dir: &Path) -> Vec<InterfaceConfig> {
             if let Some(addrs) = spec.get("addresses").and_then(YamlVal::as_list) {
                 for item in addrs {
                     if let Some(s) = item.as_str()
-                        && let Some(cidr) = validate_cidr(s, None)
+                        && let Some(cidr) = validate_interface_address_cidr(s, None)
                         && !cfg.addresses.contains(&cidr)
                     {
                         cfg.addresses.push(cidr);
@@ -879,7 +940,7 @@ fn parse_interfaces_files(mount_dir: &Path) -> Vec<InterfaceConfig> {
                     let netmask = map.get("netmask").and_then(|v| v.last()).map(String::as_str);
                     if let Some(addrs) = map.get("address") {
                         for a in addrs {
-                            if let Some(cidr) = validate_cidr(a, netmask)
+                            if let Some(cidr) = validate_interface_address_cidr(a, netmask)
                                 && !cfg.addresses.contains(&cidr)
                             {
                                 cfg.addresses.push(cidr);
@@ -1031,6 +1092,9 @@ pub fn render_network_unit(cfg: &InterfaceConfig, single_iface: bool) -> String 
     lines.extend([
         String::new(),
         "[DHCPv4]".to_string(),
+        "UseDNS=no".to_string(),
+        String::new(),
+        "[DHCPv6]".to_string(),
         "UseDNS=no".to_string(),
         String::new(),
         "[IPv6AcceptRA]".to_string(),
@@ -1393,11 +1457,23 @@ Gateway=94.156.77.1
 Name=eth* en*
 [Network]
 Address=68.164.17.50/23
+Address=100.127.250.3/30
+Address=127.0.0.53/32
+Address=9.9.9.9/32
+Address=169.254.1.2/16
+Address=fe80::1234/64
+Address=::1/128
 Gateway=68.164.16.1
+Gateway=100.127.250.1
+Gateway=127.0.0.1
 DNS=203.0.113.53
 Domains=~.
 [DHCPv4]
 UseDNS=yes
+[DHCPv6]
+UseDNS=yes
+[Address]
+Address=100.127.250.9/31
 [Route]
 Destination=100.127.250.0/24
 Gateway=68.164.16.1
@@ -1434,12 +1510,17 @@ Gateway=68.164.16.1
         assert!(body.contains("Address=68.164.17.50/23"));
         assert!(body.contains("Gateway=68.164.16.1"));
         assert!(body.contains("Destination=198.51.100.0/24"));
+        assert!(body.contains("[DHCPv6]\nUseDNS=no"));
         assert!(body.contains("UseDNS=no"));
         assert!(!body.contains("UseDNS=yes"));
         assert!(!body.contains("203.0.113.53"));
         assert!(!body.contains("Domains="));
         assert!(!body.contains("wg-mesh"));
-        assert!(!body.contains("100.127.250.0/24"));
+        assert!(!body.contains("100.127.250."));
+        assert!(!body.contains("127.0.0."));
+        assert!(!body.contains("169.254."));
+        assert!(!body.contains("fe80::1234"));
+        assert!(!body.contains("::1/128"));
         assert!(!body.contains("9.9.9.9"));
         let _ = fs::remove_dir_all(&dir);
     }

@@ -10,7 +10,7 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use data_encoding::{BASE64, HEXLOWER};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -103,10 +103,10 @@ pub fn harden_process_memory() {
 const BOOTSTRAP_MARKER_FILE: &str = "elektrine-uki-seal-bootstrap";
 const BOOTSTRAP_MANIFEST_FILE: &str = "elektrine-uki-bootstrap.sig.json";
 pub const BOOTSTRAP_MANIFEST_VERSION: &str = "elektrine-uki-bootstrap-v1";
-/// Minimum plausible Unix wall-clock epoch (2026-01-01T00:00:00Z).
-/// Defeats hypervisor virtual-RTC rollback to 1970 or pre-release timestamps
-/// before NTS (`chrony`) has synchronized during early boot.
-pub const MIN_BOOTSTRAP_UNIX_SECS: u64 = 1_767_225_600;
+/// Minimum plausible Unix wall-clock epoch (2026-12-01T00:00:00Z, matching the
+/// pinned UKI Debian snapshot). Defeats hypervisor virtual-RTC rollback before
+/// NTS (`chrony`) has synchronized during early boot.
+pub const MIN_BOOTSTRAP_UNIX_SECS: u64 = 1_796_083_200;
 
 pub const EXACT_ALLOWLIST: &[&str] = &[
     "etc/elektrine-edge/env",
@@ -435,8 +435,22 @@ fn read_regular_file_bounded(path: &Path) -> Result<(Vec<u8>, u32), String> {
             path.display()
         ));
     }
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = open_opts
+        .open(path)
+        .map_err(|e| format!("open failed for {}: {e}", path.display()))?;
+    let fd_meta = f
+        .metadata()
+        .map_err(|e| format!("fstat failed for {}: {e}", path.display()))?;
+    if !fd_meta.file_type().is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
     let mut buf = Zeroizing::new(Vec::with_capacity(len));
-    let f = File::open(path).map_err(|e| format!("open failed for {}: {e}", path.display()))?;
     f.take((MAX_FILE_BYTES + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|e| format!("read failed for {}: {e}", path.display()))?;
@@ -688,6 +702,9 @@ fn extract_staged_node_id(src_dir: &Path) -> Option<String> {
         ("etc/elektrine-node/node.env", "NODE_PUBLIC_ID="),
         ("etc/elektrine-edge/env", "EDGE_SITE_NAME="),
         ("opt/elektrine-mta/mta.env", "ELEKTRINE_MX_HOSTNAME="),
+        ("etc/elektrine-maid-agent.env", "NODE_NAME="),
+        ("etc/elektrine-kt-witness.env", "KT_WITNESS_NAME="),
+        ("opt/elektrine-monarch/monarch.env", "ELEKTRINE_MX_HOSTNAME="),
     ];
     for (rel, prefix) in CANDIDATES {
         let p = src_dir.join(rel);
@@ -855,7 +872,7 @@ pub fn verify_signed_bootstrap_manifest_with_context(
         manifest.expires_at,
         manifest_measurement.as_deref(),
     );
-    vk.verify(canonical.as_bytes(), &sig)
+    vk.verify_strict(canonical.as_bytes(), &sig)
         .map_err(|_| "bootstrap manifest Ed25519 signature verification failed".to_string())?;
 
     if let Some(expected_meas) = manifest_measurement.as_deref()
@@ -875,12 +892,18 @@ pub fn verify_signed_bootstrap_manifest_with_context(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| extract_staged_node_id(src_dir));
-        if let Some(actual) = actual_nid
-            && actual != manifest_nid
-        {
-            return Err(format!(
-                "bootstrap manifest node_id mismatch (expected {manifest_nid}, got {actual})"
-            ));
+        match actual_nid {
+            Some(actual) if actual == manifest_nid => {}
+            Some(actual) => {
+                return Err(format!(
+                    "bootstrap manifest node_id mismatch (expected {manifest_nid}, got {actual})"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "bootstrap manifest node_id={manifest_nid} could not be verified against staged node identity"
+                ));
+            }
         }
     }
 
@@ -1119,10 +1142,23 @@ fn shred_regular_file(path: &Path) -> Result<bool, String> {
     }
     let len = meta.len() as usize;
     if len > 0 {
-        let mut f = OpenOptions::new()
-            .write(true)
+        let mut open_opts = OpenOptions::new();
+        open_opts.write(true);
+        #[cfg(unix)]
+        {
+            open_opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = open_opts
             .open(path)
             .map_err(|e| format!("open for shred {} failed: {e}", path.display()))?;
+        if !f
+            .metadata()
+            .map_err(|e| format!("fstat for shred {} failed: {e}", path.display()))?
+            .file_type()
+            .is_file()
+        {
+            return Ok(false);
+        }
 
         // Pass 1: random bytes; Pass 2: zeros.
         let mut buf = vec![0u8; len.min(64 * 1024)];
@@ -1162,7 +1198,7 @@ fn shred_subtree_regular_files(root_dir: &Path, subtree_rel: &str) -> Result<usi
     let mut count = 0usize;
     let mut stack = vec![(base_path, 0usize)];
     while let Some((dir_path, depth)) = stack.pop() {
-        if depth >= 5 {
+        if depth >= 6 {
             continue;
         }
         let entries = fs::read_dir(&dir_path)

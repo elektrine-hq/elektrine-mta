@@ -25,8 +25,18 @@ pub fn export_ech(ech_dir: &Path, out_dir: &Path) -> Result<(), String> {
     names.sort();
 
     for name in names {
-        let cfg_path = ech_dir.join(&name).join("config.bin");
-        if !cfg_path.is_file() {
+        let entry_dir = ech_dir.join(&name);
+        let Ok(dir_meta) = fs::symlink_metadata(&entry_dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            continue;
+        }
+        let cfg_path = entry_dir.join("config.bin");
+        let Ok(cfg_meta) = fs::symlink_metadata(&cfg_path) else {
+            continue;
+        };
+        if cfg_meta.file_type().is_symlink() || !cfg_meta.is_file() || cfg_meta.len() > 65_535 {
             continue;
         }
         let Ok(raw) = fs::read(&cfg_path) else {
@@ -40,8 +50,11 @@ pub fn export_ech(ech_dir: &Path, out_dir: &Path) -> Result<(), String> {
         if ver != ECH_VERSION_RFC9460 || raw.len() != 4 + content_len {
             continue;
         }
-        let created = fs::read_to_string(ech_dir.join(&name).join("meta.json"))
+        let meta_path = entry_dir.join("meta.json");
+        let created = fs::symlink_metadata(&meta_path)
             .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= 65_535)
+            .and_then(|_| fs::read_to_string(&meta_path).ok())
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v.get("created").and_then(Value::as_str).map(String::from))
             .unwrap_or_default();
@@ -75,30 +88,54 @@ pub fn export_ech(ech_dir: &Path, out_dir: &Path) -> Result<(), String> {
 
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
-    let tmp_path = out_dir.join(format!(".ech-config-list.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, payload.as_bytes())
-        .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
-
-    #[cfg(unix)]
+    let mut rand_bytes = [0u8; 8];
+    getrandom::fill(&mut rand_bytes).map_err(|e| format!("getrandom failed: {e}"))?;
+    let mut suffix = String::with_capacity(16);
+    for b in rand_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    let tmp_path = out_dir.join(format!(".ech-config-list.tmp.{suffix}"));
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(out_dir, fs::Permissions::from_mode(0o750));
-        if let Ok(c_name) = std::ffi::CString::new("elektrine") {
-            // SAFETY: Valid C string lookup.
-            let grp_ptr = unsafe { libc::getgrnam(c_name.as_ptr()) };
-            if !grp_ptr.is_null() {
-                // SAFETY: Checked non-null pointer.
-                let gid = unsafe { (*grp_ptr).gr_gid };
-                if let Ok(c_tmp) = std::ffi::CString::new(tmp_path.to_string_lossy().as_bytes()) {
-                    let _ = unsafe { libc::chown(c_tmp.as_ptr(), u32::MAX, gid) };
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o640).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to create {}: {e}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::io::AsRawFd;
+            let _ = fs::set_permissions(out_dir, fs::Permissions::from_mode(0o750));
+            let fd = file.as_raw_fd();
+            // SAFETY: Valid C string lookup and valid open fd owned by `file`.
+            unsafe {
+                if let Ok(c_name) = std::ffi::CString::new("elektrine") {
+                    let grp_ptr = libc::getgrnam(c_name.as_ptr());
+                    if !grp_ptr.is_null() {
+                        let gid = (*grp_ptr).gr_gid;
+                        let _ = libc::fchown(fd, u32::MAX, gid);
+                    }
                 }
+                let _ = libc::fchmod(fd, 0o640);
             }
         }
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o640));
+        if let Err(e) = file.write_all(payload.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to write {}: {e}", tmp_path.display()));
+        }
     }
 
-    fs::rename(&tmp_path, &out_file)
-        .map_err(|e| format!("failed to replace {}: {e}", out_file.display()))?;
+    if let Err(e) = fs::rename(&tmp_path, &out_file) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to replace {}: {e}", out_file.display()));
+    }
     Ok(())
 }
 

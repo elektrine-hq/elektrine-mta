@@ -149,7 +149,7 @@ pub fn validate_endpoint(raw: &str) -> Result<String, String> {
         let ip6: Ipv6Addr = host_part
             .parse()
             .map_err(|_| "invalid IPv6 address in Peer Endpoint".to_string())?;
-        if ip6.is_unspecified() || ip6.is_multicast() {
+        if ip6.is_unspecified() || ip6.is_multicast() || ip6.is_loopback() {
             return Err("disallowed IPv6 address in Peer Endpoint".to_string());
         }
         let port = validate_port(port_part, "Endpoint port")?;
@@ -350,6 +350,7 @@ pub fn render_netdev(
         "[WireGuard]".to_string(),
         format!("ListenPort={}", cfg.listen_port),
         format!("PrivateKeyFile={privkey_path}"),
+        "RouteTable=main".to_string(),
     ];
     for (idx, peer) in cfg.peers.iter().enumerate() {
         let num = idx + 1;
@@ -410,24 +411,48 @@ fn lookup_group_gid(_name: &str) -> Option<u32> {
 fn write_secret_file(path: &Path, content: &str, networkd_gid: Option<u32>) -> Result<(), String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("missing parent dir for {}", path.display()))?;
+        let base = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid filename for {}", path.display()))?;
+        let mut rand_bytes = [0u8; 8];
+        getrandom::fill(&mut rand_bytes).map_err(|e| format!("getrandom failed: {e}"))?;
+        let mut suffix = String::with_capacity(16);
+        for b in rand_bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut suffix, "{b:02x}");
+        }
+        let tmp_path = parent.join(format!(".{base}.tmp.{suffix}"));
         let mode: u32 = if networkd_gid.is_some() { 0o640 } else { 0o600 };
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(mode)
-            .open(path)
-            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-        if let Some(gid) = networkd_gid {
-            let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes())
-                .map_err(|_| "invalid path".to_string())?;
-            // SAFETY: Valid C string path; ignore EPERM in unprivileged tests.
-            let _ = unsafe { libc::chown(c_path.as_ptr(), u32::MAX, gid) };
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to open {}: {e}", tmp_path.display()))?;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open file descriptor owned by `file`.
+        unsafe {
+            let _ = libc::fchmod(fd, mode as libc::mode_t);
+            if let Some(gid) = networkd_gid {
+                let _ = libc::fchown(fd, u32::MAX, gid);
+            }
         }
-        file.write_all(content.as_bytes())
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        if let Err(e) = file.write_all(content.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to write {}: {e}", path.display()));
+        }
+        drop(file);
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to install {}: {e}", path.display()));
+        }
         Ok(())
     }
     #[cfg(not(unix))]
@@ -442,6 +467,8 @@ pub fn import_wireguard_config(
     network_out_dir: &Path,
     key_out_dir: &Path,
 ) -> Result<bool, String> {
+    use std::io::Read;
+    const MAX_WG_CONF_BYTES: usize = 128 * 1024;
     if let Ok(meta) = fs::symlink_metadata(conf_path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -459,10 +486,37 @@ pub fn import_wireguard_config(
         return Ok(false);
     }
 
-    let raw_bytes =
-        fs::read(conf_path).map_err(|e| format!("failed to read {}: {e}", conf_path.display()))?;
-    let capped = &raw_bytes[..raw_bytes.len().min(128 * 1024)];
-    let raw_text = std::str::from_utf8(capped)
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = open_opts
+        .open(conf_path)
+        .map_err(|e| format!("failed to open {}: {e}", conf_path.display()))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("failed to stat {}: {e}", conf_path.display()))?
+        .is_file()
+    {
+        return Err(format!(
+            "WireGuard config is not a regular file: {}",
+            conf_path.display()
+        ));
+    }
+    let mut raw_bytes = Vec::new();
+    file.take((MAX_WG_CONF_BYTES + 1) as u64)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("failed to read {}: {e}", conf_path.display()))?;
+    if raw_bytes.len() > MAX_WG_CONF_BYTES {
+        return Err(format!(
+            "WireGuard config {} exceeds maximum size ({MAX_WG_CONF_BYTES} bytes)",
+            conf_path.display()
+        ));
+    }
+    let raw_text = std::str::from_utf8(&raw_bytes)
         .map_err(|_| "WireGuard config is not valid UTF-8".to_string())?;
     let cfg = parse_wireguard_config(raw_text)?;
     let networkd_gid = lookup_group_gid("systemd-network");
@@ -598,6 +652,7 @@ mod tests {
         assert!(!netdev.contains(psk));
         assert!(netdev.contains("PrivateKeyFile="));
         assert!(netdev.contains("PresharedKeyFile="));
+        assert!(netdev.contains("RouteTable=main"));
         assert!(network.contains("Name=wg-mesh"));
         assert!(network.contains("Address=100.127.250.2/24"));
 

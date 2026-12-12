@@ -529,34 +529,59 @@ fn run() -> Result<(), (u8, String)> {
             Ok(())
         }
         "node-fetch-monarch-pubkey" => {
-            if rest.len() < 2 {
+            if rest.is_empty() {
                 return Err((
                     1,
-                    "usage: uki-seal node-fetch-monarch-pubkey <url> <api_key>".to_string(),
+                    "usage: uki-seal node-fetch-monarch-pubkey <url> [api_key] (or NODE_HTTP_BEARER_TOKEN env)".to_string(),
                 ));
             }
-            let pk = fetch_monarch_r255_pubkey(&rest[0], &rest[1]).map_err(map_err)?;
+            let api_key = rest
+                .get(1)
+                .cloned()
+                .or_else(|| std::env::var("NODE_HTTP_BEARER_TOKEN").ok())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (1, "missing api_key or NODE_HTTP_BEARER_TOKEN".to_string()))?;
+            let pk = fetch_monarch_r255_pubkey(&rest[0], &api_key).map_err(map_err)?;
             if !pk.is_empty() {
                 println!("{pk}");
             }
             Ok(())
         }
         "node-http-post" => {
-            if rest.len() < 2 {
+            if rest.is_empty() {
                 return Err((
                     1,
-                    "usage: uki-seal node-http-post <url> <bearer_token> [timeout_secs]".to_string(),
+                    "usage: uki-seal node-http-post <url> [bearer_token] [timeout_secs] (or NODE_HTTP_BEARER_TOKEN env)".to_string(),
                 ));
             }
-            let timeout = rest
-                .get(2)
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(20);
+            let (bearer, timeout) = if let Ok(env_tok) = std::env::var("NODE_HTTP_BEARER_TOKEN")
+                && !env_tok.is_empty()
+                && rest.len() <= 2
+                && rest.get(1).is_none_or(|s| s.parse::<u64>().is_ok())
+            {
+                let t = rest
+                    .get(1)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(20);
+                (env_tok, t)
+            } else {
+                let tok = rest
+                    .get(1)
+                    .cloned()
+                    .or_else(|| std::env::var("NODE_HTTP_BEARER_TOKEN").ok())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| (1, "missing bearer_token or NODE_HTTP_BEARER_TOKEN".to_string()))?;
+                let t = rest
+                    .get(2)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(20);
+                (tok, t)
+            };
             let mut body = Vec::new();
             std::io::stdin()
                 .read_to_end(&mut body)
                 .map_err(|e| (1, format!("failed to read stdin: {e}")))?;
-            post_json_bearer(&rest[0], &rest[1], &body, timeout).map_err(map_err)
+            post_json_bearer(&rest[0], &bearer, &body, timeout).map_err(map_err)
         }
         "-h" | "--help" | "help" => {
             println!("{}", usage());

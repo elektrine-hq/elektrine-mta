@@ -172,6 +172,9 @@ fn read_half_frame(
         ));
     }
     let seq = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+    if seq == 0 || seq == u64::MAX {
+        return Err(format!("invalid slot sequence number {seq}"));
+    }
     let payload_len = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
     if payload_len == 0 || payload_len > SLOT_MAX_PAYLOAD_BYTES {
         return Err(format!("invalid slot payload length {payload_len}"));
@@ -250,11 +253,16 @@ pub fn write_raw_vault_bytes(
 
     let (target_off, next_seq) = match (seq_a, seq_b) {
         (None, None) => (off_a, 1u64),
-        (Some(a), None) => (off_b, a.saturating_add(1)),
-        (None, Some(b)) => (off_a, b.saturating_add(1)),
-        (Some(a), Some(b)) if a >= b => (off_b, a.saturating_add(1)),
-        (Some(_), Some(b)) => (off_a, b.saturating_add(1)),
+        (Some(a), None) => (off_b, a.checked_add(1).ok_or("raw vault sequence overflow")?),
+        (None, Some(b)) => (off_a, b.checked_add(1).ok_or("raw vault sequence overflow")?),
+        (Some(a), Some(b)) if a >= b => {
+            (off_b, a.checked_add(1).ok_or("raw vault sequence overflow")?)
+        }
+        (Some(_), Some(b)) => (off_a, b.checked_add(1).ok_or("raw vault sequence overflow")?),
     };
+    if next_seq == u64::MAX {
+        return Err("raw vault sequence reached saturation limit".to_string());
+    }
 
     write_half_frame(&mut f, target_off, domain, next_seq, vault_bytes)?;
     Ok(next_seq)
@@ -324,17 +332,21 @@ pub fn unseal_from_raw_store(
     domain: VaultDomain,
 ) -> Result<(usize, u64), String> {
     let candidates = read_raw_vault_candidates(device, domain)?;
-    let mut last_err = String::new();
-    for (seq, bytes) in candidates {
-        match unseal_bytes_to_directory_with_key_and_domain(&bytes, dest_dir, hw, domain) {
-            Ok(count) => return Ok((count, seq)),
-            Err(err) => last_err = err,
-        }
-    }
-    Err(format!(
-        "failed to unseal any raw vault slot for domain '{}': {last_err}",
-        domain.as_str()
-    ))
+    // `read_raw_vault_candidates` already rejected torn/corrupt half-slots via
+    // BLAKE3 and sorted intact frames highest-sequence first. Only decrypt the
+    // highest intact sequence frame: falling back to an older intact frame when
+    // the newest intact frame fails AEAD would permit an active half-slot
+    // downgrade attack by a hostile host that crafts a bogus higher-seq frame
+    // or tampers with the latest ciphertext while updating its BLAKE3 header.
+    let (seq, bytes) = &candidates[0];
+    let count = unseal_bytes_to_directory_with_key_and_domain(bytes, dest_dir, hw, domain)
+        .map_err(|err| {
+            format!(
+                "failed to unseal latest intact raw vault slot (seq={seq}) for domain '{}': {err}",
+                domain.as_str()
+            )
+        })?;
+    Ok((count, *seq))
 }
 
 pub fn is_valid_raw_node_id(raw: &str) -> bool {
@@ -506,6 +518,18 @@ mod tests {
             fs::read_to_string(out_fallback.join("etc/elektrine-edge/env")).unwrap(),
             "EDGE_SITE_TOKEN=v1\n"
         );
+
+        // Active tampering of the newest slot (forging a valid BLAKE3 frame header
+        // over tampered AEAD ciphertext) MUST fail closed rather than silently
+        // downgrading to the older Half A (seq=1) slot.
+        let mut tampered_vault = read_raw_vault_candidates(&img, VaultDomain::Secrets).unwrap()[0].1.clone();
+        let last_idx = tampered_vault.len() - 1;
+        tampered_vault[last_idx] ^= 0xAA;
+        let seq_tampered = write_raw_vault_bytes(&img, VaultDomain::Secrets, &tampered_vault).unwrap();
+        assert!(seq_tampered >= 2);
+        let tamper_err = unseal_from_raw_store(&img, &root.join("out_tampered"), &hw, VaultDomain::Secrets)
+            .expect_err("intact higher-seq tampered AEAD slot must fail closed without downgrade");
+        assert!(tamper_err.contains("latest intact raw vault slot"), "{tamper_err}");
 
         // Cross-domain isolation: kt-witness-state slot is empty.
         assert!(

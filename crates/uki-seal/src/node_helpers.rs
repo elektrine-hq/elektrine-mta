@@ -210,19 +210,30 @@ fn is_valid_onion(s: &str) -> bool {
 }
 
 fn collect_runtime_invariants_from_env() -> Option<RuntimeInvariants> {
-    let mounts_path = {
+    let on_sealed_uki = Path::new("/etc/elektrine-uki-native").exists();
+    let mounts_path = if on_sealed_uki {
+        "/proc/mounts".to_string()
+    } else {
         let v = env_var("NODE_ATT_PROC_MOUNTS_FILE");
         if v.is_empty() { "/proc/mounts".to_string() } else { v }
     };
-    let meminfo_path = {
+    let meminfo_path = if on_sealed_uki {
+        "/proc/meminfo".to_string()
+    } else {
         let v = env_var("NODE_ATT_PROC_MEMINFO_FILE");
         if v.is_empty() { "/proc/meminfo".to_string() } else { v }
     };
-    let proc_net_dir = {
+    let proc_net_dir = if on_sealed_uki {
+        "/proc/net".to_string()
+    } else {
         let v = env_var("NODE_ATT_PROC_NET_DIR");
         if v.is_empty() { "/proc/net".to_string() } else { v }
     };
-    let shell_root = env_var("NODE_ATT_SHELL_ROOT");
+    let shell_root = if on_sealed_uki {
+        String::new()
+    } else {
+        env_var("NODE_ATT_SHELL_ROOT")
+    };
 
     let proc_mounts = fs::read_to_string(&mounts_path).ok()?;
     let proc_meminfo = fs::read_to_string(&meminfo_path).unwrap_or_else(|_| {
@@ -303,22 +314,61 @@ pub fn build_attestation_json_from_env() -> Result<String, String> {
     let rd_out_path = env_var("NODE_ATT_REPORT_DATA_OUT");
     let rd_out_path = rd_out_path.trim();
     if !rd_out_path.is_empty() {
-        let tmp_rd = format!("{rd_out_path}.tmp");
-        fs::write(&tmp_rd, format!("{}\n", HEXLOWER.encode(&report_data)))
-            .map_err(|e| format!("failed to write {tmp_rd}: {e}"))?;
-        #[cfg(unix)]
+        let out_p = Path::new(rd_out_path);
+        let parent = out_p
+            .parent()
+            .ok_or_else(|| format!("invalid report_data output path: {rd_out_path}"))?;
+        let base = out_p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid report_data filename: {rd_out_path}"))?;
+        let mut rand_bytes = [0u8; 8];
+        getrandom::fill(&mut rand_bytes).map_err(|e| format!("getrandom failed: {e}"))?;
+        let tmp_rd = parent.join(format!(".{base}.tmp.{}", HEXLOWER.encode(&rand_bytes)));
+        let rd_text = format!("{}\n", HEXLOWER.encode(&report_data));
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_rd, fs::Permissions::from_mode(0o644));
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut f = opts
+                .open(&tmp_rd)
+                .map_err(|e| format!("failed to create {}: {e}", tmp_rd.display()))?;
+            if let Err(e) = f.write_all(rd_text.as_bytes()) {
+                let _ = fs::remove_file(&tmp_rd);
+                return Err(format!("failed to write {}: {e}", tmp_rd.display()));
+            }
         }
-        fs::rename(&tmp_rd, rd_out_path)
-            .map_err(|e| format!("failed to rename {tmp_rd} -> {rd_out_path}: {e}"))?;
+        if let Err(e) = fs::rename(&tmp_rd, out_p) {
+            let _ = fs::remove_file(&tmp_rd);
+            return Err(format!(
+                "failed to rename {} -> {rd_out_path}: {e}",
+                tmp_rd.display()
+            ));
+        }
     }
 
-    let mut sev_report = env_var("NODE_ATT_SEV_REPORT_B64").trim().to_string();
+    let on_sealed_uki = Path::new("/etc/elektrine-uki-native").exists();
+    let mut sev_report = if on_sealed_uki {
+        String::new()
+    } else {
+        env_var("NODE_ATT_SEV_REPORT_B64").trim().to_string()
+    };
     if sev_report.is_empty() {
-        let sev_dev = env_var("NODE_ATT_SEV_GUEST_DEV");
-        let sev_dev = if sev_dev.is_empty() { "/dev/sev-guest" } else { sev_dev.as_str() };
+        let sev_dev_env = if on_sealed_uki {
+            String::new()
+        } else {
+            env_var("NODE_ATT_SEV_GUEST_DEV")
+        };
+        let sev_dev = if sev_dev_env.is_empty() {
+            "/dev/sev-guest"
+        } else {
+            sev_dev_env.as_str()
+        };
         if let Ok((raw_report, _meas)) =
             fetch_attestation_report_from_dev(Path::new(sev_dev), &report_data)
         {
@@ -563,8 +613,17 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
     let endpoint = env_var("NODE_BOOT_ENDPOINT");
     let node_id = env_var("NODE_BOOT_NODE_ID");
     let bootstrap_nonce = env_var("NODE_BOOT_NONCE");
-    let sev_dev = env_var("NODE_BOOT_SEV_DEV");
-    let sev_cmd = env_var("NODE_BOOT_SEV_CMD");
+    let on_sealed_uki = Path::new("/etc/elektrine-uki-native").exists();
+    let sev_dev = if on_sealed_uki {
+        String::new()
+    } else {
+        env_var("NODE_BOOT_SEV_DEV")
+    };
+    let sev_cmd = if on_sealed_uki {
+        String::new()
+    } else {
+        env_var("NODE_BOOT_SEV_CMD")
+    };
 
     let mut guest_sk = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *guest_sk)

@@ -515,21 +515,24 @@ pub struct SockFilter {
     pub k: u32,
 }
 
-/// Builds an irreversible 9-instruction cBPF seccomp filter that:
+/// Builds an irreversible 11-instruction cBPF seccomp filter that:
 /// 1. Rejects non-native syscall ABIs (preventing 32-bit compat syscall bypasses).
-/// 2. Rejects `ioctl(_, SNP_GET_DERIVED_KEY, _)` (`0xC0205301`) with `EPERM`,
+/// 2. Rejects x32 ABI syscalls (`nr >= 0x4000_0000`) which share `AUDIT_ARCH_X86_64`.
+/// 3. Rejects `ioctl(_, SNP_GET_DERIVED_KEY, _)` (`0xC0205301`) with `EPERM`,
 ///    preventing any non-root daemon that holds `/dev/sev-guest` access for
 ///    `SNP_GET_REPORT` (`0xC0205300`) from deriving the VCEK vault sealing key.
-/// 3. Allows all other syscalls and ioctls (including `SNP_GET_REPORT`).
+/// 4. Allows all other syscalls and ioctls (including `SNP_GET_REPORT`).
 pub const fn build_sev_snp_derived_key_seccomp_filter(
     audit_arch: u32,
     sys_ioctl: u32,
-) -> [SockFilter; 9] {
+) -> [SockFilter; 11] {
     const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_JMP_JGE_K: u16 = 0x35;
     const BPF_RET_K: u16 = 0x06;
     const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
     const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM (1)
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
     const OFF_NR: u32 = 0;
     const OFF_ARCH: u32 = 4;
     const OFF_ARG1_LO: u32 = 24; // offsetof(seccomp_data, args[1]) on little-endian
@@ -563,35 +566,49 @@ pub const fn build_sev_snp_derived_key_seccomp_filter(
             jf: 0,
             k: OFF_NR,
         },
-        // 4: if nr == SYS_ioctl -> pc+1+0 = 5, else pc+1+3 = 8 (ALLOW)
+        // 4: if nr >= X32_SYSCALL_BIT (0x40000000) -> pc+1+0 = 5 (EPERM), else pc+1+1 = 6
         SockFilter {
-            code: BPF_JMP_JEQ_K,
-            jt: 0,
-            jf: 3,
-            k: sys_ioctl,
-        },
-        // 5: load low 32 bits of ioctl cmd (args[1])
-        SockFilter {
-            code: BPF_LD_W_ABS,
-            jt: 0,
-            jf: 0,
-            k: OFF_ARG1_LO,
-        },
-        // 6: if cmd == SNP_GET_DERIVED_KEY -> pc+1+0 = 7 (EPERM), else pc+1+1 = 8 (ALLOW)
-        SockFilter {
-            code: BPF_JMP_JEQ_K,
+            code: BPF_JMP_JGE_K,
             jt: 0,
             jf: 1,
-            k: SNP_GET_DERIVED_KEY_IOCTL,
+            k: X32_SYSCALL_BIT,
         },
-        // 7: block SNP_GET_DERIVED_KEY with EPERM
+        // 5: reject x32 ABI syscalls
         SockFilter {
             code: BPF_RET_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_ERRNO_EPERM,
         },
-        // 8: allow everything else (including SNP_GET_REPORT 0xC0205300)
+        // 6: if nr == SYS_ioctl -> pc+1+0 = 7, else pc+1+3 = 10 (ALLOW)
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 3,
+            k: sys_ioctl,
+        },
+        // 7: load low 32 bits of ioctl cmd (args[1])
+        SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_ARG1_LO,
+        },
+        // 8: if cmd == SNP_GET_DERIVED_KEY -> pc+1+0 = 9 (EPERM), else pc+1+1 = 10 (ALLOW)
+        SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 1,
+            k: SNP_GET_DERIVED_KEY_IOCTL,
+        },
+        // 9: block SNP_GET_DERIVED_KEY with EPERM
+        SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO_EPERM,
+        },
+        // 10: allow everything else (including SNP_GET_REPORT 0xC0205300)
         SockFilter {
             code: BPF_RET_K,
             jt: 0,
@@ -599,6 +616,21 @@ pub const fn build_sev_snp_derived_key_seccomp_filter(
             k: SECCOMP_RET_ALLOW,
         },
     ]
+}
+
+/// Returns `true` only when `/proc/self/status` confirms the current Linux
+/// process is single-threaded (`Threads:\t1`), so callers know whether a
+/// thread-local `prctl(PR_SET_SECCOMP)` fallback can safely cover the process.
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub fn is_single_threaded_linux() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|line| line.strip_prefix("Threads:"))
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        })
+        == Some(1)
 }
 
 #[cfg(test)]
@@ -885,10 +917,13 @@ overlay / overlay rw,relatime,lowerdir=/newroot/.uki/ro,upperdir=/newroot/.uki/u
     #[test]
     fn seccomp_sev_snp_derived_key_filter_has_valid_bounds_and_opcodes() {
         let filter = build_sev_snp_derived_key_seccomp_filter(0xC000_003E, 16);
-        assert_eq!(filter.len(), 9);
+        assert_eq!(filter.len(), 11);
+        // Verify x32 ABI bit (0x4000_0000) is rejected with EPERM.
+        assert_eq!(filter[4].k, 0x4000_0000);
+        assert_eq!(filter[5].k, 0x0005_0001);
         // Verify SNP_GET_DERIVED_KEY constant (0xC020_5301) is matched and rejected with EPERM.
-        assert_eq!(filter[6].k, SNP_GET_DERIVED_KEY_IOCTL);
-        assert_eq!(filter[7].k, 0x0005_0001); // SECCOMP_RET_ERRNO | EPERM
-        assert_eq!(filter[8].k, 0x7FFF_0000); // SECCOMP_RET_ALLOW
+        assert_eq!(filter[8].k, SNP_GET_DERIVED_KEY_IOCTL);
+        assert_eq!(filter[9].k, 0x0005_0001); // SECCOMP_RET_ERRNO | EPERM
+        assert_eq!(filter[10].k, 0x7FFF_0000); // SECCOMP_RET_ALLOW
     }
 }

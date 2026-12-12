@@ -83,7 +83,7 @@ fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
         ));
     }
 
-    // SAFETY: `prog` references the valid stack-allocated 9-instruction cBPF filter for the syscall duration.
+    // SAFETY: `prog` references the valid stack-allocated 11-instruction cBPF filter for the syscall duration.
     let rc = unsafe {
         libc::syscall(
             sys_seccomp,
@@ -95,26 +95,36 @@ fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
     if rc == 0 {
         return Ok(());
     }
+    let tsync_err = std::io::Error::last_os_error();
 
-    // SAFETY: `prog` remains valid for the prctl fallback.
-    if unsafe {
-        libc::prctl(
-            libc::PR_SET_SECCOMP,
-            libc::SECCOMP_MODE_FILTER as libc::c_ulong,
-            std::ptr::addr_of!(prog) as libc::c_ulong,
-        )
-    } == 0
-    {
-        return Ok(());
+    if elektrine_core::runtime_invariants::is_single_threaded_linux() {
+        // SAFETY: `prog` remains valid for the prctl fallback while single-threaded.
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                std::ptr::addr_of!(prog) as libc::c_ulong,
+            )
+        } == 0
+        {
+            return Ok(());
+        }
     }
 
     Err(format!(
-        "failed to install seccomp SNP_GET_DERIVED_KEY filter: {}",
-        std::io::Error::last_os_error()
+        "failed to install seccomp SNP_GET_DERIVED_KEY filter (tsync rc={rc}, err={tsync_err})"
     ))
 }
 
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
+    Err("unsupported Linux architecture for SEV-SNP seccomp filter".to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
 fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
     Ok(())
 }
@@ -122,6 +132,9 @@ fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     mta_outbound::harden_cli_core_and_dumpable("mta-outbound");
     if let Err(err) = block_sev_snp_derived_key_ioctl() {
+        if std::path::Path::new("/dev/sev-guest").exists() {
+            return Err(format!("refusing startup on SEV-SNP host: {err}").into());
+        }
         eprintln!("WARN: {err}");
     }
 
