@@ -24,7 +24,6 @@ pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_VAULT_BYTES: usize = 16 * 1024 * 1024;
 
 const KDF_CONTEXT: &[u8] = b"elektrine-uki-seal-v1:aead-key\0";
-const DOMAIN_LEGACY_UNSPECIFIED: u8 = 0;
 const DOMAIN_TAG_SECRETS: u8 = 1;
 const DOMAIN_TAG_CADDY_CACHE: u8 = 2;
 const DOMAIN_TAG_KT_WITNESS_STATE: u8 = 3;
@@ -72,11 +71,6 @@ impl VaultDomain {
         }
     }
 
-    pub fn allows_legacy_v1_fallback(self) -> bool {
-        let _ = self;
-        false
-    }
-
     pub fn allows_path(self, rel: &str) -> bool {
         if !is_allowed_secret_path(rel) {
             return false;
@@ -109,8 +103,10 @@ pub fn harden_process_memory() {
 const BOOTSTRAP_MARKER_FILE: &str = "elektrine-uki-seal-bootstrap";
 const BOOTSTRAP_MANIFEST_FILE: &str = "elektrine-uki-bootstrap.sig.json";
 pub const BOOTSTRAP_MANIFEST_VERSION: &str = "elektrine-uki-bootstrap-v1";
-const LEGACY_DOCKER_DKIM_SUBTREE: &str =
-    "var/lib/docker/volumes/elektrine-mta-mx_elektrine_mta_dkim/_data";
+/// Minimum plausible Unix wall-clock epoch (2026-01-01T00:00:00Z).
+/// Defeats hypervisor virtual-RTC rollback to 1970 or pre-release timestamps
+/// before NTS (`chrony`) has synchronized during early boot.
+pub const MIN_BOOTSTRAP_UNIX_SECS: u64 = 1_767_225_600;
 
 pub const EXACT_ALLOWLIST: &[&str] = &[
     "etc/elektrine-edge/env",
@@ -192,19 +188,6 @@ pub fn is_allowed_secret_path(rel: &str) -> bool {
     }
 
     false
-}
-
-pub fn derive_aead_key(
-    hw_key: &[u8; 32],
-    kdf_salt: &[u8; 32],
-    header_prefix: &[u8; 20],
-) -> Zeroizing<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new_keyed(hw_key);
-    hasher.update(KDF_CONTEXT);
-    hasher.update(kdf_salt);
-    hasher.update(header_prefix);
-    let out = hasher.finalize();
-    Zeroizing::new(*out.as_bytes())
 }
 
 pub fn derive_aead_key_for_domain(
@@ -341,20 +324,15 @@ pub fn decrypt_payload_with_key_and_domain(
         .try_into()
         .map_err(|_| "nonce slice error".to_string())?;
 
-    let aead_key = if header_domain_tag == expected_domain.tag_byte() {
-        derive_aead_key_for_domain(&hw.key, &kdf_salt, &header_prefix, expected_domain)
-    } else if header_domain_tag == DOMAIN_LEGACY_UNSPECIFIED
-        && expected_domain.allows_legacy_v1_fallback()
-    {
-        derive_aead_key(&hw.key, &kdf_salt, &header_prefix)
-    } else {
+    if header_domain_tag != expected_domain.tag_byte() {
         return Err(format!(
             "vault domain mismatch: expected '{}' (tag {}), found tag {}",
             expected_domain.as_str(),
             expected_domain.tag_byte(),
             header_domain_tag
         ));
-    };
+    }
+    let aead_key = derive_aead_key_for_domain(&hw.key, &kdf_salt, &header_prefix, expected_domain);
 
     let cipher = XChaCha20Poly1305::new((&*aead_key).into());
     let vault_meas_prefix = &header[12..20];
@@ -809,6 +787,11 @@ pub fn verify_signed_bootstrap_manifest_with_context(
     let exp = manifest
         .expires_at
         .ok_or_else(|| "signed bootstrap manifest is missing required expires_at".to_string())?;
+    if now_unix < MIN_BOOTSTRAP_UNIX_SECS {
+        return Err(format!(
+            "refusing signed bootstrap manifest: system clock ({now_unix}) is behind minimum safe epoch ({MIN_BOOTSTRAP_UNIX_SECS}); possible hypervisor RTC rollback"
+        ));
+    }
     if exp == 0 || now_unix > exp {
         return Err(format!(
             "signed bootstrap manifest expired (expires_at={exp}, now={now_unix})"
@@ -1216,7 +1199,6 @@ pub fn shred_plaintext_secrets(root_dir: &Path) -> Result<usize, String> {
     for subtree in SUBTREE_ALLOWLIST {
         shredded += shred_subtree_regular_files(root_dir, subtree)?;
     }
-    shredded += shred_subtree_regular_files(root_dir, LEGACY_DOCKER_DKIM_SUBTREE)?;
 
     if shred_regular_file(&root_dir.join(BOOTSTRAP_MARKER_FILE))? {
         shredded += 1;
@@ -1583,8 +1565,7 @@ mod tests {
                 .is_err()
         );
 
-        // Legacy v1 vault (header[10] == 0, un-domain-separated KDF) MUST be rejected
-        // across all domains to prevent cross-domain vault-swap downgrade attacks.
+        // Un-domain-separated blob (header[10] == 0) MUST be rejected across all domains.
         let plaintext = serde_json::to_vec(&mta_payload).unwrap();
         let kdf_salt = [0x12u8; 32];
         let nonce = [0x34u8; 24];
@@ -1592,13 +1573,16 @@ mod tests {
         header[0..8].copy_from_slice(VAULT_MAGIC);
         header[8] = VAULT_VERSION;
         header[9] = BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT;
-        header[10] = DOMAIN_LEGACY_UNSPECIFIED;
+        header[10] = 0;
         header[12..20].copy_from_slice(&hw.measurement[0..8]);
         header[20..52].copy_from_slice(&kdf_salt);
         header[52..76].copy_from_slice(&nonce);
-        let prefix: [u8; 20] = header[0..20].try_into().unwrap();
-        let legacy_key = derive_aead_key(&hw.key, &kdf_salt, &prefix);
-        let cipher = XChaCha20Poly1305::new((&*legacy_key).into());
+        let mut hasher = blake3::Hasher::new_keyed(&hw.key);
+        hasher.update(KDF_CONTEXT);
+        hasher.update(&kdf_salt);
+        hasher.update(&header[0..20]);
+        let legacy_key = *hasher.finalize().as_bytes();
+        let cipher = XChaCha20Poly1305::new((&legacy_key).into());
         let ct = cipher
             .encrypt(
                 (&nonce).into(),
@@ -1694,6 +1678,18 @@ mod tests {
             )
             .is_err()
         );
+
+        // Hypervisor RTC rollback behind minimum safe epoch MUST fail closed.
+        let rtc_err = verify_signed_bootstrap_manifest_with_context(
+            &src,
+            &manifest_path,
+            &pubkey_path,
+            Some("nod_deadbeef1234"),
+            Some(&meas),
+            1_500_000_000,
+        )
+        .unwrap_err();
+        assert!(rtc_err.contains("minimum safe epoch"), "{rtc_err}");
 
         // Mismatched UKI launch measurement MUST fail closed.
         let wrong_meas = [0xCDu8; 48];

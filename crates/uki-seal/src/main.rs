@@ -12,18 +12,21 @@ use uki_seal::bootstrap::{
     run_bootstrap_listener,
 };
 use uki_seal::edge_helpers::{acme_dns, export_ech};
-use uki_seal::import_network::write_network_units;
+use uki_seal::import_network::{
+    render_sanitized_network_units, write_network_units, write_sanitized_network_units,
+};
 use uki_seal::import_wireguard::import_wireguard_config;
 use uki_seal::node_helpers::{
     build_attestation_json_from_env, build_heartbeat_json_from_env,
     compute_dedicated_node_report_data, compute_node_bootstrap_report_data,
     detect_managed_daemons_mlockall, detect_rlimit_core_zero, fetch_kt_witness_pubkey,
     fetch_monarch_r255_pubkey, generate_uuid_v4, post_json_bearer,
-    run_node_attested_bootstrap_from_env, run_node_legacy_bootstrap_from_env,
+    run_node_attested_bootstrap_from_env,
 };
 use uki_seal::raw_store::{
-    RawNetworkUnit, RawNodeMeta, init_raw_store, probe_raw_store, read_raw_meta,
-    seal_directory_to_raw_store, unseal_from_raw_store, write_raw_meta, write_raw_vault_bytes,
+    RawNetworkUnit, RawNodeMeta, init_raw_store, is_valid_raw_node_id, probe_raw_store,
+    read_raw_meta, seal_directory_to_raw_store, unseal_from_raw_store, write_raw_meta,
+    write_raw_vault_bytes,
 };
 use uki_seal::sev_snp::derive_hardware_sealing_key;
 use uki_seal::vault::{
@@ -60,7 +63,6 @@ fn usage() -> &'static str {
   uki-seal node-build-attestation
   uki-seal node-build-heartbeat
   uki-seal node-attested-bootstrap
-  uki-seal node-legacy-bootstrap
   uki-seal node-fetch-kt-pubkey <url>
   uki-seal node-fetch-monarch-pubkey <url> <api_key>
   uki-seal node-http-post <url> <bearer_token> [timeout_secs]"
@@ -284,23 +286,19 @@ fn run() -> Result<(), (u8, String)> {
             let out_net_dir = take_optional_flag(rest, "--out-network-dir").map_err(map_err)?;
             let meta = read_raw_meta(&device).map_err(map_err)?;
             if let Some(dir) = out_net_dir {
-                std::fs::create_dir_all(&dir)
-                    .map_err(|e| (1, format!("mkdir {} failed: {e}", dir.display())))?;
-                for unit in &meta.network_units {
-                    if unit.filename.starts_with("10-elektrine-disk-")
-                        && unit.filename.ends_with(".network")
-                        && !unit.filename.contains('/')
-                        && !unit.filename.contains("..")
-                    {
-                        let dest = dir.join(&unit.filename);
-                        std::fs::write(&dest, unit.content.as_bytes()).map_err(|e| {
-                            (1, format!("write {} failed: {e}", dest.display()))
-                        })?;
-                    }
-                }
+                // Always parse & re-render raw block network metadata through import_network
+                // because ELKMTA01 is protected only by an unkeyed BLAKE3 checksum.
+                let raw_pairs: Vec<(String, String)> = meta
+                    .network_units
+                    .iter()
+                    .map(|u| (u.filename.clone(), u.content.clone()))
+                    .collect();
+                write_sanitized_network_units(&raw_pairs, &dir).map_err(map_err)?;
             }
-            if let Some(nid) = &meta.node_id {
-                println!("{nid}");
+            if let Some(nid) = &meta.node_id
+                && is_valid_raw_node_id(nid)
+            {
+                println!("{}", nid.trim());
             }
             Ok(())
         }
@@ -312,28 +310,32 @@ fn run() -> Result<(), (u8, String)> {
             if let Some(nid) = node_id {
                 let clean = nid.trim().to_string();
                 if !clean.is_empty() {
+                    if !is_valid_raw_node_id(&clean) {
+                        return Err((1, format!("invalid node_id: {clean}")));
+                    }
                     meta.node_id = Some(clean);
                 }
             }
             if let Some(dir) = net_dir
                 && let Ok(rd) = std::fs::read_dir(&dir)
             {
-                let mut units = Vec::new();
+                let mut raw_pairs = Vec::new();
                 for entry in rd.flatten() {
                     if let Ok(name) = entry.file_name().into_string()
                         && name.starts_with("10-elektrine-disk-")
                         && name.ends_with(".network")
                         && let Ok(content) = std::fs::read_to_string(entry.path())
                     {
-                        units.push(RawNetworkUnit {
-                            filename: name,
-                            content,
-                        });
+                        raw_pairs.push((name, content));
                     }
                 }
-                units.sort_by(|a, b| a.filename.cmp(&b.filename));
-                if !units.is_empty() {
-                    meta.network_units = units;
+                raw_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                let sanitized = render_sanitized_network_units(&raw_pairs);
+                if !sanitized.is_empty() {
+                    meta.network_units = sanitized
+                        .into_iter()
+                        .map(|(filename, content)| RawNetworkUnit { filename, content })
+                        .collect();
                 }
             }
             write_raw_meta(&device, &meta).map_err(map_err)?;
@@ -513,11 +515,6 @@ fn run() -> Result<(), (u8, String)> {
         }
         "node-attested-bootstrap" => {
             let env_text = run_node_attested_bootstrap_from_env()?;
-            print!("{env_text}");
-            Ok(())
-        }
-        "node-legacy-bootstrap" => {
-            let env_text = run_node_legacy_bootstrap_from_env()?;
             print!("{env_text}");
             Ok(())
         }

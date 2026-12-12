@@ -731,41 +731,6 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
     Ok(node_env.trim_end_matches(['\r', '\n']).to_string())
 }
 
-/// Legacy bearer-token bootstrap (`POST /api/compute/nodes/<id>/bootstrap`).
-pub fn run_node_legacy_bootstrap_from_env() -> Result<String, (u8, String)> {
-    let endpoint = env_var("NODE_BOOT_ENDPOINT");
-    let token = env_var("NODE_BOOT_TOKEN");
-    let headers = vec![
-        ("Authorization".to_string(), format!("Bearer {token}")),
-        ("Content-Type".to_string(), "application/json".to_string()),
-        ("Accept".to_string(), "application/json".to_string()),
-        ("User-Agent".to_string(), "elektrine-node-bootstrap/1".to_string()),
-    ];
-    let resp = http_request("POST", &endpoint, &headers, b"{}", Duration::from_secs(20))
-        .map_err(|e| (1u8, format!("bootstrap request failed: {e}")))?;
-    if (400..500).contains(&resp.status) {
-        return Err((2, format!("bootstrap HTTP {}", resp.status)));
-    }
-    if !(200..300).contains(&resp.status) {
-        return Err((1, format!("bootstrap unexpected status {}", resp.status)));
-    }
-    let data: Value = serde_json::from_slice(&resp.body)
-        .map_err(|e| (2u8, format!("bootstrap invalid JSON: {e}")))?;
-    let Some(obj) = data.as_object() else {
-        return Err((2, "bootstrap response rejected".to_string()));
-    };
-    if obj.get("ok").and_then(Value::as_bool) == Some(false) {
-        return Err((2, "bootstrap response rejected".to_string()));
-    }
-    let Some(node_env) = obj.get("node_env").and_then(Value::as_str) else {
-        return Err((2, "bootstrap response missing node_env".to_string()));
-    };
-    if node_env.trim().is_empty() || node_env.contains('\0') {
-        return Err((2, "bootstrap response empty or NUL node_env".to_string()));
-    }
-    Ok(node_env.trim_end_matches(['\r', '\n']).to_string())
-}
-
 pub fn fetch_kt_witness_pubkey(url: &str) -> Result<String, String> {
     let resp = http_request("GET", url, &[], &[], Duration::from_secs(3))?;
     if !(200..300).contains(&resp.status) {

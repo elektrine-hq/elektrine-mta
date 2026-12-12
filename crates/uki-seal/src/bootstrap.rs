@@ -39,8 +39,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::sev_snp::{HardwareSealingKey, derive_hardware_sealing_key, fetch_attestation_report};
 use crate::vault::{
-    MAX_FILE_BYTES, VaultDomain, is_allowed_secret_path, parse_ed25519_pubkey_file,
-    seal_entries_in_memory, unseal_to_directory_with_key_and_domain,
+    MAX_FILE_BYTES, MIN_BOOTSTRAP_UNIX_SECS, VaultDomain, is_allowed_secret_path,
+    parse_ed25519_pubkey_file, seal_entries_in_memory, unseal_to_directory_with_key_and_domain,
 };
 
 pub const ATTESTED_BOOTSTRAP_VERSION: &str = "elektrine-uki-bootstrap-v1";
@@ -335,6 +335,11 @@ pub fn verify_and_decrypt_bootstrap_envelope(
         return Err(format!(
             "bootstrap expected_measurement mismatch: envelope={}, actual={actual_meas_hex}",
             envelope.expected_measurement
+        ));
+    }
+    if now_unix < MIN_BOOTSTRAP_UNIX_SECS {
+        return Err(format!(
+            "refusing bootstrap envelope: system clock ({now_unix}) is behind minimum safe epoch ({MIN_BOOTSTRAP_UNIX_SECS}); possible hypervisor RTC rollback"
         ));
     }
     if envelope.exp == 0 || now_unix > envelope.exp {
@@ -845,6 +850,20 @@ mod tests {
                 &nonce_hex,
                 &measurement,
                 2_000_000_001,
+            )
+            .is_err()
+        );
+
+        // Rolled-back RTC behind minimum safe epoch fails closed
+        assert!(
+            verify_and_decrypt_bootstrap_envelope(
+                &env,
+                &verifying_key,
+                &guest_sk,
+                "nl-edge-01",
+                &nonce_hex,
+                &measurement,
+                1_500_000_000,
             )
             .is_err()
         );

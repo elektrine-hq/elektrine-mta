@@ -277,7 +277,7 @@ pub fn read_raw_vault_candidates(
     if let Ok(frame_b) = read_half_frame(&mut f, off_b, domain) {
         candidates.push(frame_b);
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
     if candidates.is_empty() {
         return Err(format!(
             "no valid raw vault frame found for domain '{}' on {}",
@@ -337,8 +337,21 @@ pub fn unseal_from_raw_store(
     ))
 }
 
+pub fn is_valid_raw_node_id(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 pub fn write_raw_meta(device: &Path, meta: &RawNodeMeta) -> Result<(), String> {
     probe_raw_store(device)?;
+    if let Some(ref nid) = meta.node_id
+        && !is_valid_raw_node_id(nid)
+    {
+        return Err(format!("invalid raw meta node_id: {nid:?}"));
+    }
     let body = serde_json::to_vec(meta).map_err(|e| format!("encode raw meta failed: {e}"))?;
     if body.len() > META_MAX_BYTES {
         return Err(format!(
@@ -398,7 +411,14 @@ pub fn read_raw_meta(device: &Path) -> Result<RawNodeMeta, String> {
     if !bool::from(hdr[32..64].ct_eq(hasher.finalize().as_bytes())) {
         return Err("raw meta BLAKE3 integrity check failed".to_string());
     }
-    serde_json::from_slice(&body).map_err(|e| format!("decode raw meta failed: {e}"))
+    let meta: RawNodeMeta =
+        serde_json::from_slice(&body).map_err(|e| format!("decode raw meta failed: {e}"))?;
+    if let Some(ref nid) = meta.node_id
+        && !is_valid_raw_node_id(nid)
+    {
+        return Err("raw meta contains invalid node_id".to_string());
+    }
+    Ok(meta)
 }
 
 #[cfg(test)]
@@ -524,8 +544,15 @@ mod tests {
         let mut f = OpenOptions::new().read(true).write(true).open(&img).unwrap();
         f.seek(SeekFrom::Start(META_OFFSET + SLOT_HEADER_BYTES as u64 + 2))
             .unwrap();
-        f.write_all(&[b'X']).unwrap();
+        f.write_all(b"X").unwrap();
         assert!(read_raw_meta(&img).is_err());
+
+        // Invalid node_id is rejected on write.
+        let bad_meta = RawNodeMeta {
+            node_id: Some("bad\nnode_id".to_string()),
+            network_units: vec![],
+        };
+        assert!(write_raw_meta(&img, &bad_meta).is_err());
 
         let _ = fs::remove_dir_all(root);
     }

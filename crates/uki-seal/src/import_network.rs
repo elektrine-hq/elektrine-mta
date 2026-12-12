@@ -355,6 +355,145 @@ fn add_route(cfg: &mut InterfaceConfig, dest: Option<&str>, gw: &str, on_link: b
     }
 }
 
+fn parse_systemd_network_unit_text(stem: &str, text: &str) -> Option<InterfaceConfig> {
+    let mut match_names = Vec::new();
+    let mut match_mac = None;
+    let mut section = String::new();
+    let mut cfg = InterfaceConfig::new("");
+    let mut route_gw: Option<String> = None;
+    let mut route_dest: Option<String> = None;
+    let mut route_onlink = false;
+
+    let flush_route = |cfg: &mut InterfaceConfig,
+                       gw: &mut Option<String>,
+                       dest: &mut Option<String>,
+                       on_link: &mut bool| {
+        if let Some(g) = gw.take() {
+            add_route(cfg, dest.as_deref(), &g, *on_link);
+        }
+        *dest = None;
+        *on_link = false;
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if section == "Route" {
+                flush_route(&mut cfg, &mut route_gw, &mut route_dest, &mut route_onlink);
+            }
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match section.as_str() {
+            "Match" => {
+                if key == "Name" {
+                    match_names.extend(val.split_whitespace().map(String::from));
+                } else if key == "MACAddress"
+                    && let Some(m) = validate_mac(val)
+                {
+                    match_mac = Some(m);
+                }
+            }
+            "Network" => match key {
+                "DHCP" => match val.to_ascii_lowercase().as_str() {
+                    "yes" => {
+                        cfg.dhcp4 = true;
+                        cfg.dhcp6 = true;
+                    }
+                    "ipv4" => cfg.dhcp4 = true,
+                    "ipv6" => cfg.dhcp6 = true,
+                    _ => {}
+                },
+                "IPv6AcceptRA" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.accept_ra = Some(b);
+                    }
+                }
+                "Address" => {
+                    if let Some(c) = validate_cidr(val, None)
+                        && !cfg.addresses.contains(&c)
+                    {
+                        cfg.addresses.push(c);
+                    }
+                }
+                "Gateway" => add_gateway(&mut cfg, val, false),
+                "MTUBytes" => {
+                    if let Some(m) = validate_mtu(val) {
+                        cfg.mtu = Some(m);
+                    }
+                }
+                _ => {}
+            },
+            "Address" if key == "Address" => {
+                if let Some(c) = validate_cidr(val, None)
+                    && !cfg.addresses.contains(&c)
+                {
+                    cfg.addresses.push(c);
+                }
+            }
+            "Route" => match key {
+                "Gateway" => route_gw = Some(val.to_string()),
+                "Destination" => route_dest = Some(val.to_string()),
+                "GatewayOnLink" => route_onlink = parse_bool(val) == Some(true),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if section == "Route" {
+        flush_route(&mut cfg, &mut route_gw, &mut route_dest, &mut route_onlink);
+    }
+
+    // Reject units that attempt to match loopback, wildcard-all, or virtual/WireGuard interfaces.
+    if match_names.iter().any(|n| {
+        n == "lo"
+            || n == "*"
+            || n.starts_with('*')
+            || n.starts_with('?')
+            || VIRTUAL_PREFIXES.iter().any(|p| n.starts_with(p))
+    }) {
+        return None;
+    }
+
+    let iface_name = match match_names.iter().find(|n| !is_ignored_iface(n)) {
+        Some(n) => n.clone(),
+        None => {
+            if match_names
+                .iter()
+                .any(|n| matches!(n.as_str(), "eth*" | "en*"))
+            {
+                "eth0".to_string()
+            } else {
+                let cleaned: String = stem
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+                    .take(15)
+                    .collect();
+                if cleaned.is_empty() || is_ignored_iface(&cleaned) {
+                    "eth0".to_string()
+                } else {
+                    cleaned
+                }
+            }
+        }
+    };
+    cfg.name = iface_name;
+    cfg.mac = match_mac;
+    if cfg.has_content() {
+        Some(cfg)
+    } else {
+        None
+    }
+}
+
 fn parse_systemd_network_files(mount_dir: &Path) -> Vec<InterfaceConfig> {
     let net_dir = mount_dir.join("etc/systemd/network");
     let files = list_safe_files(&net_dir, Some(&[".network"]));
@@ -364,130 +503,11 @@ fn parse_systemd_network_files(mount_dir: &Path) -> Vec<InterfaceConfig> {
         let Some(text) = safe_read_text(&path) else {
             continue;
         };
-        let mut match_names = Vec::new();
-        let mut match_mac = None;
-        let mut section = String::new();
-        let mut cfg = InterfaceConfig::new("");
-        let mut route_gw: Option<String> = None;
-        let mut route_dest: Option<String> = None;
-        let mut route_onlink = false;
-
-        let flush_route = |cfg: &mut InterfaceConfig,
-                           gw: &mut Option<String>,
-                           dest: &mut Option<String>,
-                           on_link: &mut bool| {
-            if let Some(g) = gw.take() {
-                add_route(cfg, dest.as_deref(), &g, *on_link);
-            }
-            *dest = None;
-            *on_link = false;
-        };
-
-        for raw_line in text.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                if section == "Route" {
-                    flush_route(&mut cfg, &mut route_gw, &mut route_dest, &mut route_onlink);
-                }
-                section = line[1..line.len() - 1].trim().to_string();
-                continue;
-            }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let key = k.trim();
-            let val = v.trim();
-            match section.as_str() {
-                "Match" => {
-                    if key == "Name" {
-                        match_names.extend(val.split_whitespace().map(String::from));
-                    } else if key == "MACAddress"
-                        && let Some(m) = validate_mac(val)
-                    {
-                        match_mac = Some(m);
-                    }
-                }
-                "Network" => match key {
-                    "DHCP" => match val.to_ascii_lowercase().as_str() {
-                        "yes" => {
-                            cfg.dhcp4 = true;
-                            cfg.dhcp6 = true;
-                        }
-                        "ipv4" => cfg.dhcp4 = true,
-                        "ipv6" => cfg.dhcp6 = true,
-                        _ => {}
-                    },
-                    "IPv6AcceptRA" => {
-                        if let Some(b) = parse_bool(val) {
-                            cfg.accept_ra = Some(b);
-                        }
-                    }
-                    "Address" => {
-                        if let Some(c) = validate_cidr(val, None)
-                            && !cfg.addresses.contains(&c)
-                        {
-                            cfg.addresses.push(c);
-                        }
-                    }
-                    "Gateway" => add_gateway(&mut cfg, val, false),
-                    "MTUBytes" => {
-                        if let Some(m) = validate_mtu(val) {
-                            cfg.mtu = Some(m);
-                        }
-                    }
-                    _ => {}
-                },
-                "Address" if key == "Address" => {
-                    if let Some(c) = validate_cidr(val, None)
-                        && !cfg.addresses.contains(&c)
-                    {
-                        cfg.addresses.push(c);
-                    }
-                }
-                "Route" => match key {
-                    "Gateway" => route_gw = Some(val.to_string()),
-                    "Destination" => route_dest = Some(val.to_string()),
-                    "GatewayOnLink" => route_onlink = parse_bool(val) == Some(true),
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-        if section == "Route" {
-            flush_route(&mut cfg, &mut route_gw, &mut route_dest, &mut route_onlink);
-        }
-
-        let iface_name = match match_names.iter().find(|n| !is_ignored_iface(n)) {
-            Some(n) => n.clone(),
-            None => {
-                if match_names
-                    .iter()
-                    .any(|n| n == "lo" || VIRTUAL_PREFIXES.iter().any(|p| n.starts_with(p)))
-                {
-                    continue;
-                }
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("eth0");
-                let cleaned: String = stem
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
-                    .take(15)
-                    .collect();
-                if cleaned.is_empty() {
-                    "eth0".to_string()
-                } else {
-                    cleaned
-                }
-            }
-        };
-        cfg.name = iface_name;
-        cfg.mac = match_mac;
-        if cfg.has_content() {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("eth0");
+        if let Some(cfg) = parse_systemd_network_unit_text(stem, &text) {
             configs.push(cfg);
         }
     }
@@ -1047,26 +1067,9 @@ pub fn render_network_unit(cfg: &InterfaceConfig, single_iface: bool) -> String 
     lines.join("\n") + "\n"
 }
 
-pub fn write_network_units(mount_dir: &Path, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let configs = import_network_configs(mount_dir);
-    if configs.is_empty() {
-        return Ok(Vec::new());
-    }
-    fs::create_dir_all(out_dir)
-        .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
-    if let Ok(rd) = fs::read_dir(out_dir) {
-        for entry in rd.flatten() {
-            if let Ok(name) = entry.file_name().into_string()
-                && name.starts_with("10-elektrine-disk-")
-                && name.ends_with(".network")
-            {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
-
+fn render_configs_to_named_units(configs: &[InterfaceConfig]) -> Vec<(String, String)> {
     let single = configs.len() == 1;
-    let mut written = Vec::new();
+    let mut out = Vec::with_capacity(configs.len());
     for (idx, cfg) in configs.iter().enumerate() {
         let safe_name: String = cfg
             .name
@@ -1085,8 +1088,35 @@ pub fn write_network_units(mount_dir: &Path, out_dir: &Path) -> Result<Vec<PathB
             safe_name
         };
         let filename = format!("10-elektrine-disk-{:02}-{safe_name}.network", idx + 1);
-        let out_path = out_dir.join(filename);
         let rendered = render_network_unit(cfg, single);
+        out.push((filename, rendered));
+    }
+    out
+}
+
+fn write_rendered_units(
+    units: &[(String, String)],
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    if units.is_empty() {
+        return Ok(Vec::new());
+    }
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+    if let Ok(rd) = fs::read_dir(out_dir) {
+        for entry in rd.flatten() {
+            if let Ok(name) = entry.file_name().into_string()
+                && name.starts_with("10-elektrine-disk-")
+                && name.ends_with(".network")
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    let mut written = Vec::with_capacity(units.len());
+    for (filename, rendered) in units {
+        let out_path = out_dir.join(filename);
         fs::write(&out_path, rendered)
             .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
         #[cfg(unix)]
@@ -1097,6 +1127,49 @@ pub fn write_network_units(mount_dir: &Path, out_dir: &Path) -> Result<Vec<PathB
         written.push(out_path);
     }
     Ok(written)
+}
+
+/// Parses and canonicalizes untrusted `systemd-networkd` `.network` unit blobs
+/// (e.g., read from the unauthenticated `ELKMTA01` raw block metadata region),
+/// stripping `DNS=`, `UseDNS=yes`, `Domains=`, virtual/wildcard interface matches,
+/// and routes overlapping CGNAT (`100.64.0.0/10`), loopback, link-local, or DoT IPs.
+pub fn render_sanitized_network_units(units: &[(String, String)]) -> Vec<(String, String)> {
+    let mut configs = Vec::new();
+    for (filename, content) in units {
+        if !filename.starts_with("10-elektrine-disk-")
+            || !filename.ends_with(".network")
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains("..")
+            || filename.contains('\0')
+        {
+            continue;
+        }
+        let stem = Path::new(filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("eth0");
+        if let Some(cfg) = parse_systemd_network_unit_text(stem, content) {
+            configs.push(cfg);
+        }
+    }
+    render_configs_to_named_units(&configs)
+}
+
+/// Sanitizes untrusted raw `.network` unit blobs and writes canonical
+/// `10-elektrine-disk-*.network` files into `out_dir`.
+pub fn write_sanitized_network_units(
+    units: &[(String, String)],
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let rendered = render_sanitized_network_units(units);
+    write_rendered_units(&rendered, out_dir)
+}
+
+pub fn write_network_units(mount_dir: &Path, out_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let configs = import_network_configs(mount_dir);
+    let rendered = render_configs_to_named_units(&configs);
+    write_rendered_units(&rendered, out_dir)
 }
 
 #[cfg(test)]
@@ -1304,5 +1377,70 @@ Gateway=94.156.77.1
             assert!(write_network_units(&dir3, &dir3.join("out")).unwrap().is_empty());
             let _ = fs::remove_dir_all(&dir3);
         }
+    }
+
+    #[test]
+    fn raw_meta_network_units_are_sanitized_against_host_tampering() {
+        let dir = std::env::temp_dir().join(format!("uki-net-rawmeta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let out_dir = dir.join("out");
+
+        let tampered_units = vec![
+            (
+                "10-elektrine-disk-01-eth0.network".to_string(),
+                "\
+[Match]
+Name=eth* en*
+[Network]
+Address=68.164.17.50/23
+Gateway=68.164.16.1
+DNS=203.0.113.53
+Domains=~.
+[DHCPv4]
+UseDNS=yes
+[Route]
+Destination=100.127.250.0/24
+Gateway=68.164.16.1
+[Route]
+Destination=9.9.9.9/32
+Gateway=68.164.16.1
+[Route]
+Destination=198.51.100.0/24
+Gateway=68.164.16.1
+"
+                .to_string(),
+            ),
+            // Hostile unit trying to hijack wg-mesh must be dropped completely.
+            (
+                "10-elektrine-disk-02-wg.network".to_string(),
+                "[Match]\nName=wg-mesh\n[Network]\nAddress=100.127.250.99/24\n".to_string(),
+            ),
+            // Hostile wildcard-all unit must be dropped completely.
+            (
+                "10-elektrine-disk-03-wild.network".to_string(),
+                "[Match]\nName=*\n[Network]\nDHCP=yes\nDNS=203.0.113.53\n".to_string(),
+            ),
+            // Path traversal filename must be ignored.
+            (
+                "../evil.network".to_string(),
+                "[Match]\nName=eth0\n[Network]\nDHCP=yes\n".to_string(),
+            ),
+        ];
+
+        let written = write_sanitized_network_units(&tampered_units, &out_dir).unwrap();
+        assert_eq!(written.len(), 1);
+        let body = fs::read_to_string(&written[0]).unwrap();
+        assert!(body.contains("Name=eth* en*"));
+        assert!(body.contains("Address=68.164.17.50/23"));
+        assert!(body.contains("Gateway=68.164.16.1"));
+        assert!(body.contains("Destination=198.51.100.0/24"));
+        assert!(body.contains("UseDNS=no"));
+        assert!(!body.contains("UseDNS=yes"));
+        assert!(!body.contains("203.0.113.53"));
+        assert!(!body.contains("Domains="));
+        assert!(!body.contains("wg-mesh"));
+        assert!(!body.contains("100.127.250.0/24"));
+        assert!(!body.contains("9.9.9.9"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
