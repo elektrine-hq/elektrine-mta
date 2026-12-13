@@ -653,7 +653,7 @@ fn attach_xdp_netlink_with_flags(ifindex: i32, prog_fd: i32, xdp_flags: u32) -> 
         return Err(format!("netlink socket failed: {}", std::io::Error::last_os_error()));
     }
 
-    let mut msg = vec![0u8; 64];
+    let mut msg = [0u8; 64];
     // nlmsghdr (16) + ifinfomsg (16) + IFLA_XDP nested (4 + 8 + 8 = 20) = 52 bytes
     let total_len: u32 = 52;
     msg[0..4].copy_from_slice(&total_len.to_ne_bytes());
