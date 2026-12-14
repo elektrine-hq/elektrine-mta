@@ -203,12 +203,14 @@ where
 
         match (method.as_str(), path.as_str()) {
             ("GET", "/status") => {
+                let uki_mount_status = elektrine_core::runtime_invariants::read_uki_mount_status();
                 let mut status_obj = json!({
                     "ok": true,
                     "role": "elektrine-mta-rust",
                     "started_at": srv.started_at_iso,
                     "seal_key": srv.seal_key_descriptor_json(),
                     "oracle_only": srv.oracle_only,
+                    "uki_mount_status": uki_mount_status,
                 });
                 if !srv.oracle_only
                     && let Some(obj) = status_obj.as_object_mut()

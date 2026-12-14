@@ -633,6 +633,48 @@ pub fn is_single_threaded_linux() -> bool {
         == Some(1)
 }
 
+/// Parses strictly allowlisted non-secret fields from `/run/elektrine-uki-mount.status`
+/// so operators and automated rollout checks can verify whether a live UKI host booted
+/// from `ELKRAW01` (`storage_mode=raw-block-no-ext4`) or migrated from legacy `ext4`
+/// without exposing device paths, IPs, or secrets.
+pub fn parse_uki_mount_status(raw: &str) -> alloc::collections::BTreeMap<String, String> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "forbid_ext4_data",
+        "storage_mode",
+        "raw_migration",
+        "secrets_vault",
+    ];
+    let mut out = alloc::collections::BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if ALLOWED_KEYS.contains(&key) && !val.is_empty() {
+            let safe_val: String = val
+                .chars()
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .take(128)
+                .collect();
+            if !safe_val.is_empty() {
+                out.insert(key.to_string(), safe_val);
+            }
+        }
+    }
+    out
+}
+
+/// Reads strictly allowlisted non-secret UKI mount summary fields from
+/// `/run/elektrine-uki-mount.status` (returns empty map on non-UKI hosts).
+#[cfg(feature = "std")]
+pub fn read_uki_mount_status() -> alloc::collections::BTreeMap<String, String> {
+    std::fs::read_to_string("/run/elektrine-uki-mount.status")
+        .map(|raw| parse_uki_mount_status(&raw))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -925,5 +967,33 @@ overlay / overlay rw,relatime,lowerdir=/newroot/.uki/ro,upperdir=/newroot/.uki/u
         assert_eq!(filter[8].k, SNP_GET_DERIVED_KEY_IOCTL);
         assert_eq!(filter[9].k, 0x0005_0001); // SECCOMP_RET_ERRNO | EPERM
         assert_eq!(filter[10].k, 0x7FFF_0000); // SECCOMP_RET_ALLOW
+    }
+
+    #[test]
+    fn parse_uki_mount_status_allowlists_non_secret_fields_only() {
+        let sample = "\
+forbid_ext4_data=true
+raw_vault_dev=/dev/vda1
+storage_mode=raw-block-no-ext4
+secrets_vault=sealed-raw (sev-snp-vcek-policy-measurement)
+raw_migration=migrated-and-verified
+network=10-elektrine-disk-01-eth0.network (Address=94.156.77.162/32)
+";
+        let parsed = parse_uki_mount_status(sample);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(
+            parsed.get("forbid_ext4_data").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            parsed.get("storage_mode").map(String::as_str),
+            Some("raw-block-no-ext4")
+        );
+        assert_eq!(
+            parsed.get("raw_migration").map(String::as_str),
+            Some("migrated-and-verified")
+        );
+        assert!(!parsed.contains_key("raw_vault_dev"));
+        assert!(!parsed.contains_key("network"));
     }
 }

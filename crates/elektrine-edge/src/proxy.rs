@@ -593,12 +593,14 @@ async fn handle_connection(
     match (head.method.as_str(), bare_path) {
         ("GET", "/status") => {
             let identity = state.current_identity();
+            let uki_mount_status = elektrine_core::runtime_invariants::read_uki_mount_status();
             let body = serde_json::json!({
                 "ok": true,
                 "site_name": identity.site_name,
                 "ram_only": identity.ram_only,
                 "sev_snp_report_present": identity.sev_snp_report_b64.is_some(),
                 "ech_present": identity.ech_config_list_b64.is_some(),
+                "uki_mount_status": uki_mount_status,
                 "metrics": state.metrics.snapshot(),
             });
             let bytes = serde_json::to_vec(&body).unwrap_or_default();
