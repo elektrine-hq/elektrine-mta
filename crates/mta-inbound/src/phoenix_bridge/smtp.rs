@@ -615,11 +615,6 @@ pub(crate) async fn process_single_smtp_command<R: AsyncRead + Unpin, W: AsyncWr
                     .write_all(b"554 5.7.1 Message rejected as spam\r\n")
                     .await?;
             }
-            Err(AirlockError::RspamdIpc(_)) => {
-                writer
-                    .write_all(b"451 4.3.0 Temporary content scan failure\r\n")
-                    .await?;
-            }
             Err(AirlockError::Io(ref e)) if e.kind() == io::ErrorKind::TimedOut => {
                 let _ = writer
                     .write_all(b"421 4.4.2 Connection timed out\r\n")
@@ -1486,7 +1481,7 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
         let v = filter
             .scan_inbound(remote_ip, &state.helo, mail_from, raw_buf.as_slice())
             .await;
-        RspamdVerdict {
+        FilterVerdict {
             ran: v.ran,
             reject: v.reject,
             score: v.score,
@@ -1495,34 +1490,8 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
             dmarc: v.dmarc,
             dkim_domains: v.dkim_domains,
         }
-    } else if state.authenticated_user.is_none()
-        && let Some(ref sock) = cfg.rspamd_socket_path
-    {
-        match check_rspamd_verdict(
-            sock,
-            remote_ip,
-            &state.helo,
-            mail_from,
-            &state.recipients,
-            raw_buf.as_slice(),
-        )
-        .await
-        {
-            Ok(verdict) => verdict,
-            Err(err) if cfg.rspamd_fail_open => {
-                eprintln!(
-                    "WARN: Rspamd content scan failed ({err}); proceeding because ELEKTRINE_RSPAMD_FAIL_OPEN=1"
-                );
-                RspamdVerdict::default()
-            }
-            Err(err) => {
-                raw_buf.clear_and_zeroize();
-                compiler_fence(Ordering::SeqCst);
-                return Err(err);
-            }
-        }
     } else {
-        RspamdVerdict::default()
+        FilterVerdict::default()
     };
 
     if rspamd.reject {

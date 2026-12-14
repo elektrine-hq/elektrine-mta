@@ -177,8 +177,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let default_dkim_selector =
         env::var("ELEKTRINE_DKIM_SELECTOR").unwrap_or_else(|_| "default".into());
 
-    let (dkim_dir, legacy_dkim_dirs, rspamd_socket_path) = if oracle_only {
-        (None, Vec::new(), None)
+    let (dkim_dir, legacy_dkim_dirs) = if oracle_only {
+        (None, Vec::new())
     } else {
         let dkim = first_non_empty_env(&["ELEKTRINE_DKIM_DIR"]).map(PathBuf::from);
         let legacy: Vec<PathBuf> = env::var("ELEKTRINE_LEGACY_DKIM_DIRS")
@@ -188,8 +188,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .collect();
-        let rspamd = first_non_empty_env(&["ELEKTRINE_RSPAMD_SOCKET"]).map(PathBuf::from);
-        (dkim, legacy, rspamd)
+        (dkim, legacy)
     };
 
     let dns_servers: Vec<SocketAddr> = env::var("ELEKTRINE_DNS_SERVERS")
@@ -226,7 +225,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             dkim_dir,
             legacy_dkim_dirs,
             default_dkim_selector,
-            rspamd_socket_path,
             dns_servers,
             dnssec_validate,
             bind_ipv4,

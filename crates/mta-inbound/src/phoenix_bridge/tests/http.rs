@@ -324,7 +324,6 @@ async fn http_json_reuses_keepalive_and_recovers_stale_eof() {
         "test-key".into(),
         None,
         None,
-        None,
         false,
         HashSet::new(),
     )
@@ -447,7 +446,6 @@ async fn http_json_signs_webhook_hmac_headers_and_does_not_retry_post() {
         api_key.into(),
         None,
         None,
-        None,
         false,
         HashSet::new(),
     )
@@ -557,7 +555,6 @@ async fn relay_authenticated_outbound_signs_hmac_with_sha256_hex_body() {
         "phoenix-key".into(),
         Some(base_url),
         Some(outbound_key.into()),
-        None,
         false,
         HashSet::new(),
     )

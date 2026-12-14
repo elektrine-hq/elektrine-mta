@@ -352,7 +352,7 @@ pub(crate) fn split_address_list(raw: &str) -> Vec<String> {
     parts
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn build_structured_mime(
     req: &mut SendApiRequest,
     fallback_domain: &str,
@@ -1015,25 +1015,6 @@ pub(crate) fn has_existing_dkim_for_domain(mime: &[u8], domain: &str) -> bool {
     false
 }
 
-pub(crate) const OUTBOUND_RSPAMD_TIMEOUT: Duration = Duration::from_secs(12);
-pub(crate) const MAX_OUTBOUND_RSPAMD_RESP_BYTES: usize = 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutboundRspamdVerdict {
-    Allow,
-    Reject,
-    Unavailable,
-}
-
-pub(crate) fn parse_outbound_rspamd_fail_open_env(val: Option<&str>) -> bool {
-    val.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
 pub(crate) fn extract_mime_multipart_boundary(content_type: &str) -> Option<(String, String)> {
     let mut parts = content_type.split(';');
     let media_type = parts.next()?.trim().to_ascii_lowercase();
@@ -1212,130 +1193,6 @@ fn strip_jpeg_exif_in_mime_entity(entity: &[u8], depth: usize) -> Vec<u8> {
         out.extend_from_slice(b"\r\n");
     }
     out
-}
-
-pub(crate) async fn outbound_rspamd_scan(
-    sock_path: &Path,
-    mail_from: &str,
-    rcpt_to: &str,
-    mime_bytes: &[u8],
-) -> OutboundRspamdVerdict {
-    outbound_rspamd_scan_with_timeout(
-        sock_path,
-        mail_from,
-        rcpt_to,
-        mime_bytes,
-        OUTBOUND_RSPAMD_TIMEOUT,
-    )
-    .await
-}
-
-pub(crate) async fn outbound_rspamd_scan_with_timeout(
-    sock_path: &Path,
-    mail_from: &str,
-    rcpt_to: &str,
-    mime_bytes: &[u8],
-    timeout: Duration,
-) -> OutboundRspamdVerdict {
-    tokio::time::timeout(timeout, async {
-        let Ok(mut stream) = UnixStream::connect(sock_path).await else {
-            return OutboundRspamdVerdict::Unavailable;
-        };
-        let req = format!(
-            "POST /checkv2 HTTP/1.1\r\n\
-             Host: localhost\r\n\
-             Connection: close\r\n\
-             Settings-Id: elektrine_outbound\r\n\
-             From: {}\r\n\
-             Rcpt: {}\r\n\
-             Content-Length: {}\r\n\r\n",
-            sanitize_crlf(mail_from),
-            sanitize_crlf(rcpt_to),
-            mime_bytes.len()
-        );
-        if stream.write_all(req.as_bytes()).await.is_err() {
-            return OutboundRspamdVerdict::Unavailable;
-        }
-        if stream.write_all(mime_bytes).await.is_err() {
-            return OutboundRspamdVerdict::Unavailable;
-        }
-        if stream.flush().await.is_err() {
-            return OutboundRspamdVerdict::Unavailable;
-        }
-        let mut resp = Zeroizing::new(Vec::new());
-        if stream
-            .take((MAX_OUTBOUND_RSPAMD_RESP_BYTES + 1) as u64)
-            .read_to_end(&mut resp)
-            .await
-            .is_err()
-        {
-            return OutboundRspamdVerdict::Unavailable;
-        }
-        if resp.len() > MAX_OUTBOUND_RSPAMD_RESP_BYTES {
-            return OutboundRspamdVerdict::Unavailable;
-        }
-
-        let mut hdr_slots = [httparse::EMPTY_HEADER; 64];
-        let mut parsed = httparse::Response::new(&mut hdr_slots);
-        let body_offset = match parsed.parse(&resp) {
-            Ok(httparse::Status::Complete(offset)) => offset,
-            _ => return OutboundRspamdVerdict::Unavailable,
-        };
-        if parsed.code != Some(200) {
-            return OutboundRspamdVerdict::Unavailable;
-        }
-
-        let mut is_chunked = false;
-        let mut content_len_opt: Option<usize> = None;
-        for hdr in parsed.headers {
-            let name = hdr.name.trim();
-            let Ok(val_str) = std::str::from_utf8(hdr.value) else {
-                return OutboundRspamdVerdict::Unavailable;
-            };
-            let val = val_str.trim();
-            if name.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            } else if name.eq_ignore_ascii_case("content-length") {
-                let Ok(cl) = val.parse::<usize>() else {
-                    return OutboundRspamdVerdict::Unavailable;
-                };
-                content_len_opt = Some(cl);
-            }
-        }
-
-        let raw_body = &resp[body_offset..];
-        let decoded_body: Zeroizing<Vec<u8>> = if is_chunked {
-            match decode_http_chunked_body(raw_body, MAX_OUTBOUND_RSPAMD_RESP_BYTES) {
-                Some(b) => Zeroizing::new(b),
-                None => return OutboundRspamdVerdict::Unavailable,
-            }
-        } else if let Some(cl) = content_len_opt {
-            if cl > MAX_OUTBOUND_RSPAMD_RESP_BYTES || raw_body.len() < cl {
-                return OutboundRspamdVerdict::Unavailable;
-            }
-            Zeroizing::new(raw_body[..cl].to_vec())
-        } else {
-            Zeroizing::new(raw_body.to_vec())
-        };
-
-        let Ok(val) = serde_json::from_slice::<JsonValue>(&decoded_body) else {
-            return OutboundRspamdVerdict::Unavailable;
-        };
-        let action_reject = val.get("action").and_then(|a| a.as_str()) == Some("reject");
-        let clam_virus = val
-            .get("symbols")
-            .and_then(|s| s.as_object())
-            .is_some_and(|obj| obj.contains_key("CLAM_VIRUS"));
-        if action_reject || clam_virus {
-            OutboundRspamdVerdict::Reject
-        } else {
-            OutboundRspamdVerdict::Allow
-        }
-    })
-    .await
-    .unwrap_or(OutboundRspamdVerdict::Unavailable)
 }
 
 pub(crate) fn sanitize_crlf(s: &str) -> String {

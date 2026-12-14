@@ -45,7 +45,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio_rustls::TlsConnector;
 use zeroize::{Zeroize, Zeroizing};
@@ -588,8 +588,6 @@ pub struct PhoenixOutboundServer {
     dkim_dir: Option<PathBuf>,
     dkim_keys: RwLock<HashMap<String, Arc<LoadedDomainDkim>>>,
     dkim_write_mutex: Mutex<()>,
-    rspamd_socket_path: Option<PathBuf>,
-    outbound_rspamd_fail_open: bool,
     builtin_filter_enabled: bool,
     builtin_filter_reject_score: f64,
     resolver: TokioResolver,
@@ -814,7 +812,6 @@ pub struct PhoenixOutboundConfig {
     pub dkim_dir: Option<PathBuf>,
     pub legacy_dkim_dirs: Vec<PathBuf>,
     pub default_dkim_selector: String,
-    pub rspamd_socket_path: Option<PathBuf>,
     pub dns_servers: Vec<SocketAddr>,
     pub dnssec_validate: bool,
     pub bind_ipv4: Option<IpAddr>,
@@ -856,7 +853,6 @@ impl PhoenixOutboundServer {
                 dkim_dir: None,
                 legacy_dkim_dirs: Vec::new(),
                 default_dkim_selector: "default".into(),
-                rspamd_socket_path: None,
                 dns_servers: Vec::new(),
                 dnssec_validate: false,
                 bind_ipv4: None,
@@ -967,22 +963,11 @@ impl PhoenixOutboundServer {
         } else {
             cfg.dkim_dir
         };
-        let effective_rspamd_socket = if monarch.oracle_only {
-            None
-        } else {
-            cfg.rspamd_socket_path
-        };
-        let outbound_rspamd_fail_open = parse_outbound_rspamd_fail_open_env(
-            std::env::var("ELEKTRINE_OUTBOUND_RSPAMD_FAIL_OPEN")
-                .ok()
-                .as_deref(),
-        );
         let filter_mode = std::env::var("ELEKTRINE_FILTER_MODE")
             .map(|v| mta_filter::FilterMode::parse(&v))
             .unwrap_or(mta_filter::FilterMode::Builtin);
-        let builtin_filter_enabled = !monarch.oracle_only
-            && effective_rspamd_socket.is_none()
-            && filter_mode != mta_filter::FilterMode::Off;
+        let builtin_filter_enabled =
+            !monarch.oracle_only && filter_mode != mta_filter::FilterMode::Off;
         let builtin_filter_reject_score = std::env::var("ELEKTRINE_FILTER_REJECT_SCORE")
             .ok()
             .and_then(|v| v.trim().parse::<f64>().ok())
@@ -1033,8 +1018,6 @@ impl PhoenixOutboundServer {
             dkim_dir: effective_dkim_dir,
             dkim_keys: RwLock::new(initial_keys),
             dkim_write_mutex: Mutex::new(()),
-            rspamd_socket_path: effective_rspamd_socket,
-            outbound_rspamd_fail_open,
             builtin_filter_enabled,
             builtin_filter_reject_score,
             resolver,
@@ -1941,31 +1924,9 @@ impl PhoenixOutboundServer {
             signed
         };
 
-        // MED-12: Outbound content/malware scanning.
-        // Uses pure-Rust local `mta-filter` by default (zero external network/DNS queries);
-        // honors legacy `ELEKTRINE_RSPAMD_SOCKET` if explicitly configured.
-        if let Some(ref sock_path) = self.rspamd_socket_path
-            && let Some(first_rcpt) = all_recipients.first()
-        {
-            match outbound_rspamd_scan(sock_path, &envelope_from, first_rcpt, &scan_and_send_mime)
-                .await
-            {
-                OutboundRspamdVerdict::Allow => {}
-                OutboundRspamdVerdict::Reject => {
-                    zeroize_with_fence(&mut *scan_and_send_mime);
-                    return Err((422, "outbound message rejected by spam filter".into()));
-                }
-                OutboundRspamdVerdict::Unavailable => {
-                    if !self.outbound_rspamd_fail_open {
-                        zeroize_with_fence(&mut *scan_and_send_mime);
-                        return Err((503, "outbound spam filter unavailable".into()));
-                    }
-                    eprintln!(
-                        "mta-outbound warning: outbound rspamd unavailable (continuing due to ELEKTRINE_OUTBOUND_RSPAMD_FAIL_OPEN=1)"
-                    );
-                }
-            }
-        } else if self.builtin_filter_enabled
+        // Outbound content/malware scanning via pure-Rust local `mta-filter`
+        // (zero external network/DNS queries).
+        if self.builtin_filter_enabled
             && mta_filter::scan_outbound_local(
                 &scan_and_send_mime,
                 self.builtin_filter_reject_score,

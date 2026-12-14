@@ -164,7 +164,6 @@ pub(super) fn base_test_outbound_cfg(api_key: &str) -> PhoenixOutboundConfig {
         dkim_dir: None,
         legacy_dkim_dirs: Vec::new(),
         default_dkim_selector: "default".into(),
-        rspamd_socket_path: None,
         dns_servers: Vec::new(),
         dnssec_validate: false,
         bind_ipv4: None,

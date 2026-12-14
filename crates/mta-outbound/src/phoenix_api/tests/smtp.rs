@@ -84,7 +84,6 @@ async fn phoenix_api_status_metrics_dkim_and_starttls_send_e2e() {
         dkim_dir: Some(tmp_dkim.clone()),
         legacy_dkim_dirs: Vec::new(),
         default_dkim_selector: "default".into(),
-        rspamd_socket_path: None,
         dns_servers: Vec::new(),
         dnssec_validate: false,
         bind_ipv4: None,
@@ -210,7 +209,6 @@ async fn phoenix_api_http11_keep_alive_reuses_single_tcp_stream() {
         dkim_dir: None,
         legacy_dkim_dirs: Vec::new(),
         default_dkim_selector: "default".into(),
-        rspamd_socket_path: None,
         dns_servers: Vec::new(),
         dnssec_validate: false,
         bind_ipv4: None,
@@ -360,7 +358,6 @@ async fn phoenix_api_send_flushes_large_html_over_starttls() {
         dkim_dir: None,
         legacy_dkim_dirs: Vec::new(),
         default_dkim_selector: "default".into(),
-        rspamd_socket_path: None,
         dns_servers: Vec::new(),
         dnssec_validate: false,
         bind_ipv4: None,
@@ -412,7 +409,6 @@ async fn deliver_to_mx_blocks_non_public_ips() {
         dkim_dir: None,
         legacy_dkim_dirs: Vec::new(),
         default_dkim_selector: "default".into(),
-        rspamd_socket_path: None,
         dns_servers: Vec::new(),
         dnssec_validate: false,
         bind_ipv4: None,
@@ -1847,108 +1843,6 @@ async fn med2_null_mx_returns_5xx_and_implicit_mx_enforces_dane_tlsa() {
     dns_task.abort();
 }
 
-#[tokio::test]
-async fn med12_outbound_rspamd_chunked_response_and_fail_closed() {
-    use tokio::net::UnixListener;
-
-    // Keep Unix socket path short to fit within macOS SUN_LEN (104 bytes).
-    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..10];
-    let sock_path = PathBuf::from(format!("/tmp/elkr-rspamd-{short_id}.sock"));
-    let _ = fs::remove_file(&sock_path);
-
-    // 1. Missing socket fails closed (Unavailable -> 503).
-    assert_eq!(
-        outbound_rspamd_scan(
-            &sock_path,
-            "a@elektrine.com",
-            "b@ext.org",
-            b"Subject: Hi\r\n\r\nBody\r\n"
-        )
-        .await,
-        OutboundRspamdVerdict::Unavailable
-    );
-    let mut cfg_missing = base_test_outbound_cfg("med12-rspamd-key");
-    cfg_missing.rspamd_socket_path = Some(sock_path.clone());
-    let srv_missing = PhoenixOutboundServer::new(cfg_missing).unwrap();
-    let err_503 = srv_missing
-        .handle_send_payload_outcome(Zeroizing::new(
-            json!({
-                "from": "a@elektrine.com",
-                "to": ["b@ext.org"],
-                "subject": "Fail closed",
-                "text_body": "hello"
-            })
-            .to_string()
-            .into_bytes(),
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(err_503.0, 503);
-
-    // 2. Chunked HTTP response parsing + Settings-Id: elektrine_outbound verification.
-    let listener = UnixListener::bind(&sock_path).unwrap();
-    let saw_settings_id = Arc::new(AtomicBool::new(false));
-    let saw_settings_srv = Arc::clone(&saw_settings_id);
-    let rspamd_task = tokio::spawn(async move {
-        // First request: chunked reject
-        let (mut s1, _) = listener.accept().await.unwrap();
-        let mut req_buf = vec![0u8; 4096];
-        let n = s1.read(&mut req_buf).await.unwrap();
-        let req_str = String::from_utf8_lossy(&req_buf[..n]);
-        if req_str.contains("Settings-Id: elektrine_outbound") {
-            saw_settings_srv.store(true, Ordering::SeqCst);
-        }
-        let chunk_body = b"{\"action\":\"reject\",\"symbols\":{}}";
-        let resp1 = format!(
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-            chunk_body.len(),
-            std::str::from_utf8(chunk_body).unwrap()
-        );
-        s1.write_all(resp1.as_bytes()).await.unwrap();
-        let _ = s1.shutdown().await;
-
-        // Second request: chunked allow
-        let (mut s2, _) = listener.accept().await.unwrap();
-        let _ = s2.read(&mut req_buf).await.unwrap();
-        let chunk_ok = b"{\"action\":\"no action\",\"symbols\":{}}";
-        let resp2 = format!(
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-            chunk_ok.len(),
-            std::str::from_utf8(chunk_ok).unwrap()
-        );
-        s2.write_all(resp2.as_bytes()).await.unwrap();
-        let _ = s2.shutdown().await;
-    });
-
-    assert_eq!(
-        outbound_rspamd_scan(
-            &sock_path,
-            "a@elektrine.com",
-            "b@ext.org",
-            b"Subject: Spam\r\n\r\nBad\r\n"
-        )
-        .await,
-        OutboundRspamdVerdict::Reject
-    );
-    assert!(
-        saw_settings_id.load(Ordering::SeqCst),
-        "mta-outbound must send Settings-Id: elektrine_outbound to Rspamd"
-    );
-    assert_eq!(
-        outbound_rspamd_scan(
-            &sock_path,
-            "a@elektrine.com",
-            "b@ext.org",
-            b"Subject: Clean\r\n\r\nOk\r\n"
-        )
-        .await,
-        OutboundRspamdVerdict::Allow
-    );
-
-    rspamd_task.await.unwrap();
-    let _ = fs::remove_file(&sock_path);
-}
-
 #[test]
 fn low6_and_low7_jpeg_mime_variants_raw_base64_and_mta_sts_cache_gen() {
     let jpeg_with_exif = vec![
@@ -2470,12 +2364,11 @@ fn stealth_cover_mime_is_bucketed_and_zero_pii() {
 }
 
 #[tokio::test]
-async fn builtin_mta_filter_rejects_outbound_executable_without_rspamd_socket() {
-    let mut cfg = base_test_outbound_cfg("builtin-filter-key");
-    cfg.rspamd_socket_path = None;
+async fn builtin_mta_filter_rejects_outbound_executable() {
+    let cfg = base_test_outbound_cfg("builtin-filter-key");
     let srv = PhoenixOutboundServer::new(cfg).unwrap();
 
-    // Executable attachment is rejected locally with 422 and zero Rspamd daemon
+    // Executable attachment is rejected locally with 422
     let err = srv
         .handle_send_payload_outcome(Zeroizing::new(
             json!({

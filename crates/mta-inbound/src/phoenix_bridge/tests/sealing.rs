@@ -15,45 +15,6 @@ async fn edge_seals_hybrid_v4_rsa_v2_and_plain_compat() {
 
     let (rsa_sk, rsa_spki_pem) = generate_rsa_2048_spki_keypair().unwrap();
 
-    let rspamd_sock_path = PathBuf::from(format!(
-        "/tmp/mta-edge-{}.sock",
-        &uuid::Uuid::new_v4().simple().to_string()[..12]
-    ));
-    let _ = std::fs::remove_file(&rspamd_sock_path);
-    let rspamd_listener = tokio::net::UnixListener::bind(&rspamd_sock_path).unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut usock, _)) = rspamd_listener.accept().await {
-            tokio::spawn(async move {
-                let (ur, mut uw) = usock.split();
-                let mut ureader = BufReader::new(ur);
-                let mut clen = 0usize;
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    let n = ureader.read_line(&mut line).await.unwrap_or(0);
-                    if n == 0 || line == "\r\n" || line == "\n" {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("content-length")
-                    {
-                        clen = v.trim().parse::<usize>().unwrap_or(0);
-                    }
-                }
-                if clen > 0 {
-                    let mut discard = vec![0u8; clen];
-                    let _ = ureader.read_exact(&mut discard).await;
-                }
-                let body = r#"{"action":"no action","score":2.75,"symbols":{"R_SPF_FAIL":{"name":"R_SPF_FAIL"},"R_DKIM_NA":{"name":"R_DKIM_NA"},"DMARC_POLICY_REJECT":{"name":"DMARC_POLICY_REJECT"}}}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = uw.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
     let phoenix_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let phoenix_addr = phoenix_listener.local_addr().unwrap();
     let captured = Arc::new(tokio::sync::Mutex::new(Vec::<(String, JsonValue)>::new()));
@@ -168,7 +129,6 @@ async fn edge_seals_hybrid_v4_rsa_v2_and_plain_compat() {
             "test-mta-key".into(),
             None,
             None,
-            Some(rspamd_sock_path.clone()),
             false,
             primary,
         )
@@ -273,7 +233,6 @@ Content-Transfer-Encoding: base64\r\n\r\n\
     assert!(line.starts_with("250"), "DATA failed: {line}");
 
     cw.write_all(b"QUIT\r\n").await.unwrap();
-    let _ = std::fs::remove_file(&rspamd_sock_path);
 
     let posts = captured.lock().await;
     assert_eq!(posts.len(), 3);
@@ -284,8 +243,7 @@ Content-Transfer-Encoding: base64\r\n\r\n\
     assert_eq!(pq_post["to"], json!("pq@elektrine.com"));
     assert_eq!(pq_post["from"], json!("Encrypted sender"));
     assert_eq!(pq_post["subject"], json!("Encrypted message"));
-    assert_eq!(pq_post["spam_score"], json!(2.75));
-    assert_eq!(pq_post["spf"], json!("fail"));
+    assert_eq!(pq_post["spf"], json!("none"));
     assert_eq!(pq_post["from_domain_local_unauthenticated"], json!(true));
     assert_eq!(pq_post["has_multiple_from_headers"], json!(false));
 
@@ -497,7 +455,6 @@ Content-Transfer-Encoding: base64\r\n\r\n\
     assert!(plain_post.get("mta_edge_sealed").is_none());
     assert_eq!(plain_post["rcpt_to"], json!("plain@elektrine.com"));
     assert_eq!(plain_post["subject"], json!(secret_subject));
-    assert_eq!(plain_post["spam_score"], json!(2.75));
     assert!(plain_post["raw_base64"].as_str().is_some());
 }
 
@@ -604,7 +561,7 @@ Body\r\n";
         &parsed_bare,
         "attacker@evil.example",
         &hosted,
-        &RspamdVerdict::default(),
+        &FilterVerdict::default(),
     ));
 
     // Encoded display-name injecting <ceo@elektrine.com>, must be quoted AND trigger spoof flag
@@ -628,7 +585,7 @@ Body\r\n";
         &parsed_inject,
         "attacker@evil.example",
         &hosted,
-        &RspamdVerdict::default(),
+        &FilterVerdict::default(),
     ));
 }
 
@@ -644,7 +601,6 @@ fn kt_enforces_freshness_monotonicity_epoch_subaddress_and_default_edge_seal() {
         "mx.elektrine.com".into(),
         "http://127.0.0.1:9".into(),
         "k".into(),
-        None,
         None,
         None,
         false,
@@ -947,7 +903,6 @@ async fn inbound_webhook_emits_verified_franking_stamp() {
             "franking-api-key".into(),
             None,
             None,
-            None,
             false,
             primary,
         )
@@ -1119,7 +1074,6 @@ async fn inbound_webhook_emits_verified_franking_stamp() {
             "mx.elektrine.com".into(),
             format!("http://{phoenix_addr}"),
             "franking-api-key".into(),
-            None,
             None,
             None,
             false,
@@ -1608,7 +1562,6 @@ async fn edge_sealed_webhook_includes_verified_seal_receipt_when_attestation_ide
             "seal-receipt-api-key".into(),
             None,
             None,
-            None,
             false,
             primary,
         )
@@ -1802,7 +1755,6 @@ async fn standard_inbound_webhook_includes_verified_receive_receipt_when_attesta
             "mx.elektrine.com".into(),
             format!("http://{phoenix_addr}"),
             "receive-receipt-api-key".into(),
-            None,
             None,
             None,
             false,
@@ -2023,7 +1975,6 @@ async fn edge_sealed_webhook_with_delivery_token_omits_plaintext_rcpt_and_bucket
             "mx.elektrine.com".into(),
             format!("http://{phoenix_addr}"),
             "blind-tok-api-key".into(),
-            None,
             None,
             None,
             false,

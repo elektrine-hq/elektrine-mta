@@ -1,7 +1,6 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use data_encoding::HEXLOWER;
 use serde::Deserialize;
@@ -12,9 +11,7 @@ use uki_seal::bootstrap::{
     run_bootstrap_listener,
 };
 use uki_seal::edge_helpers::{acme_dns, export_ech};
-use uki_seal::import_network::{
-    render_sanitized_network_units, write_network_units, write_sanitized_network_units,
-};
+use uki_seal::import_network::{render_sanitized_network_units, write_sanitized_network_units};
 use uki_seal::import_wireguard::import_wireguard_config;
 use uki_seal::node_env::verify_node_env_file;
 use uki_seal::node_helpers::{
@@ -27,33 +24,23 @@ use uki_seal::node_helpers::{
 use uki_seal::raw_store::{
     RawNetworkUnit, RawNodeMeta, init_raw_store, is_valid_raw_node_id, probe_raw_store,
     read_raw_meta, seal_directory_to_raw_store, unseal_from_raw_store_with_min_seq,
-    write_raw_meta, write_raw_vault_bytes, write_seq_file,
+    write_raw_meta, write_seq_file,
 };
 use uki_seal::sev_snp::derive_hardware_sealing_key;
 use uki_seal::stage_tree::{StageTreeConfig, stage_tree};
-use uki_seal::vault::{
-    VaultDomain, harden_process_memory, seal_directory_with_key_and_domain,
-    shred_plaintext_secrets, unseal_to_directory_with_key_and_domain,
-    verify_signed_bootstrap_manifest_with_context,
-};
+use uki_seal::vault::{VaultDomain, harden_process_memory};
 
 fn usage() -> &'static str {
     "Usage:
   uki-seal check-hardware
-  uki-seal seal --src-dir <dir> --out <vault_path> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>] [--bootstrap-pubkey <path> --bootstrap-manifest <path>] [--node-id <id>]
-  uki-seal verify-bootstrap --src-dir <dir> --bootstrap-pubkey <path> --bootstrap-manifest <path> [--node-id <id>]
-  uki-seal unseal --vault <vault_path> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>]
   uki-seal raw-probe --device <dev>
   uki-seal raw-init --device <dev> [--force]
   uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>] [--seq-file <path>]
-  uki-seal raw-write-vault --device <dev> --vault <vault_path> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>]
   uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>] [--min-seq <u64>] [--seq-file <path>]
   uki-seal raw-meta-get --device <dev> [--out-network-dir <dir>]
   uki-seal raw-meta-set --device <dev> [--node-id <id>] [--network-dir <dir>]
-  uki-seal shred --root <mount_dir>
   uki-seal bootstrap-listen --node-id <id> --bootstrap-pubkey <path> --out-vault <vault_path> --dest-dir <dir> [--listen [::]:8449] [--timeout-secs 300]
   uki-seal bootstrap-encrypt   (reads JSON {signing_key, guest_x25519_pub_b64, node_id, challenge_nonce_hex, expected_measurement, exp, bundle} on stdin)
-  uki-seal import-network <mount_dir> <out_dir>
   uki-seal import-wireguard <wg_conf_path> <network_out_dir> <key_out_dir>
   uki-seal export-ech [--ech-dir <dir>] [--out-dir <dir>]
   uki-seal acme-dns <add|remove> <fqdn> <value> [--env-file <path>]
@@ -139,90 +126,6 @@ fn run() -> Result<(), (u8, String)> {
             println!("sev_snp_vault_ready=true measurement_prefix={prefix}");
             Ok(())
         }
-        "seal" => {
-            let src_dir = take_flag(rest, "--src-dir").map_err(map_err)?;
-            let out_path = take_flag(rest, "--out").map_err(map_err)?;
-            let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
-                Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
-                None => VaultDomain::Secrets,
-            };
-            let node_id = take_optional_str_flag(rest, "--node-id").map_err(map_err)?;
-            let pubkey = take_optional_flag(rest, "--bootstrap-pubkey").map_err(map_err)?;
-            let manifest = take_optional_flag(rest, "--bootstrap-manifest").map_err(map_err)?;
-            if pubkey.is_some() != manifest.is_some() {
-                return Err((
-                    1,
-                    "--bootstrap-pubkey and --bootstrap-manifest must be provided together"
-                        .to_string(),
-                ));
-            }
-            let mut hw = derive_hardware_sealing_key().map_err(map_err)?;
-            if let (Some(pk), Some(mf)) = (pubkey, manifest) {
-                let now_unix = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                if let Err(err) = verify_signed_bootstrap_manifest_with_context(
-                    &src_dir,
-                    &mf,
-                    &pk,
-                    node_id.as_deref(),
-                    Some(&hw.measurement),
-                    now_unix,
-                ) {
-                    hw.zeroize();
-                    return Err((1, err));
-                }
-            }
-            let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
-            let res = seal_directory_with_key_and_domain(&src_dir, &out_path, &hw, domain);
-            hw.zeroize();
-            let count = res.map_err(map_err)?;
-            println!(
-                "sealed_files={count} domain={} measurement_prefix={prefix}",
-                domain.as_str()
-            );
-            Ok(())
-        }
-        "verify-bootstrap" => {
-            let src_dir = take_flag(rest, "--src-dir").map_err(map_err)?;
-            let pk = take_flag(rest, "--bootstrap-pubkey").map_err(map_err)?;
-            let mf = take_flag(rest, "--bootstrap-manifest").map_err(map_err)?;
-            let node_id = take_optional_str_flag(rest, "--node-id").map_err(map_err)?;
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let count = verify_signed_bootstrap_manifest_with_context(
-                &src_dir,
-                &mf,
-                &pk,
-                node_id.as_deref(),
-                None,
-                now_unix,
-            )
-            .map_err(map_err)?;
-            println!("verified_bootstrap_files={count}");
-            Ok(())
-        }
-        "unseal" => {
-            let vault_path = take_flag(rest, "--vault").map_err(map_err)?;
-            let dest_dir = take_flag(rest, "--dest-dir").map_err(map_err)?;
-            let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
-                Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
-                None => VaultDomain::Secrets,
-            };
-            let mut hw = derive_hardware_sealing_key().map_err(map_err)?;
-            let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
-            let res = unseal_to_directory_with_key_and_domain(&vault_path, &dest_dir, &hw, domain);
-            hw.zeroize();
-            let count = res.map_err(map_err)?;
-            println!(
-                "unsealed_files={count} domain={} measurement_prefix={prefix}",
-                domain.as_str()
-            );
-            Ok(())
-        }
         "raw-probe" => {
             let device = take_flag(rest, "--device").map_err(map_err)?;
             probe_raw_store(&device).map_err(map_err)?;
@@ -256,19 +159,6 @@ fn run() -> Result<(), (u8, String)> {
                 "raw_sealed_files={count} seq={seq} domain={} measurement_prefix={prefix}",
                 domain.as_str()
             );
-            Ok(())
-        }
-        "raw-write-vault" => {
-            let device = take_flag(rest, "--device").map_err(map_err)?;
-            let vault_path = take_flag(rest, "--vault").map_err(map_err)?;
-            let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
-                Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
-                None => VaultDomain::Secrets,
-            };
-            let bytes = std::fs::read(&vault_path)
-                .map_err(|e| (1, format!("failed reading {}: {e}", vault_path.display())))?;
-            let seq = write_raw_vault_bytes(&device, domain, &bytes).map_err(map_err)?;
-            println!("raw_written_seq={seq} domain={}", domain.as_str());
             Ok(())
         }
         "raw-unseal" => {
@@ -362,12 +252,6 @@ fn run() -> Result<(), (u8, String)> {
             println!("raw_meta_updated=true");
             Ok(())
         }
-        "shred" => {
-            let root = take_flag(rest, "--root").map_err(map_err)?;
-            let count = shred_plaintext_secrets(&root).map_err(map_err)?;
-            println!("shredded_files={count}");
-            Ok(())
-        }
         "bootstrap-listen" => {
             let node_id = take_str_flag(rest, "--node-id").map_err(map_err)?;
             let pubkey = take_flag(rest, "--bootstrap-pubkey").map_err(map_err)?;
@@ -413,17 +297,6 @@ fn run() -> Result<(), (u8, String)> {
             let json = serde_json::to_string(&env)
                 .map_err(|e| (1, format!("failed to serialize envelope: {e}")))?;
             println!("{json}");
-            Ok(())
-        }
-        "import-network" => {
-            if rest.len() < 2 {
-                return Err((1, "usage: uki-seal import-network <mount_dir> <out_dir>".to_string()));
-            }
-            let written = write_network_units(Path::new(&rest[0]), Path::new(&rest[1]))
-                .map_err(map_err)?;
-            for p in written {
-                println!("{}", p.display());
-            }
             Ok(())
         }
         "import-wireguard" => {

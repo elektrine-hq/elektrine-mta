@@ -1,18 +1,40 @@
 # elektrine-mta
 
-Zero-disk Rust MTA and cryptographic core powering Elektrine's inbound MX, outbound SMTP relay, and threshold key-share oracle.
+Zero-disk Rust MTA, edge proxy, Monarch key-share oracle, and UKI tooling for
+Elektrine.
 
-## Workspace Layout
+## Workspace layout
 
-- `crates/elektrine-core`: `#![no_std]` `#![forbid(unsafe_code)]` cryptography library (X-Wing / ML-KEM-768 + X25519 hybrid sealing, AES-SIV stateless aliases, MODP-4096 and Ristretto255 threshold VOPRF, Ristretto255 ECVRF private Key Transparency (`kt_vrf`), constant-time GF(256) Shamir secret sharing (`shamir`), RFC 9458 OHTTP + RFC 9292 BHTTP (`ohttp`), Privacy Pass blind RSA vouchers, Attested RLN Goldilocks `Poseidon2-GL12` zero-knowledge DEEP-ALI FRI STARKs + Shamir slashing (`attested_rln`), OPAQUE, and BLAKE3 franking).
-- `crates/elektrine-edge`: RAM-only Confidential Edge daemon (`elektrine-edge`): TLS SNI `blind_l4` zero-knowledge TCP passthrough, streaming HTTP/1.1 & WebSocket L7 reverse proxy with SSRF/edge-pool IP blocking, bounded concurrency & idle stream timeouts, native Edge Rules engine & opt-in bounded RAM GET cache, native SHA-256 Atomine PoW gate with offline Privacy Pass and Attested RLN (`Authorization: AttestedRLN`) verification + automatic RAM slashing, validated `EDGE_ECH_CONFIG_FILE` hot-reload, Caddy on-demand TLS ask hook, `edge-ram-attest-v1` + AMD SEV-SNP `/dev/sev-guest` attestation reporter, aggregate-only metrics, and RFC 9458 OHTTP Gateway + blind `/ohttp/relay` forwarder.
-- `crates/monarch`: Standalone RAM-locked Monarch threshold VOPRF and AES-SIV blind oracle daemon and CLI (`monarch`).
-- `crates/mta-filter`: Zero-disk pure-Rust spam, malware, archive (ZIP/TAR), magic-byte, DNSBL/URIBL, and SPF/DKIM/DMARC/FCrDNS filter (`mail-auth` + `hickory-resolver` + `elektrine-core::canary_trap` + deterministic static log-odds classifier) running in-process inside `mta-inbound` and `mta-outbound` (replacing Rspamd).
-- `crates/mta-inbound`: Port 25 / 587 / 465 SMTP bridge (`SecretRamBuffer` backed by `memfd_secret`, in-process pure-Rust `mta-filter` scanning, RFC 2047 decoding, forged `Authentication-Results` stripping, edge sealing with blinded `delivery_token` delivery and bucketed `sealed_at` receipt signing, and `mta-ram-attest-v1` + AMD SEV-SNP `/dev/sev-guest` attestation).
-- `crates/mta-outbound`: Outbound HTTP relay API, opt-in Stealth Send randomized delay/batching (`stealth_send` / `stealth_window_ms`) with UTC-quantized `Date:` and deferred RSA-SHA256 DKIM signing plus optional fixed-cadence cover/chaff pacing (`STEALTH_COVER_INTERVAL_SECS`, `STEALTH_COVER_SINK_ADDR`, `STEALTH_COVER_FROM_ADDR`), DNSSEC/DANE TLSA and MTA-STS verification, SSRF filtering, encrypted RAM 4xx deferral ring, and embedded Monarch oracle endpoints.
-- `crates/uki-seal`: AMD SEV-SNP `/dev/sev-guest` `SNP_GET_DERIVED_KEY` (`VCEK` + `GUEST_POLICY | MEASUREMENT | TCB_VERSION`) userspace `ELKRAW01` raw block vault sealer, unsealer, hardware-attested RAM bootstrap agent, and network/WireGuard importer for zero-`ext4` Measured Boot UKIs ([elektrine-hq/elektrine-uki](https://github.com/elektrine-hq/elektrine-uki)).
+- `crates/elektrine-core`: `#![no_std]` `#![forbid(unsafe_code)]` crypto library
+  (X-Wing / ML-KEM-768 + X25519 sealing, AES-SIV aliases, MODP-4096 and
+  Ristretto255 threshold VOPRF, Ristretto255 ECVRF for private Key Transparency,
+  GF(256) Shamir secret sharing, RFC 9458 OHTTP + BHTTP, Privacy Pass blind RSA
+  vouchers, Attested RLN STARKs, OPAQUE, and BLAKE3 franking).
+- `crates/elektrine-edge`: RAM-only edge proxy (`elektrine-edge`) supporting
+  `blind_l4` SNI TCP passthrough, HTTP/1.1 & WebSocket L7 proxying with SSRF
+  blocking, Edge Rules, bounded RAM GET cache, Atomine PoW / Privacy Pass /
+  Attested RLN gating, ECH config reload, Caddy on-demand TLS checks,
+  `/dev/sev-guest` attestation, and RFC 9458 OHTTP relay/gateway.
+- `crates/elektrine-dns-mirror`: Lightweight RAM-only authoritative DNS mirror
+  for dedicated edge/Compute nodes.
+- `crates/elektrine-node-apps`: Self-hosted node daemon for `arblarg_node`,
+  `social_pds`, and `ap_relay` Compute roles.
+- `crates/monarch`: Standalone RAM-locked threshold VOPRF and AES-SIV blind
+  oracle daemon and CLI (`monarch`).
+- `crates/mta-filter`: In-process pure-Rust mail filter (SPF/DKIM/DMARC/FCrDNS,
+  DNSBL/URIBL, archive/magic-byte inspection, and static spam classifier) used
+  by `mta-inbound` and `mta-outbound`.
+- `crates/mta-inbound`: Port 25/587/465 SMTP receiver with `memfd_secret` RAM
+  buffers, `mta-filter` scanning, edge sealing, signed delivery receipts, and
+  AMD SEV-SNP attestation.
+- `crates/mta-outbound`: Outbound HTTP relay API with Stealth Send batching and
+  optional cover traffic, DANE TLSA / MTA-STS checks, SSRF filtering, encrypted
+  RAM 4xx deferral ring, and embedded Monarch oracle endpoints.
+- `crates/uki-seal`: AMD SEV-SNP `/dev/sev-guest` `ELKRAW01` raw block vault
+  sealer/unsealer, attested RAM bootstrap agent, and network/WireGuard importer
+  for [`elektrine-hq/elektrine-uki`](https://github.com/elektrine-hq/elektrine-uki).
 
-## Build and Test
+## Build and test
 
 ```sh
 cargo test --locked --workspace
@@ -22,16 +44,21 @@ cargo check -p elektrine-core --no-default-features
 
 ## Fuzzing
 
-Fuzz targets live under `fuzz/` (`fuzz_shamir`, `fuzz_kt_vrf`, `fuzz_mail_format`, and `fuzz_mta_inbound_parsers`) and run with nightly `cargo-fuzz`:
+Fuzz targets live under `fuzz/` (`fuzz_shamir`, `fuzz_kt_vrf`,
+`fuzz_mail_format`, `fuzz_mta_inbound_parsers`) and run with nightly
+`cargo-fuzz`:
 
 ```sh
 cargo +nightly fuzz run fuzz_shamir
 cargo +nightly fuzz run fuzz_mta_inbound_parsers
 ```
 
-## Reproducing Release Binaries
+## Reproducing release binaries
 
-`Dockerfile` uses digest-pinned base images, `--locked`, fat LTO, single codegen unit, `SOURCE_DATE_EPOCH=0`, and path prefix remapping so independent builds can compare binary hashes against live attestation output (`binary_sha256` and AMD SEV-SNP reports published at `/transparency`):
+`Dockerfile` uses digest-pinned base images, `--locked`, fat LTO, single codegen
+unit, `SOURCE_DATE_EPOCH=0`, and path prefix remapping so local builds can be
+compared against the `binary_sha256` and AMD SEV-SNP reports published on
+`/transparency`:
 
 ```sh
 docker build --target mta-inbound -t elektrine-mta-inbound:repro .
@@ -41,12 +68,18 @@ docker build --target mta-outbound -t elektrine-mta-outbound:repro .
 docker run --rm --entrypoint sha256sum elektrine-mta-outbound:repro /usr/local/bin/mta-outbound /usr/local/bin/monarch
 ```
 
-Note: release parity still depends on matching the Debian Bookworm APT toolchain packages installed during `deps-stub`.
+Note: bit-for-bit parity still requires matching the Debian Bookworm APT
+toolchain packages installed in `deps-stub`.
 
-### Verifying AMD SEV-SNP Attestation
+### Verifying AMD SEV-SNP attestation
 
-1. Run `node ../scripts/verify_attestation.mjs https://elektrine.com` (from `elektrine-mta/` or repo root via `scripts/verify_attestation.mjs`) to verify live `/api/attestations/log` reports against AMD's `ARK -> ASK -> VCEK` certificate chain, CVE-2024-56161 TCB floors, `REPORT_DATA` key bindings, and FIPS 204 ML-DSA-65 signed UKI pins in one command.
-2. Or manually fetch `https://elektrine.com/api/mta/attestations`, inspect the relay entry (for example `mx.elektrine.com`), compare `binary_sha256` against `/usr/local/bin/mta-inbound` built from the matching `mta-<tree>` tag, and verify the 1184-byte `sev_snp_report` against AMD KDS (`https://kdsintf.amd.com/vcek/v1/Milan/cert_chain`).
+1. Run `node ../scripts/verify_attestation.mjs https://elektrine.com` to verify
+   live `/api/attestations/log` reports against AMD's `ARK -> ASK -> VCEK` chain,
+   TCB floors, `REPORT_DATA` bindings, and ML-DSA-65 signed UKI pins.
+2. Or fetch `https://elektrine.com/api/mta/attestations`, match `binary_sha256`
+   against a local build from the same `mta-<tree>` tag, and verify the
+   1184-byte `sev_snp_report` against AMD KDS
+   (`https://kdsintf.amd.com/vcek/v1/Milan/cert_chain`).
 
 ## Source
 

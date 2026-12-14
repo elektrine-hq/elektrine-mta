@@ -262,6 +262,7 @@ fn next_slot_target_and_seq(
 
 /// Atomically writes sealed vault bytes into the inactive A/B half-slot for
 /// `domain`, advancing the monotonic sequence counter by 1.
+#[cfg(test)]
 pub fn write_raw_vault_bytes(
     device: &Path,
     domain: VaultDomain,

@@ -1,16 +1,15 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload},
 };
 use data_encoding::{BASE64, HEXLOWER};
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -112,9 +111,6 @@ pub fn harden_process_memory() {
         let _ = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     }
 }
-const BOOTSTRAP_MARKER_FILE: &str = "elektrine-uki-seal-bootstrap";
-const BOOTSTRAP_MANIFEST_FILE: &str = "elektrine-uki-bootstrap.sig.json";
-pub const BOOTSTRAP_MANIFEST_VERSION: &str = "elektrine-uki-bootstrap-v1";
 /// Minimum plausible Unix wall-clock epoch (2026-12-01T00:00:00Z, matching the
 /// pinned UKI Debian snapshot). Defeats hypervisor virtual-RTC rollback before
 /// NTS (`chrony`) has synchronized during early boot.
@@ -731,116 +727,6 @@ fn write_atomic_file_0600(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct SignedBootstrapFile {
-    pub path: String,
-    pub blake3: String,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct SignedBootstrapManifest {
-    pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uki_measurement: Option<String>,
-    pub files: Vec<SignedBootstrapFile>,
-    pub signature: String,
-}
-
-pub fn bootstrap_manifest_canonical_payload(files: &[(String, String)]) -> String {
-    bootstrap_manifest_canonical_payload_with_meta(files, None, None, None)
-}
-
-pub fn bootstrap_manifest_canonical_payload_with_meta(
-    files: &[(String, String)],
-    node_id: Option<&str>,
-    expires_at: Option<u64>,
-    uki_measurement: Option<&str>,
-) -> String {
-    let mut sorted = files.to_vec();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = String::with_capacity(256);
-    out.push_str(BOOTSTRAP_MANIFEST_VERSION);
-    out.push('\n');
-    if let Some(nid) = node_id {
-        out.push_str("meta.node_id=");
-        out.push_str(nid.trim());
-        out.push('\n');
-    }
-    if let Some(exp) = expires_at {
-        out.push_str(&format!("meta.expires_at={exp}\n"));
-    }
-    if let Some(meas) = uki_measurement {
-        out.push_str("meta.uki_measurement=");
-        out.push_str(&meas.trim().to_ascii_lowercase());
-        out.push('\n');
-    }
-    for (path, digest) in sorted {
-        out.push_str(&path);
-        out.push('=');
-        out.push_str(&digest);
-        out.push('\n');
-    }
-    out
-}
-
-fn current_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn is_valid_node_id(raw: &str) -> bool {
-    let s = raw.trim();
-    !s.is_empty()
-        && s.len() <= 128
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn extract_staged_node_id(src_dir: &Path) -> Option<String> {
-    const CANDIDATES: &[(&str, &str)] = &[
-        ("run/elektrine/node.env", "NODE_PUBLIC_ID="),
-        ("etc/elektrine-node/node.env", "NODE_PUBLIC_ID="),
-        ("etc/elektrine-edge/env", "EDGE_SITE_NAME="),
-        ("opt/elektrine-mta/mta.env", "ELEKTRINE_MX_HOSTNAME="),
-        ("etc/elektrine-maid-agent.env", "NODE_NAME="),
-        ("etc/elektrine-kt-witness.env", "KT_WITNESS_NAME="),
-        ("opt/elektrine-monarch/monarch.env", "ELEKTRINE_MX_HOSTNAME="),
-    ];
-    for (rel, prefix) in CANDIDATES {
-        let p = src_dir.join(rel);
-        if let Ok((bytes, _)) = read_regular_file_bounded(&p)
-            && let Ok(text) = std::str::from_utf8(&bytes)
-        {
-            for line in text.lines() {
-                if let Some(val) = line.trim().strip_prefix(prefix) {
-                    let clean = val.trim().trim_matches('"').trim_matches('\'');
-                    if !clean.is_empty() {
-                        return Some(clean.to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 pub fn parse_ed25519_pubkey_file(pubkey_path: &Path) -> Result<VerifyingKey, String> {
     let raw = fs::read_to_string(pubkey_path).map_err(|e| {
         format!(
@@ -863,216 +749,6 @@ pub fn parse_ed25519_pubkey_file(pubkey_path: &Path) -> Result<VerifyingKey, Str
         .map_err(|_| "Ed25519 bootstrap public key must be 32 bytes".to_string())?;
     VerifyingKey::from_bytes(&arr)
         .map_err(|_| "invalid Ed25519 bootstrap public key point".to_string())
-}
-
-/// Verifies that every allowlisted file in `src_dir` matches the offline-signed
-/// `elektrine-uki-bootstrap-v1` manifest under `pubkey_path` (no tampered,
-/// missing, or extra unsigned files).
-pub fn verify_signed_bootstrap_manifest(
-    src_dir: &Path,
-    manifest_path: &Path,
-    pubkey_path: &Path,
-) -> Result<usize, String> {
-    verify_signed_bootstrap_manifest_with_context(
-        src_dir,
-        manifest_path,
-        pubkey_path,
-        None,
-        None,
-        current_unix_secs(),
-    )
-}
-
-/// Verifies an offline-signed bootstrap manifest including optional `node_id`,
-/// `expires_at`, and `uki_measurement` bindings when present in the manifest.
-pub fn verify_signed_bootstrap_manifest_with_context(
-    src_dir: &Path,
-    manifest_path: &Path,
-    pubkey_path: &Path,
-    expected_node_id: Option<&str>,
-    current_measurement: Option<&[u8; 48]>,
-    now_unix: u64,
-) -> Result<usize, String> {
-    let vk = parse_ed25519_pubkey_file(pubkey_path)?;
-    let (raw_manifest, _) = read_regular_file_bounded(manifest_path)?;
-    let manifest: SignedBootstrapManifest = serde_json::from_slice(&raw_manifest)
-        .map_err(|e| format!("invalid bootstrap manifest JSON: {e}"))?;
-    if manifest.version != BOOTSTRAP_MANIFEST_VERSION {
-        return Err(format!(
-            "unsupported bootstrap manifest version: {}",
-            manifest.version
-        ));
-    }
-    if manifest.files.is_empty() {
-        return Err("signed bootstrap manifest contains no files".to_string());
-    }
-
-    let exp = manifest
-        .expires_at
-        .ok_or_else(|| "signed bootstrap manifest is missing required expires_at".to_string())?;
-    if now_unix < MIN_BOOTSTRAP_UNIX_SECS {
-        return Err(format!(
-            "refusing signed bootstrap manifest: system clock ({now_unix}) is behind minimum safe epoch ({MIN_BOOTSTRAP_UNIX_SECS}); possible hypervisor RTC rollback"
-        ));
-    }
-    if exp == 0 || now_unix > exp {
-        return Err(format!(
-            "signed bootstrap manifest expired (expires_at={exp}, now={now_unix})"
-        ));
-    }
-
-    let manifest_node_id = match manifest.node_id.as_deref() {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if !is_valid_node_id(trimmed) {
-                return Err(format!("invalid node_id in bootstrap manifest: {trimmed}"));
-            }
-            Some(trimmed)
-        }
-        None => None,
-    };
-
-    let manifest_measurement = match manifest.uki_measurement.as_deref() {
-        Some(raw) => {
-            let norm = raw.trim().to_ascii_lowercase();
-            if norm.len() != 96 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err("invalid uki_measurement in bootstrap manifest (expected 96 hex chars)".to_string());
-            }
-            Some(norm)
-        }
-        None => None,
-    };
-
-    let mut manifest_pairs: Vec<(String, String)> = Vec::with_capacity(manifest.files.len());
-    let mut seen_paths = BTreeSet::new();
-    for entry in &manifest.files {
-        if !is_allowed_secret_path(&entry.path) {
-            return Err(format!(
-                "signed bootstrap manifest references disallowed path: {}",
-                entry.path
-            ));
-        }
-        if !seen_paths.insert(entry.path.clone()) {
-            return Err(format!(
-                "duplicate path in signed bootstrap manifest: {}",
-                entry.path
-            ));
-        }
-        let digest = entry.blake3.trim().to_ascii_lowercase();
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("invalid blake3 digest for {}", entry.path));
-        }
-        manifest_pairs.push((entry.path.clone(), digest));
-    }
-
-    let sig_bytes = BASE64
-        .decode(manifest.signature.trim().as_bytes())
-        .map_err(|_| "invalid base64 bootstrap manifest signature".to_string())?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| "bootstrap manifest Ed25519 signature must be 64 bytes".to_string())?;
-    let sig = Signature::from_bytes(&sig_arr);
-    let canonical = bootstrap_manifest_canonical_payload_with_meta(
-        &manifest_pairs,
-        manifest_node_id,
-        manifest.expires_at,
-        manifest_measurement.as_deref(),
-    );
-    vk.verify_strict(canonical.as_bytes(), &sig)
-        .map_err(|_| "bootstrap manifest Ed25519 signature verification failed".to_string())?;
-
-    if let Some(expected_meas) = manifest_measurement.as_deref()
-        && let Some(actual_meas) = current_measurement
-    {
-        let actual_hex = HEXLOWER.encode(actual_meas);
-        if !constant_time_eq_bytes(expected_meas.as_bytes(), actual_hex.as_bytes()) {
-            return Err(format!(
-                "bootstrap manifest uki_measurement mismatch (expected {expected_meas}, current guest {actual_hex})"
-            ));
-        }
-    }
-
-    if let Some(manifest_nid) = manifest_node_id {
-        let actual_nid = expected_node_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| extract_staged_node_id(src_dir));
-        match actual_nid {
-            Some(actual) if actual == manifest_nid => {}
-            Some(actual) => {
-                return Err(format!(
-                    "bootstrap manifest node_id mismatch (expected {manifest_nid}, got {actual})"
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "bootstrap manifest node_id={manifest_nid} could not be verified against staged node identity"
-                ));
-            }
-        }
-    }
-
-    let payload = collect_allowlisted_files(src_dir)?;
-    let mut actual_pairs: Vec<(String, String)> = Vec::with_capacity(payload.files.len());
-    for file in &payload.files {
-        let mut raw = BASE64
-            .decode(file.data_b64.as_bytes())
-            .map_err(|_| format!("invalid base64 staged file {}", file.path))?;
-        let digest = HEXLOWER.encode(blake3::hash(&raw).as_bytes());
-        raw.zeroize();
-        actual_pairs.push((file.path.clone(), digest));
-    }
-    manifest_pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    actual_pairs.sort_by(|a, b| a.0.cmp(&b.0));
-
-    if actual_pairs != manifest_pairs {
-        return Err(
-            "staged bootstrap secrets do not match offline-signed bootstrap manifest".to_string(),
-        );
-    }
-
-    Ok(actual_pairs.len())
-}
-
-pub fn seal_directory_with_key(
-    src_dir: &Path,
-    out_path: &Path,
-    hw: &HardwareSealingKey,
-) -> Result<usize, String> {
-    seal_directory_with_key_and_domain(src_dir, out_path, hw, VaultDomain::Secrets)
-}
-
-pub fn seal_directory_with_key_and_domain(
-    src_dir: &Path,
-    out_path: &Path,
-    hw: &HardwareSealingKey,
-    domain: VaultDomain,
-) -> Result<usize, String> {
-    if let Ok(meta) = fs::symlink_metadata(out_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!(
-            "refusing symlink vault output path: {}",
-            out_path.display()
-        ));
-    }
-    let payload = collect_allowlisted_files(src_dir)?;
-    let count = payload.files.len();
-    let sealed_bytes = encrypt_payload_with_key_and_domain(&payload, hw, domain)?;
-    write_atomic_file_0600(out_path, &sealed_bytes)?;
-
-    // Read back from disk and verify AEAD decryption + file count before declaring success.
-    let read_back = fs::read(out_path)
-        .map_err(|e| format!("verification read of {} failed: {e}", out_path.display()))?;
-    let verified = decrypt_payload_with_key_and_domain(&read_back, hw, domain)?;
-    if verified.files.len() != count {
-        return Err(format!(
-            "verification mismatch: sealed {count} files, read back {}",
-            verified.files.len()
-        ));
-    }
-    Ok(count)
 }
 
 /// Seals allowlisted `(path, mode, raw_bytes)` entries purely from RAM into an
@@ -1257,119 +933,6 @@ pub fn unseal_bytes_to_directory_with_key_domain_and_seq(
     Ok(count)
 }
 
-fn shred_regular_file(path: &Path) -> Result<bool, String> {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Ok(false);
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Ok(false);
-    }
-    let len = meta.len() as usize;
-    if len > 0 {
-        let mut open_opts = OpenOptions::new();
-        open_opts.write(true);
-        #[cfg(unix)]
-        {
-            open_opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = open_opts
-            .open(path)
-            .map_err(|e| format!("open for shred {} failed: {e}", path.display()))?;
-        if !f
-            .metadata()
-            .map_err(|e| format!("fstat for shred {} failed: {e}", path.display()))?
-            .file_type()
-            .is_file()
-        {
-            return Ok(false);
-        }
-
-        // Pass 1: random bytes; Pass 2: zeros.
-        let mut buf = vec![0u8; len.min(64 * 1024)];
-        for pass in 0..2 {
-            f.seek(SeekFrom::Start(0))
-                .map_err(|e| format!("seek failed on {}: {e}", path.display()))?;
-            let mut rem = len;
-            while rem > 0 {
-                let n = rem.min(buf.len());
-                if pass == 0 {
-                    getrandom::fill(&mut buf[..n])
-                        .map_err(|e| format!("getrandom shred failed: {e}"))?;
-                } else {
-                    buf[..n].fill(0);
-                }
-                f.write_all(&buf[..n])
-                    .map_err(|e| format!("shred write failed on {}: {e}", path.display()))?;
-                rem -= n;
-            }
-            f.sync_all()
-                .map_err(|e| format!("shred sync failed on {}: {e}", path.display()))?;
-        }
-    }
-    fs::remove_file(path).map_err(|e| format!("remove failed for {}: {e}", path.display()))?;
-    Ok(true)
-}
-
-fn shred_subtree_regular_files(root_dir: &Path, subtree_rel: &str) -> Result<usize, String> {
-    let base_path = root_dir.join(subtree_rel.trim_end_matches('/'));
-    let Ok(base_meta) = fs::symlink_metadata(&base_path) else {
-        return Ok(0);
-    };
-    if base_meta.file_type().is_symlink() || !base_meta.file_type().is_dir() {
-        return Ok(0);
-    }
-
-    let mut count = 0usize;
-    let mut stack = vec![(base_path, 0usize)];
-    while let Some((dir_path, depth)) = stack.pop() {
-        if depth >= 6 {
-            continue;
-        }
-        let entries = fs::read_dir(&dir_path)
-            .map_err(|e| format!("read_dir failed for {}: {e}", dir_path.display()))?;
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.file_type().is_dir() {
-                stack.push((p, depth + 1));
-            } else if meta.file_type().is_file() && shred_regular_file(&p)? {
-                count += 1;
-            }
-        }
-    }
-    Ok(count)
-}
-
-/// Overwrites (random + zero passes + sync) and unlinks all plaintext boot
-/// secrets and the one-time bootstrap marker under `root_dir`, leaving
-/// `elektrine-sealed-secrets.bin` and public network unit files untouched.
-pub fn shred_plaintext_secrets(root_dir: &Path) -> Result<usize, String> {
-    let mut shredded = 0usize;
-
-    for exact in EXACT_ALLOWLIST {
-        if shred_regular_file(&root_dir.join(exact))? {
-            shredded += 1;
-        }
-    }
-    for subtree in SUBTREE_ALLOWLIST {
-        shredded += shred_subtree_regular_files(root_dir, subtree)?;
-    }
-
-    if shred_regular_file(&root_dir.join(BOOTSTRAP_MARKER_FILE))? {
-        shredded += 1;
-    }
-    if shred_regular_file(&root_dir.join(BOOTSTRAP_MANIFEST_FILE))? {
-        shredded += 1;
-    }
-
-    Ok(shredded)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1453,14 +1016,20 @@ mod tests {
         .unwrap();
 
         let hw = fake_hw_key(0x11, 0xAA);
-        let vault_path = root.join("elektrine-sealed-secrets.bin");
-        let count = seal_directory_with_key(&src, &vault_path, &hw).expect("seal succeeds");
-        assert_eq!(count, 3);
+        let payload = collect_allowlisted_files(&src).expect("collect succeeds");
+        assert_eq!(payload.files.len(), 3);
 
-        let vault_bytes = fs::read(&vault_path).unwrap();
+        let vault_bytes =
+            encrypt_payload_with_key_and_domain(&payload, &hw, VaultDomain::Secrets).unwrap();
         assert!(!vault_bytes.windows(7).any(|w| w == b"secret1"));
 
-        let unsealed = unseal_to_directory_with_key(&vault_path, &dest, &hw).expect("unseal ok");
+        let unsealed = unseal_bytes_to_directory_with_key_and_domain(
+            &vault_bytes,
+            &dest,
+            &hw,
+            VaultDomain::Secrets,
+        )
+        .expect("unseal ok");
         assert_eq!(unsealed, 3);
         assert_eq!(
             fs::read(dest.join("opt/elektrine-mta/mta.env")).unwrap(),
@@ -1470,7 +1039,13 @@ mod tests {
 
         // Wrong measurement yields actionable measurement prefix mismatch diagnostic.
         let wrong_hw = fake_hw_key(0x22, 0xBB);
-        let err = unseal_to_directory_with_key(&vault_path, &dest, &wrong_hw).unwrap_err();
+        let err = unseal_bytes_to_directory_with_key_and_domain(
+            &vault_bytes,
+            &dest,
+            &wrong_hw,
+            VaultDomain::Secrets,
+        )
+        .unwrap_err();
         assert!(err.contains("measurement prefix aaaaaaaaaaaaaaaa"));
         assert!(err.contains("current guest is bbbbbbbbbbbbbbbb"));
 
@@ -1484,42 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn shred_removes_plaintext_secrets_while_preserving_vault_and_network() {
-        let root = temp_dir("shred");
-        fs::create_dir_all(root.join("opt/elektrine-mta")).unwrap();
-        fs::create_dir_all(root.join("var/lib/elektrine/dkim/example.com")).unwrap();
-        fs::create_dir_all(root.join("etc/systemd/network")).unwrap();
-        fs::write(root.join("opt/elektrine-mta/mta.env"), b"SECRET=1\n").unwrap();
-        fs::write(
-            root.join("var/lib/elektrine/dkim/example.com/dkim.json"),
-            b"{}",
-        )
-        .unwrap();
-        fs::write(root.join("elektrine-uki-seal-bootstrap"), b"").unwrap();
-        fs::write(root.join("elektrine-sealed-secrets.bin"), b"vault-data").unwrap();
-        fs::write(
-            root.join("etc/systemd/network/10-wan.network"),
-            b"[Network]\nDHCP=yes\n",
-        )
-        .unwrap();
-
-        let shredded = shred_plaintext_secrets(&root).expect("shred ok");
-        assert_eq!(shredded, 3);
-        assert!(!root.join("opt/elektrine-mta/mta.env").exists());
-        assert!(
-            !root
-                .join("var/lib/elektrine/dkim/example.com/dkim.json")
-                .exists()
-        );
-        assert!(!root.join("elektrine-uki-seal-bootstrap").exists());
-        assert!(root.join("elektrine-sealed-secrets.bin").exists());
-        assert!(root.join("etc/systemd/network/10-wan.network").exists());
-
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn refuses_symlinks_for_vault_and_secret_inputs() {
+    fn refuses_symlinks_for_secret_inputs() {
         let root = temp_dir("symlinks");
         let src = root.join("src");
         let secret = root.join("outside.txt");
@@ -1527,133 +1067,7 @@ mod tests {
         fs::write(&secret, b"outside").unwrap();
         symlink(&secret, src.join("etc/elektrine-maid-agent.env")).unwrap();
 
-        let hw = fake_hw_key(0x33, 0xCC);
-        let vault_path = root.join("elektrine-sealed-secrets.bin");
-        assert!(seal_directory_with_key(&src, &vault_path, &hw).is_err());
-
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn signed_bootstrap_manifest_verifies_exact_files_and_rejects_tampering() {
-        use ed25519_dalek::{Signer, SigningKey};
-
-        let root = temp_dir("signed_bootstrap");
-        let src = root.join("src");
-        fs::create_dir_all(src.join("opt/elektrine-mta")).unwrap();
-        fs::create_dir_all(src.join("etc/wireguard")).unwrap();
-        let mta_bytes = b"MONARCH_ORACLE_API_KEY=real\n";
-        let wg_bytes = b"[Interface]\nPrivateKey=abc\n";
-        fs::write(src.join("opt/elektrine-mta/mta.env"), mta_bytes).unwrap();
-        fs::write(src.join("etc/wireguard/wg-mesh.conf"), wg_bytes).unwrap();
-
-        let signing_key = SigningKey::from_bytes(&[0x42u8; 32]);
-        let pubkey_path = root.join("uki-bootstrap-pubkey.ed25519");
-        fs::write(
-            &pubkey_path,
-            format!(
-                "{}\n",
-                BASE64.encode(signing_key.verifying_key().as_bytes())
-            ),
-        )
-        .unwrap();
-
-        let pairs = vec![
-            (
-                "opt/elektrine-mta/mta.env".to_string(),
-                HEXLOWER.encode(blake3::hash(mta_bytes).as_bytes()),
-            ),
-            (
-                "etc/wireguard/wg-mesh.conf".to_string(),
-                HEXLOWER.encode(blake3::hash(wg_bytes).as_bytes()),
-            ),
-        ];
-        let future_exp = current_unix_secs() + 3600;
-        let canonical = bootstrap_manifest_canonical_payload_with_meta(
-            &pairs,
-            None,
-            Some(future_exp),
-            None,
-        );
-        let sig = signing_key.sign(canonical.as_bytes());
-        let manifest = SignedBootstrapManifest {
-            version: BOOTSTRAP_MANIFEST_VERSION.to_string(),
-            node_id: None,
-            expires_at: Some(future_exp),
-            uki_measurement: None,
-            files: pairs
-                .clone()
-                .into_iter()
-                .map(|(path, blake3)| SignedBootstrapFile { path, blake3 })
-                .collect(),
-            signature: BASE64.encode(&sig.to_bytes()),
-        };
-        let manifest_path = src.join(BOOTSTRAP_MANIFEST_FILE);
-        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-
-        let count = verify_signed_bootstrap_manifest(&src, &manifest_path, &pubkey_path)
-            .expect("valid signed bootstrap manifest verifies");
-        assert_eq!(count, 2);
-
-        // Non-expiring manifest (missing expires_at) MUST fail closed.
-        let non_expiring_canonical = bootstrap_manifest_canonical_payload(&pairs);
-        let non_expiring_sig = signing_key.sign(non_expiring_canonical.as_bytes());
-        let non_expiring_manifest = SignedBootstrapManifest {
-            version: BOOTSTRAP_MANIFEST_VERSION.to_string(),
-            node_id: None,
-            expires_at: None,
-            uki_measurement: None,
-            files: pairs
-                .into_iter()
-                .map(|(path, blake3)| SignedBootstrapFile { path, blake3 })
-                .collect(),
-            signature: BASE64.encode(&non_expiring_sig.to_bytes()),
-        };
-        let non_expiring_path = root.join("non-expiring.sig.json");
-        fs::write(
-            &non_expiring_path,
-            serde_json::to_vec(&non_expiring_manifest).unwrap(),
-        )
-        .unwrap();
-        let err =
-            verify_signed_bootstrap_manifest(&src, &non_expiring_path, &pubkey_path).unwrap_err();
-        assert!(err.contains("missing required expires_at"));
-
-        // Tampering with a secret file must fail closed.
-        fs::write(
-            src.join("opt/elektrine-mta/mta.env"),
-            b"MONARCH_ORACLE_API_KEY=rogue\n",
-        )
-        .unwrap();
-        assert!(verify_signed_bootstrap_manifest(&src, &manifest_path, &pubkey_path).is_err());
-
-        // Restore original file, add an extra unsigned secret -> must fail closed.
-        fs::write(src.join("opt/elektrine-mta/mta.env"), mta_bytes).unwrap();
-        fs::create_dir_all(src.join("opt/elektrine/certs")).unwrap();
-        fs::write(
-            src.join("opt/elektrine/certs/elektrine.com.key.pem"),
-            b"EXTRA",
-        )
-        .unwrap();
-        assert!(verify_signed_bootstrap_manifest(&src, &manifest_path, &pubkey_path).is_err());
-        fs::remove_file(src.join("opt/elektrine/certs/elektrine.com.key.pem")).unwrap();
-
-        // Wrong pubkey must fail closed.
-        let other_key = SigningKey::from_bytes(&[0x99u8; 32]);
-        let wrong_pubkey_path = root.join("wrong-pubkey.ed25519");
-        fs::write(
-            &wrong_pubkey_path,
-            BASE64.encode(other_key.verifying_key().as_bytes()),
-        )
-        .unwrap();
-        assert!(
-            verify_signed_bootstrap_manifest(&src, &manifest_path, &wrong_pubkey_path).is_err()
-        );
-
-        // Shredding plaintext secrets also removes the bootstrap signature manifest.
-        let shredded = shred_plaintext_secrets(&src).expect("shred ok");
-        assert_eq!(shredded, 3);
-        assert!(!manifest_path.exists());
+        assert!(collect_allowlisted_files(&src).is_err());
 
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1770,117 +1184,5 @@ mod tests {
             decrypt_payload_with_key_and_domain(&legacy_blob, &hw, VaultDomain::KtWitnessState)
                 .is_err()
         );
-    }
-
-    #[test]
-    fn signed_bootstrap_manifest_validates_node_id_expires_at_and_uki_measurement() {
-        use ed25519_dalek::{Signer, SigningKey};
-
-        let root = temp_dir("signed_bootstrap_meta");
-        let src = root.join("src");
-        fs::create_dir_all(src.join("run/elektrine")).unwrap();
-        let node_env_bytes = b"NODE_PUBLIC_ID=nod_deadbeef1234\n";
-        fs::write(src.join("run/elektrine/node.env"), node_env_bytes).unwrap();
-
-        let signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
-        let pubkey_path = root.join("uki-bootstrap-pubkey.ed25519");
-        fs::write(
-            &pubkey_path,
-            BASE64.encode(signing_key.verifying_key().as_bytes()),
-        )
-        .unwrap();
-
-        let meas = [0xABu8; 48];
-        let meas_hex = HEXLOWER.encode(&meas);
-        let pairs = vec![(
-            "run/elektrine/node.env".to_string(),
-            HEXLOWER.encode(blake3::hash(node_env_bytes).as_bytes()),
-        )];
-        let canonical = bootstrap_manifest_canonical_payload_with_meta(
-            &pairs,
-            Some("nod_deadbeef1234"),
-            Some(2_000_000_000),
-            Some(&meas_hex),
-        );
-        let sig = signing_key.sign(canonical.as_bytes());
-        let manifest = SignedBootstrapManifest {
-            version: BOOTSTRAP_MANIFEST_VERSION.to_string(),
-            node_id: Some("nod_deadbeef1234".to_string()),
-            expires_at: Some(2_000_000_000),
-            uki_measurement: Some(meas_hex),
-            files: pairs
-                .into_iter()
-                .map(|(path, blake3)| SignedBootstrapFile { path, blake3 })
-                .collect(),
-            signature: BASE64.encode(&sig.to_bytes()),
-        };
-        let manifest_path = root.join("manifest.sig.json");
-        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-
-        assert!(
-            verify_signed_bootstrap_manifest_with_context(
-                &src,
-                &manifest_path,
-                &pubkey_path,
-                Some("nod_deadbeef1234"),
-                Some(&meas),
-                1_999_999_000,
-            )
-            .is_ok()
-        );
-
-        // Expired manifest MUST fail closed.
-        assert!(
-            verify_signed_bootstrap_manifest_with_context(
-                &src,
-                &manifest_path,
-                &pubkey_path,
-                Some("nod_deadbeef1234"),
-                Some(&meas),
-                2_000_000_001,
-            )
-            .is_err()
-        );
-
-        // Hypervisor RTC rollback behind minimum safe epoch MUST fail closed.
-        let rtc_err = verify_signed_bootstrap_manifest_with_context(
-            &src,
-            &manifest_path,
-            &pubkey_path,
-            Some("nod_deadbeef1234"),
-            Some(&meas),
-            1_500_000_000,
-        )
-        .unwrap_err();
-        assert!(rtc_err.contains("minimum safe epoch"), "{rtc_err}");
-
-        // Mismatched UKI launch measurement MUST fail closed.
-        let wrong_meas = [0xCDu8; 48];
-        assert!(
-            verify_signed_bootstrap_manifest_with_context(
-                &src,
-                &manifest_path,
-                &pubkey_path,
-                Some("nod_deadbeef1234"),
-                Some(&wrong_meas),
-                1_999_999_000,
-            )
-            .is_err()
-        );
-
-        // Mismatched node_id MUST fail closed.
-        assert!(
-            verify_signed_bootstrap_manifest_with_context(
-                &src,
-                &manifest_path,
-                &pubkey_path,
-                Some("nod_other_node"),
-                Some(&meas),
-                1_999_999_000,
-            )
-            .is_err()
-        );
-
-        fs::remove_dir_all(&root).unwrap();
     }
 }

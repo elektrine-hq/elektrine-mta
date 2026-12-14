@@ -4,7 +4,6 @@ use std::fs;
 use std::io::BufReader;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use mta_inbound::attestation::{AttestationIdentity, spawn_attestation_heartbeat};
@@ -268,27 +267,19 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         "MTA_API_KEY",
         "PHOENIX_API_KEY",
     ]);
-    let rspamd_socket_path = env::var("ELEKTRINE_RSPAMD_SOCKET")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
     let require_starttls_port25 = env::var("ELEKTRINE_REQUIRE_STARTTLS_PORT25")
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false);
 
     let tls_acceptor = build_mx_tls_acceptor(certs, priv_key)?;
-    let builtin_filter = if rspamd_socket_path.is_none() {
-        let filter_cfg = mta_filter::FilterConfig::from_env(mx_hostname.clone());
-        if filter_cfg.mode == mta_filter::FilterMode::Off {
-            None
-        } else {
-            Some(Arc::new(
-                mta_filter::MailFilter::new(filter_cfg)
-                    .map_err(|e| format!("failed to initialize builtin mta-filter: {e}"))?,
-            ))
-        }
-    } else {
+    let filter_cfg = mta_filter::FilterConfig::from_env(mx_hostname.clone());
+    let builtin_filter = if filter_cfg.mode == mta_filter::FilterMode::Off {
         None
+    } else {
+        Some(Arc::new(
+            mta_filter::MailFilter::new(filter_cfg)
+                .map_err(|e| format!("failed to initialize builtin mta-filter: {e}"))?,
+        ))
     };
 
     let mut cfg = PhoenixBridgeConfig::new(
@@ -297,7 +288,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         phoenix_api_key,
         outbound_http_url,
         outbound_api_key,
-        rspamd_socket_path,
         require_starttls_port25,
         primary_domains,
     )?

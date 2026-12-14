@@ -53,7 +53,6 @@ async fn seal_key_multi_rcpt_unseal_410_rotation_and_delay() {
         dkim_dir: None,
         legacy_dkim_dirs: Vec::new(),
         default_dkim_selector: "default".into(),
-        rspamd_socket_path: None,
         dns_servers: Vec::new(),
         dnssec_validate: false,
         bind_ipv4: None,

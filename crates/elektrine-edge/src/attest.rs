@@ -374,13 +374,11 @@ pub fn load_tls_spki_sha256(
         return Some(spki);
     }
     if let Some(dir) = platform_cert_dir {
-        for candidate in ["acme-leaf.crt", "fullchain.pem"] {
-            let path = dir.join(candidate);
-            if let Ok(pem) = fs::read_to_string(path)
-                && let Some(spki) = spki_sha256_from_pem(&pem)
-            {
-                return Some(spki);
-            }
+        let path = dir.join("acme-leaf.crt");
+        if let Ok(pem) = fs::read_to_string(path)
+            && let Some(spki) = spki_sha256_from_pem(&pem)
+        {
+            return Some(spki);
         }
     }
     None

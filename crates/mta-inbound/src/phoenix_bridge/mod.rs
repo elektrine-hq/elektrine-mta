@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::IpAddr;
-use std::path::PathBuf;
 use std::sync::atomic::{Ordering, compiler_fence};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,7 +20,7 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -158,8 +157,6 @@ pub struct PhoenixBridgeConfig {
     pub phoenix_api_key: Arc<Zeroizing<String>>,
     pub outbound_http_url: Option<String>,
     pub outbound_api_key: Option<Arc<Zeroizing<String>>>,
-    pub rspamd_socket_path: Option<PathBuf>,
-    pub rspamd_fail_open: bool,
     pub builtin_filter: Option<Arc<mta_filter::MailFilter>>,
     pub require_starttls_port25: bool,
     pub primary_domains: HashSet<String>,
@@ -198,7 +195,6 @@ impl PhoenixBridgeConfig {
         phoenix_api_key: String,
         outbound_http_url: Option<String>,
         outbound_api_key: Option<String>,
-        rspamd_socket_path: Option<PathBuf>,
         require_starttls_port25: bool,
         primary_domains: HashSet<String>,
     ) -> Result<Self, AirlockError> {
@@ -294,20 +290,12 @@ impl PhoenixBridgeConfig {
             .map(|secs| secs.saturating_mul(1_000))
             .unwrap_or(DEFAULT_KT_MAX_FUTURE_SKEW_MS);
 
-        let rspamd_fail_open = std::env::var("ELEKTRINE_RSPAMD_FAIL_OPEN")
-            .ok()
-            .is_some_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            });
-
         Ok(Self {
             mx_hostname,
             phoenix_base_url: phoenix_base_url.trim_end_matches('/').to_string(),
             phoenix_api_key: Arc::new(Zeroizing::new(phoenix_api_key)),
             outbound_http_url: outbound_http_url.map(|u| u.trim_end_matches('/').to_string()),
             outbound_api_key: outbound_api_key.map(|k| Arc::new(Zeroizing::new(k))),
-            rspamd_socket_path,
-            rspamd_fail_open,
             builtin_filter: None,
             require_starttls_port25,
             primary_domains,
@@ -356,11 +344,6 @@ impl PhoenixBridgeConfig {
 
     pub fn with_require_edge_seal(mut self, require: bool) -> Self {
         self.require_edge_seal = require;
-        self
-    }
-
-    pub fn with_rspamd_fail_open(mut self, fail_open: bool) -> Self {
-        self.rspamd_fail_open = fail_open;
         self
     }
 

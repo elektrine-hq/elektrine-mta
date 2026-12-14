@@ -14,7 +14,6 @@ pub enum AirlockError {
     UnauthorizedSender550,
     SmtpProtocol(&'static str),
     Crypto(CoreError),
-    RspamdIpc(io::Error),
     Io(io::Error),
 }
 
@@ -30,7 +29,7 @@ impl std::fmt::Display for AirlockError {
             Self::TlsConfig(msg) => write!(f, "TLS configuration error: {msg}"),
             Self::SpamRejected554 { score } => write!(
                 f,
-                "SMTP 554 5.7.1 Message rejected by Rspamd policy (score {score})"
+                "SMTP 554 5.7.1 Message rejected by spam filter policy (score {score})"
             ),
             Self::MessageTooLarge552 => {
                 f.write_str("SMTP 552 5.3.4 Message exceeds maximum size limit")
@@ -40,7 +39,6 @@ impl std::fmt::Display for AirlockError {
             ),
             Self::SmtpProtocol(msg) => write!(f, "SMTP protocol syntax/framing error: {msg}"),
             Self::Crypto(e) => write!(f, "cryptographic sealing error: {e}"),
-            Self::RspamdIpc(e) => write!(f, "Rspamd IPC socket error: {e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
         }
     }

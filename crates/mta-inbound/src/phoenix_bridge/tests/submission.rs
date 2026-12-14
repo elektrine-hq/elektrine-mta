@@ -11,7 +11,6 @@ async fn port25_disables_auth_even_under_tls() {
             "test-mta-key".into(),
             None,
             None,
-            None,
             false,
             primary,
         )
@@ -203,7 +202,6 @@ async fn submission_enforces_auth_cap_and_sender_ownership() {
             "test-mta-key".into(),
             Some(format!("http://{outbound_addr}")),
             Some("test-outbound-token".into()),
-            None,
             false,
             primary,
         )
@@ -430,7 +428,7 @@ fn spf_dkim_alignment_and_obs_fws_from_detection() {
         b"From: Admin <admin@elektrine.com>\r\nTo: victim@elektrine.com\r\nSubject: Urgent\r\n\r\nHi\r\n",
     );
 
-    let unaligned_spf = RspamdVerdict {
+    let unaligned_spf = FilterVerdict {
         ran: true,
         spf: Some("pass".into()),
         dkim: None,
@@ -449,7 +447,7 @@ fn spf_dkim_alignment_and_obs_fws_from_detection() {
         "unaligned SPF pass on external MAIL FROM must still flag spoofed local From:"
     );
 
-    let unaligned_dkim = RspamdVerdict {
+    let unaligned_dkim = FilterVerdict {
         ran: true,
         spf: None,
         dkim: Some("pass".into()),
@@ -471,7 +469,7 @@ fn spf_dkim_alignment_and_obs_fws_from_detection() {
     let display_spoof = parse_rfc5322_for_phoenix(
         b"From: \"admin@elektrine.com\" <b@attacker.example>\r\nTo: victim@elektrine.com\r\n\r\nHi\r\n",
     );
-    let attacker_dmarc_pass = RspamdVerdict {
+    let attacker_dmarc_pass = FilterVerdict {
         ran: true,
         spf: Some("pass".into()),
         dkim: Some("pass".into()),
@@ -497,15 +495,10 @@ fn spf_dkim_alignment_and_obs_fws_from_detection() {
         &hosted,
         &unaligned_spf,
     ));
-    let aligned_dkim_json = json!({
-        "symbols": {
-            "R_DKIM_ALLOW": { "options": ["sub.elektrine.com:s=sel1"] }
-        }
-    });
-    let aligned_dkim = RspamdVerdict {
+    let aligned_dkim = FilterVerdict {
         ran: true,
         dkim: Some("pass".into()),
-        dkim_domains: extract_rspamd_dkim_domains(&aligned_dkim_json),
+        dkim_domains: vec!["sub.elektrine.com".into()],
         ..Default::default()
     };
     assert_eq!(aligned_dkim.dkim_domains, vec!["sub.elektrine.com"]);
@@ -516,7 +509,7 @@ fn spf_dkim_alignment_and_obs_fws_from_detection() {
         &hosted,
         &aligned_dkim,
     ));
-    let dmarc_pass = RspamdVerdict {
+    let dmarc_pass = FilterVerdict {
         ran: true,
         dmarc: Some("pass".into()),
         ..Default::default()
@@ -540,8 +533,7 @@ fn spf_dkim_alignment_and_obs_fws_from_detection() {
 }
 
 #[tokio::test]
-async fn smtp_rejects_multi_from_and_flags_unaligned_spf() {
-    use tokio::net::UnixListener;
+async fn smtp_rejects_multi_from_and_flags_unauthenticated_local_from() {
     use tokio::sync::Mutex;
 
     let mvk = elektrine_core::MasterVaultKey::generate().unwrap();
@@ -549,28 +541,6 @@ async fn smtp_rejects_multi_from_and_flags_unaligned_spf() {
     let (pq_pk, _pq_sk) = mvk.derive_epoch_kem_keypair(epoch).unwrap();
     let pq_x_b64 = BASE64.encode(&pq_pk.x25519_pk);
     let pq_ek_b64 = BASE64.encode(&pq_pk.mlkem768_ek);
-
-    let mut sock_rand = [0u8; 8];
-    getrandom::fill(&mut sock_rand).unwrap();
-    let rspamd_sock =
-        std::env::temp_dir().join(format!("rspamd-h11-{}.sock", u64::from_le_bytes(sock_rand)));
-    let _ = std::fs::remove_file(&rspamd_sock);
-    let rspamd_listener = UnixListener::bind(&rspamd_sock).unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = rspamd_listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let _ = s.read(&mut buf).await;
-                let body = r#"{"action":"no action","score":0.1,"symbols":{"R_SPF_ALLOW":{"options":["attacker.example"]}}}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = s.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
 
     let phoenix_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let phoenix_addr = phoenix_listener.local_addr().unwrap();
@@ -656,7 +626,6 @@ async fn smtp_rejects_multi_from_and_flags_unaligned_spf() {
             "test-key".into(),
             None,
             None,
-            Some(rspamd_sock.clone()),
             false,
             primary,
         )
@@ -749,14 +718,11 @@ async fn smtp_rejects_multi_from_and_flags_unaligned_spf() {
     let posts = captured.lock().await.clone();
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0]["mta_edge_sealed"], json!(true));
-    assert_eq!(posts[0]["spf"], json!("pass"));
     assert_eq!(
         posts[0]["from_domain_local_unauthenticated"],
         json!(true),
-        "edge-sealed webhook must preserve from_domain_local_unauthenticated=true on unaligned SPF"
+        "edge-sealed webhook must preserve from_domain_local_unauthenticated=true on unauthenticated local From"
     );
-
-    let _ = std::fs::remove_file(&rspamd_sock);
 }
 
 #[tokio::test]
@@ -781,7 +747,6 @@ async fn submission_blocks_rfc2047_display_injection_strips_outbound_ip_and_rest
         "mx.elektrine.com".into(),
         "http://127.0.0.1:9".into(),
         "k".into(),
-        None,
         None,
         None,
         false,
@@ -919,7 +884,6 @@ async fn submission_blocks_rfc2047_display_injection_strips_outbound_ip_and_rest
             "k".into(),
             Some(format!("http://{outbound_addr}")),
             Some("out-key".into()),
-            None,
             false,
             primary2,
         )

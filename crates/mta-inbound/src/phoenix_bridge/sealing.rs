@@ -526,7 +526,7 @@ pub(crate) fn compute_from_domain_local_unauthenticated(
     parsed: &ParsedInboundMime,
     mail_from: &str,
     hosted_domains: &HashSet<String>,
-    rspamd: &RspamdVerdict,
+    filter: &FilterVerdict,
 ) -> bool {
     if !auth_user_empty || hosted_domains.is_empty() {
         return false;
@@ -540,15 +540,15 @@ pub(crate) fn compute_from_domain_local_unauthenticated(
         return true;
     }
 
-    let spf_passed = rspamd
+    let spf_passed = filter
         .spf
         .as_deref()
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("pass"));
-    let dkim_passed = rspamd
+    let dkim_passed = filter
         .dkim
         .as_deref()
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("pass"));
-    let dmarc_passed = rspamd
+    let dmarc_passed = filter
         .dmarc
         .as_deref()
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("pass"));
@@ -597,7 +597,7 @@ pub(crate) fn compute_from_domain_local_unauthenticated(
                 .as_deref()
                 .is_some_and(|mf_dom| domains_align_relaxed(mf_dom, hdom));
         let aligned_dkim = dkim_passed
-            && rspamd
+            && filter
                 .dkim_domains
                 .iter()
                 .any(|dd| domains_align_relaxed(dd, hdom));
@@ -608,7 +608,7 @@ pub(crate) fn compute_from_domain_local_unauthenticated(
 
     if mail_from_hosted && let Some(ref mf_dom) = mf_dom_opt {
         let aligned_dkim_for_mf = dkim_passed
-            && rspamd
+            && filter
                 .dkim_domains
                 .iter()
                 .any(|dd| domains_align_relaxed(dd, mf_dom));

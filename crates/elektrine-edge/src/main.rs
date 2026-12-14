@@ -9,9 +9,7 @@ use elektrine_edge::attest::{load_tls_spki_sha256, EdgeRuntimeIdentity};
 use elektrine_edge::cache::DEFAULT_CACHE_MAX_BYTES;
 use elektrine_edge::config_sync::{
     is_bundle_expired, verify_config_bundle_response_with_keys,
-    verify_platform_cert_response_with_keys, write_platform_acme_caddy_snippet,
-    write_platform_cert_and_caddy_snippet, ConfigBundle, EdgeMetrics, OriginTable,
-    PlatformCertBundle,
+    write_platform_acme_caddy_snippet, ConfigBundle, EdgeMetrics, OriginTable,
 };
 use elektrine_edge::ech::load_validated_ech_b64;
 use elektrine_edge::masque::{serve_masque_udp_listener, MasqueConfig};
@@ -314,20 +312,12 @@ async fn async_main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "elektrine.com".to_string());
-    let platform_cert_acme_ram = env::var("EDGE_DISABLE_SHARED_PLATFORM_CERT")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
-        || env::var("EDGE_PLATFORM_CERT_MODE")
-            .map(|v| v.trim().eq_ignore_ascii_case("acme_ram"))
-            .unwrap_or(false);
-    if platform_cert_acme_ram
-        && let Some(ref cert_dir) = platform_cert_dir
-    {
+    if let Some(ref cert_dir) = platform_cert_dir {
         if let Err(err) = write_platform_acme_caddy_snippet(cert_dir, &platform_cert_domain) {
             eprintln!("ERROR: [elektrine-edge] failed writing ACME-in-RAM platform snippet: {err}");
         } else {
             eprintln!(
-                "elektrine-edge platform TLS mode=acme_ram (domain={platform_cert_domain}; shared platform-cert sync disabled)"
+                "elektrine-edge platform TLS mode=acme_ram (domain={platform_cert_domain})"
             );
         }
     }
@@ -375,9 +365,7 @@ async fn async_main() {
                 .to_string();
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last_cert_etag: Option<String> = None;
             let mut last_config_exp_unix: Option<u64> = None;
-            let mut last_cert_exp_unix: Option<u64> = None;
             let mut warned_cp_loop = false;
             let mut warned_unsigned_dev = false;
             let mut warned_unsigned_reject = false;
@@ -554,110 +542,6 @@ async fn async_main() {
                             *guard = new_table;
                             if let Some(curr) = bundle_exp_unix {
                                 last_config_exp_unix = Some(curr);
-                            }
-                        }
-                    }
-                }
-
-                if !platform_cert_acme_ram
-                    && let Some(ref cert_dir) = platform_cert_dir_cloned
-                {
-                    let mut cert_headers =
-                        vec![("authorization".to_string(), format!("Bearer {}", *token))];
-                    if let Some(ref etag) = last_cert_etag {
-                        cert_headers.push(("if-none-match".to_string(), format!("\"{etag}\"")));
-                    }
-                    if let Ok(Ok(resp)) = tokio::time::timeout(
-                        CONTROL_PLANE_REQ_TIMEOUT,
-                        forward_http(
-                            &tls,
-                            cp_url.trim_end_matches('/'),
-                            "GET",
-                            "/_edge/site/v1/platform-cert",
-                            &host_header,
-                            &cert_headers,
-                            &[],
-                        ),
-                    )
-                    .await
-                        && resp.status == 200
-                        && let Ok(cert_bundle) =
-                            serde_json::from_slice::<PlatformCertBundle>(&resp.body)
-                    {
-                        let cert_now_unix = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let cert_sig_ok = if has_any_config_verify_key {
-                            match verify_platform_cert_response_with_keys(
-                                &cert_bundle,
-                                &resp.body,
-                                &resp.headers,
-                                site_hmac_secret.as_ref(),
-                                &control_plane_ed25519_pubkeys,
-                                expected_site_id,
-                                cert_now_unix,
-                            ) {
-                                Ok(()) => true,
-                                Err(err) => {
-                                    eprintln!(
-                                        "ERROR: [elektrine-edge] rejected platform cert bundle: {err}"
-                                    );
-                                    false
-                                }
-                            }
-                        } else if require_signed_config {
-                            if !warned_unsigned_reject {
-                                warned_unsigned_reject = true;
-                                eprintln!(
-                                    "ERROR: [elektrine-edge] refusing unsigned origin config/cert: EDGE_REQUIRE_SIGNED_CONFIG is enabled but neither EDGE_SITE_HMAC_SECRET nor EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX is configured"
-                                );
-                            }
-                            false
-                        } else if expected_site_id.is_some_and(|id| cert_bundle.site_id != id) {
-                            eprintln!(
-                                "ERROR: [elektrine-edge] rejected platform cert bundle: site_id mismatch (got {})",
-                                cert_bundle.site_id
-                            );
-                            false
-                        } else if cert_bundle
-                            .exp
-                            .as_deref()
-                            .is_none_or(|e| is_bundle_expired(e, cert_now_unix))
-                        {
-                            eprintln!(
-                                "ERROR: [elektrine-edge] rejected expired or missing-exp platform cert bundle"
-                            );
-                            false
-                        } else {
-                            if !warned_unsigned_dev {
-                                warned_unsigned_dev = true;
-                                eprintln!(
-                                    "WARNING: [elektrine-edge] accepting unsigned origin config/cert in dev mode (set EDGE_SITE_HMAC_SECRET / EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX or EDGE_PRODUCTION=1 to enforce signed config)"
-                                );
-                            }
-                            true
-                        };
-                        let cert_exp_unix = cert_bundle
-                            .exp
-                            .as_deref()
-                            .and_then(elektrine_edge::config_sync::parse_exp_unix);
-                        if cert_sig_ok {
-                            if let (Some(prev), Some(curr)) = (last_cert_exp_unix, cert_exp_unix)
-                                && curr < prev
-                            {
-                                eprintln!(
-                                    "ERROR: [elektrine-edge] rejected rolled-back platform cert bundle (exp={curr} < last={prev})"
-                                );
-                            } else if let Err(err) =
-                                write_platform_cert_and_caddy_snippet(cert_dir, &cert_bundle)
-                            {
-                                eprintln!("elektrine-edge platform cert write failed: {err}");
-                            } else {
-                                last_cert_etag = Some(cert_bundle.etag);
-                                if let Some(curr) = cert_exp_unix {
-                                    last_cert_exp_unix = Some(curr);
-                                }
                             }
                         }
                     }
