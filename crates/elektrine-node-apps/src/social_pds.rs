@@ -22,11 +22,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::atproto::{cid_to_string, encode_bsky_post_record, export_repo_car};
+use crate::atproto::{
+    cid_to_string, encode_bsky_post_record, export_repo_car, generate_p256_keypair,
+};
 use crate::http::{HttpRequest, HttpResponse, serve};
 use crate::ssrf::{parse_https_url, safe_https_get, safe_https_post};
 use crate::storage::{RetentionMode, SealedStoreConfig, encrypt_export_snapshot};
-use crate::theme::{STRICT_HTML_CSP, ThemeConfig, escape_html};
+use crate::theme::{ThemeConfig, escape_html};
 use crate::timefmt::{format_http_date, format_rfc3339, parse_http_date, unix_now};
 
 const MAX_REPLAY_KEYS: usize = 4096;
@@ -54,6 +56,10 @@ pub struct SocialIdentity {
     pub ed25519_public_b64: String,
     pub rsa_private_pkcs8_b64: String,
     pub rsa_public_pem: String,
+    #[serde(default)]
+    pub p256_private_pkcs8_b64: String,
+    #[serde(default)]
+    pub p256_public_multibase: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +82,7 @@ pub struct SocialPersistedState {
 pub struct SocialPdsRuntime {
     pub domain: String,
     pub handle_domain: String,
+    pub profile_url: String,
     pub admin_token: String,
     pub atproto_relay_url: Option<String>,
     pub retention: RetentionMode,
@@ -121,8 +128,7 @@ impl SocialPdsRuntime {
         let store = SealedStoreConfig::from_env("social-pds");
         let env_theme = std::env::var("NODE_THEME_JSON")
             .ok()
-            .and_then(|raw| serde_json::from_str::<ThemeConfig>(&raw).ok())
-            .map(ThemeConfig::sanitized);
+            .and_then(|raw| ThemeConfig::from_json_str(&raw).ok());
 
         Self::new(
             domain,
@@ -148,7 +154,15 @@ impl SocialPdsRuntime {
         env_theme: Option<ThemeConfig>,
     ) -> Result<Self, String> {
         let retention = store.retention;
-        let identity = if let Some(saved) = store.load_json::<SocialIdentity>("identity.json") {
+        let identity = if let Some(mut saved) = store.load_json::<SocialIdentity>("identity.json") {
+            if saved.p256_private_pkcs8_b64.is_empty() || saved.p256_public_multibase.is_empty() {
+                let (p256_pkcs8, p256_multibase) = generate_p256_keypair()?;
+                saved.p256_private_pkcs8_b64 = BASE64.encode(&p256_pkcs8);
+                saved.p256_public_multibase = p256_multibase;
+                if retention == RetentionMode::SealedNvme {
+                    let _ = store.save_json("identity.json", &saved, true);
+                }
+            }
             saved
         } else {
             let mut seed = [0u8; 32];
@@ -162,6 +176,8 @@ impl SocialPdsRuntime {
                 .to_pkcs8_der()
                 .map_err(|e| format!("RSA PKCS#8 encode failed: {e}"))?;
 
+            let (p256_pkcs8, p256_multibase) = generate_p256_keypair()?;
+
             let id = SocialIdentity {
                 handle: sanitize_handle(&handle),
                 did: format!("did:web:{handle_domain}"),
@@ -169,6 +185,8 @@ impl SocialPdsRuntime {
                 ed25519_public_b64: BASE64URL_NOPAD.encode(sk.verifying_key().as_bytes()),
                 rsa_private_pkcs8_b64: BASE64.encode(pkcs8_der.as_bytes()),
                 rsa_public_pem: rsa_pub_pem,
+                p256_private_pkcs8_b64: BASE64.encode(&p256_pkcs8),
+                p256_public_multibase: p256_multibase,
             };
             if retention == RetentionMode::SealedNvme {
                 let _ = store.save_json("identity.json", &id, true);
@@ -209,9 +227,16 @@ impl SocialPdsRuntime {
             .filter(|s| s.starts_with("https://"))
             .or_else(|| Some("https://bsky.network".to_string()));
 
+        let profile_url = std::env::var("SOCIAL_PDS_PROFILE_URL")
+            .ok()
+            .map(|u| u.trim().to_string())
+            .filter(|u| u.starts_with("https://") && !u.contains('\r') && !u.contains('\n'))
+            .unwrap_or_else(|| format!("https://elektrine.com/@{}", identity.handle));
+
         Ok(Self {
             domain,
             handle_domain,
+            profile_url,
             admin_token,
             atproto_relay_url,
             retention,
@@ -686,6 +711,7 @@ impl SocialPdsRuntime {
                         "preferredUsername": self.identity.handle,
                         "name": st.theme.title,
                         "summary": st.theme.tagline,
+                        "url": self.profile_url,
                         "inbox": format!("https://{}{}", self.domain, inbox_path),
                         "outbox": format!("https://{}{}", self.domain, outbox_path),
                         "followers": format!("https://{}{}", self.domain, followers_path),
@@ -764,14 +790,17 @@ impl SocialPdsRuntime {
             ("GET", "/.well-known/did.json") => HttpResponse::json(
                 200,
                 &serde_json::json!({
-                    "@context": ["https://www.w3.org/ns/did/v1"],
+                    "@context": [
+                        "https://www.w3.org/ns/did/v1",
+                        "https://w3id.org/security/multikey/v1"
+                    ],
                     "id": self.identity.did,
                     "alsoKnownAs": [format!("at://{}", self.handle_domain)],
                     "verificationMethod": [{
                         "id": format!("{}#atproto", self.identity.did),
                         "type": "Multikey",
                         "controller": self.identity.did,
-                        "publicKeyMultibase": format!("z{}", self.identity.ed25519_public_b64)
+                        "publicKeyMultibase": self.identity.p256_public_multibase
                     }],
                     "service": [{
                         "id": "#atproto_pds",
@@ -821,7 +850,8 @@ impl SocialPdsRuntime {
                 HttpResponse::json(200, &serde_json::json!({"records": records}))
             }
             ("GET", "/xrpc/com.atproto.sync.getRepo") => {
-                let Ok(sk) = self.ed25519_signing_key() else {
+                let Ok(p256_pkcs8) = BASE64.decode(self.identity.p256_private_pkcs8_b64.as_bytes())
+                else {
                     return HttpResponse::json(500, &serde_json::json!({"error": "InternalError"}));
                 };
                 let st = self.state.read().unwrap();
@@ -832,7 +862,11 @@ impl SocialPdsRuntime {
                     .map(|p| (p.rkey.clone(), p.content.clone(), p.created_at.clone()))
                     .collect();
                 let rev = format!("{:x}", unix_now());
-                let (_commit_cid, car_bytes) = export_repo_car(&self.identity.did, &rev, &sk, &recs);
+                let Ok((_commit_cid, car_bytes)) =
+                    export_repo_car(&self.identity.did, &rev, &p256_pkcs8, &recs)
+                else {
+                    return HttpResponse::json(500, &serde_json::json!({"error": "InternalError"}));
+                };
                 HttpResponse::text(200, "application/vnd.ipld.car", car_bytes)
             }
             ("POST", "/xrpc/com.atproto.repo.createRecord") => {
@@ -945,9 +979,8 @@ impl SocialPdsRuntime {
                 if !crate::http::verify_signed_admin_request_now(&self.admin_token, &req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
-                match serde_json::from_slice::<ThemeConfig>(&req.body) {
-                    Ok(theme) => {
-                        let clean = theme.sanitized();
+                match ThemeConfig::from_json_slice(&req.body) {
+                    Ok(clean) => {
                         let mut st = self.state.write().unwrap();
                         st.theme = clean.clone();
                         let _ = self.store.save_json("state.json", &*st, false);
@@ -1013,136 +1046,43 @@ impl SocialPdsRuntime {
                 let st = self.state.read().unwrap();
                 HttpResponse::css(200, st.theme.render_css())
             }
-            ("GET", "/app.js") => HttpResponse::text(
-                200,
-                "application/javascript; charset=utf-8",
-                SOCIAL_APP_JS.as_bytes(),
-            ),
             ("GET", "/") | ("GET", _) if req.path == "/" || req.path == profile_path => {
-                let st = self.state.read().unwrap();
-                let badge = if self.sev_snp_attested {
-                    format!("Verified SEV-SNP · AP + ATProto · {}", st.theme.layout)
-                } else {
-                    format!("AP + ATProto PDS · {}", st.theme.layout)
-                };
-                let body = self.render_posts_for_layout(&st);
-                let html = st.theme.render_page(&st.theme.title, &badge, &body);
-                HttpResponse::html(200, html, STRICT_HTML_CSP)
+                let accept = req.header("accept").unwrap_or("").to_ascii_lowercase();
+                if accept.contains("application/activity+json")
+                    || accept.contains("application/ld+json")
+                {
+                    let st = self.state.read().unwrap();
+                    let actor_uri = format!("https://{}{}", self.domain, actor_path);
+                    return HttpResponse::activity_json(
+                        200,
+                        &serde_json::json!({
+                            "@context": [
+                                "https://www.w3.org/ns/activitystreams",
+                                "https://w3id.org/security/v1"
+                            ],
+                            "id": actor_uri,
+                            "type": "Person",
+                            "preferredUsername": self.identity.handle,
+                            "name": st.theme.title,
+                            "summary": st.theme.tagline,
+                            "url": self.profile_url,
+                            "inbox": format!("https://{}{}", self.domain, inbox_path),
+                            "outbox": format!("https://{}{}", self.domain, outbox_path),
+                            "followers": format!("https://{}{}", self.domain, followers_path),
+                            "publicKey": {
+                                "id": format!("{actor_uri}#main-key"),
+                                "owner": actor_uri,
+                                "publicKeyPem": self.identity.rsa_public_pem
+                            }
+                        }),
+                    );
+                }
+                HttpResponse::redirect(302, &self.profile_url)
             }
             _ => HttpResponse::json(404, &serde_json::json!({"ok": false, "error": "not_found"})),
         }
     }
-
-    fn render_posts_for_layout(&self, st: &SocialPersistedState) -> String {
-        let public_posts: Vec<&SocialPost> = st
-            .posts
-            .iter()
-            .rev()
-            .filter(|p| p.visibility == "public")
-            .take(30)
-            .collect();
-        let meta_bar = format!(
-            "<p class=\"muted\">Fediverse: <code>@{}@{}</code> · Bluesky: <code>@{}</code> · \
-             <a href=\"/feed.xml\">RSS</a> · <a href=\"/xrpc/com.atproto.sync.getRepo\">CAR Repo</a></p>\
-             <section class=\"card\" id=\"composer\"><form id=\"post-form\">\
-             <textarea id=\"post-body\" rows=\"2\" placeholder=\"Write a post (published to ActivityPub + ATProto)...\" style=\"width:100%;background:transparent;color:inherit;border:1px solid color-mix(in srgb,currentColor 20%,transparent);border-radius:var(--elk-radius);padding:0.5rem;\"></textarea>\
-             <div style=\"display:flex;gap:0.5rem;margin-top:0.5rem;align-items:center;\">\
-             <input id=\"admin-tok\" type=\"password\" placeholder=\"Owner token\" style=\"flex:1;background:transparent;color:inherit;border:1px solid color-mix(in srgb,currentColor 20%,transparent);border-radius:var(--elk-radius);padding:0.4rem 0.6rem;\" />\
-             <button class=\"btn\" type=\"submit\">Publish</button></div>\
-             <div id=\"post-status\" class=\"muted\" style=\"margin-top:0.35rem;\"></div></form></section>\
-             <script src=\"/app.js\" defer></script>",
-            escape_html(&self.identity.handle),
-            escape_html(&self.handle_domain),
-            escape_html(&self.handle_domain)
-        );
-        if public_posts.is_empty() {
-            return format!(
-                "{meta_bar}<section class=\"card\"><p class=\"muted\">No public posts yet.</p></section>"
-            );
-        }
-        let mut out = meta_bar;
-        match st.theme.layout.as_str() {
-            "gallery" => {
-                out.push_str("<section class=\"grid-gallery\">");
-                for p in public_posts {
-                    out.push_str(&format!(
-                        "<article class=\"card\"><p style=\"margin:0;\">{}</p><div class=\"muted\" style=\"margin-top:0.5rem;\">{}</div></article>",
-                        escape_html(&p.content),
-                        escape_html(&p.created_at)
-                    ));
-                }
-                out.push_str("</section>");
-            }
-            "blog" => {
-                for p in public_posts {
-                    let heading = p
-                        .title
-                        .as_deref()
-                        .map(|t| format!("<h2 style=\"margin:0 0 0.4rem;\">{}</h2>", escape_html(t)))
-                        .unwrap_or_default();
-                    out.push_str(&format!(
-                        "<article class=\"card\">{heading}<p>{}</p><div class=\"muted\">{}</div></article>",
-                        escape_html(&p.content),
-                        escape_html(&p.created_at)
-                    ));
-                }
-            }
-            "linklog" => {
-                out.push_str("<section class=\"card\"><ul>");
-                for p in public_posts {
-                    let link = p
-                        .link_url
-                        .as_deref()
-                        .map(|u| format!(" <a href=\"{}\">[link]</a>", escape_html(u)))
-                        .unwrap_or_default();
-                    out.push_str(&format!(
-                        "<li>{}{link} <span class=\"muted\">({})</span></li>",
-                        escape_html(&p.content),
-                        escape_html(&p.created_at)
-                    ));
-                }
-                out.push_str("</ul></section>");
-            }
-            _ => {
-                for p in public_posts {
-                    out.push_str(&format!(
-                        "<article class=\"card\"><div class=\"muted\">{} · {}</div><p style=\"margin:0.45rem 0 0;\">{}</p></article>",
-                        escape_html(&p.author_handle),
-                        escape_html(&p.created_at),
-                        escape_html(&p.content)
-                    ));
-                }
-            }
-        }
-        out
-    }
 }
-
-const SOCIAL_APP_JS: &str = r#"(() => {
-  const form = document.getElementById('post-form');
-  if (!form) return;
-  const tokInput = document.getElementById('admin-tok');
-  const bodyInput = document.getElementById('post-body');
-  const statusEl = document.getElementById('post-status');
-  const saved = sessionStorage.getItem('pds_token');
-  if (saved && tokInput) tokInput.value = saved;
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const token = (tokInput.value || '').trim();
-    const status = (bodyInput.value || '').trim();
-    if (!token || !status) { statusEl.textContent = 'Enter token and post text.'; return; }
-    sessionStorage.setItem('pds_token', token);
-    statusEl.textContent = 'Publishing...';
-    const res = await fetch('/api/v1/statuses', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-      body: JSON.stringify({ status, visibility: 'public' })
-    });
-    if (res.ok) { bodyInput.value = ''; window.location.reload(); }
-    else { statusEl.textContent = 'Publish failed (' + res.status + ')'; }
-  });
-})();
-"#;
 
 fn parse_http_signature_params(raw: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -1300,6 +1240,25 @@ mod tests {
                 .contains("BEGIN PUBLIC KEY")
         );
 
+        let did_doc = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/.well-known/did.json".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(did_doc.status, 200);
+        let did_json: serde_json::Value = serde_json::from_slice(&did_doc.body).unwrap();
+        let multikey = did_json["verificationMethod"][0]["publicKeyMultibase"]
+            .as_str()
+            .unwrap();
+        assert!(
+            multikey.starts_with("zDna"),
+            "did.json #atproto key must be a P-256 multikey (zDna...), got {multikey}"
+        );
+
         let car_resp = pds
             .handle(HttpRequest {
                 method: "GET".into(),
@@ -1372,5 +1331,43 @@ mod tests {
         assert!(parse_http_date(&date_val).is_some());
         let sig_val = headers.iter().find(|(k, _)| k == "Signature").unwrap().1.clone();
         assert!(sig_val.contains("algorithm=\"rsa-sha256\""));
+    }
+
+    #[tokio::test]
+    async fn browser_visits_redirect_to_profile_url_while_activitypub_gets_actor_json() {
+        let pds = test_pds();
+        let browser = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/".into(),
+                query: String::new(),
+                headers: HashMap::from([("accept".into(), "text/html".into())]),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(browser.status, 302);
+        let loc = browser
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(loc, Some("https://elektrine.com/@alice"));
+
+        let fedi = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/@alice".into(),
+                query: String::new(),
+                headers: HashMap::from([(
+                    "accept".into(),
+                    "application/activity+json".into(),
+                )]),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(fedi.status, 200);
+        let json: serde_json::Value = serde_json::from_slice(&fedi.body).unwrap();
+        assert_eq!(json["type"].as_str(), Some("Person"));
+        assert_eq!(json["url"].as_str(), Some("https://elektrine.com/@alice"));
     }
 }

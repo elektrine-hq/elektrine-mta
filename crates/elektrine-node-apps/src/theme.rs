@@ -130,11 +130,11 @@ impl ThemeConfig {
                 title: "Sovereign Node".to_string(),
                 tagline: "Private AMD SEV-SNP attested instance".to_string(),
                 accent_color: "#5ec8ff".to_string(),
-                background_color: "#0b0f19".to_string(),
-                surface_color: "#111827".to_string(),
-                text_color: "#f3f4f6".to_string(),
+                background_color: "#0c0f14".to_string(),
+                surface_color: "#131820".to_string(),
+                text_color: "#dce6f0".to_string(),
                 font_family: "sans".to_string(),
-                radius: "rounded".to_string(),
+                radius: "sharp".to_string(),
                 color_scheme: "dark".to_string(),
                 banner_data_url: None,
                 logo_data_url: None,
@@ -142,6 +142,37 @@ impl ThemeConfig {
                 custom_emoji: BTreeMap::new(),
             },
         }
+    }
+
+    /// Parses a full or partial JSON theme payload, applying `ThemeConfig::for_preset`
+    /// as the base for any omitted fields so `{"preset":"paper","title":"..."}` picks up
+    /// the preset's colors, typography, and color scheme instead of falling back to `minimal`.
+    pub fn from_json_slice(raw: &[u8]) -> Result<Self, String> {
+        let val: serde_json::Value =
+            serde_json::from_slice(raw).map_err(|e| format!("invalid theme json: {e}"))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "theme payload must be a JSON object".to_string())?;
+        let preset = obj
+            .get("preset")
+            .and_then(|v| v.as_str())
+            .unwrap_or("minimal");
+        let mut base = serde_json::to_value(Self::for_preset(preset))
+            .map_err(|e| format!("theme serialize error: {e}"))?;
+        if let Some(base_obj) = base.as_object_mut() {
+            for (k, v) in obj {
+                if !v.is_null() || matches!(k.as_str(), "banner_data_url" | "logo_data_url") {
+                    base_obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        serde_json::from_value::<Self>(base)
+            .map(Self::sanitized)
+            .map_err(|e| format!("invalid theme fields: {e}"))
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        Self::from_json_slice(raw.as_bytes())
     }
 
     /// Sanitizes all user-supplied theme tokens so no external tracking URLs,
@@ -200,36 +231,81 @@ impl ThemeConfig {
 
     pub fn render_css(&self) -> String {
         let font_stack = match self.font_family.as_str() {
-            "mono" => "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+            "mono" => "ui-monospace, 'Geist Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace",
             "serif" => "ui-serif, Georgia, Cambria, 'Times New Roman', serif",
-            _ => "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+            _ => "'Geist', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
         };
         let radius_px = match self.radius.as_str() {
-            "sharp" => "2px",
-            "soft" => "8px",
-            "pill" => "20px",
-            _ => "14px",
+            "sharp" => "0px",
+            "soft" => "2px",
+            "pill" => "10px",
+            _ => "4px",
         };
 
         let mut css = format!(
-            ":root {{\n  color-scheme: {};\n  --elk-accent: {};\n  --elk-bg: {};\n  --elk-surface: {};\n  --elk-text: {};\n  --elk-font: {};\n  --elk-radius: {};\n}}\n\
-             * {{ box-sizing: border-box; }}\n\
-             body {{ margin: 0; background: var(--elk-bg); color: var(--elk-text); font-family: var(--elk-font); line-height: 1.55; }}\n\
-             .wrap {{ max-width: 820px; margin: 0 auto; padding: 1.5rem 1rem 4rem; }}\n\
-             .card {{ background: var(--elk-surface); border: 1px solid color-mix(in srgb, var(--elk-text) 14%, transparent); border-radius: var(--elk-radius); padding: 1.1rem 1.25rem; margin-bottom: 1rem; }}\n\
-             .badge {{ display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; padding: 0.2rem 0.6rem; border-radius: 999px; background: color-mix(in srgb, var(--elk-accent) 18%, transparent); color: var(--elk-accent); border: 1px solid color-mix(in srgb, var(--elk-accent) 45%, transparent); }}\n\
-             .btn {{ display: inline-block; background: var(--elk-accent); color: #09090b; font-weight: 600; text-decoration: none; padding: 0.5rem 0.95rem; border-radius: var(--elk-radius); border: 0; cursor: pointer; }}\n\
-             a {{ color: var(--elk-accent); }}\n\
-             .muted {{ opacity: 0.72; font-size: 0.9rem; }}\n\
-             .banner {{ width: 100%; max-height: 220px; object-fit: cover; border-radius: var(--elk-radius); margin-bottom: 1rem; }}\n\
-             .grid-gallery {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0.85rem; }}\n",
+            ":root {{\n\
+               color-scheme: {};\n\
+               --elk-accent: {};\n\
+               --elk-bg: {};\n\
+               --elk-surface: {};\n\
+               --elk-text: {};\n\
+               --elk-font: {};\n\
+               --elk-mono: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;\n\
+               --elk-radius: {};\n\
+               --elk-border: color-mix(in srgb, var(--elk-text) 12%, var(--elk-bg));\n\
+               --elk-muted: color-mix(in srgb, var(--elk-text) 56%, var(--elk-bg));\n\
+               --elk-faint: color-mix(in srgb, var(--elk-text) 36%, var(--elk-bg));\n\
+               --elk-accent-ink: {};\n\
+             }}\n\
+             *, *::before, *::after {{ box-sizing: border-box; }}\n\
+             html, body {{ margin: 0; padding: 0; }}\n\
+             body {{\n\
+               background: var(--elk-bg);\n\
+               color: var(--elk-text);\n\
+               font-family: var(--elk-font);\n\
+               font-size: 15px;\n\
+               line-height: 1.6;\n\
+               -webkit-font-smoothing: antialiased;\n\
+             }}\n\
+             a {{ color: inherit; text-decoration: underline; text-decoration-color: var(--elk-border); text-underline-offset: 3px; }}\n\
+             a:hover {{ color: var(--elk-accent); text-decoration-color: var(--elk-accent); }}\n\
+             code {{ font-family: var(--elk-mono); font-size: 0.85em; }}\n\
+             .page {{ max-width: 620px; margin: 0 auto; padding: 3rem 1.25rem 5rem; }}\n\
+             .page-narrow {{ max-width: 440px; margin: 0 auto; padding: 5rem 1.25rem 4rem; }}\n\
+             .banner {{ width: 100%; max-height: 200px; object-fit: cover; display: block; border: 1px solid var(--elk-border); border-radius: var(--elk-radius); margin-bottom: 1.5rem; }}\n\
+             .head {{ display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; padding-bottom: 1.25rem; border-bottom: 1px solid var(--elk-border); }}\n\
+             .head-left {{ display: flex; align-items: center; gap: 0.75rem; min-width: 0; }}\n\
+             .logo {{ width: 32px; height: 32px; object-fit: cover; border: 1px solid var(--elk-border); border-radius: var(--elk-radius); flex-shrink: 0; }}\n\
+             h1 {{ margin: 0; font-size: 1.15rem; font-weight: 600; letter-spacing: -0.015em; line-height: 1.3; }}\n\
+             .handle {{ font-family: var(--elk-mono); font-size: 0.78rem; color: var(--elk-muted); margin-top: 0.1rem; }}\n\
+             .bio {{ margin: 0.85rem 0 0; color: var(--elk-muted); font-size: 0.92rem; }}\n\
+             .nav {{ display: flex; gap: 0.9rem; flex-shrink: 0; font-size: 0.82rem; color: var(--elk-muted); }}\n\
+             .nav a {{ text-decoration: none; }}\n\
+             .nav a:hover {{ color: var(--elk-text); }}\n\
+             .feed {{ margin-top: 0.5rem; }}\n\
+             .post {{ padding: 1.25rem 0; border-bottom: 1px solid var(--elk-border); }}\n\
+             .post-title {{ margin: 0 0 0.35rem; font-size: 1.02rem; font-weight: 600; }}\n\
+             .post-body {{ margin: 0; white-space: pre-wrap; word-break: break-word; }}\n\
+             .post-date {{ margin-top: 0.45rem; font-family: var(--elk-mono); font-size: 0.74rem; color: var(--elk-faint); }}\n\
+             .empty {{ padding: 2.5rem 0; color: var(--elk-muted); font-size: 0.9rem; }}\n\
+             .grid-gallery {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0.85rem; margin-top: 1.25rem; }}\n\
+             .tile {{ background: var(--elk-surface); border: 1px solid var(--elk-border); border-radius: var(--elk-radius); padding: 0.9rem; }}\n\
+             .card {{ background: var(--elk-surface); border: 1px solid var(--elk-border); border-radius: var(--elk-radius); padding: 1.5rem; }}\n\
+             .channels {{ list-style: none; margin: 1.1rem 0 1.25rem; padding: 0; border-top: 1px solid var(--elk-border); }}\n\
+             .channels li {{ padding: 0.5rem 0; border-bottom: 1px solid var(--elk-border); font-family: var(--elk-mono); font-size: 0.84rem; color: var(--elk-muted); }}\n\
+             .btn {{ display: inline-block; background: var(--elk-accent); color: var(--elk-accent-ink); border: 1px solid var(--elk-accent); border-radius: var(--elk-radius); padding: 0.5rem 0.95rem; font-size: 0.85rem; font-weight: 500; text-decoration: none; }}\n\
+             .btn:hover {{ opacity: 0.9; color: var(--elk-accent-ink); text-decoration: none; }}\n\
+             .foot {{ margin-top: 2.5rem; padding-top: 1rem; border-top: 1px solid var(--elk-border); display: flex; flex-wrap: wrap; gap: 0.4rem 1rem; font-family: var(--elk-mono); font-size: 0.72rem; color: var(--elk-faint); }}\n\
+             .foot a {{ color: var(--elk-faint); text-decoration: none; }}\n\
+             .foot a:hover {{ color: var(--elk-text); }}\n",
             self.color_scheme,
             self.accent_color,
             self.background_color,
             self.surface_color,
             self.text_color,
             font_stack,
-            radius_px
+            radius_px,
+            if self.color_scheme == "light" { "#ffffff" } else { "#03131f" }
         );
         if !self.custom_css.is_empty() {
             css.push_str("\n/* Custom Node CSS (sanitized, zero external URLs) */\n");
@@ -245,33 +321,47 @@ impl ThemeConfig {
         badge_text: &str,
         body_html: &str,
     ) -> String {
-        let banner_html = match &self.banner_data_url {
-            Some(src) => format!(r#"<img class="banner" src="{}" alt="Instance banner" />"#, escape_html(src)),
-            None => String::new(),
+        self.render_page_with_css(page_title, badge_text, body_html, "/theme.css")
+    }
+
+    pub fn render_page_with_css(
+        &self,
+        page_title: &str,
+        badge_text: &str,
+        body_html: &str,
+        css_href: &str,
+    ) -> String {
+        self.render_shell(page_title, badge_text, body_html, css_href, "", false)
+    }
+
+    pub fn render_shell(
+        &self,
+        page_title: &str,
+        _badge_text: &str,
+        body_html: &str,
+        css_href: &str,
+        _nav_links_html: &str,
+        narrow: bool,
+    ) -> String {
+        let banner_html = if narrow {
+            String::new()
+        } else {
+            match &self.banner_data_url {
+                Some(src) => format!(
+                    r#"<img class="banner" src="{}" alt="" />"#,
+                    escape_html(src)
+                ),
+                None => String::new(),
+            }
         };
-        let logo_html = match &self.logo_data_url {
-            Some(src) => format!(
-                r#"<img src="{}" alt="Logo" style="width:42px;height:42px;border-radius:var(--elk-radius);object-fit:cover;" />"#,
-                escape_html(src)
-            ),
-            None => String::new(),
-        };
+        let wrap_class = if narrow { "page-narrow" } else { "page" };
         format!(
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\" />\
              <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\" />\
-             <title>{}</title><link rel=\"stylesheet\" href=\"/theme.css\" /></head>\
-             <body><main class=\"wrap\">{}\
-             <header class=\"card\"><div style=\"display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;\">\
-             <div style=\"display:flex;align-items:center;gap:0.75rem;\">{}\
-             <div><h1 style=\"margin:0;font-size:1.35rem;\">{}</h1><p class=\"muted\" style=\"margin:0.15rem 0 0;\">{}</p></div></div>\
-             <span class=\"badge\">{}</span></div></header>{}</main></body></html>",
+             <title>{}</title><link rel=\"stylesheet\" href=\"{}\" /></head>\
+             <body><main class=\"{wrap_class}\">{banner_html}{body_html}</main></body></html>",
             escape_html(page_title),
-            banner_html,
-            logo_html,
-            escape_html(&self.title),
-            escape_html(&self.tagline),
-            escape_html(badge_text),
-            body_html
+            escape_html(css_href),
         )
     }
 }

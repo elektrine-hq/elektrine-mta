@@ -691,6 +691,7 @@ dependencies = [
  "hmac",
  "httparse",
  "libc",
+ "ring",
  "rsa 0.10.0",
  "rustls",
  "rustls-pki-types",

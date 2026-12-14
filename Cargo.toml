@@ -32,6 +32,7 @@ chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "fast", "rand_core", "zeroize"] }
 getrandom = { version = "0.4.3", default-features = false }
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
+ring = "0.17.14"
 rsa = { version = "0.10.0", default-features = false, features = ["encoding", "hazmat"] }
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc", "oid", "zeroize"] }
 subtle = { version = "2.6.1", default-features = false }

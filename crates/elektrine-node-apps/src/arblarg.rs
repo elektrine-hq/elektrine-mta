@@ -25,7 +25,7 @@ use tokio::sync::broadcast;
 use crate::http::{HttpRequest, HttpResponse, serve_with_ws};
 use crate::ssrf::safe_https_get;
 use crate::storage::{RetentionMode, SealedStoreConfig, encrypt_export_snapshot};
-use crate::theme::{STRICT_HTML_CSP, ThemeConfig, escape_html};
+use crate::theme::ThemeConfig;
 use crate::timefmt::{format_rfc3339, unix_now};
 use crate::ws::{WsMessage, read_ws_frame, send_upgrade_response, write_ws_frame, write_ws_text};
 
@@ -151,8 +151,7 @@ impl ArblargRuntime {
 
         let env_theme = std::env::var("NODE_THEME_JSON")
             .ok()
-            .and_then(|raw| serde_json::from_str::<ThemeConfig>(&raw).ok())
-            .map(ThemeConfig::sanitized);
+            .and_then(|raw| ThemeConfig::from_json_str(&raw).ok());
 
         Self::new(
             domain,
@@ -856,22 +855,16 @@ impl ArblargRuntime {
                     HttpResponse::json(401, &serde_json::json!({"ok": false, "error": reason}))
                 }
             },
-            ("GET", "/theme.css") => {
+            ("GET", "/theme.css") | ("GET", "/_arblarg/theme.css") | ("GET", "/chat/theme.css") => {
                 let st = self.state.read().unwrap();
                 HttpResponse::css(200, st.theme.render_css())
             }
-            ("GET", "/app.js") => HttpResponse::text(
-                200,
-                "application/javascript; charset=utf-8",
-                ARBLARG_APP_JS.as_bytes(),
-            ),
-            ("POST", "/api/admin/theme") => {
+            ("POST", "/api/admin/theme") | ("POST", "/_arblarg/api/admin/theme") => {
                 if !crate::http::verify_signed_admin_request_now(&self.admin_token, &req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
-                match serde_json::from_slice::<ThemeConfig>(&req.body) {
-                    Ok(theme) => {
-                        let clean = theme.sanitized();
+                match ThemeConfig::from_json_slice(&req.body) {
+                    Ok(clean) => {
                         let mut st = self.state.write().unwrap();
                         st.theme = clean.clone();
                         let _ = self.store.save_json("state.json", &*st, false);
@@ -883,7 +876,7 @@ impl ArblargRuntime {
                     ),
                 }
             }
-            ("POST", "/api/admin/peers") => {
+            ("POST", "/api/admin/peers") | ("POST", "/_arblarg/api/admin/peers") => {
                 if !self.is_admin(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
@@ -906,7 +899,7 @@ impl ArblargRuntime {
                     Err(e) => HttpResponse::json(409, &serde_json::json!({"ok": false, "error": e})),
                 }
             }
-            ("POST", "/api/admin/messages") => {
+            ("POST", "/api/admin/messages") | ("POST", "/_arblarg/api/admin/messages") => {
                 if !self.is_admin(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
@@ -929,7 +922,7 @@ impl ArblargRuntime {
                 );
                 HttpResponse::json(201, &serde_json::json!({"ok": true, "event": ev}))
             }
-            ("POST", "/api/admin/export") => {
+            ("POST", "/api/admin/export") | ("POST", "/_arblarg/api/admin/export") => {
                 if !self.is_admin(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
@@ -964,147 +957,15 @@ impl ArblargRuntime {
                 )
             }
             ("GET", path) if path.starts_with("/invite/") => {
-                let st = self.state.read().unwrap();
-                let badge = self.attestation_badge();
-                let body = format!(
-                    "<section class=\"card\"><h2>You're invited to {}</h2>\
-                     <p class=\"muted\">Federated Arblarg 1.0 community hosted on <code>{}</code>.</p>\
-                     <p>Retention: <strong>{}</strong></p>\
-                     <div style=\"display:flex;gap:0.75rem;flex-wrap:wrap;margin-top:1rem;\">\
-                     <a class=\"btn\" href=\"https://elektrine.com/chat?join={}\">Join in Elektrine Chat</a>\
-                     <a class=\"btn\" style=\"background:transparent;color:var(--elk-text);border:1px solid currentColor;\" href=\"/\">Open Community Home</a>\
-                     </div></section>",
-                    escape_html(&st.server_name),
-                    escape_html(&self.domain),
-                    if self.retention == RetentionMode::RamOnly {
-                        format!("Zero-Retention RAM-Only ({}h ring buffer)", self.retention_hours)
-                    } else {
-                        "Hardware-Sealed Encrypted NVMe (uki-seal)".to_string()
-                    },
-                    escape_html(&self.domain)
-                );
-                let html = st
-                    .theme
-                    .render_page(&format!("Join {}", st.theme.title), &badge, &body);
-                HttpResponse::html(200, html, STRICT_HTML_CSP)
+                HttpResponse::redirect(302, format!("https://elektrine.com/chat?join={}", self.domain))
             }
-            ("GET", "/") => {
-                let st = self.state.read().unwrap();
-                let badge = self.attestation_badge();
-                let mut channels_html = String::new();
-                for ch in &st.channels {
-                    channels_html.push_str(&format!(
-                        "<button type=\"button\" class=\"btn\" data-room=\"{}\" style=\"margin-right:0.4rem;padding:0.25rem 0.65rem;font-size:0.85rem;\">#{}</button>",
-                        escape_html(&ch.id),
-                        escape_html(&ch.name)
-                    ));
-                }
-                let body = format!(
-                    "<section class=\"card\"><div style=\"display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.5rem;\">\
-                     <div>{}</div>\
-                     <span class=\"muted\">Invite: <a href=\"/invite/{}\">/invite/{}</a> · <a href=\"/.well-known/_arblarg/1.0\">Discovery</a></span>\
-                     </div></section>\
-                     <section id=\"chat-log\" class=\"card\" style=\"min-height:220px;\"><p class=\"muted\">Connecting live WebSocket...</p></section>\
-                     <section class=\"card\"><form id=\"chat-form\" style=\"display:flex;gap:0.5rem;flex-wrap:wrap;\">\
-                     <input id=\"chat-token\" type=\"password\" placeholder=\"Node token\" style=\"width:180px;background:transparent;color:inherit;border:1px solid color-mix(in srgb,currentColor 20%,transparent);border-radius:var(--elk-radius);padding:0.45rem 0.6rem;\" />\
-                     <input id=\"chat-input\" type=\"text\" placeholder=\"Message #general...\" style=\"flex:1;background:transparent;color:inherit;border:1px solid color-mix(in srgb,currentColor 20%,transparent);border-radius:var(--elk-radius);padding:0.45rem 0.6rem;\" />\
-                     <button class=\"btn\" type=\"submit\">Send</button></form></section>\
-                     <script src=\"/app.js\" defer></script>",
-                    channels_html,
-                    escape_html(&st.invite_code),
-                    escape_html(&st.invite_code)
-                );
-                let html = st.theme.render_page(&st.theme.title, &badge, &body);
-                HttpResponse::html(200, html, STRICT_HTML_CSP)
+            ("GET", "/") | ("GET", "/chat") | ("GET", "/chat/") => {
+                HttpResponse::redirect(302, format!("https://elektrine.com/chat?join={}", self.domain))
             }
             _ => HttpResponse::json(404, &serde_json::json!({"ok": false, "error": "not_found"})),
         }
     }
-
-    fn attestation_badge(&self) -> String {
-        let mode = match self.retention {
-            RetentionMode::RamOnly => format!("RAM-Only {}h", self.retention_hours),
-            RetentionMode::SealedNvme => "Sealed NVMe".to_string(),
-        };
-        if self.sev_snp_attested {
-            format!("Verified AMD SEV-SNP · {mode}")
-        } else {
-            format!("Arblarg 1.0 · {mode}")
-        }
-    }
 }
-
-const ARBLARG_APP_JS: &str = r#"(() => {
-  let room = 'general';
-  const log = document.getElementById('chat-log');
-  const form = document.getElementById('chat-form');
-  const input = document.getElementById('chat-input');
-  const tokInput = document.getElementById('chat-token');
-  const events = [];
-  const saved = sessionStorage.getItem('arblarg_token');
-  if (saved && tokInput) tokInput.value = saved;
-
-  function render() {
-    if (!log) return;
-    const filtered = events.filter(e => e.stream_id === room);
-    log.textContent = '';
-    if (!filtered.length) {
-      const p = document.createElement('p');
-      p.className = 'muted';
-      p.textContent = 'No messages in #' + room + ' yet.';
-      log.appendChild(p);
-      return;
-    }
-    for (const ev of filtered) {
-      const row = document.createElement('div');
-      row.style.marginBottom = '0.5rem';
-      const meta = document.createElement('div');
-      meta.className = 'muted';
-      meta.textContent = (ev.payload?.actor || ev.origin_domain) + ' · ' + ev.sent_at;
-      const body = document.createElement('div');
-      body.textContent = ev.payload?.body || '';
-      row.appendChild(meta);
-      row.appendChild(body);
-      log.appendChild(row);
-    }
-  }
-
-  document.querySelectorAll('[data-room]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      room = btn.getAttribute('data-room') || 'general';
-      if (input) input.placeholder = 'Message #' + room + '...';
-      render();
-    });
-  });
-
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(proto + '//' + location.host + '/_arblarg/session', ['arblarg.session.v1']);
-  ws.onmessage = (e) => {
-    try {
-      const msg = JSON.parse(e.data);
-      if (msg.op === 'hello' && Array.isArray(msg.events)) {
-        events.push(...msg.events);
-        render();
-      } else if (msg.op === 'event' && msg.event) {
-        events.push(msg.event);
-        render();
-      }
-    } catch (_) {}
-  };
-
-  if (form) {
-    form.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const token = (tokInput.value || '').trim();
-      const body = (input.value || '').trim();
-      if (!token || !body) return;
-      sessionStorage.setItem('arblarg_token', token);
-      ws.send(JSON.stringify({ op: 'send', token, room_id: room, body }));
-      input.value = '';
-    });
-  }
-})();
-"#;
 
 /// Builds a normative RFC 5389 STUN Binding Success Response (`0x0101`) with
 /// `XOR-MAPPED-ADDRESS` (`0x0020`) for a valid STUN Binding Request (`0x0001`).
@@ -1337,6 +1198,59 @@ mod tests {
             rt.state.read().unwrap().peers["elektrine.com"].state,
             PeerTrustState::QuarantinedReplaced
         );
+    }
+
+    #[tokio::test]
+    async fn arblarg_serves_chat_prefixed_ui_assets_and_admin_theme() {
+        let rt = test_runtime(RetentionMode::RamOnly);
+
+        let chat_resp = rt
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/chat".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(chat_resp.status, 302);
+        let loc = chat_resp
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert_eq!(loc, "https://elektrine.com/chat?join=chat.guild.test");
+
+        let css_resp = rt
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/_arblarg/theme.css".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(css_resp.status, 200);
+
+        let body = br#"{"preset":"brutalist","title":"Prefixed Chat"}"#.to_vec();
+        let ts = unix_now() as i64;
+        let sig = crate::http::compute_admin_hmac_hex("adm-secret-12345", ts, &body).unwrap();
+        let mut headers = HashMap::new();
+        headers.insert("authorization".into(), "Bearer adm-secret-12345".into());
+        headers.insert("x-elektrine-timestamp".into(), ts.to_string());
+        headers.insert("x-elektrine-signature".into(), sig);
+        let theme_resp = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/api/admin/theme".into(),
+                query: String::new(),
+                headers,
+                body,
+            })
+            .await;
+        assert_eq!(theme_resp.status, 200);
+        assert_eq!(rt.state.read().unwrap().theme.title, "Prefixed Chat");
     }
 
     #[test]

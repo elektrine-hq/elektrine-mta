@@ -118,6 +118,18 @@ impl HttpResponse {
         }
     }
 
+    pub fn redirect(status: u16, location: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: "text/plain; charset=utf-8".to_string(),
+            extra_headers: vec![
+                ("Location".to_string(), location.into()),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: Vec::new(),
+        }
+    }
+
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_headers.push((name.into(), value.into()));
         self
@@ -162,6 +174,10 @@ fn reason_phrase(status: u16) -> &'static str {
         201 => "Created",
         202 => "Accepted",
         204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",

@@ -21,6 +21,7 @@ getrandom = { workspace = true }
 hmac = { workspace = true }
 httparse = { workspace = true }
 libc = { workspace = true }
+ring = { workspace = true }
 rsa = { workspace = true, features = ["pkcs1v15"] }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }

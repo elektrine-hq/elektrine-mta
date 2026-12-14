@@ -307,6 +307,7 @@ fn is_known_key(key: &str) -> bool {
             | "SOCIAL_PDS_DOMAIN"
             | "SOCIAL_PDS_HANDLE"
             | "SOCIAL_PDS_HANDLE_DOMAIN"
+            | "SOCIAL_PDS_PROFILE_URL"
             | "SOCIAL_PDS_CHAR_LIMIT"
             | "AP_RELAY_TOKEN"
             | "MAIL_BRIDGE_BIND_MODE"
@@ -524,6 +525,17 @@ pub fn verify_node_env_str(content: &str, require_digest: bool) -> Result<Verifi
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
     {
         return Err(format!("invalid SOCIAL_PDS_HANDLE: {handle}"));
+    }
+
+    let profile_url = get("SOCIAL_PDS_PROFILE_URL");
+    if !profile_url.is_empty()
+        && (profile_url.len() > 256
+            || !profile_url.starts_with("https://")
+            || !profile_url
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\'' | b'<' | b'>' | b'\\')))
+    {
+        return Err(format!("invalid SOCIAL_PDS_PROFILE_URL: {profile_url}"));
     }
 
     let ret_hours = get("ARBLARG_RETENTION_HOURS");
