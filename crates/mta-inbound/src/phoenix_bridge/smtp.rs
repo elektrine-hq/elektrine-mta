@@ -1481,6 +1481,21 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
     let mail_from = state.mail_from.as_deref().unwrap_or("");
 
     let rspamd = if state.authenticated_user.is_none()
+        && let Some(ref filter) = cfg.builtin_filter
+    {
+        let v = filter
+            .scan_inbound(remote_ip, &state.helo, mail_from, raw_buf.as_slice())
+            .await;
+        RspamdVerdict {
+            ran: v.ran,
+            reject: v.reject,
+            score: v.score,
+            spf: v.spf,
+            dkim: v.dkim,
+            dmarc: v.dmarc,
+            dkim_domains: v.dkim_domains,
+        }
+    } else if state.authenticated_user.is_none()
         && let Some(ref sock) = cfg.rspamd_socket_path
     {
         match check_rspamd_verdict(

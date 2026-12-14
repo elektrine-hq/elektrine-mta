@@ -16,8 +16,8 @@ use subtle::ConstantTimeEq;
 
 use crate::sev_snp::HardwareSealingKey;
 use crate::vault::{
-    VaultDomain, collect_allowlisted_files, decrypt_payload_with_key_and_domain,
-    encrypt_payload_with_key_and_domain, unseal_bytes_to_directory_with_key_and_domain,
+    VaultDomain, collect_allowlisted_files, decrypt_payload_with_key_domain_and_seq,
+    encrypt_payload_with_key_domain_and_seq, unseal_bytes_to_directory_with_key_domain_and_seq,
 };
 
 pub const RAW_SUPER_MAGIC: &[u8; 8] = b"ELKRAW01";
@@ -36,7 +36,8 @@ pub const SLOT_MAX_PAYLOAD_BYTES: usize = (SLOT_HALF_BYTES as usize) - SLOT_HEAD
 pub const SECRETS_SLOT_OFFSET: u64 = 1024 * 1024; // 1 MiB .. 9 MiB
 pub const KT_WITNESS_SLOT_OFFSET: u64 = SECRETS_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 9 MiB .. 17 MiB
 pub const CADDY_CACHE_SLOT_OFFSET: u64 = KT_WITNESS_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 17 MiB .. 25 MiB
-pub const MIN_DEVICE_BYTES: u64 = CADDY_CACHE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 25 MiB
+pub const NODE_APPS_STATE_SLOT_OFFSET: u64 = CADDY_CACHE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 25 MiB .. 33 MiB
+pub const MIN_DEVICE_BYTES: u64 = NODE_APPS_STATE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 33 MiB
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RawNodeMeta {
@@ -58,6 +59,7 @@ fn slot_offsets(domain: VaultDomain) -> (u64, u64) {
         VaultDomain::Secrets => SECRETS_SLOT_OFFSET,
         VaultDomain::KtWitnessState => KT_WITNESS_SLOT_OFFSET,
         VaultDomain::CaddyCache => CADDY_CACHE_SLOT_OFFSET,
+        VaultDomain::NodeAppsState => NODE_APPS_STATE_SLOT_OFFSET,
     };
     (base, base + SLOT_HALF_BYTES)
 }
@@ -140,6 +142,8 @@ pub fn init_raw_store(device: &Path, force: bool) -> Result<(), String> {
         KT_WITNESS_SLOT_OFFSET + SLOT_HALF_BYTES,
         CADDY_CACHE_SLOT_OFFSET,
         CADDY_CACHE_SLOT_OFFSET + SLOT_HALF_BYTES,
+        NODE_APPS_STATE_SLOT_OFFSET,
+        NODE_APPS_STATE_SLOT_OFFSET + SLOT_HALF_BYTES,
     ] {
         f.seek(SeekFrom::Start(off))
             .map_err(|e| format!("seek slot header {off} failed: {e}"))?;
@@ -233,23 +237,13 @@ fn write_half_frame(
     Ok(())
 }
 
-/// Atomically writes sealed vault bytes into the inactive A/B half-slot for
-/// `domain`, advancing the monotonic sequence counter by 1.
-pub fn write_raw_vault_bytes(
-    device: &Path,
+fn next_slot_target_and_seq(
+    f: &mut File,
     domain: VaultDomain,
-    vault_bytes: &[u8],
-) -> Result<u64, String> {
-    probe_raw_store(device)?;
+) -> Result<(u64, u64), String> {
     let (off_a, off_b) = slot_offsets(domain);
-    let mut f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(device)
-        .map_err(|e| format!("failed opening {} rw: {e}", device.display()))?;
-
-    let seq_a = read_half_frame(&mut f, off_a, domain).ok().map(|(s, _)| s);
-    let seq_b = read_half_frame(&mut f, off_b, domain).ok().map(|(s, _)| s);
+    let seq_a = read_half_frame(f, off_a, domain).ok().map(|(s, _)| s);
+    let seq_b = read_half_frame(f, off_b, domain).ok().map(|(s, _)| s);
 
     let (target_off, next_seq) = match (seq_a, seq_b) {
         (None, None) => (off_a, 1u64),
@@ -263,7 +257,24 @@ pub fn write_raw_vault_bytes(
     if next_seq == u64::MAX {
         return Err("raw vault sequence reached saturation limit".to_string());
     }
+    Ok((target_off, next_seq))
+}
 
+/// Atomically writes sealed vault bytes into the inactive A/B half-slot for
+/// `domain`, advancing the monotonic sequence counter by 1.
+pub fn write_raw_vault_bytes(
+    device: &Path,
+    domain: VaultDomain,
+    vault_bytes: &[u8],
+) -> Result<u64, String> {
+    probe_raw_store(device)?;
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(device)
+        .map_err(|e| format!("failed opening {} rw: {e}", device.display()))?;
+
+    let (target_off, next_seq) = next_slot_target_and_seq(&mut f, domain)?;
     write_half_frame(&mut f, target_off, domain, next_seq, vault_bytes)?;
     Ok(next_seq)
 }
@@ -302,10 +313,24 @@ pub fn seal_directory_to_raw_store(
     hw: &HardwareSealingKey,
     domain: VaultDomain,
 ) -> Result<(usize, u64), String> {
+    probe_raw_store(device)?;
     let payload = collect_allowlisted_files(src_dir)?;
     let count = payload.files.len();
-    let sealed_bytes = encrypt_payload_with_key_and_domain(&payload, hw, domain)?;
-    let seq = write_raw_vault_bytes(device, domain, &sealed_bytes)?;
+
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(device)
+        .map_err(|e| format!("failed opening {} rw: {e}", device.display()))?;
+    let (target_off, seq) = next_slot_target_and_seq(&mut f, domain)?;
+
+    // Bind `seq` directly into the SEV-SNP hardware-keyed ELKUKI01 AEAD AAD and
+    // authenticated payload so a hostile hypervisor cannot bypass `--min-seq` by
+    // copying an older ELKUKI01 ciphertext into an ELKSLT01 frame with a forged
+    // higher outer sequence number and recomputed unkeyed BLAKE3 checksum.
+    let sealed_bytes = encrypt_payload_with_key_domain_and_seq(&payload, hw, domain, Some(seq))?;
+    write_half_frame(&mut f, target_off, domain, seq, &sealed_bytes)?;
+    drop(f);
 
     // Read-back verification.
     let candidates = read_raw_vault_candidates(device, domain)?;
@@ -315,7 +340,7 @@ pub fn seal_directory_to_raw_store(
             "raw store verification seq mismatch: wrote {seq}, read {read_seq}"
         ));
     }
-    let verified = decrypt_payload_with_key_and_domain(read_bytes, hw, domain)?;
+    let verified = decrypt_payload_with_key_domain_and_seq(read_bytes, hw, domain, Some(seq), true)?;
     if verified.files.len() != count {
         return Err(format!(
             "raw store verification file count mismatch: sealed {count}, read {}",
@@ -331,6 +356,16 @@ pub fn unseal_from_raw_store(
     hw: &HardwareSealingKey,
     domain: VaultDomain,
 ) -> Result<(usize, u64), String> {
+    unseal_from_raw_store_with_min_seq(device, dest_dir, hw, domain, None)
+}
+
+pub fn unseal_from_raw_store_with_min_seq(
+    device: &Path,
+    dest_dir: &Path,
+    hw: &HardwareSealingKey,
+    domain: VaultDomain,
+    min_seq: Option<u64>,
+) -> Result<(usize, u64), String> {
     let candidates = read_raw_vault_candidates(device, domain)?;
     // `read_raw_vault_candidates` already rejected torn/corrupt half-slots via
     // BLAKE3 and sorted intact frames highest-sequence first. Only decrypt the
@@ -339,14 +374,69 @@ pub fn unseal_from_raw_store(
     // downgrade attack by a hostile host that crafts a bogus higher-seq frame
     // or tampers with the latest ciphertext while updating its BLAKE3 header.
     let (seq, bytes) = &candidates[0];
-    let count = unseal_bytes_to_directory_with_key_and_domain(bytes, dest_dir, hw, domain)
-        .map_err(|err| {
-            format!(
-                "failed to unseal latest intact raw vault slot (seq={seq}) for domain '{}': {err}",
-                domain.as_str()
-            )
-        })?;
+    if let Some(floor) = min_seq
+        && *seq < floor
+    {
+        return Err(format!(
+            "raw vault rollback detected for domain '{}': latest intact slot seq={seq} is below required minimum seq={floor}",
+            domain.as_str()
+        ));
+    }
+    let count = unseal_bytes_to_directory_with_key_domain_and_seq(
+        bytes,
+        dest_dir,
+        hw,
+        domain,
+        Some(*seq),
+        min_seq.is_some(),
+    )
+    .map_err(|err| {
+        format!(
+            "failed to unseal latest intact raw vault slot (seq={seq}) for domain '{}': {err}",
+            domain.as_str()
+        )
+    })?;
     Ok((count, *seq))
+}
+
+pub fn write_seq_file(path: &Path, seq: u64) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write sequence file through symlink: {}",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating parent dir {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let content = format!("{seq}\n");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| format!("failed creating {}: {e}", tmp.display()))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("failed writing {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("failed syncing {}: {e}", tmp.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("failed setting mode on {}: {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path)
+        .map_err(|e| format!("failed renaming {} -> {}: {e}", tmp.display(), path.display()))?;
+    Ok(())
 }
 
 pub fn is_valid_raw_node_id(raw: &str) -> bool {
@@ -543,6 +633,175 @@ mod tests {
             unseal_from_raw_store(&img, &root.join("out_wrong"), &wrong_hw, VaultDomain::Secrets)
                 .is_err()
         );
+
+        // NodeAppsState domain round-trips in its own isolated A/B slot.
+        let app_src = root.join("app_src");
+        fs::create_dir_all(app_src.join("var/lib/elektrine-node-apps/arblarg")).unwrap();
+        fs::write(
+            app_src.join("var/lib/elektrine-node-apps/arblarg/state.json"),
+            b"{\"retention\":\"sealed_nvme\"}",
+        )
+        .unwrap();
+        let (app_cnt, app_seq) =
+            seal_directory_to_raw_store(&app_src, &img, &hw, VaultDomain::NodeAppsState).unwrap();
+        assert_eq!(app_cnt, 1);
+        assert_eq!(app_seq, 1);
+        let app_out = root.join("app_out");
+        let (_, app_read_seq) =
+            unseal_from_raw_store(&img, &app_out, &hw, VaultDomain::NodeAppsState).unwrap();
+        assert_eq!(app_read_seq, 1);
+        assert_eq!(
+            fs::read_to_string(app_out.join("var/lib/elektrine-node-apps/arblarg/state.json"))
+                .unwrap(),
+            "{\"retention\":\"sealed_nvme\"}"
+        );
+        // Cross-domain isolation: NodeAppsState cannot unseal Secrets.
+        assert!(
+            unseal_from_raw_store(&img, &root.join("out_cross"), &hw, VaultDomain::CaddyCache)
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn raw_store_min_seq_blocks_full_disk_rollback_and_writes_seq_file() {
+        let img = make_raw_backing_file("min-seq");
+        let root = img.parent().unwrap();
+        init_raw_store(&img, false).unwrap();
+
+        let hw = test_hw(0x55);
+        let src1 = root.join("src1");
+        fs::create_dir_all(src1.join("var/lib/elektrine-node-apps/arblarg")).unwrap();
+        fs::write(
+            src1.join("var/lib/elektrine-node-apps/arblarg/state.json"),
+            b"{\"epoch\":1}",
+        )
+        .unwrap();
+        let (_, seq1) =
+            seal_directory_to_raw_store(&src1, &img, &hw, VaultDomain::NodeAppsState).unwrap();
+        assert_eq!(seq1, 1);
+
+        // Snapshot entire disk image at T1 (simulating a hostile hypervisor snapshot).
+        let snap_t1 = root.join("raw-vault-t1.img");
+        fs::copy(&img, &snap_t1).unwrap();
+
+        // Advance vault to T2 (seq=2).
+        let src2 = root.join("src2");
+        fs::create_dir_all(src2.join("var/lib/elektrine-node-apps/arblarg")).unwrap();
+        fs::write(
+            src2.join("var/lib/elektrine-node-apps/arblarg/state.json"),
+            b"{\"epoch\":2}",
+        )
+        .unwrap();
+        let (_, seq2) =
+            seal_directory_to_raw_store(&src2, &img, &hw, VaultDomain::NodeAppsState).unwrap();
+        assert_eq!(seq2, 2);
+
+        // With min_seq=2, latest image unseals cleanly.
+        let out_ok = root.join("out_ok");
+        let (_, read_seq) = unseal_from_raw_store_with_min_seq(
+            &img,
+            &out_ok,
+            &hw,
+            VaultDomain::NodeAppsState,
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(read_seq, 2);
+
+        // Host rolls whole disk back to T1 snapshot (seq=1); min_seq=2 rejects it without writing dest_dir.
+        let out_rb = root.join("out_rollback");
+        let err = unseal_from_raw_store_with_min_seq(
+            &snap_t1,
+            &out_rb,
+            &hw,
+            VaultDomain::NodeAppsState,
+            Some(2),
+        )
+        .expect_err("rolled-back disk snapshot must fail closed when seq < min_seq");
+        assert!(err.contains("rollback detected"), "{err}");
+        assert!(!out_rb.exists(), "dest_dir must not be written on rollback");
+
+        // Host replays T1's genuine ELKUKI01 ciphertext (sealed at seq=1) into a
+        // forged ELKSLT01 frame with outer seq=2 and a recomputed unkeyed BLAKE3
+        // checksum. AEAD AAD + authenticated payload raw_seq MUST reject it!
+        let t1_candidates = read_raw_vault_candidates(&snap_t1, VaultDomain::NodeAppsState).unwrap();
+        assert_eq!(t1_candidates[0].0, 1);
+        let forged_img = root.join("raw-vault-forged-seq.img");
+        fs::copy(&snap_t1, &forged_img).unwrap();
+        let (off_a, off_b) = slot_offsets(VaultDomain::NodeAppsState);
+        {
+            let mut f = OpenOptions::new().read(true).write(true).open(&forged_img).unwrap();
+            // Zero Half A and write T1's ciphertext into Half B with forged seq=2.
+            f.seek(SeekFrom::Start(off_a)).unwrap();
+            f.write_all(&[0u8; SLOT_HEADER_BYTES]).unwrap();
+            write_half_frame(&mut f, off_b, VaultDomain::NodeAppsState, 2, &t1_candidates[0].1)
+                .unwrap();
+        }
+        let out_forged = root.join("out_forged");
+        let forged_err = unseal_from_raw_store_with_min_seq(
+            &forged_img,
+            &out_forged,
+            &hw,
+            VaultDomain::NodeAppsState,
+            Some(2),
+        )
+        .expect_err("forged outer seq over rolled-back ELKUKI01 ciphertext must fail AEAD");
+        assert!(
+            forged_err.contains("forged raw slot sequence") || forged_err.contains("AEAD decryption failed"),
+            "{forged_err}"
+        );
+        assert!(!out_forged.exists());
+        // Even without --min-seq, mismatched outer seq vs AEAD-authenticated seq must fail.
+        assert!(
+            unseal_from_raw_store(&forged_img, &out_forged, &hw, VaultDomain::NodeAppsState)
+                .is_err()
+        );
+
+        // Legacy unflagged ELKUKI01 blob (header[11] == 0) must be rejected when --min-seq is enforced.
+        let legacy_img = root.join("raw-vault-legacy.img");
+        fs::copy(&snap_t1, &legacy_img).unwrap();
+        init_raw_store(&legacy_img, true).unwrap();
+        let legacy_payload = collect_allowlisted_files(&src1).unwrap();
+        let legacy_blob = crate::vault::encrypt_payload_with_key_and_domain(
+            &legacy_payload,
+            &hw,
+            VaultDomain::NodeAppsState,
+        )
+        .unwrap();
+        write_raw_vault_bytes(&legacy_img, VaultDomain::NodeAppsState, &legacy_blob).unwrap();
+        let legacy_err = unseal_from_raw_store_with_min_seq(
+            &legacy_img,
+            &root.join("out_legacy_min"),
+            &hw,
+            VaultDomain::NodeAppsState,
+            Some(1),
+        )
+        .expect_err("unflagged legacy vault must fail closed when --min-seq is enforced");
+        assert!(legacy_err.contains("sequence-authenticated"), "{legacy_err}");
+        // Without --min-seq, legacy vault remains readable for upgrade compatibility.
+        assert!(
+            unseal_from_raw_store(
+                &legacy_img,
+                &root.join("out_legacy_compat"),
+                &hw,
+                VaultDomain::NodeAppsState,
+            )
+            .is_ok()
+        );
+
+        // write_seq_file writes cleanly and rejects symlinks.
+        let seq_path = root.join("run/node-apps-state.seq");
+        write_seq_file(&seq_path, seq2).unwrap();
+        assert_eq!(fs::read_to_string(&seq_path).unwrap(), "2\n");
+
+        #[cfg(unix)]
+        {
+            let link = root.join("run/symlink.seq");
+            std::os::unix::fs::symlink(&seq_path, &link).unwrap();
+            assert!(write_seq_file(&link, 9).is_err());
+        }
 
         let _ = fs::remove_dir_all(root);
     }

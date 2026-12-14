@@ -49,7 +49,8 @@ const MAX_HTTP_REQ_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FILES_PER_BOOTSTRAP: usize = 64;
 const PER_CONN_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_CONNS: usize = 8;
-const MAX_FAILED_BOOTSTRAP_ATTEMPTS: usize = 64;
+const MAX_FAILED_ATTEMPTS_PER_IP: usize = 16;
+const MAX_TRACKED_FAILED_IPS: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttestationChallengeResponse {
@@ -610,7 +611,8 @@ pub fn run_bootstrap_listener(
     );
 
     let active_conns = AtomicUsize::new(0);
-    let failed_attempts = AtomicUsize::new(0);
+    let failed_by_ip: Mutex<std::collections::HashMap<std::net::IpAddr, usize>> =
+        Mutex::new(std::collections::HashMap::new());
     let done = AtomicBool::new(false);
     let seal_lock = Mutex::new(());
     let sealed_result: Mutex<Option<usize>> = Mutex::new(None);
@@ -625,11 +627,6 @@ pub fn run_bootstrap_listener(
                     .ok_or_else(|| "internal bootstrap completion error".to_string())?;
                 break Ok(count);
             }
-            if failed_attempts.load(Ordering::Acquire) >= MAX_FAILED_BOOTSTRAP_ATTEMPTS {
-                break Err(format!(
-                    "aborted attested bootstrap after {MAX_FAILED_BOOTSTRAP_ATTEMPTS} rejected attempts"
-                ));
-            }
             if Instant::now() >= deadline {
                 break Err(format!(
                     "timed out after {}s waiting for attested bootstrap envelope",
@@ -637,7 +634,19 @@ pub fn run_bootstrap_listener(
                 ));
             }
             match listener.accept() {
-                Ok((mut stream, _peer)) => {
+                Ok((mut stream, peer)) => {
+                    let peer_ip = peer.ip();
+                    if let Ok(map) = failed_by_ip.lock()
+                        && map.get(&peer_ip).copied().unwrap_or(0) >= MAX_FAILED_ATTEMPTS_PER_IP
+                    {
+                        send_http_json(
+                            &mut stream,
+                            429,
+                            "Too Many Requests",
+                            r#"{"ok":false,"error":"too_many_failed_attempts"}"#,
+                        );
+                        continue;
+                    }
                     if active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_CONNS {
                         send_http_json(
                             &mut stream,
@@ -649,7 +658,7 @@ pub fn run_bootstrap_listener(
                     }
                     active_conns.fetch_add(1, Ordering::AcqRel);
                     let active_ref = &active_conns;
-                    let failed_ref = &failed_attempts;
+                    let failed_ref = &failed_by_ip;
                     let done_ref = &done;
                     let seal_lock_ref = &seal_lock;
                     let result_ref = &sealed_result;
@@ -715,7 +724,14 @@ pub fn run_bootstrap_listener(
                                                 send_http_json(&mut stream, 200, "OK", &ok_body);
                                             }
                                             Err(err) => {
-                                                failed_ref.fetch_add(1, Ordering::AcqRel);
+                                                if let Ok(mut map) = failed_ref.lock() {
+                                                    if map.len() >= MAX_TRACKED_FAILED_IPS
+                                                        && !map.contains_key(&peer_ip)
+                                                    {
+                                                        map.clear();
+                                                    }
+                                                    *map.entry(peer_ip).or_insert(0) += 1;
+                                                }
                                                 eprintln!("uki-seal: rejected attested bootstrap: {err}");
                                                 let err_body =
                                                     serde_json::json!({ "ok": false, "error": err })

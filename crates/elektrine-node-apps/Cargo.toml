@@ -1,0 +1,35 @@
+[package]
+name = "elektrine-node-apps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Multicall SEV-SNP UKI daemon for self-hosted Arblarg federation nodes, dual-protocol ActivityPub/ATProto PDS social nodes, and cooperative ActivityPub fetch relays"
+
+[[bin]]
+name = "elektrine-node-apps"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+data-encoding = { workspace = true, features = ["std"] }
+ed25519-dalek = { workspace = true }
+elektrine-core = { workspace = true, features = ["std"] }
+getrandom = { workspace = true }
+hmac = { workspace = true }
+httparse = { workspace = true }
+libc = { workspace = true }
+rsa = { workspace = true, features = ["pkcs1v15"] }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+uuid = { workspace = true }
+webpki-roots = { workspace = true }
+zeroize = { workspace = true }

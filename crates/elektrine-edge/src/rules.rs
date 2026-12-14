@@ -85,6 +85,9 @@ const PROTECTED_REWRITE_HEADERS: &[&str] = &[
     "x-forwarded-host",
     "x-real-ip",
     "x-elektrine-edge-proxy",
+    "x-elektrine-edge-source",
+    "x-elektrine-edge-source-auth",
+    "x-elektrine-edge-local-port",
     "x-elektrine-circuit-id",
     "x-elektrine-circuit-auth",
     "x-elektrine-tls-fingerprint",
@@ -142,6 +145,12 @@ pub fn evaluate_rules(
     now_secs: u64,
 ) -> RuleOutcome {
     let bare_host = normalize_host(host);
+    let is_platform_host = matches!(
+        bare_host.as_str(),
+        "elektrine.com" | "elektrine.net" | "elektrine.org"
+    ) || bare_host.ends_with(".elektrine.com")
+        || bare_host.ends_with(".elektrine.net")
+        || bare_host.ends_with(".elektrine.org");
     let path_only = path_with_query.split('?').next().unwrap_or("/");
     let mut rewrites = HeaderRewrites::default();
     let mut cache_policy: Option<CacheRulePolicy> = None;
@@ -160,6 +169,10 @@ pub fn evaluate_rules(
 
         match action_type {
             "redirect" => {
+                // Dynamic signed rules must never hijack or redirect platform domains.
+                if is_platform_host {
+                    continue;
+                }
                 let status = rule
                     .action
                     .get("status")
@@ -240,6 +253,10 @@ pub fn evaluate_rules(
                 }
             }
             "rewrite_headers" => {
+                // Dynamic signed rules must never inject/override headers on platform domains.
+                if is_platform_host {
+                    continue;
+                }
                 collect_header_rewrites(
                     rule.action
                         .get("request")

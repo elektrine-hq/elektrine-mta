@@ -160,6 +160,7 @@ pub struct PhoenixBridgeConfig {
     pub outbound_api_key: Option<Arc<Zeroizing<String>>>,
     pub rspamd_socket_path: Option<PathBuf>,
     pub rspamd_fail_open: bool,
+    pub builtin_filter: Option<Arc<mta_filter::MailFilter>>,
     pub require_starttls_port25: bool,
     pub primary_domains: HashSet<String>,
     pub cached_domains: CachedDomains,
@@ -167,6 +168,8 @@ pub struct PhoenixBridgeConfig {
     pub franking_key: Arc<ZeroizingKey32>,
     pub franking_key_configured: bool,
     pub kt_verify_pubkey: Option<KtVerifyingKey>,
+    pub kt_witness_pubkeys: Vec<(String, KtVerifyingKey)>,
+    pub kt_witness_quorum: usize,
     pub kt_max_sth_age_ms: u64,
     pub kt_max_future_skew_ms: u64,
     pub kt_monotonic_state: Arc<StdMutex<KtMonotonicState>>,
@@ -261,6 +264,24 @@ impl PhoenixBridgeConfig {
             _ => kt_verify_pubkey.is_some(),
         };
 
+        let kt_witness_pubkeys = parse_kt_witness_pubkeys_env(
+            std::env::var("ELEKTRINE_KT_WITNESS_PUBKEYS").ok().as_deref(),
+        )?;
+        let kt_witness_quorum = match std::env::var("ELEKTRINE_KT_WITNESS_QUORUM").ok() {
+            Some(v) if !v.trim().is_empty() => v.trim().parse::<usize>().map_err(|_| {
+                AirlockError::TlsConfig(
+                    "invalid ELEKTRINE_KT_WITNESS_QUORUM: expected non-negative integer".into(),
+                )
+            })?,
+            _ => {
+                if kt_witness_pubkeys.is_empty() {
+                    0
+                } else {
+                    1
+                }
+            }
+        };
+
         let kt_max_sth_age_ms = std::env::var("ELEKTRINE_KT_MAX_STH_AGE_SECS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -287,6 +308,7 @@ impl PhoenixBridgeConfig {
             outbound_api_key: outbound_api_key.map(|k| Arc::new(Zeroizing::new(k))),
             rspamd_socket_path,
             rspamd_fail_open,
+            builtin_filter: None,
             require_starttls_port25,
             primary_domains,
             cached_domains: Arc::new(RwLock::new(None)),
@@ -294,6 +316,8 @@ impl PhoenixBridgeConfig {
             franking_key,
             franking_key_configured,
             kt_verify_pubkey,
+            kt_witness_pubkeys,
+            kt_witness_quorum,
             kt_max_sth_age_ms,
             kt_max_future_skew_ms,
             kt_monotonic_state: Arc::new(StdMutex::new(KtMonotonicState::default())),
@@ -309,6 +333,11 @@ impl PhoenixBridgeConfig {
         identity: Arc<crate::attestation::AttestationIdentity>,
     ) -> Self {
         self.attestation_identity = Some(identity);
+        self
+    }
+
+    pub fn with_builtin_filter(mut self, filter: Arc<mta_filter::MailFilter>) -> Self {
+        self.builtin_filter = Some(filter);
         self
     }
 
@@ -737,7 +766,7 @@ pub fn verify_edge_seal_kt_proof_with_policy(
         let vrf_sig: [u8; 64] = vrf_sig_vec.try_into().unwrap();
         let vrf_proof_arr: [u8; KT_VRF_PROOF_LEN] = vrf_proof_vec.try_into().unwrap();
 
-        let mut verified = verify_kt_vrf_inclusion_proof(
+        verify_kt_vrf_inclusion_proof(
             kt_key,
             &vrf_pub,
             &vrf_sig,
@@ -758,9 +787,7 @@ pub fn verify_edge_seal_kt_proof_with_policy(
             AirlockError::Io(io::Error::other(
                 "edge_seal VRF Key Transparency inclusion proof verification failed",
             ))
-        })?;
-        verified.leaf_epoch = expected_epoch;
-        verified
+        })?
     } else {
         verify_kt_inclusion_proof_checked(
             kt_key,
@@ -807,6 +834,160 @@ pub fn verify_edge_seal_kt_proof_with_policy(
         )?;
     }
 
+    Ok(())
+}
+
+/// Parses `ELEKTRINE_KT_WITNESS_PUBKEYS` (`name|base64_or_hex_ed25519;...`).
+pub fn parse_kt_witness_pubkeys_env(
+    raw: Option<&str>,
+) -> Result<Vec<(String, KtVerifyingKey)>, AirlockError> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in text.split(';') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name, key_str)) = trimmed.split_once('|') else {
+            return Err(AirlockError::TlsConfig(
+                "invalid ELEKTRINE_KT_WITNESS_PUBKEYS entry: expected name|pubkey".into(),
+            ));
+        };
+        let clean_name = name.trim();
+        let clean_key = key_str.trim();
+        if clean_name.is_empty() || clean_key.is_empty() {
+            return Err(AirlockError::TlsConfig(
+                "empty name or pubkey in ELEKTRINE_KT_WITNESS_PUBKEYS".into(),
+            ));
+        }
+        let key_bytes: [u8; 32] = if clean_key.len() == 64
+            && clean_key.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let dec = HEXLOWER
+                .decode(clean_key.to_ascii_lowercase().as_bytes())
+                .map_err(|_| AirlockError::TlsConfig("invalid hex witness pubkey".into()))?;
+            dec.try_into()
+                .map_err(|_| AirlockError::TlsConfig("witness pubkey must be 32 bytes".into()))?
+        } else {
+            let dec = BASE64
+                .decode(clean_key.as_bytes())
+                .map_err(|_| AirlockError::TlsConfig("invalid base64 witness pubkey".into()))?;
+            dec.try_into()
+                .map_err(|_| AirlockError::TlsConfig("witness pubkey must be 32 bytes".into()))?
+        };
+        let vk = KtVerifyingKey::from_bytes(&key_bytes)
+            .map_err(|_| AirlockError::TlsConfig("invalid Ed25519 witness pubkey".into()))?;
+        out.push((clean_name.to_string(), vk));
+    }
+    Ok(out)
+}
+
+/// Verifies C2SP witness cosignatures on `kt_proof.head.checkpoint` against
+/// pinned witness keys so the KT log operator alone cannot forge a split-view
+/// STH substituting a recipient's `edge_seal` public key.
+pub fn verify_edge_seal_kt_witness_cosignatures(
+    edge_seal: &EdgeSealConfig,
+    witness_pubkeys: &[(String, KtVerifyingKey)],
+    quorum: usize,
+) -> Result<(), AirlockError> {
+    if quorum == 0 {
+        return Ok(());
+    }
+    if witness_pubkeys.len() < quorum {
+        return Err(AirlockError::Io(io::Error::other(
+            "configured KT witness pubkeys fewer than required quorum",
+        )));
+    }
+    let kt_val = match edge_seal {
+        EdgeSealConfig::HybridPqV4 { kt_proof, .. }
+        | EdgeSealConfig::RsaOaepV2 { kt_proof, .. } => kt_proof.as_ref(),
+    }
+    .ok_or_else(|| AirlockError::Io(io::Error::other("missing kt_proof for witness check")))?;
+    let head = kt_val
+        .get("head")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("missing head in kt_proof")))?;
+    let expected_size = head
+        .get("size")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("missing head.size")))?;
+    let expected_root = head
+        .get("root")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .ok_or_else(|| AirlockError::Io(io::Error::other("missing head.root")))?;
+    let checkpoint = head
+        .get("checkpoint")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            AirlockError::Io(io::Error::other(
+                "missing C2SP head.checkpoint required for witness cosignature verification",
+            ))
+        })?;
+
+    let (body_part, sig_part) = checkpoint.split_once("\n\n").ok_or_else(|| {
+        AirlockError::Io(io::Error::other("malformed C2SP checkpoint note"))
+    })?;
+    let body_with_nl = format!("{body_part}\n");
+    let body_lines: Vec<&str> = body_part.lines().collect();
+    if body_lines.len() < 3 {
+        return Err(AirlockError::Io(io::Error::other(
+            "incomplete C2SP checkpoint body",
+        )));
+    }
+    let cp_size: u64 = body_lines[1].trim().parse().map_err(|_| {
+        AirlockError::Io(io::Error::other("invalid tree size in C2SP checkpoint"))
+    })?;
+    let cp_root = body_lines[2].trim();
+    if cp_size != expected_size || cp_root != expected_root {
+        return Err(AirlockError::Io(io::Error::other(
+            "C2SP checkpoint body does not match verified KT head size/root",
+        )));
+    }
+
+    let mut verified_names: HashSet<String> = HashSet::new();
+    for line in sig_part.lines() {
+        let Some(rest) = line.strip_prefix("\u{2014} ") else {
+            continue;
+        };
+        let Some((name, sig_b64)) = rest.split_once(' ') else {
+            continue;
+        };
+        let Some((_, vk)) = witness_pubkeys.iter().find(|(n, _)| n == name) else {
+            continue;
+        };
+        let Ok(raw) = BASE64.decode(sig_b64.trim().as_bytes()) else {
+            continue;
+        };
+        if raw.len() == 4 + 8 + 64 {
+            let ts = u64::from_be_bytes(raw[4..12].try_into().unwrap());
+            let sig_arr: [u8; 64] = raw[12..76].try_into().unwrap();
+            let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+            let msg_v1 = format!("cosignature/v1\ntime {ts}\n{body_with_nl}");
+            let mut msg_legacy = body_with_nl.as_bytes().to_vec();
+            msg_legacy.extend_from_slice(&ts.to_be_bytes());
+            if vk.verify_strict(msg_v1.as_bytes(), &sig).is_ok()
+                || vk.verify_strict(&msg_legacy, &sig).is_ok()
+            {
+                verified_names.insert(name.to_string());
+            }
+        } else if raw.len() == 4 + 64 {
+            let sig_arr: [u8; 64] = raw[4..68].try_into().unwrap();
+            let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+            if vk.verify_strict(body_with_nl.as_bytes(), &sig).is_ok() {
+                verified_names.insert(name.to_string());
+            }
+        }
+    }
+
+    if verified_names.len() < quorum {
+        return Err(AirlockError::Io(io::Error::other(format!(
+            "insufficient valid KT witness cosignatures: got {}, required {quorum}",
+            verified_names.len()
+        ))));
+    }
     Ok(())
 }
 
@@ -964,6 +1145,13 @@ impl PhoenixBridgeConfig {
                 max_past_age_ms: self.kt_max_sth_age_ms,
                 max_future_skew_ms: self.kt_max_future_skew_ms,
             };
+            if self.kt_witness_quorum > 0 {
+                verify_edge_seal_kt_witness_cosignatures(
+                    edge_seal,
+                    &self.kt_witness_pubkeys,
+                    self.kt_witness_quorum,
+                )?;
+            }
             verify_edge_seal_kt_proof_with_policy(
                 email,
                 edge_seal,

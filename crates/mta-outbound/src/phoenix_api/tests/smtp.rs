@@ -2468,3 +2468,33 @@ fn stealth_cover_mime_is_bucketed_and_zero_pii() {
     assert!(text.contains("To: <sink@relay.example>\r\n"));
     assert!(text.ends_with("\r\n"));
 }
+
+#[tokio::test]
+async fn builtin_mta_filter_rejects_outbound_executable_without_rspamd_socket() {
+    let mut cfg = base_test_outbound_cfg("builtin-filter-key");
+    cfg.rspamd_socket_path = None;
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+
+    // Executable attachment is rejected locally with 422 and zero Rspamd daemon
+    let err = srv
+        .handle_send_payload_outcome(Zeroizing::new(
+            json!({
+                "from": "alice@elektrine.com",
+                "to": ["bob@example.net"],
+                "subject": "Invoice",
+                "text_body": "See attached",
+                "attachments": [{
+                    "filename": "invoice.pdf.exe",
+                    "content_type": "application/octet-stream",
+                    "encoding": "base64",
+                    "data": BASE64.encode(b"MZpayload")
+                }]
+            })
+            .to_string()
+            .into_bytes(),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, 422);
+    assert!(err.1.contains("spam filter"));
+}

@@ -13,7 +13,10 @@ pub const POLICY_SMT_BIT: u64 = 1 << 16;
 pub const POLICY_MIGRATE_MA_BIT: u64 = 1 << 18;
 pub const POLICY_DEBUG_BIT: u64 = 1 << 19;
 pub const PLATFORM_INFO_SMT_BIT: u64 = 1 << 0;
-const REPORT_PLATFORM_INFO_OFFSET: usize = 72;
+/// AMD SEV-SNP ABI `ATTESTATION_REPORT.PLATFORM_INFO` is at offset `0x40` (64).
+/// Offset `0x48` (72) is `FLAGS` (`AUTHOR_KEY_EN`, `MASK_CHIP_KEY`, `SIGNING_KEY`).
+const REPORT_PLATFORM_INFO_OFFSET: usize = 64;
+const REPORT_CURRENT_TCB_OFFSET: usize = 56;
 
 pub const SEV_SNP_REPORT_BYTES: usize = 1184;
 pub const SEV_SNP_RESP_HEADER_BYTES: usize = 32;
@@ -290,7 +293,7 @@ impl Zeroize for HardwareSealingKey {
 /// closed if status is non-zero, size is invalid, `POLICY.DEBUG != 0`,
 /// `POLICY.MIGRATE_MA != 0`, `VMPL != 0`, or the launch measurement is all zeros.
 pub fn parse_report_policy_and_measurement(raw_resp: &[u8]) -> Result<(u64, [u8; 48]), String> {
-    let (policy, measurement, _tcb, _committed, _launch) =
+    let (_version, policy, measurement, _tcb, _current, _committed, _launch) =
         parse_report_security_fields(raw_resp, AmdCpuGeneration::Milan, None)?;
     Ok((policy, measurement))
 }
@@ -313,9 +316,12 @@ pub fn parse_report_and_verify_tcb_with_challenge(
     generation: AmdCpuGeneration,
     expected_user_data: Option<&[u8; 64]>,
 ) -> Result<(u64, [u8; 48], ReportedTcb), String> {
-    let (policy, measurement, tcb, committed_tcb, launch_tcb) =
+    let (_version, policy, measurement, tcb, current_tcb, committed_tcb, launch_tcb) =
         parse_report_security_fields(raw_resp, generation, expected_user_data)?;
 
+    if let Some(current) = current_tcb {
+        current.check_floor_with_snp_override(generation, None, "current")?;
+    }
     if let Some(committed) = committed_tcb {
         committed.check_floor_with_snp_override(generation, None, "committed")?;
     }
@@ -346,9 +352,11 @@ fn parse_report_security_fields(
     expected_user_data: Option<&[u8; 64]>,
 ) -> Result<
     (
+        u32,
         u64,
         [u8; 48],
         ReportedTcb,
+        Option<ReportedTcb>,
         Option<ReportedTcb>,
         Option<ReportedTcb>,
     ),
@@ -381,6 +389,11 @@ fn parse_report_security_fields(
 
     let report =
         &raw_resp[SEV_SNP_RESP_HEADER_BYTES..SEV_SNP_RESP_HEADER_BYTES + SEV_SNP_REPORT_BYTES];
+    let version = u32::from_le_bytes(
+        report[REPORT_VERSION_OFFSET..REPORT_VERSION_OFFSET + 4]
+            .try_into()
+            .map_err(|_| "invalid report version slice".to_string())?,
+    );
     if let Some(expected) = expected_user_data {
         let actual = &report[REPORT_DATA_OFFSET..REPORT_DATA_OFFSET + 64];
         let mut diff = 0u8;
@@ -436,6 +449,11 @@ fn parse_report_security_fields(
     }
 
     let tcb = ReportedTcb::from_report_bytes_for_generation(report, generation)?;
+    let current_tcb = ReportedTcb::from_optional_offset_for_generation(
+        report,
+        REPORT_CURRENT_TCB_OFFSET,
+        generation,
+    )?;
     let committed_tcb = ReportedTcb::from_optional_offset_for_generation(
         report,
         REPORT_COMMITTED_TCB_OFFSET,
@@ -447,7 +465,7 @@ fn parse_report_security_fields(
         generation,
     )?;
 
-    Ok((policy, measurement, tcb, committed_tcb, launch_tcb))
+    Ok((version, policy, measurement, tcb, current_tcb, committed_tcb, launch_tcb))
 }
 
 pub fn check_smt_disabled_policy(
@@ -914,5 +932,23 @@ mod tests {
         assert!(check_smt_disabled_policy(0x20000, 1, true).is_err());
         // Required: accepts SMT=0 on both policy and platform_info.
         assert!(check_smt_disabled_policy(0x20000, 0, true).is_ok());
+        // Verify ABI offsets: PLATFORM_INFO is 0x40 (64) and CURRENT_TCB is 0x38 (56).
+        assert_eq!(REPORT_PLATFORM_INFO_OFFSET, 0x40);
+        assert_eq!(REPORT_CURRENT_TCB_OFFSET, 0x38);
+    }
+
+    #[test]
+    fn current_tcb_downgrade_is_rejected() {
+        let meas = [0xABu8; 48];
+        let mut resp = make_fake_report_resp(0x30000, meas, 0, SEV_SNP_REPORT_BYTES as u32);
+        {
+            let rep = &mut resp[SEV_SNP_RESP_HEADER_BYTES..];
+            rep[REPORT_REPORTED_TCB_OFFSET..REPORT_REPORTED_TCB_OFFSET + 8]
+                .copy_from_slice(&[4, 0, 0, 0, 0, 0, 24, 213]);
+            rep[REPORT_CURRENT_TCB_OFFSET..REPORT_CURRENT_TCB_OFFSET + 8]
+                .copy_from_slice(&[4, 0, 0, 0, 0, 0, 24, 209]);
+        }
+        let err = parse_report_and_verify_tcb(&resp, AmdCpuGeneration::Milan).unwrap_err();
+        assert!(err.contains("current"), "expected current TCB error, got: {err}");
     }
 }

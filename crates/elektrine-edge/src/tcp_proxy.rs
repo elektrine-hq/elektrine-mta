@@ -71,6 +71,12 @@ pub fn parse_tcp_forwards(raw: &str) -> Vec<TcpForwardRule> {
         if upstream_host.is_empty() || upstream_port == 0 {
             continue;
         }
+        if !is_allowed_tcp_forward_host(&upstream_host) {
+            eprintln!(
+                "elektrine-edge: rejecting disallowed EDGE_TCP_FORWARDS target {upstream_host}:{upstream_port} on listen_port={listen_port}"
+            );
+            continue;
+        }
         if rules.iter().any(|r: &TcpForwardRule| r.listen_port == listen_port) {
             continue;
         }
@@ -82,6 +88,75 @@ pub fn parse_tcp_forwards(raw: &str) -> Vec<TcpForwardRule> {
         });
     }
     rules
+}
+
+fn is_allowed_tcp_forward_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                !mapped.is_loopback()
+                    && !mapped.is_unspecified()
+                    && !mapped.is_link_local()
+                    && !mapped.is_multicast()
+                    && !mapped.is_broadcast()
+            } else {
+                !v6.is_loopback()
+                    && !v6.is_unspecified()
+                    && !v6.is_multicast()
+                    && !((v6.segments()[0] & 0xffc0) == 0xfe80)
+            }
+        }
+    }
+}
+
+fn is_allowed_tcp_forward_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed == "localhost"
+        || trimmed.ends_with(".localhost")
+        || trimmed.ends_with(".local")
+        || trimmed.ends_with(".internal")
+        || trimmed.ends_with(".localdomain")
+    {
+        return false;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return is_allowed_tcp_forward_ip(ip);
+    }
+    true
+}
+
+async fn resolve_safe_tcp_forward_addr(host: &str, port: u16) -> Result<SocketAddr, ()> {
+    if !is_allowed_tcp_forward_host(host) {
+        return Err(());
+    }
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        if !is_allowed_tcp_forward_ip(ip) {
+            return Err(());
+        }
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((trimmed, port))
+        .await
+        .map_err(|_| ())?
+        .collect();
+    if addrs.is_empty() {
+        return Err(());
+    }
+    for addr in &addrs {
+        if !is_allowed_tcp_forward_ip(addr.ip()) {
+            return Err(());
+        }
+    }
+    Ok(addrs[0])
 }
 
 fn split_host_port(input: &str) -> Option<(String, u16)> {
@@ -186,6 +261,8 @@ pub struct TcpForwardState {
     pub metrics: Arc<EdgeMetrics>,
     pub max_connections: usize,
     pub idle_timeout: Duration,
+    #[cfg(test)]
+    pub allow_loopback_for_test: bool,
 }
 
 impl TcpForwardState {
@@ -202,7 +279,15 @@ impl TcpForwardState {
             metrics,
             max_connections: DEFAULT_MAX_GLOBAL_CONNECTIONS,
             idle_timeout: Duration::from_secs(DEFAULT_TCP_IDLE_TIMEOUT_SECS),
+            #[cfg(test)]
+            allow_loopback_for_test: false,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_loopback_allowed_for_test(mut self) -> Self {
+        self.allow_loopback_for_test = true;
+        self
     }
 
     pub fn with_limits(mut self, max_connections: usize, idle_timeout: Duration) -> Self {
@@ -276,16 +361,39 @@ async fn handle_tcp_connection(
         }
     };
 
-    let mut upstream = timeout(
-        UPSTREAM_DIAL_TIMEOUT,
-        TcpStream::connect((
-            state.rule.upstream_host.as_str(),
-            state.rule.upstream_port,
-        )),
-    )
-    .await
-    .map_err(|_| ())?
-    .map_err(|_| ())?;
+    #[cfg(test)]
+    let allow_loopback = state.allow_loopback_for_test;
+    #[cfg(not(test))]
+    let allow_loopback = false;
+
+    let mut upstream = if allow_loopback {
+        timeout(
+            UPSTREAM_DIAL_TIMEOUT,
+            TcpStream::connect((
+                state.rule.upstream_host.as_str(),
+                state.rule.upstream_port,
+            )),
+        )
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?
+    } else {
+        // Resolve DNS and enforce SSRF IP validation on every resolved address
+        // before connecting, preventing DNS-based loopback SSRF & DNS rebinding.
+        let target_addr = timeout(
+            UPSTREAM_DIAL_TIMEOUT,
+            resolve_safe_tcp_forward_addr(
+                state.rule.upstream_host.as_str(),
+                state.rule.upstream_port,
+            ),
+        )
+        .await
+        .map_err(|_| ())??;
+        timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect(target_addr))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?
+    };
     let _ = upstream.set_nodelay(true);
 
     if let Some(bytes) = preamble_bytes {
@@ -367,6 +475,12 @@ mod tests {
         assert_eq!(rules[2].listen_port, 993);
         assert_eq!(rules[2].upstream_host, "10.0.0.1");
         assert_eq!(rules[2].preamble, TcpPreambleMode::EdgeSource);
+
+        // Loopback, link-local, unspecified, and localhost targets MUST be rejected.
+        let blocked = parse_tcp_forwards(
+            "6697=127.0.0.1:18081, 5222=[::1]:8090, 993=localhost:18082, 587=169.254.169.254:80, 995=0.0.0.0:18081, 5269=[::ffff:127.0.0.1]:18081",
+        );
+        assert!(blocked.is_empty(), "expected all loopback/link-local targets rejected, got {blocked:?}");
     }
 
     #[test]
@@ -416,7 +530,8 @@ mod tests {
             hasher,
             Arc::new(TcpFloodGuard::default()),
             Arc::new(EdgeMetrics::default()),
-        );
+        )
+        .with_loopback_allowed_for_test();
         tokio::spawn(async move {
             let _ = serve_tcp_forward(edge_listener, state).await;
         });
@@ -456,7 +571,8 @@ mod tests {
             Arc::new(EdgeSourceHasher::generate(None)),
             Arc::new(TcpFloodGuard::default()),
             Arc::new(EdgeMetrics::default()),
-        );
+        )
+        .with_loopback_allowed_for_test();
         tokio::spawn(async move {
             let _ = serve_tcp_forward(edge_listener, state).await;
         });

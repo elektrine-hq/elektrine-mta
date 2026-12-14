@@ -1,0 +1,22 @@
+[package]
+name = "mta-filter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Zero-disk pure-Rust spam, malware, archive, DNSBL, and SPF/DKIM/DMARC email filter replacing Rspamd in Elektrine-MTA"
+
+[dependencies]
+data-encoding.workspace = true
+elektrine-core = { workspace = true, features = ["std"] }
+hickory-resolver.workspace = true
+mail-auth.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+mail-auth = { workspace = true, features = ["generate"] }
+rustls-pki-types.workspace = true

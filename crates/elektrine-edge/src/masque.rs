@@ -37,11 +37,9 @@ impl MasqueConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(Zeroizing::new);
-        let allowed_targets = std::env::var("EDGE_MASQUE_ALLOWED_TARGETS")
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|item| item.trim().parse::<SocketAddr>().ok())
-            .collect();
+        let allowed_targets = parse_allowed_masque_targets(
+            &std::env::var("EDGE_MASQUE_ALLOWED_TARGETS").unwrap_or_default(),
+        );
         let listen_addr = std::env::var("EDGE_MASQUE_LISTEN_ADDR")
             .ok()
             .map(|s| s.trim().to_string())
@@ -82,6 +80,42 @@ impl MasqueConfig {
 
     pub fn is_target_allowed(&self, target: SocketAddr) -> bool {
         self.allowed_targets.contains(&target)
+    }
+}
+
+pub fn parse_allowed_masque_targets(raw: &str) -> Vec<SocketAddr> {
+    raw.split(',')
+        .filter_map(|item| item.trim().parse::<SocketAddr>().ok())
+        .filter(|sa| is_allowed_masque_target(*sa))
+        .collect()
+}
+
+fn is_allowed_masque_target(addr: SocketAddr) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                !mapped.is_loopback()
+                    && !mapped.is_unspecified()
+                    && !mapped.is_link_local()
+                    && !mapped.is_multicast()
+                    && !mapped.is_broadcast()
+            } else {
+                !v6.is_loopback()
+                    && !v6.is_unspecified()
+                    && !v6.is_multicast()
+                    && !((v6.segments()[0] & 0xffc0) == 0xfe80)
+            }
+        }
     }
 }
 
@@ -533,6 +567,12 @@ mod tests {
         assert!(!cfg.is_authorized(None));
         assert!(cfg.is_target_allowed("127.0.0.1:51820".parse().unwrap()));
         assert!(!cfg.is_target_allowed("169.254.169.254:80".parse().unwrap()));
+
+        // Env parser rejects loopback, link-local, unspecified, and port 0 targets.
+        let parsed = parse_allowed_masque_targets(
+            "100.127.250.2:51820, 127.0.0.1:18081, [::1]:8090, 169.254.169.254:80, 0.0.0.0:51820, 100.127.250.2:0",
+        );
+        assert_eq!(parsed, vec!["100.127.250.2:51820".parse().unwrap()]);
     }
 
     #[tokio::test]

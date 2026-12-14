@@ -590,6 +590,8 @@ pub struct PhoenixOutboundServer {
     dkim_write_mutex: Mutex<()>,
     rspamd_socket_path: Option<PathBuf>,
     outbound_rspamd_fail_open: bool,
+    builtin_filter_enabled: bool,
+    builtin_filter_reject_score: f64,
     resolver: TokioResolver,
     dane_resolver: Option<TokioResolver>,
     dns_servers: Vec<SocketAddr>,
@@ -612,6 +614,8 @@ pub struct PhoenixOutboundServer {
     pub oracle_only: bool,
     stealth_cover: StealthCoverConfig,
     stealth_cover_last_enqueued: Mutex<Option<Instant>>,
+    sealed_envelope_replay_cache:
+        std::sync::Mutex<(std::collections::HashSet<String>, std::collections::VecDeque<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -973,6 +977,17 @@ impl PhoenixOutboundServer {
                 .ok()
                 .as_deref(),
         );
+        let filter_mode = std::env::var("ELEKTRINE_FILTER_MODE")
+            .map(|v| mta_filter::FilterMode::parse(&v))
+            .unwrap_or(mta_filter::FilterMode::Builtin);
+        let builtin_filter_enabled = !monarch.oracle_only
+            && effective_rspamd_socket.is_none()
+            && filter_mode != mta_filter::FilterMode::Off;
+        let builtin_filter_reject_score = std::env::var("ELEKTRINE_FILTER_REJECT_SCORE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(mta_filter::DEFAULT_REJECT_SCORE);
         let http_send_delivery_deadline = Duration::from_secs(
             std::env::var("ELEKTRINE_HTTP_SEND_DEADLINE_SECS")
                 .ok()
@@ -1020,6 +1035,8 @@ impl PhoenixOutboundServer {
             dkim_write_mutex: Mutex::new(()),
             rspamd_socket_path: effective_rspamd_socket,
             outbound_rspamd_fail_open,
+            builtin_filter_enabled,
+            builtin_filter_reject_score,
             resolver,
             dane_resolver,
             dns_servers: server_addrs,
@@ -1041,6 +1058,10 @@ impl PhoenixOutboundServer {
             oracle_only: monarch.oracle_only,
             stealth_cover: StealthCoverConfig::from_env(&cfg.primary_domain.to_ascii_lowercase()),
             stealth_cover_last_enqueued: Mutex::new(None),
+            sealed_envelope_replay_cache: std::sync::Mutex::new((
+                std::collections::HashSet::new(),
+                std::collections::VecDeque::new(),
+            )),
         });
 
         Ok(srv)
@@ -1625,6 +1646,19 @@ impl PhoenixOutboundServer {
 
         if let Some(env_val) = parsed_val.get("sealed_envelope").filter(|v| !v.is_null()) {
             let content_sha256 = crate::attestation::canonical_sealed_envelope_digest_hex(env_val);
+            if let Some(ref digest_hex) = content_sha256 {
+                let cache = self
+                    .sealed_envelope_replay_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.0.contains(digest_hex) {
+                    zeroize_with_fence(&mut *body_bytes);
+                    return Err(SendHttpError::Status(
+                        409,
+                        "replayed sealed_envelope rejected".into(),
+                    ));
+                }
+            }
             zeroize_with_fence(&mut *body_bytes);
             drop(body_bytes);
             let env_owned = env_val.clone();
@@ -1637,6 +1671,27 @@ impl PhoenixOutboundServer {
             .map_err(|e| {
                 SendHttpError::Status(500, format!("sealed_envelope join error: {e}"))
             })??;
+            // Insert into the replay cache ONLY AFTER AEAD authentication succeeds so
+            // malformed envelopes can never flush legitimate digests out of the cache.
+            if let Some(ref digest_hex) = content_sha256 {
+                let mut cache = self
+                    .sealed_envelope_replay_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !cache.0.insert(digest_hex.clone()) {
+                    return Err(SendHttpError::Status(
+                        409,
+                        "replayed sealed_envelope rejected".into(),
+                    ));
+                }
+                const MAX_SEALED_REPLAY_ENTRIES: usize = 65_536;
+                if cache.1.len() >= MAX_SEALED_REPLAY_ENTRIES
+                    && let Some(evicted) = cache.1.pop_front()
+                {
+                    cache.0.remove(&evicted);
+                }
+                cache.1.push_back(digest_hex.clone());
+            }
             return self
                 .handle_send_payload_outcome_inner(
                     inner_plain,
@@ -1886,8 +1941,9 @@ impl PhoenixOutboundServer {
             signed
         };
 
-        // MED-12: Outbound Rspamd scanning fails closed by default when configured
-        // and unreachable/timed-out (opt-in fail-open via ELEKTRINE_OUTBOUND_RSPAMD_FAIL_OPEN=1).
+        // MED-12: Outbound content/malware scanning.
+        // Uses pure-Rust local `mta-filter` by default (zero external network/DNS queries);
+        // honors legacy `ELEKTRINE_RSPAMD_SOCKET` if explicitly configured.
         if let Some(ref sock_path) = self.rspamd_socket_path
             && let Some(first_rcpt) = all_recipients.first()
         {
@@ -1909,6 +1965,14 @@ impl PhoenixOutboundServer {
                     );
                 }
             }
+        } else if self.builtin_filter_enabled
+            && mta_filter::scan_outbound_local(
+                &scan_and_send_mime,
+                self.builtin_filter_reject_score,
+            ) == mta_filter::OutboundVerdict::Reject
+        {
+            zeroize_with_fence(&mut *scan_and_send_mime);
+            return Err((422, "outbound message rejected by spam filter".into()));
         }
 
         if defer_in_ram {

@@ -1093,12 +1093,22 @@ pub fn render_network_unit(cfg: &InterfaceConfig, single_iface: bool) -> String 
         String::new(),
         "[DHCPv4]".to_string(),
         "UseDNS=no".to_string(),
+        "UseRoutes=no".to_string(),
+        "UseGateway=yes".to_string(),
+        "UseHostname=no".to_string(),
+        "UseNTP=no".to_string(),
+        "UseDomains=no".to_string(),
         String::new(),
         "[DHCPv6]".to_string(),
         "UseDNS=no".to_string(),
+        "UseHostname=no".to_string(),
+        "UseNTP=no".to_string(),
+        "UseDomains=no".to_string(),
         String::new(),
         "[IPv6AcceptRA]".to_string(),
         "UseDNS=no".to_string(),
+        "UseDomains=no".to_string(),
+        "UseRoutePrefix=no".to_string(),
     ]);
 
     for addr in &cfg.addresses {
@@ -1512,9 +1522,15 @@ Gateway=68.164.16.1
         assert!(body.contains("Destination=198.51.100.0/24"));
         assert!(body.contains("[DHCPv6]\nUseDNS=no"));
         assert!(body.contains("UseDNS=no"));
+        assert!(body.contains("UseRoutes=no"));
+        assert!(body.contains("UseGateway=yes"));
+        assert!(body.contains("UseHostname=no"));
+        assert!(body.contains("UseNTP=no"));
+        assert!(body.contains("UseDomains=no"));
+        assert!(body.contains("UseRoutePrefix=no"));
         assert!(!body.contains("UseDNS=yes"));
         assert!(!body.contains("203.0.113.53"));
-        assert!(!body.contains("Domains="));
+        assert!(!body.contains("\nDomains="));
         assert!(!body.contains("wg-mesh"));
         assert!(!body.contains("100.127.250."));
         assert!(!body.contains("127.0.0."));

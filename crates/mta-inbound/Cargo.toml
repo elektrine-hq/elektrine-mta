@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Zero-disk inbound SMTP bridge for mx.elektrine.com / mail.elektrine.com with memfd_secret RAM isolation and Rspamd scanning"
+description = "Zero-disk inbound SMTP bridge for mx.elektrine.com / mail.elektrine.com with memfd_secret RAM isolation and pure-Rust mta-filter scanning"
 
 [lib]
 name = "mta_inbound"
@@ -23,6 +23,7 @@ elektrine-core = { workspace = true, features = ["std"] }
 getrandom = { workspace = true, features = ["std"] }
 httparse.workspace = true
 libc.workspace = true
+mta-filter.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde = { workspace = true, features = ["std"] }

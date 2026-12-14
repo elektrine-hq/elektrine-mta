@@ -495,6 +495,12 @@ pub fn build_attestation_json_from_env() -> Result<String, String> {
         );
     }
 
+    if let Ok(apps_seq) = env_var("NODE_ATT_NODE_APPS_STATE_SEQ").trim().parse::<u64>()
+        && apps_seq > 0
+    {
+        measurements.insert("node_apps_state_seq".into(), Value::Number(apps_seq.into()));
+    }
+
     let mut canonical = format!("{version}\n");
     for (k, v) in &measurements {
         if !v.is_null() && !v.is_object() {
@@ -584,6 +590,12 @@ pub fn build_heartbeat_json_from_env() -> Result<String, String> {
     let digest = env_var("NODE_HB_DIGEST").trim().to_ascii_lowercase();
     if is_valid_hex64(&digest) {
         metrics.insert("role_mask_digest".into(), Value::String(digest));
+    }
+
+    if let Ok(apps_seq) = env_var("NODE_HB_NODE_APPS_STATE_SEQ").trim().parse::<u64>()
+        && apps_seq > 0
+    {
+        metrics.insert("node_apps_state_seq".into(), Value::Number(apps_seq.into()));
     }
 
     let mut payload = Map::new();

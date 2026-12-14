@@ -8,7 +8,8 @@ use elektrine_edge::atomine::AtomineEdgeGate;
 use elektrine_edge::attest::{load_tls_spki_sha256, EdgeRuntimeIdentity};
 use elektrine_edge::cache::DEFAULT_CACHE_MAX_BYTES;
 use elektrine_edge::config_sync::{
-    is_bundle_expired, verify_config_bundle_response, verify_platform_cert_response,
+    is_bundle_expired, verify_config_bundle_response_with_keys,
+    verify_platform_cert_response_with_keys, write_platform_acme_caddy_snippet,
     write_platform_cert_and_caddy_snippet, ConfigBundle, EdgeMetrics, OriginTable,
     PlatformCertBundle,
 };
@@ -179,24 +180,42 @@ async fn async_main() {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(Zeroizing::new);
-    let control_plane_ed25519_pubkey = match env::var("EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX") {
-        Ok(raw) if !raw.trim().is_empty() => {
-            match HEXLOWER_PERMISSIVE
-                .decode(raw.trim().as_bytes())
-                .ok()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            {
-                Some(pk) => Some(pk),
-                None => {
+    let control_plane_ed25519_pubkeys: Vec<[u8; 32]> =
+        match env::var("EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let mut parsed = Vec::new();
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        eprintln!(
+                            "ERROR: [elektrine-edge] invalid EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX (empty entry)"
+                        );
+                        std::process::exit(1);
+                    }
+                    match HEXLOWER_PERMISSIVE
+                        .decode(trimmed.as_bytes())
+                        .ok()
+                        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    {
+                        Some(pk) => parsed.push(pk),
+                        None => {
+                            eprintln!(
+                                "ERROR: [elektrine-edge] invalid EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX (each entry must be 64 hex chars)"
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                if parsed.len() > 4 {
                     eprintln!(
-                        "ERROR: [elektrine-edge] invalid EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX (must be 64 hex chars)"
+                        "ERROR: [elektrine-edge] too many EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX entries (max 4)"
                     );
                     std::process::exit(1);
                 }
+                parsed
             }
-        }
-        _ => None,
-    };
+            _ => Vec::new(),
+        };
     let edge_production = env::var("EDGE_PRODUCTION").ok().is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
@@ -204,7 +223,7 @@ async fn async_main() {
         )
     });
     let has_any_config_verify_key =
-        site_hmac_secret.is_some() || control_plane_ed25519_pubkey.is_some();
+        site_hmac_secret.is_some() || !control_plane_ed25519_pubkeys.is_empty();
     let require_signed_config = env::var("EDGE_REQUIRE_SIGNED_CONFIG")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -290,6 +309,28 @@ async fn async_main() {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
+    let platform_cert_domain = env::var("EDGE_PLATFORM_DOMAIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "elektrine.com".to_string());
+    let platform_cert_acme_ram = env::var("EDGE_DISABLE_SHARED_PLATFORM_CERT")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+        || env::var("EDGE_PLATFORM_CERT_MODE")
+            .map(|v| v.trim().eq_ignore_ascii_case("acme_ram"))
+            .unwrap_or(false);
+    if platform_cert_acme_ram
+        && let Some(ref cert_dir) = platform_cert_dir
+    {
+        if let Err(err) = write_platform_acme_caddy_snippet(cert_dir, &platform_cert_domain) {
+            eprintln!("ERROR: [elektrine-edge] failed writing ACME-in-RAM platform snippet: {err}");
+        } else {
+            eprintln!(
+                "elektrine-edge platform TLS mode=acme_ram (domain={platform_cert_domain}; shared platform-cert sync disabled)"
+            );
+        }
+    }
     let tls_cert_file = env::var("EDGE_TLS_CERT_FILE")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -393,7 +434,7 @@ async fn async_main() {
                     Ok(Ok(resp)) if resp.status == 200 => {
                         if consecutive_hb_failures > 0 {
                             eprintln!(
-                                "[elektrine-edge] control-plane heartbeat recovered after {consecutive_hb_failures} failure(s)"
+                                "[elektrine-edge] origin heartbeat recovered after {consecutive_hb_failures} failure(s)"
                             );
                             consecutive_hb_failures = 0;
                         }
@@ -403,7 +444,7 @@ async fn async_main() {
                         if consecutive_hb_failures <= 3 || consecutive_hb_failures.is_multiple_of(20)
                         {
                             eprintln!(
-                                "WARNING: [elektrine-edge] control-plane heartbeat returned HTTP {} (failures={})",
+                                "WARNING: [elektrine-edge] origin heartbeat returned HTTP {} (failures={})",
                                 resp.status, consecutive_hb_failures
                             );
                         }
@@ -413,7 +454,7 @@ async fn async_main() {
                         if consecutive_hb_failures <= 3 || consecutive_hb_failures.is_multiple_of(20)
                         {
                             eprintln!(
-                                "WARNING: [elektrine-edge] control-plane heartbeat transport error (failures={consecutive_hb_failures})"
+                                "WARNING: [elektrine-edge] origin heartbeat transport error (failures={consecutive_hb_failures})"
                             );
                         }
                     }
@@ -422,7 +463,7 @@ async fn async_main() {
                         if consecutive_hb_failures <= 3 || consecutive_hb_failures.is_multiple_of(20)
                         {
                             eprintln!(
-                                "WARNING: [elektrine-edge] control-plane heartbeat timed out after {}s (failures={})",
+                                "WARNING: [elektrine-edge] origin heartbeat timed out after {}s (failures={})",
                                 CONTROL_PLANE_REQ_TIMEOUT.as_secs(),
                                 consecutive_hb_failures
                             );
@@ -448,12 +489,12 @@ async fn async_main() {
                 {
                     let now_unix = AtomineEdgeGate::unix_now();
                     let bundle_sig_ok = if has_any_config_verify_key {
-                        match verify_config_bundle_response(
+                        match verify_config_bundle_response_with_keys(
                             &bundle,
                             &resp.body,
                             &resp.headers,
                             site_hmac_secret.as_ref(),
-                            control_plane_ed25519_pubkey.as_ref(),
+                            &control_plane_ed25519_pubkeys,
                             expected_site_id,
                             now_unix,
                         ) {
@@ -469,7 +510,7 @@ async fn async_main() {
                         if !warned_unsigned_reject {
                             warned_unsigned_reject = true;
                             eprintln!(
-                                "ERROR: [elektrine-edge] refusing unsigned control-plane config/cert: EDGE_REQUIRE_SIGNED_CONFIG is enabled but neither EDGE_SITE_HMAC_SECRET nor EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX is configured"
+                                "ERROR: [elektrine-edge] refusing unsigned origin config/cert: EDGE_REQUIRE_SIGNED_CONFIG is enabled but neither EDGE_SITE_HMAC_SECRET nor EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX is configured"
                             );
                         }
                         false
@@ -489,7 +530,7 @@ async fn async_main() {
                         if !warned_unsigned_dev {
                             warned_unsigned_dev = true;
                             eprintln!(
-                                "WARNING: [elektrine-edge] accepting unsigned control-plane config/cert in dev mode (set EDGE_SITE_HMAC_SECRET / EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX or EDGE_PRODUCTION=1 to enforce signed config)"
+                                "WARNING: [elektrine-edge] accepting unsigned origin config/cert in dev mode (set EDGE_SITE_HMAC_SECRET / EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX or EDGE_PRODUCTION=1 to enforce signed config)"
                             );
                         }
                         true
@@ -518,7 +559,9 @@ async fn async_main() {
                     }
                 }
 
-                if let Some(ref cert_dir) = platform_cert_dir_cloned {
+                if !platform_cert_acme_ram
+                    && let Some(ref cert_dir) = platform_cert_dir_cloned
+                {
                     let mut cert_headers =
                         vec![("authorization".to_string(), format!("Bearer {}", *token))];
                     if let Some(ref etag) = last_cert_etag {
@@ -546,12 +589,12 @@ async fn async_main() {
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
                         let cert_sig_ok = if has_any_config_verify_key {
-                            match verify_platform_cert_response(
+                            match verify_platform_cert_response_with_keys(
                                 &cert_bundle,
                                 &resp.body,
                                 &resp.headers,
                                 site_hmac_secret.as_ref(),
-                                control_plane_ed25519_pubkey.as_ref(),
+                                &control_plane_ed25519_pubkeys,
                                 expected_site_id,
                                 cert_now_unix,
                             ) {
@@ -567,7 +610,7 @@ async fn async_main() {
                             if !warned_unsigned_reject {
                                 warned_unsigned_reject = true;
                                 eprintln!(
-                                    "ERROR: [elektrine-edge] refusing unsigned control-plane config/cert: EDGE_REQUIRE_SIGNED_CONFIG is enabled but neither EDGE_SITE_HMAC_SECRET nor EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX is configured"
+                                    "ERROR: [elektrine-edge] refusing unsigned origin config/cert: EDGE_REQUIRE_SIGNED_CONFIG is enabled but neither EDGE_SITE_HMAC_SECRET nor EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX is configured"
                                 );
                             }
                             false
@@ -590,7 +633,7 @@ async fn async_main() {
                             if !warned_unsigned_dev {
                                 warned_unsigned_dev = true;
                                 eprintln!(
-                                    "WARNING: [elektrine-edge] accepting unsigned control-plane config/cert in dev mode (set EDGE_SITE_HMAC_SECRET / EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX or EDGE_PRODUCTION=1 to enforce signed config)"
+                                    "WARNING: [elektrine-edge] accepting unsigned origin config/cert in dev mode (set EDGE_SITE_HMAC_SECRET / EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX or EDGE_PRODUCTION=1 to enforce signed config)"
                                 );
                             }
                             true

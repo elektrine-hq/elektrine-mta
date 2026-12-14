@@ -1481,3 +1481,128 @@ async fn rcpt_dedup_multi_rcpt_rspamd_chunked_and_caps() {
 
     let _ = std::fs::remove_file(&rspamd_sock);
 }
+
+#[tokio::test]
+async fn builtin_mta_filter_rejects_inbound_executable_without_rspamd_socket() {
+    let phoenix_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let phoenix_addr = phoenix_listener.local_addr().unwrap();
+    let inbound_hits = Arc::new(tokio::sync::Mutex::new(0usize));
+    let inbound_hits_srv = Arc::clone(&inbound_hits);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = phoenix_listener.accept().await {
+            let hits = Arc::clone(&inbound_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /api/mta/verify-recipient") {
+                    r#"{"exists":true}"#
+                } else {
+                    *hits.lock().await += 1;
+                    r#"{"ok":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut primary = HashSet::new();
+    primary.insert("elektrine.com".into());
+    let filter = Arc::new(
+        mta_filter::MailFilter::new(mta_filter::FilterConfig::local_only("mx.elektrine.com"))
+            .unwrap(),
+    );
+    let cfg = Arc::new(
+        PhoenixBridgeConfig::new(
+            "mx.elektrine.com".into(),
+            format!("http://{phoenix_addr}"),
+            "test-mta-key".into(),
+            None,
+            None,
+            None,
+            false,
+            primary,
+        )
+        .unwrap()
+        .with_builtin_filter(filter),
+    );
+
+    let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtp_addr = smtp_listener.local_addr().unwrap();
+    let cfg_srv = Arc::clone(&cfg);
+    tokio::spawn(async move {
+        if let Ok((mut sock, peer)) = smtp_listener.accept().await {
+            let _ = sock
+                .write_all(b"220 mx.elektrine.com ESMTP Elektrine-MTA\r\n")
+                .await;
+            let (r, mut w) = sock.split();
+            let mut reader = BufReader::new(r);
+            let mut st = SmtpTxState::new();
+            let _ = run_smtp_command_loop(
+                &mut reader,
+                &mut w,
+                peer.ip(),
+                false,
+                ListenerMode::InboundMx25,
+                &cfg_srv,
+                &mut st,
+            )
+            .await;
+        }
+    });
+
+    let mut client = TcpStream::connect(smtp_addr).await.unwrap();
+    let (cr, mut cw) = client.split();
+    let mut creader = BufReader::new(cr);
+    let mut line = String::new();
+    creader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("220 "));
+
+    cw.write_all(b"EHLO mail.sender.example\r\n").await.unwrap();
+    loop {
+        line.clear();
+        creader.read_line(&mut line).await.unwrap();
+        if line.starts_with("250 ") {
+            break;
+        }
+    }
+    cw.write_all(b"MAIL FROM:<a@sender.example>\r\n")
+        .await
+        .unwrap();
+    line.clear();
+    creader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("250 "));
+
+    cw.write_all(b"RCPT TO:<bob@elektrine.com>\r\n")
+        .await
+        .unwrap();
+    line.clear();
+    creader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("250 "));
+
+    cw.write_all(b"DATA\r\n").await.unwrap();
+    line.clear();
+    creader.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("354 "));
+
+    cw.write_all(
+        b"From: a@sender.example\r\nTo: bob@elektrine.com\r\nSubject: Bad\r\n\
+          Content-Type: application/octet-stream\r\n\
+          Content-Disposition: attachment; filename=\"virus.exe\"\r\n\r\n\
+          MZpayload\r\n.\r\n",
+    )
+    .await
+    .unwrap();
+    line.clear();
+    creader.read_line(&mut line).await.unwrap();
+    assert!(
+        line.starts_with("554 5.7.1 Message rejected as spam"),
+        "expected 554 spam reject from builtin mta-filter, got: {line}"
+    );
+    assert_eq!(*inbound_hits.lock().await, 0);
+}

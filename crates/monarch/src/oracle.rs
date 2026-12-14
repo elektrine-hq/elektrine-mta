@@ -101,6 +101,7 @@ pub struct MonarchBlindOracleConfig {
     pub blind_rps: f64,
     pub blind_burst: f64,
     pub oracle_only: bool,
+    pub ephemeral_r255_locked: bool,
 }
 
 impl Default for MonarchBlindOracleConfig {
@@ -112,6 +113,7 @@ impl Default for MonarchBlindOracleConfig {
             blind_rps: DEFAULT_BLIND_ORACLE_RPS,
             blind_burst: DEFAULT_BLIND_ORACLE_BURST,
             oracle_only: false,
+            ephemeral_r255_locked: false,
         }
     }
 }
@@ -1054,6 +1056,7 @@ impl MonarchBlindOracleConfig {
             blind_rps,
             blind_burst,
             oracle_only,
+            ephemeral_r255_locked: ephemeral_r255,
         })
     }
 }
@@ -1071,6 +1074,7 @@ pub struct MonarchOracleState {
     keys: RwLock<MonarchRuntimeKeys>,
     rate_limiter: BlindTokenBucket,
     rate_limited_total: AtomicU64,
+    ephemeral_r255_locked: bool,
 }
 
 impl MonarchOracleState {
@@ -1086,6 +1090,7 @@ impl MonarchOracleState {
             }),
             rate_limiter: BlindTokenBucket::new(cfg.blind_rps, cfg.blind_burst),
             rate_limited_total: AtomicU64::new(0),
+            ephemeral_r255_locked: cfg.ephemeral_r255_locked,
         }
     }
 
@@ -1830,6 +1835,10 @@ impl MonarchOracleState {
         mut body: Zeroizing<Vec<u8>>,
         peer_is_loopback: bool,
     ) -> (u16, JsonValue) {
+        if self.ephemeral_r255_locked {
+            zeroize_with_fence(&mut *body);
+            return (403, json!({"error": "ephemeral_r255_immutable"}));
+        }
         if !peer_is_loopback {
             zeroize_with_fence(&mut *body);
             return (403, json!({"error": "loopback_required"}));
@@ -1986,6 +1995,9 @@ impl MonarchOracleState {
         peer_is_loopback: bool,
     ) -> (u16, JsonValue) {
         zeroize_with_fence(&mut *body);
+        if self.ephemeral_r255_locked {
+            return (403, json!({"error": "ephemeral_r255_immutable"}));
+        }
         if !peer_is_loopback {
             return (403, json!({"error": "loopback_required"}));
         }
@@ -2004,6 +2016,9 @@ impl MonarchOracleState {
         peer_is_loopback: bool,
     ) -> (u16, JsonValue) {
         zeroize_with_fence(&mut *body);
+        if self.ephemeral_r255_locked {
+            return (403, json!({"error": "ephemeral_r255_immutable"}));
+        }
         if !peer_is_loopback {
             return (403, json!({"error": "loopback_required"}));
         }

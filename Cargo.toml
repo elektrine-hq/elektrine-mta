@@ -4,7 +4,9 @@ members = [
     "crates/elektrine-core",
     "crates/elektrine-dns-mirror",
     "crates/elektrine-edge",
+    "crates/elektrine-node-apps",
     "crates/monarch",
+    "crates/mta-filter",
     "crates/mta-inbound",
     "crates/mta-outbound",
     "crates/uki-seal",
@@ -21,6 +23,7 @@ publish = false
 [workspace.dependencies]
 elektrine-core = { path = "crates/elektrine-core", default-features = false }
 monarch = { path = "crates/monarch" }
+mta-filter = { path = "crates/mta-filter" }
 
 # Cryptography & Memory Zeroization
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }

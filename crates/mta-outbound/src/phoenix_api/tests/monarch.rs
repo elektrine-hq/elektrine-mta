@@ -145,17 +145,46 @@ async fn seal_key_multi_rcpt_unseal_410_rotation_and_delay() {
     let wire_body = to_wire_json(&env_bytes);
     assert!(!wire_body.contains("Sealed Outbound Payload"));
 
-    for endpoint in ["/api/v1/send", "/api/v1/send-sealed"] {
-        let (code, resp) = raw_http_call(
-            http_addr,
-            "POST",
-            endpoint,
-            Some("seal-test-api-key"),
-            Some(&wire_body),
-        )
-        .await;
-        assert_eq!(code, 200, "{endpoint} failed: {resp}");
-    }
+    let (code_first, resp_first) = raw_http_call(
+        http_addr,
+        "POST",
+        "/api/v1/send",
+        Some("seal-test-api-key"),
+        Some(&wire_body),
+    )
+    .await;
+    assert_eq!(code_first, 200, "/api/v1/send failed: {resp_first}");
+
+    // Replaying the exact same sealed_envelope ciphertext MUST be rejected (409).
+    let (code_replay, resp_replay) = raw_http_call(
+        http_addr,
+        "POST",
+        "/api/v1/send-sealed",
+        Some("seal-test-api-key"),
+        Some(&wire_body),
+    )
+    .await;
+    assert_eq!(code_replay, 409, "replayed sealed_envelope must be rejected: {resp_replay}");
+
+    // A freshly sealed envelope for /api/v1/send-sealed succeeds cleanly.
+    let env_bytes_2 = seal_outbound_payload_for_recipients(
+        &[
+            (backup_mta.key_id(), *backup_mta.public_key_bytes()),
+            (key_id.as_str(), pub_bytes),
+        ],
+        inner_req.as_bytes(),
+    )
+    .unwrap();
+    let wire_body_2 = to_wire_json(&env_bytes_2);
+    let (code_second, resp_second) = raw_http_call(
+        http_addr,
+        "POST",
+        "/api/v1/send-sealed",
+        Some("seal-test-api-key"),
+        Some(&wire_body_2),
+    )
+    .await;
+    assert_eq!(code_second, 200, "/api/v1/send-sealed failed: {resp_second}");
     assert_eq!(delivered_msgs.lock().await.len(), 2);
     assert!(delivered_msgs.lock().await[0].contains("Subject: Sealed Outbound Payload"));
 
@@ -700,6 +729,7 @@ async fn monarch_blind_oracle_token_bucket_rate_limiter_429() {
         blind_rps: 0.5,
         blind_burst: 3.0,
         oracle_only: true,
+        ephemeral_r255_locked: false,
     };
 
     let srv =
@@ -798,6 +828,7 @@ async fn monarch_ram_only_unseal_seal_and_tmpfs_file_unlink() {
         blind_rps: 500.0,
         blind_burst: 1000.0,
         oracle_only: true,
+        ephemeral_r255_locked: false,
     };
     let srv = PhoenixOutboundServer::new_with_monarch(
         base_test_outbound_cfg("unseal-api-key"),
@@ -981,6 +1012,7 @@ async fn monarch_dual_slot_rotation_retire_and_reshare_tokens() {
         blind_rps: 500.0,
         blind_burst: 1000.0,
         oracle_only: true,
+        ephemeral_r255_locked: false,
     };
     let srv =
         PhoenixOutboundServer::new_with_monarch(base_test_outbound_cfg("rot-api-key"), sealed_cfg)

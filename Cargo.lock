@@ -679,6 +679,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "elektrine-node-apps"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305",
+ "data-encoding",
+ "ed25519-dalek",
+ "elektrine-core",
+ "getrandom 0.4.3",
+ "hmac",
+ "httparse",
+ "libc",
+ "rsa 0.10.0",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
 name = "encodify"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1394,6 +1421,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mta-filter"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "elektrine-core",
+ "hickory-resolver",
+ "mail-auth",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "mta-inbound"
 version = "0.1.0"
 dependencies = [
@@ -1404,6 +1446,7 @@ dependencies = [
  "getrandom 0.4.3",
  "httparse",
  "libc",
+ "mta-filter",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -1431,6 +1474,7 @@ dependencies = [
  "libc",
  "mail-auth",
  "monarch",
+ "mta-filter",
  "rsa 0.10.0",
  "rustls",
  "rustls-pki-types",

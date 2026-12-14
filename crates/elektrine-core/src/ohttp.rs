@@ -316,6 +316,70 @@ pub fn encode_bhttp_request(req: &BhttpRequest) -> Result<Vec<u8>, OhttpError> {
     Ok(out)
 }
 
+fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_valid_bhttp_authority(s: &str) -> bool {
+    if s.is_empty() || s.len() > 260 {
+        return false;
+    }
+    if s.bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return false;
+    }
+    if s.starts_with('[') {
+        let Some(end) = s.find(']') else {
+            return false;
+        };
+        let rest = &s[end + 1..];
+        if !rest.is_empty() {
+            let Some(port_str) = rest.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+    } else if let Some((_host, port_str)) = s.rsplit_once(':')
+        && port_str.parse::<u16>().is_err()
+    {
+        return false;
+    }
+    true
+}
+
+fn is_valid_bhttp_path(s: &str) -> bool {
+    if s.is_empty() || s.len() > 8192 {
+        return false;
+    }
+    if !(s.starts_with('/') || s == "*") {
+        return false;
+    }
+    !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
 pub fn decode_bhttp_request(bytes: &[u8]) -> Result<BhttpRequest, OhttpError> {
     let mut pos = 0usize;
     let framing = decode_varint(bytes, &mut pos)?;
@@ -326,7 +390,20 @@ pub fn decode_bhttp_request(bytes: &[u8]) -> Result<BhttpRequest, OhttpError> {
     let scheme = decode_utf8(bytes, &mut pos)?;
     let authority = decode_utf8(bytes, &mut pos)?;
     let path = decode_utf8(bytes, &mut pos)?;
+    if method.len() > 16
+        || !is_valid_http_token(&method)
+        || !matches!(scheme.as_str(), "http" | "https")
+        || !is_valid_bhttp_authority(&authority)
+        || !is_valid_bhttp_path(&path)
+    {
+        return Err(OhttpError::InvalidBhttp);
+    }
     let headers = decode_headers(bytes, &mut pos)?;
+    for (k, v) in &headers {
+        if !is_valid_http_token(k) || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            return Err(OhttpError::InvalidBhttp);
+        }
+    }
     let body = decode_len_bytes(bytes, &mut pos)?;
     if pos < bytes.len() {
         let _trailers = decode_headers(bytes, &mut pos)?;

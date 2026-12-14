@@ -19,6 +19,11 @@ use crate::sev_snp::HardwareSealingKey;
 pub const VAULT_MAGIC: &[u8; 8] = b"ELKUKI01";
 pub const VAULT_VERSION: u8 = 1;
 pub const BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT: u8 = 1;
+/// Header flag byte (`header[11]`) indicating that the `ELKRAW01` monotonic
+/// slot sequence number is cryptographically bound into both the AEAD AAD
+/// (`header || "ELKSEQ01" || seq_le64`) and the authenticated `VaultPayload`.
+pub const VAULT_FLAG_SEQ_BOUND: u8 = 0x01;
+const SEQ_AAD_DOMAIN: &[u8; 8] = b"ELKSEQ01";
 pub const VAULT_HEADER_LEN: usize = 76;
 pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_VAULT_BYTES: usize = 16 * 1024 * 1024;
@@ -27,12 +32,14 @@ const KDF_CONTEXT: &[u8] = b"elektrine-uki-seal-v1:aead-key\0";
 const DOMAIN_TAG_SECRETS: u8 = 1;
 const DOMAIN_TAG_CADDY_CACHE: u8 = 2;
 const DOMAIN_TAG_KT_WITNESS_STATE: u8 = 3;
+const DOMAIN_TAG_NODE_APPS_STATE: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultDomain {
     Secrets,
     CaddyCache,
     KtWitnessState,
+    NodeAppsState,
 }
 
 impl VaultDomain {
@@ -41,8 +48,9 @@ impl VaultDomain {
             "secrets" | "boot-secrets" => Ok(Self::Secrets),
             "caddy-cache" | "caddy" => Ok(Self::CaddyCache),
             "kt-witness-state" | "kt-witness" => Ok(Self::KtWitnessState),
+            "node-apps-state" | "node-apps" => Ok(Self::NodeAppsState),
             other => Err(format!(
-                "unsupported vault domain '{other}' (expected secrets, caddy-cache, or kt-witness-state)"
+                "unsupported vault domain '{other}' (expected secrets, caddy-cache, kt-witness-state, or node-apps-state)"
             )),
         }
     }
@@ -52,6 +60,7 @@ impl VaultDomain {
             Self::Secrets => "secrets",
             Self::CaddyCache => "caddy-cache",
             Self::KtWitnessState => "kt-witness-state",
+            Self::NodeAppsState => "node-apps-state",
         }
     }
 
@@ -60,6 +69,7 @@ impl VaultDomain {
             Self::Secrets => DOMAIN_TAG_SECRETS,
             Self::CaddyCache => DOMAIN_TAG_CADDY_CACHE,
             Self::KtWitnessState => DOMAIN_TAG_KT_WITNESS_STATE,
+            Self::NodeAppsState => DOMAIN_TAG_NODE_APPS_STATE,
         }
     }
 
@@ -68,6 +78,7 @@ impl VaultDomain {
             Self::Secrets => b"elektrine-uki-seal-v2:domain:secrets\0",
             Self::CaddyCache => b"elektrine-uki-seal-v2:domain:caddy-cache\0",
             Self::KtWitnessState => b"elektrine-uki-seal-v2:domain:kt-witness-state\0",
+            Self::NodeAppsState => b"elektrine-uki-seal-v2:domain:node-apps-state\0",
         }
     }
 
@@ -79,6 +90,7 @@ impl VaultDomain {
             Self::Secrets => true,
             Self::CaddyCache => rel.starts_with("run/caddy/"),
             Self::KtWitnessState => rel.starts_with("var/lib/kt-witness/"),
+            Self::NodeAppsState => rel.starts_with("var/lib/elektrine-node-apps/"),
         }
     }
 }
@@ -126,6 +138,7 @@ pub const SUBTREE_ALLOWLIST: &[&str] = &[
     "opt/elektrine-mta/dkim/",
     "var/lib/elektrine/dkim/",
     "var/lib/kt-witness/",
+    "var/lib/elektrine-node-apps/",
     "run/caddy/",
 ];
 
@@ -140,6 +153,8 @@ pub struct VaultFile {
 pub struct VaultPayload {
     pub version: u8,
     pub files: Vec<VaultFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_seq: Option<u64>,
 }
 
 fn is_valid_segment_char(ch: char) -> bool {
@@ -217,6 +232,20 @@ pub fn encrypt_payload_with_key_and_domain(
     hw: &HardwareSealingKey,
     domain: VaultDomain,
 ) -> Result<Vec<u8>, String> {
+    encrypt_payload_with_key_domain_and_seq(payload, hw, domain, None)
+}
+
+pub fn encrypt_payload_with_key_domain_and_seq(
+    payload: &VaultPayload,
+    hw: &HardwareSealingKey,
+    domain: VaultDomain,
+    raw_seq: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    if let Some(seq) = raw_seq
+        && (seq == 0 || seq == u64::MAX)
+    {
+        return Err(format!("invalid vault raw_seq {seq}"));
+    }
     for entry in &payload.files {
         if !domain.allows_path(&entry.path) {
             return Err(format!(
@@ -226,8 +255,22 @@ pub fn encrypt_payload_with_key_and_domain(
             ));
         }
     }
-    let plaintext =
-        Zeroizing::new(serde_json::to_vec(payload).map_err(|e| format!("JSON encode error: {e}"))?);
+    let effective_payload = VaultPayload {
+        version: payload.version,
+        files: payload
+            .files
+            .iter()
+            .map(|f| VaultFile {
+                path: f.path.clone(),
+                mode: f.mode,
+                data_b64: f.data_b64.clone(),
+            })
+            .collect(),
+        raw_seq,
+    };
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(&effective_payload).map_err(|e| format!("JSON encode error: {e}"))?,
+    );
     if plaintext.len() > MAX_VAULT_BYTES {
         return Err(format!(
             "vault plaintext ({} bytes) exceeds MAX_VAULT_BYTES ({MAX_VAULT_BYTES})",
@@ -245,7 +288,11 @@ pub fn encrypt_payload_with_key_and_domain(
     header[8] = VAULT_VERSION;
     header[9] = BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT;
     header[10] = domain.tag_byte();
-    header[11] = 0;
+    header[11] = if raw_seq.is_some() {
+        VAULT_FLAG_SEQ_BOUND
+    } else {
+        0
+    };
     header[12..20].copy_from_slice(&hw.measurement[0..8]);
     header[20..52].copy_from_slice(&kdf_salt);
     header[52..76].copy_from_slice(&nonce);
@@ -255,12 +302,18 @@ pub fn encrypt_payload_with_key_and_domain(
         .map_err(|_| "header prefix slice error".to_string())?;
     let aead_key = derive_aead_key_for_domain(&hw.key, &kdf_salt, &header_prefix, domain);
     let cipher = XChaCha20Poly1305::new((&*aead_key).into());
+    let mut aad = Vec::with_capacity(VAULT_HEADER_LEN + 16);
+    aad.extend_from_slice(&header);
+    if let Some(seq) = raw_seq {
+        aad.extend_from_slice(SEQ_AAD_DOMAIN);
+        aad.extend_from_slice(&seq.to_le_bytes());
+    }
     let ciphertext = cipher
         .encrypt(
             (&nonce).into(),
             Payload {
                 msg: plaintext.as_slice(),
-                aad: &header,
+                aad: &aad,
             },
         )
         .map_err(|_| "vault AEAD encryption failed".to_string())?;
@@ -290,6 +343,16 @@ pub fn decrypt_payload_with_key_and_domain(
     hw: &HardwareSealingKey,
     expected_domain: VaultDomain,
 ) -> Result<VaultPayload, String> {
+    decrypt_payload_with_key_domain_and_seq(vault_bytes, hw, expected_domain, None, false)
+}
+
+pub fn decrypt_payload_with_key_domain_and_seq(
+    vault_bytes: &[u8],
+    hw: &HardwareSealingKey,
+    expected_domain: VaultDomain,
+    expected_raw_seq: Option<u64>,
+    require_seq_bound: bool,
+) -> Result<VaultPayload, String> {
     if vault_bytes.len() > MAX_VAULT_BYTES {
         return Err(format!(
             "vault size ({} bytes) exceeds MAX_VAULT_BYTES ({MAX_VAULT_BYTES})",
@@ -314,6 +377,23 @@ pub fn decrypt_payload_with_key_and_domain(
     }
 
     let header_domain_tag = header[10];
+    let header_flags = header[11];
+    if header_flags != 0 && header_flags != VAULT_FLAG_SEQ_BOUND {
+        return Err(format!("unsupported vault header flags 0x{header_flags:02x}"));
+    }
+    let is_seq_bound = header_flags == VAULT_FLAG_SEQ_BOUND;
+    if require_seq_bound && !is_seq_bound {
+        return Err(
+            "raw vault rollback protection requires sequence-authenticated ELKUKI01 vault (flag 0x01); refusing unauthenticated outer seq"
+                .to_string(),
+        );
+    }
+    if is_seq_bound && expected_raw_seq.is_none() {
+        return Err(
+            "sequence-authenticated ELKUKI01 vault requires expected raw slot sequence number"
+                .to_string(),
+        );
+    }
     let header_prefix: [u8; 20] = header[0..20]
         .try_into()
         .map_err(|_| "header prefix slice error".to_string())?;
@@ -338,11 +418,20 @@ pub fn decrypt_payload_with_key_and_domain(
     let vault_meas_prefix = &header[12..20];
     let cur_meas_prefix = &hw.measurement[0..8];
 
+    let mut aad = Vec::with_capacity(VAULT_HEADER_LEN + 16);
+    aad.extend_from_slice(&header);
+    if is_seq_bound
+        && let Some(seq) = expected_raw_seq
+    {
+        aad.extend_from_slice(SEQ_AAD_DOMAIN);
+        aad.extend_from_slice(&seq.to_le_bytes());
+    }
+
     let plaintext = match cipher.decrypt(
         (&nonce).into(),
         Payload {
             msg: &vault_bytes[VAULT_HEADER_LEN..],
-            aad: &header,
+            aad: &aad,
         },
     ) {
         Ok(pt) => Zeroizing::new(pt),
@@ -353,6 +442,12 @@ pub fn decrypt_payload_with_key_and_domain(
                     HEXLOWER.encode(vault_meas_prefix),
                     HEXLOWER.encode(cur_meas_prefix),
                 ));
+            }
+            if is_seq_bound {
+                return Err(
+                    "AEAD decryption failed: ciphertext tampered, forged raw slot sequence number, or wrong SEV-SNP chip/policy/measurement"
+                        .to_string(),
+                );
             }
             return Err(
                 "AEAD decryption failed: ciphertext tampered or wrong SEV-SNP chip/policy/measurement"
@@ -365,6 +460,16 @@ pub fn decrypt_payload_with_key_and_domain(
         .map_err(|e| format!("failed to parse unsealed vault payload: {e}"))?;
     if payload.version != VAULT_VERSION {
         return Err(format!("unsupported payload version {}", payload.version));
+    }
+    if is_seq_bound {
+        if payload.raw_seq != expected_raw_seq {
+            return Err(format!(
+                "authenticated vault payload raw_seq ({:?}) does not match outer raw slot seq ({:?})",
+                payload.raw_seq, expected_raw_seq
+            ));
+        }
+    } else if payload.raw_seq.is_some() {
+        return Err("unflagged vault payload unexpectedly contains raw_seq".to_string());
     }
 
     let mut seen_paths = BTreeSet::new();
@@ -571,6 +676,7 @@ pub fn collect_allowlisted_files(src_dir: &Path) -> Result<VaultPayload, String>
     Ok(VaultPayload {
         version: VAULT_VERSION,
         files,
+        raw_seq: None,
     })
 }
 
@@ -1023,6 +1129,7 @@ pub fn seal_entries_in_memory(
     let payload = VaultPayload {
         version: VAULT_VERSION,
         files,
+        raw_seq: None,
     };
     let count = payload.files.len();
     let sealed_bytes = encrypt_payload_with_key_and_domain(&payload, hw, domain)?;
@@ -1102,7 +1209,24 @@ pub fn unseal_bytes_to_directory_with_key_and_domain(
     hw: &HardwareSealingKey,
     expected_domain: VaultDomain,
 ) -> Result<usize, String> {
-    let payload = decrypt_payload_with_key_and_domain(raw, hw, expected_domain)?;
+    unseal_bytes_to_directory_with_key_domain_and_seq(raw, dest_dir, hw, expected_domain, None, false)
+}
+
+pub fn unseal_bytes_to_directory_with_key_domain_and_seq(
+    raw: &[u8],
+    dest_dir: &Path,
+    hw: &HardwareSealingKey,
+    expected_domain: VaultDomain,
+    expected_raw_seq: Option<u64>,
+    require_seq_bound: bool,
+) -> Result<usize, String> {
+    let payload = decrypt_payload_with_key_domain_and_seq(
+        raw,
+        hw,
+        expected_domain,
+        expected_raw_seq,
+        require_seq_bound,
+    )?;
 
     if !dest_dir.exists() {
         fs::create_dir_all(dest_dir)
@@ -1545,6 +1669,7 @@ mod tests {
                 mode: 0o600,
                 data_b64: BASE64.encode(b"{\"acme\":true}"),
             }],
+            raw_seq: None,
         };
         let kt_payload = VaultPayload {
             version: VAULT_VERSION,
@@ -1553,6 +1678,7 @@ mod tests {
                 mode: 0o600,
                 data_b64: BASE64.encode(b"{\"logs\":{}}"),
             }],
+            raw_seq: None,
         };
 
         let caddy_blob =
@@ -1591,6 +1717,7 @@ mod tests {
                 mode: 0o600,
                 data_b64: BASE64.encode(b"SECRET=1\n"),
             }],
+            raw_seq: None,
         };
         assert!(
             encrypt_payload_with_key_and_domain(&mta_payload, &hw, VaultDomain::CaddyCache)

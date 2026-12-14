@@ -162,7 +162,28 @@ impl OriginTable {
     pub fn from_bundle(bundle: &ConfigBundle) -> Self {
         let mut by_host = HashMap::with_capacity(bundle.origins.len());
         for origin in &bundle.origins {
-            by_host.insert(origin.host.to_ascii_lowercase(), origin.clone());
+            let mut sanitized = origin.clone();
+            let lower_host = sanitized.host.to_ascii_lowercase();
+            let is_platform = sanitized.origin_type == "platform"
+                || matches!(
+                    lower_host.as_str(),
+                    "elektrine.com" | "elektrine.net" | "elektrine.org"
+                )
+                || lower_host.ends_with(".elektrine.com")
+                || lower_host.ends_with(".elektrine.net")
+                || lower_host.ends_with(".elektrine.org");
+            if is_platform {
+                // Platform privacy, TLS, and routing invariants cannot be downgraded or
+                // redirected dynamically by a signed ConfigBundle.
+                sanitized.origin_type = "platform".to_string();
+                sanitized.origin_scheme = Some("https".to_string());
+                sanitized.origin_host = None;
+                sanitized.origin_port = None;
+                sanitized.origin_host_header = None;
+                sanitized.strip_client_ip = true;
+                sanitized.origin_tls_verify = true;
+            }
+            by_host.insert(lower_host, sanitized);
         }
         let mut rules = bundle.rules.clone();
         rules.sort_by_key(|r| (r.priority, r.id));
@@ -190,7 +211,20 @@ impl OriginTable {
         for relay in &bundle.ohttp_relays {
             let host = normalize_host_header(&relay.hostname);
             let url = relay.url.trim();
-            if !host.is_empty() && !url.is_empty() {
+            let parsed_url_host = url
+                .strip_prefix("https://")
+                .and_then(|rest| rest.split('/').next())
+                .map(normalize_host_header)
+                .unwrap_or_default();
+            if !host.is_empty()
+                && !parsed_url_host.is_empty()
+                && parsed_url_host == host
+                && url.starts_with("https://")
+                && url.ends_with("/ohttp/relay")
+                && !url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                && !crate::ssrf::is_forbidden_hostname(&host)
+                && !crate::ssrf::is_forbidden_hostname(&parsed_url_host)
+            {
                 ohttp_relays.insert(host, url.to_string());
             }
         }
@@ -308,6 +342,13 @@ fn parse_secret_32(raw: &str) -> Option<Zeroizing<[u8; 32]>> {
 
 fn normalize_host_header(host_header: &str) -> String {
     let trimmed = host_header.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return String::new();
+    }
     let without_port = if trimmed.starts_with('[') {
         trimmed
             .rsplit_once("]:")
@@ -536,6 +577,30 @@ pub fn verify_config_bundle_response(
     expected_site_id: Option<u64>,
     now_unix: u64,
 ) -> Result<(), String> {
+    let pubkeys = control_plane_ed25519_pubkey.map(std::slice::from_ref).unwrap_or(&[]);
+    verify_config_bundle_response_with_keys(
+        bundle,
+        raw_body,
+        headers,
+        site_hmac_secret,
+        pubkeys,
+        expected_site_id,
+        now_unix,
+    )
+}
+
+/// Verifies `site_id` pin, expiration (`exp`), HMAC, and Ed25519 metadata+body signatures
+/// against any one pinned key in `control_plane_ed25519_pubkeys` (for zero-downtime rotation).
+/// Both metadata and raw-body signatures must verify under the SAME pinned key.
+pub fn verify_config_bundle_response_with_keys(
+    bundle: &ConfigBundle,
+    raw_body: &[u8],
+    headers: &[(String, String)],
+    site_hmac_secret: Option<&Zeroizing<String>>,
+    control_plane_ed25519_pubkeys: &[[u8; 32]],
+    expected_site_id: Option<u64>,
+    now_unix: u64,
+) -> Result<(), String> {
     if let Some(expected_id) = expected_site_id
         && bundle.site_id != expected_id
     {
@@ -558,14 +623,21 @@ pub fn verify_config_bundle_response(
             ));
         }
     }
-    if let Some(pk) = control_plane_ed25519_pubkey {
-        let meta_ok = find_header(headers, "x-elektrine-edge-ed25519-sig")
-            .is_some_and(|sig| verify_bundle_ed25519(pk, bundle, sig));
-        let body_ok = find_header(headers, "x-elektrine-edge-body-ed25519-sig")
-            .is_some_and(|sig| verify_bundle_body_ed25519(pk, bundle, raw_body, sig));
-        if !(meta_ok && body_ok) {
+    if !control_plane_ed25519_pubkeys.is_empty() {
+        let meta_sig = find_header(headers, "x-elektrine-edge-ed25519-sig");
+        let body_sig = find_header(headers, "x-elektrine-edge-body-ed25519-sig");
+        let ok = match (meta_sig, body_sig) {
+            (Some(ms), Some(bs)) => control_plane_ed25519_pubkeys.iter().any(|pk| {
+                verify_bundle_ed25519(pk, bundle, ms)
+                    && verify_bundle_body_ed25519(pk, bundle, raw_body, bs)
+            }),
+            _ => false,
+        };
+        if !ok {
             return Err(format!(
-                "Ed25519 verification failed (meta_ok={meta_ok}, body_ok={body_ok})"
+                "Ed25519 verification failed (meta_present={}, body_present={})",
+                meta_sig.is_some(),
+                body_sig.is_some()
             ));
         }
     }
@@ -580,6 +652,29 @@ pub fn verify_platform_cert_response(
     headers: &[(String, String)],
     site_hmac_secret: Option<&Zeroizing<String>>,
     control_plane_ed25519_pubkey: Option<&[u8; 32]>,
+    expected_site_id: Option<u64>,
+    now_unix: u64,
+) -> Result<(), String> {
+    let pubkeys = control_plane_ed25519_pubkey.map(std::slice::from_ref).unwrap_or(&[]);
+    verify_platform_cert_response_with_keys(
+        bundle,
+        raw_body,
+        headers,
+        site_hmac_secret,
+        pubkeys,
+        expected_site_id,
+        now_unix,
+    )
+}
+
+/// Verifies platform cert bundle metadata+body signatures against any single pinned key
+/// in `control_plane_ed25519_pubkeys` (supports zero-downtime key rotation).
+pub fn verify_platform_cert_response_with_keys(
+    bundle: &PlatformCertBundle,
+    raw_body: &[u8],
+    headers: &[(String, String)],
+    site_hmac_secret: Option<&Zeroizing<String>>,
+    control_plane_ed25519_pubkeys: &[[u8; 32]],
     expected_site_id: Option<u64>,
     now_unix: u64,
 ) -> Result<(), String> {
@@ -614,14 +709,21 @@ pub fn verify_platform_cert_response(
             ));
         }
     }
-    if let Some(pk) = control_plane_ed25519_pubkey {
-        let meta_ok = find_header(headers, "x-elektrine-edge-ed25519-sig")
-            .is_some_and(|sig| verify_platform_cert_ed25519(pk, bundle, sig));
-        let body_ok = find_header(headers, "x-elektrine-edge-body-ed25519-sig")
-            .is_some_and(|sig| verify_platform_cert_body_ed25519(pk, bundle, raw_body, sig));
-        if !(meta_ok && body_ok) {
+    if !control_plane_ed25519_pubkeys.is_empty() {
+        let meta_sig = find_header(headers, "x-elektrine-edge-ed25519-sig");
+        let body_sig = find_header(headers, "x-elektrine-edge-body-ed25519-sig");
+        let ok = match (meta_sig, body_sig) {
+            (Some(ms), Some(bs)) => control_plane_ed25519_pubkeys.iter().any(|pk| {
+                verify_platform_cert_ed25519(pk, bundle, ms)
+                    && verify_platform_cert_body_ed25519(pk, bundle, raw_body, bs)
+            }),
+            _ => false,
+        };
+        if !ok {
             return Err(format!(
-                "platform cert Ed25519 verification failed (meta_ok={meta_ok}, body_ok={body_ok})"
+                "platform cert Ed25519 verification failed (meta_present={}, body_present={})",
+                meta_sig.is_some(),
+                body_sig.is_some()
             ));
         }
     }
@@ -637,12 +739,19 @@ pub fn write_platform_cert_and_caddy_snippet(
     bundle: &PlatformCertBundle,
 ) -> Result<(), String> {
     let domain = bundle.domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let is_elektrine_domain = matches!(
+        domain.as_str(),
+        "elektrine.com" | "elektrine.net" | "elektrine.org"
+    ) || domain.ends_with(".elektrine.com")
+        || domain.ends_with(".elektrine.net")
+        || domain.ends_with(".elektrine.org");
     if domain.is_empty()
         || domain.len() > 253
         || !domain.contains('.')
         || !domain
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        || !is_elektrine_domain
     {
         return Err("invalid platform cert domain".to_string());
     }
@@ -691,6 +800,75 @@ pub fn write_platform_cert_and_caddy_snippet(
 
     atomic_write(&cert_path, bundle.fullchain_pem.as_bytes(), 0o644)?;
     atomic_write(&key_path, bundle.key_pem.as_bytes(), 0o640)?;
+    atomic_write(&caddy_path, snippet.as_bytes(), 0o644)?;
+    Ok(())
+}
+
+/// Writes an ACME-in-RAM Caddy wildcard snippet (`platform-tls.caddy`) that mints
+/// the platform TLS keypair exclusively inside the edge UKI's SEV-SNP encrypted RAM
+/// via DNS-01 (`dns elektrine`), removing any synced shared private key files so the
+/// main server never possesses the edge node's TLS private key.
+pub fn write_platform_acme_caddy_snippet(cert_dir: &Path, raw_domain: &str) -> Result<(), String> {
+    let domain = raw_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let is_elektrine_domain = matches!(
+        domain.as_str(),
+        "elektrine.com" | "elektrine.net" | "elektrine.org"
+    ) || domain.ends_with(".elektrine.com")
+        || domain.ends_with(".elektrine.net")
+        || domain.ends_with(".elektrine.org");
+    if domain.is_empty()
+        || domain.len() > 253
+        || !domain.contains('.')
+        || !domain
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        || !is_elektrine_domain
+    {
+        return Err("invalid platform cert domain".to_string());
+    }
+
+    fs::create_dir_all(cert_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    fs::set_permissions(cert_dir, fs::Permissions::from_mode(0o750)).map_err(|e| e.to_string())?;
+
+    // Purge any legacy synced shared key/cert material from RAM.
+    let _ = fs::remove_file(cert_dir.join("key.pem"));
+    let _ = fs::remove_file(cert_dir.join("fullchain.pem"));
+
+    let caddy_path = cert_dir.join("platform-tls.caddy");
+    let snippet = format!(
+        "https://{domain}:18443, https://*.{domain}:18443 {{\n\
+  bind 127.0.0.1\n\
+  tls {{\n\
+    issuer acme {{\n\
+      dns elektrine\n\
+      propagation_delay 5s\n\
+      propagation_timeout 90s\n\
+    }}\n\
+  }}\n\
+  log {{\n\
+    output discard\n\
+  }}\n\
+  @internal_edge path /_edge/tls/allow /_edge/tls/allow/*\n\
+  respond @internal_edge 403\n\
+  reverse_proxy 127.0.0.1:18082 {{\n\
+    header_up Host {{host}}\n\
+    header_up X-Forwarded-Proto https\n\
+    header_up X-Elektrine-Edge-Local-Port {{remote_port}}\n\
+    header_up -X-Elektrine-Edge-Proxy\n\
+    header_up -X-Elektrine-Edge-Source\n\
+    header_up -X-Elektrine-Edge-Source-Auth\n\
+  }}\n\
+}}\n"
+    );
+
+    if fs::read(&caddy_path).ok().as_deref() == Some(snippet.as_bytes()) {
+        return Ok(());
+    }
+
     atomic_write(&caddy_path, snippet.as_bytes(), 0o644)?;
     Ok(())
 }
@@ -1376,5 +1554,28 @@ mod tests {
         let bundle_empty: ConfigBundle = serde_json::from_str(json_without_meta).unwrap();
         let table_empty = OriginTable::from_bundle(&bundle_empty);
         assert_eq!(table_empty.wasm_integrity_json(), None);
+    }
+
+    #[test]
+    fn platform_acme_ram_snippet_purges_shared_key_and_rejects_foreign_domains() {
+        let tmp = std::env::temp_dir().join(format!(
+            "elektrine-edge-acme-ram-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("key.pem"), "LEGACY-SHARED-KEY").unwrap();
+        fs::write(tmp.join("fullchain.pem"), "LEGACY-CERT").unwrap();
+
+        write_platform_acme_caddy_snippet(&tmp, "elektrine.com").expect("write acme snippet");
+        assert!(!tmp.join("key.pem").exists());
+        assert!(!tmp.join("fullchain.pem").exists());
+        let caddy = fs::read_to_string(tmp.join("platform-tls.caddy")).unwrap();
+        assert!(caddy.contains("https://elektrine.com:18443, https://*.elektrine.com:18443"));
+        assert!(caddy.contains("dns elektrine"));
+        assert!(!caddy.contains("key.pem"));
+
+        assert!(write_platform_acme_caddy_snippet(&tmp, "evil.example").is_err());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

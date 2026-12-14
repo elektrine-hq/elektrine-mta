@@ -16,6 +16,7 @@ use uki_seal::import_network::{
     render_sanitized_network_units, write_network_units, write_sanitized_network_units,
 };
 use uki_seal::import_wireguard::import_wireguard_config;
+use uki_seal::node_env::verify_node_env_file;
 use uki_seal::node_helpers::{
     build_attestation_json_from_env, build_heartbeat_json_from_env,
     compute_dedicated_node_report_data, compute_node_bootstrap_report_data,
@@ -25,10 +26,11 @@ use uki_seal::node_helpers::{
 };
 use uki_seal::raw_store::{
     RawNetworkUnit, RawNodeMeta, init_raw_store, is_valid_raw_node_id, probe_raw_store,
-    read_raw_meta, seal_directory_to_raw_store, unseal_from_raw_store, write_raw_meta,
-    write_raw_vault_bytes,
+    read_raw_meta, seal_directory_to_raw_store, unseal_from_raw_store_with_min_seq,
+    write_raw_meta, write_raw_vault_bytes, write_seq_file,
 };
 use uki_seal::sev_snp::derive_hardware_sealing_key;
+use uki_seal::stage_tree::{StageTreeConfig, stage_tree};
 use uki_seal::vault::{
     VaultDomain, harden_process_memory, seal_directory_with_key_and_domain,
     shred_plaintext_secrets, unseal_to_directory_with_key_and_domain,
@@ -38,14 +40,14 @@ use uki_seal::vault::{
 fn usage() -> &'static str {
     "Usage:
   uki-seal check-hardware
-  uki-seal seal --src-dir <dir> --out <vault_path> [--domain <secrets|caddy-cache|kt-witness-state>] [--bootstrap-pubkey <path> --bootstrap-manifest <path>] [--node-id <id>]
+  uki-seal seal --src-dir <dir> --out <vault_path> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>] [--bootstrap-pubkey <path> --bootstrap-manifest <path>] [--node-id <id>]
   uki-seal verify-bootstrap --src-dir <dir> --bootstrap-pubkey <path> --bootstrap-manifest <path> [--node-id <id>]
-  uki-seal unseal --vault <vault_path> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state>]
+  uki-seal unseal --vault <vault_path> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>]
   uki-seal raw-probe --device <dev>
   uki-seal raw-init --device <dev> [--force]
-  uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state>]
-  uki-seal raw-write-vault --device <dev> --vault <vault_path> [--domain <secrets|caddy-cache|kt-witness-state>]
-  uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state>]
+  uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>] [--seq-file <path>]
+  uki-seal raw-write-vault --device <dev> --vault <vault_path> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>]
+  uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>] [--min-seq <u64>] [--seq-file <path>]
   uki-seal raw-meta-get --device <dev> [--out-network-dir <dir>]
   uki-seal raw-meta-set --device <dev> [--node-id <id>] [--network-dir <dir>]
   uki-seal shred --root <mount_dir>
@@ -65,7 +67,9 @@ fn usage() -> &'static str {
   uki-seal node-attested-bootstrap
   uki-seal node-fetch-kt-pubkey <url>
   uki-seal node-fetch-monarch-pubkey <url> <api_key>
-  uki-seal node-http-post <url> <bearer_token> [timeout_secs]"
+  uki-seal node-http-post <url> <bearer_token> [timeout_secs]
+  uki-seal node-verify-env --input <path> [--require-digest]
+  uki-seal stage-tree --src <dir> --dst <dir> [--only-file <name>] [--require-uid <uid>] [--max-depth <n>] [--max-file-bytes <n>] [--max-total-bytes <n>] [--max-files <n>]"
 }
 
 fn take_optional_str_flag(args: &[String], flag: &str) -> Result<Option<String>, String> {
@@ -235,6 +239,7 @@ fn run() -> Result<(), (u8, String)> {
         "raw-seal" => {
             let device = take_flag(rest, "--device").map_err(map_err)?;
             let src_dir = take_flag(rest, "--src-dir").map_err(map_err)?;
+            let seq_file = take_optional_flag(rest, "--seq-file").map_err(map_err)?;
             let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
                 Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
                 None => VaultDomain::Secrets,
@@ -244,6 +249,9 @@ fn run() -> Result<(), (u8, String)> {
             let res = seal_directory_to_raw_store(&src_dir, &device, &hw, domain);
             hw.zeroize();
             let (count, seq) = res.map_err(map_err)?;
+            if let Some(ref sf) = seq_file {
+                write_seq_file(sf, seq).map_err(map_err)?;
+            }
             println!(
                 "raw_sealed_files={count} seq={seq} domain={} measurement_prefix={prefix}",
                 domain.as_str()
@@ -266,15 +274,27 @@ fn run() -> Result<(), (u8, String)> {
         "raw-unseal" => {
             let device = take_flag(rest, "--device").map_err(map_err)?;
             let dest_dir = take_flag(rest, "--dest-dir").map_err(map_err)?;
+            let seq_file = take_optional_flag(rest, "--seq-file").map_err(map_err)?;
+            let min_seq = match take_optional_str_flag(rest, "--min-seq").map_err(map_err)? {
+                Some(raw) => Some(
+                    raw.trim()
+                        .parse::<u64>()
+                        .map_err(|e| (1, format!("invalid --min-seq '{raw}': {e}")))?,
+                ),
+                None => None,
+            };
             let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
                 Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
                 None => VaultDomain::Secrets,
             };
             let mut hw = derive_hardware_sealing_key().map_err(map_err)?;
             let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
-            let res = unseal_from_raw_store(&device, &dest_dir, &hw, domain);
+            let res = unseal_from_raw_store_with_min_seq(&device, &dest_dir, &hw, domain, min_seq);
             hw.zeroize();
             let (count, seq) = res.map_err(map_err)?;
+            if let Some(ref sf) = seq_file {
+                write_seq_file(sf, seq).map_err(map_err)?;
+            }
             println!(
                 "raw_unsealed_files={count} seq={seq} domain={} measurement_prefix={prefix}",
                 domain.as_str()
@@ -582,6 +602,77 @@ fn run() -> Result<(), (u8, String)> {
                 .read_to_end(&mut body)
                 .map_err(|e| (1, format!("failed to read stdin: {e}")))?;
             post_json_bearer(&rest[0], &bearer, &body, timeout).map_err(map_err)
+        }
+        "node-verify-env" => {
+            let input = take_flag(rest, "--input").map_err(map_err)?;
+            let require_digest = rest.iter().any(|a| a == "--require-digest")
+                || Path::new("/etc/elektrine-uki-native").exists();
+            let verified = verify_node_env_file(&input, require_digest).map_err(map_err)?;
+            println!(
+                "verified_node_env=true public_id={} roles={} role_mask_digest={}",
+                verified.public_id, verified.roles_csv, verified.computed_role_mask_digest
+            );
+            Ok(())
+        }
+        "stage-tree" => {
+            let src_dir = take_flag(rest, "--src").map_err(map_err)?;
+            let dst_dir = take_flag(rest, "--dst").map_err(map_err)?;
+            let only_file = take_optional_str_flag(rest, "--only-file").map_err(map_err)?;
+            let require_uid = take_optional_str_flag(rest, "--require-uid")
+                .map_err(map_err)?
+                .map(|v| {
+                    v.parse::<u32>()
+                        .map_err(|e| (1u8, format!("invalid --require-uid {v}: {e}")))
+                })
+                .transpose()?;
+            let max_depth = take_optional_str_flag(rest, "--max-depth")
+                .map_err(map_err)?
+                .map(|v| {
+                    v.parse::<usize>()
+                        .map_err(|e| (1u8, format!("invalid --max-depth {v}: {e}")))
+                })
+                .transpose()?
+                .unwrap_or(8);
+            let max_file_bytes = take_optional_str_flag(rest, "--max-file-bytes")
+                .map_err(map_err)?
+                .map(|v| {
+                    v.parse::<u64>()
+                        .map_err(|e| (1u8, format!("invalid --max-file-bytes {v}: {e}")))
+                })
+                .transpose()?
+                .unwrap_or(4 * 1024 * 1024);
+            let max_total_bytes = take_optional_str_flag(rest, "--max-total-bytes")
+                .map_err(map_err)?
+                .map(|v| {
+                    v.parse::<u64>()
+                        .map_err(|e| (1u8, format!("invalid --max-total-bytes {v}: {e}")))
+                })
+                .transpose()?
+                .unwrap_or(32 * 1024 * 1024);
+            let max_files = take_optional_str_flag(rest, "--max-files")
+                .map_err(map_err)?
+                .map(|v| {
+                    v.parse::<usize>()
+                        .map_err(|e| (1u8, format!("invalid --max-files {v}: {e}")))
+                })
+                .transpose()?
+                .unwrap_or(512);
+            let res = stage_tree(&StageTreeConfig {
+                src_dir,
+                dst_dir,
+                only_file,
+                require_uid,
+                max_depth,
+                max_file_bytes,
+                max_total_bytes,
+                max_files,
+            })
+            .map_err(map_err)?;
+            println!(
+                "file_count={} total_bytes={} sha256={}",
+                res.file_count, res.total_bytes, res.sha256_hex
+            );
+            Ok(())
         }
         "-h" | "--help" | "help" => {
             println!("{}", usage());

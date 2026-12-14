@@ -54,36 +54,6 @@ services:
         chown 10001:10001 /run/elektrine
         chmod 2770 /run/elektrine
 
-  rspamd:
-    <<: *hardened-ram
-    user: "11333:10001"
-    mem_limit: 512m
-    pids_limit: 128
-    group_add:
-      - "11333"
-      - "10001"
-    image: rspamd/rspamd:3.14.3@sha256:b2fc96714bc4e376c87c5f2ee405f6edcc7acaa10b1ad04e023c4854ef47c6fc
-    depends_on:
-      host-swap-guard:
-        condition: service_completed_successfully
-    # Point at a local DoT-capable resolver via ELEKTRINE_DNS_PRIMARY/SECONDARY when available.
-    dns:
-      - ${ELEKTRINE_DNS_PRIMARY:-9.9.9.9}
-      - ${ELEKTRINE_DNS_SECONDARY:-149.112.112.112}
-    networks:
-      - mta_egress
-    tmpfs:
-      - /tmp:size=64m,mode=1777,nosuid,nodev,noexec
-      - /var/lib/rspamd:size=128m,mode=0777,nosuid,nodev,noexec
-      - /run/rspamd:size=16m,mode=0777,nosuid,nodev,noexec
-      - /var/log/rspamd:size=16m,mode=0777,nosuid,nodev,noexec
-    volumes:
-      - /opt/elektrine-mta/config/rspamd/local.d:/etc/rspamd/local.d:ro
-      - /opt/elektrine-mta/config/rspamd/override.d:/etc/rspamd/override.d:ro
-      - elektrine_mx_ipc:/run/elektrine
-    labels:
-      elektrine.config.sha: "${RSPAMD_CONFIG_SHA:-static}"
-
   mta-outbound:
     <<: *hardened-ram
     # Start as root so CAP_IPC_LOCK is in CapEff for mlockall(MCL_CURRENT|MCL_FUTURE)
@@ -103,8 +73,6 @@ services:
     depends_on:
       host-swap-guard:
         condition: service_completed_successfully
-      rspamd:
-        condition: service_started
     cap_add:
       - IPC_LOCK
       - DAC_READ_SEARCH
@@ -124,7 +92,7 @@ services:
       ELEKTRINE_DKIM_DIR: /var/lib/elektrine/dkim
       ELEKTRINE_LEGACY_DKIM_DIRS: /etc/elektrine/legacy-dkim
       ELEKTRINE_DKIM_SELECTOR: ${ELEKTRINE_DKIM_SELECTOR:-default}
-      ELEKTRINE_RSPAMD_SOCKET: /run/elektrine/rspamd.sock
+      ELEKTRINE_FILTER_MODE: ${ELEKTRINE_FILTER_MODE:-builtin}
       # Prefer host systemd-resolved DoT stub (127.0.0.53:53, DNSOverTLS=yes); override in mta-outbound.env if running without local DoT stub.
       ELEKTRINE_DNS_SERVERS: ${ELEKTRINE_DNS_SERVERS:-127.0.0.53:53}
       ELEKTRINE_DNSSEC_VALIDATE: ${ELEKTRINE_DNSSEC_VALIDATE:-1}
@@ -166,8 +134,6 @@ services:
     depends_on:
       host-swap-guard:
         condition: service_completed_successfully
-      rspamd:
-        condition: service_started
       mta-outbound:
         condition: service_started
     cap_add:
@@ -192,7 +158,8 @@ services:
       ELEKTRINE_OUTBOUND_HTTP_URL: ${ELEKTRINE_OUTBOUND_HTTP_URL:-}
       ELEKTRINE_TLS_CERT: /etc/elektrine/tls/elektrine.com.fullchain.pem
       ELEKTRINE_TLS_KEY: /etc/elektrine/tls/elektrine.com.key.pem
-      ELEKTRINE_RSPAMD_SOCKET: /run/elektrine/rspamd.sock
+      ELEKTRINE_FILTER_MODE: ${ELEKTRINE_FILTER_MODE:-builtin}
+      ELEKTRINE_DNS_SERVERS: ${ELEKTRINE_DNS_SERVERS:-9.9.9.9:53,149.112.112.112:53}
     tmpfs:
       - /tmp:size=16m,mode=1777,nosuid,nodev,noexec
     volumes:

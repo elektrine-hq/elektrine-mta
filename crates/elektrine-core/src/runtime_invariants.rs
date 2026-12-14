@@ -643,6 +643,18 @@ pub fn parse_uki_mount_status(raw: &str) -> alloc::collections::BTreeMap<String,
         "storage_mode",
         "raw_migration",
         "secrets_vault",
+        "require_smt_disabled",
+        "platform_cert_mode",
+        "secrets_seq",
+        "kt_witness_seq",
+        "caddy_cache_seq",
+        "node_apps_state_seq",
+    ];
+    const SEQ_KEYS: &[&str] = &[
+        "secrets_seq",
+        "kt_witness_seq",
+        "caddy_cache_seq",
+        "node_apps_state_seq",
     ];
     let mut out = alloc::collections::BTreeMap::new();
     for line in raw.lines() {
@@ -653,6 +665,14 @@ pub fn parse_uki_mount_status(raw: &str) -> alloc::collections::BTreeMap<String,
         let key = k.trim();
         let val = v.trim();
         if ALLOWED_KEYS.contains(&key) && !val.is_empty() {
+            if SEQ_KEYS.contains(&key) {
+                if let Ok(n) = val.parse::<u64>()
+                    && n > 0
+                {
+                    out.insert(key.to_string(), n.to_string());
+                }
+                continue;
+            }
             let safe_val: String = val
                 .chars()
                 .filter(|c| c.is_ascii_graphic() || *c == ' ')
@@ -666,13 +686,70 @@ pub fn parse_uki_mount_status(raw: &str) -> alloc::collections::BTreeMap<String,
     out
 }
 
+/// Formats verified positive `ELKRAW01` vault sequence counters into a canonical,
+/// sorted `domain=seq,...` string suitable for signing inside attestation payloads.
+pub fn format_canonical_vault_seqs(
+    status: &alloc::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    const MAPPING: &[(&str, &str)] = &[
+        ("caddy_cache_seq", "caddy_cache"),
+        ("kt_witness_seq", "kt_witness"),
+        ("node_apps_state_seq", "node_apps"),
+        ("secrets_seq", "secrets"),
+    ];
+    let mut parts = Vec::new();
+    for (status_key, domain) in MAPPING {
+        if let Some(raw) = status.get(*status_key)
+            && let Ok(seq) = raw.parse::<u64>()
+            && seq > 0
+        {
+            parts.push(alloc::format!("{domain}={seq}"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
 /// Reads strictly allowlisted non-secret UKI mount summary fields from
-/// `/run/elektrine-uki-mount.status` (returns empty map on non-UKI hosts).
+/// `/run/elektrine-uki-mount.status` merged with live `/run/elektrine/*.seq`
+/// monotonic raw-vault sequence counters (returns empty map on non-UKI hosts).
 #[cfg(feature = "std")]
 pub fn read_uki_mount_status() -> alloc::collections::BTreeMap<String, String> {
-    std::fs::read_to_string("/run/elektrine-uki-mount.status")
+    let mut map = std::fs::read_to_string("/run/elektrine-uki-mount.status")
         .map(|raw| parse_uki_mount_status(&raw))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    const LIVE_SEQ_FILES: &[(&str, &str)] = &[
+        ("secrets_seq", "/run/elektrine/secrets.seq"),
+        ("kt_witness_seq", "/run/elektrine/kt-witness-state.seq"),
+        ("caddy_cache_seq", "/run/elektrine/caddy-cache.seq"),
+        ("node_apps_state_seq", "/run/elektrine/node-apps-state.seq"),
+    ];
+    for (key, path) in LIVE_SEQ_FILES {
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(live_seq) = raw.trim().parse::<u64>()
+            && live_seq > 0
+        {
+            let prev = map
+                .get(*key)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if live_seq > prev {
+                map.insert((*key).to_string(), live_seq.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// Reads live `ELKRAW01` vault sequence counters in canonical sorted `domain=seq,...`
+/// form for binding into signed node/edge attestations.
+#[cfg(feature = "std")]
+pub fn read_canonical_vault_seqs() -> Option<String> {
+    let status = read_uki_mount_status();
+    format_canonical_vault_seqs(&status)
 }
 
 #[cfg(test)]
@@ -995,5 +1072,30 @@ network=10-elektrine-disk-01-eth0.network (Address=94.156.77.162/32)
         );
         assert!(!parsed.contains_key("raw_vault_dev"));
         assert!(!parsed.contains_key("network"));
+    }
+
+    #[test]
+    fn parse_uki_mount_status_and_format_canonical_vault_seqs() {
+        let sample = "\
+storage_mode=raw-block-no-ext4
+secrets_seq=4
+kt_witness_seq=12
+caddy_cache_seq=0
+node_apps_state_seq=notanumber
+require_smt_disabled=true
+";
+        let parsed = parse_uki_mount_status(sample);
+        assert_eq!(parsed.get("secrets_seq").map(String::as_str), Some("4"));
+        assert_eq!(parsed.get("kt_witness_seq").map(String::as_str), Some("12"));
+        assert!(!parsed.contains_key("caddy_cache_seq"));
+        assert!(!parsed.contains_key("node_apps_state_seq"));
+        assert_eq!(
+            parsed.get("require_smt_disabled").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            format_canonical_vault_seqs(&parsed).as_deref(),
+            Some("kt_witness=12,secrets=4")
+        );
     }
 }

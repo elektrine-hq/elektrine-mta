@@ -277,19 +277,35 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(false);
 
     let tls_acceptor = build_mx_tls_acceptor(certs, priv_key)?;
-    let bridge_cfg = Arc::new(
-        PhoenixBridgeConfig::new(
-            mx_hostname,
-            phoenix_url,
-            phoenix_api_key,
-            outbound_http_url,
-            outbound_api_key,
-            rspamd_socket_path,
-            require_starttls_port25,
-            primary_domains,
-        )?
-        .with_attestation_identity(Arc::clone(&attestation_identity)),
-    );
+    let builtin_filter = if rspamd_socket_path.is_none() {
+        let filter_cfg = mta_filter::FilterConfig::from_env(mx_hostname.clone());
+        if filter_cfg.mode == mta_filter::FilterMode::Off {
+            None
+        } else {
+            Some(Arc::new(
+                mta_filter::MailFilter::new(filter_cfg)
+                    .map_err(|e| format!("failed to initialize builtin mta-filter: {e}"))?,
+            ))
+        }
+    } else {
+        None
+    };
+
+    let mut cfg = PhoenixBridgeConfig::new(
+        mx_hostname,
+        phoenix_url,
+        phoenix_api_key,
+        outbound_http_url,
+        outbound_api_key,
+        rspamd_socket_path,
+        require_starttls_port25,
+        primary_domains,
+    )?
+    .with_attestation_identity(Arc::clone(&attestation_identity));
+    if let Some(filter) = builtin_filter {
+        cfg = cfg.with_builtin_filter(filter);
+    }
+    let bridge_cfg = Arc::new(cfg);
 
     let l587 = match first_non_empty_env(&["ELEKTRINE_SUBMISSION_LISTEN_587"]) {
         Some(sub_587) => Some(TcpListener::bind(&sub_587).await?),

@@ -1,0 +1,462 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use data_encoding::HEXLOWER;
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl HttpRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    pub fn query_param(&self, key: &str) -> Option<String> {
+        for pair in self.query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = match pair.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => (pair, ""),
+            };
+            if percent_decode(k) == key {
+                return Some(percent_decode(v));
+            }
+        }
+        None
+    }
+
+    pub fn bearer_token(&self) -> Option<&str> {
+        let auth = self.header("authorization")?;
+        let rest = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))?;
+        let trimmed = rest.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub extra_headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn json(status: u16, value: &serde_json::Value) -> Self {
+        let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8".to_string(),
+            extra_headers: vec![],
+            body,
+        }
+    }
+
+    pub fn activity_json(status: u16, value: &serde_json::Value) -> Self {
+        let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+        Self {
+            status,
+            content_type: "application/activity+json; charset=utf-8".to_string(),
+            extra_headers: vec![],
+            body,
+        }
+    }
+
+    pub fn html(status: u16, html: String, csp: &str) -> Self {
+        Self {
+            status,
+            content_type: "text/html; charset=utf-8".to_string(),
+            extra_headers: vec![("Content-Security-Policy".to_string(), csp.to_string())],
+            body: html.into_bytes(),
+        }
+    }
+
+    pub fn css(status: u16, css: String) -> Self {
+        Self {
+            status,
+            content_type: "text/css; charset=utf-8".to_string(),
+            extra_headers: vec![("Cache-Control".to_string(), "public, max-age=60".to_string())],
+            body: css.into_bytes(),
+        }
+    }
+
+    pub fn text(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            content_type: content_type.to_string(),
+            extra_headers: vec![],
+            body: body.into(),
+        }
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "OK",
+    }
+}
+
+pub async fn serve<F, Fut>(listen_addr: SocketAddr, handler: F) -> Result<(), String>
+where
+    F: Fn(HttpRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = HttpResponse> + Send + 'static,
+{
+    serve_with_ws(listen_addr, handler, |_, _| async {}).await
+}
+
+pub async fn serve_with_ws<F, Fut, W, WFut>(
+    listen_addr: SocketAddr,
+    handler: F,
+    ws_handler: W,
+) -> Result<(), String>
+where
+    F: Fn(HttpRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = HttpResponse> + Send + 'static,
+    W: Fn(HttpRequest, TcpStream) -> WFut + Send + Sync + 'static,
+    WFut: Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind(listen_addr)
+        .await
+        .map_err(|e| format!("failed to bind {listen_addr}: {e}"))?;
+    let handler = Arc::new(handler);
+    let ws_handler = Arc::new(ws_handler);
+
+    loop {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("accept error: {e}"))?;
+        let handler = Arc::clone(&handler);
+        let ws_handler = Arc::clone(&ws_handler);
+        tokio::spawn(async move {
+            let _ = handle_connection(stream, handler, ws_handler).await;
+        });
+    }
+}
+
+async fn handle_connection<F, Fut, W, WFut>(
+    mut stream: TcpStream,
+    handler: Arc<F>,
+    ws_handler: Arc<W>,
+) -> Result<(), String>
+where
+    F: Fn(HttpRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = HttpResponse> + Send + 'static,
+    W: Fn(HttpRequest, TcpStream) -> WFut + Send + Sync + 'static,
+    WFut: Future<Output = ()> + Send + 'static,
+{
+    let req = match timeout(IO_TIMEOUT, read_http_request(&mut stream)).await {
+        Ok(Ok(req)) => req,
+        Ok(Err(status)) => {
+            let resp = HttpResponse::json(status, &serde_json::json!({"ok": false}));
+            let _ = write_http_response(&mut stream, &resp).await;
+            return Ok(());
+        }
+        Err(_) => return Ok(()),
+    };
+
+    let is_ws = req
+        .header("upgrade")
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        && req.header("sec-websocket-key").is_some();
+
+    if is_ws {
+        ws_handler(req, stream).await;
+        return Ok(());
+    }
+
+    let resp = handler(req).await;
+    let _ = timeout(IO_TIMEOUT, write_http_response(&mut stream, &resp)).await;
+    Ok(())
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u16> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await.map_err(|_| 400u16)?;
+        if n == 0 {
+            return Err(400);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(413);
+        }
+    };
+
+    let mut raw_headers = [httparse::EMPTY_HEADER; 64];
+    let mut parsed = httparse::Request::new(&mut raw_headers);
+    match parsed.parse(&buf[..header_end]) {
+        Ok(httparse::Status::Complete(_)) => {}
+        _ => return Err(400),
+    }
+
+    let method = parsed.method.ok_or(400u16)?.to_ascii_uppercase();
+    let raw_target = parsed.path.ok_or(400u16)?;
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_target.to_string(), String::new()),
+    };
+
+    let mut headers = HashMap::new();
+    for h in parsed.headers.iter() {
+        let key = h.name.to_ascii_lowercase();
+        let val = String::from_utf8_lossy(h.value).trim().to_string();
+        headers.insert(key, val);
+    }
+
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_BODY_BYTES {
+        return Err(413);
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let chunk = remaining.min(tmp.len());
+        let n = stream.read(&mut tmp[..chunk]).await.map_err(|_| 400u16)?;
+        if n == 0 {
+            return Err(400);
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+
+    Ok(HttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Result<(), String> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n",
+        resp.status,
+        reason_phrase(resp.status),
+        resp.content_type,
+        resp.body.len()
+    );
+    for (k, v) in &resp.extra_headers {
+        if !k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n') {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    head.push_str("\r\n");
+
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| format!("write head: {e}"))?;
+    stream
+        .write_all(&resp.body)
+        .await
+        .map_err(|e| format!("write body: {e}"))?;
+    stream.flush().await.map_err(|e| format!("flush: {e}"))?;
+    Ok(())
+}
+
+pub const MAX_ADMIN_HMAC_SKEW_SECS: i64 = 300;
+
+/// Computes lowercase hex `HMAC-SHA256(token, "{timestamp}\n" || body)`.
+pub fn compute_admin_hmac_hex(token: &str, timestamp: i64, body: &[u8]) -> Option<String> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).ok()?;
+    mac.update(timestamp.to_string().as_bytes());
+    mac.update(b"\n");
+    mac.update(body);
+    Some(HEXLOWER.encode(&mac.finalize().into_bytes()))
+}
+
+/// Verifies constant-time bearer auth plus replay-resistant `X-Elektrine-Timestamp`
+/// (+/- 300s) and `X-Elektrine-Signature` (`HMAC-SHA256(token, ts || "\n" || body)`).
+pub fn verify_signed_admin_request(admin_token: &str, req: &HttpRequest, now_unix: i64) -> bool {
+    if admin_token.is_empty() {
+        return false;
+    }
+    let Some(tok) = req.bearer_token() else {
+        return false;
+    };
+    if tok.len() != admin_token.len() || !bool::from(tok.as_bytes().ct_eq(admin_token.as_bytes())) {
+        return false;
+    }
+    let Some(ts_str) = req.header("x-elektrine-timestamp") else {
+        return false;
+    };
+    let Ok(ts) = ts_str.trim().parse::<i64>() else {
+        return false;
+    };
+    if (now_unix - ts).abs() > MAX_ADMIN_HMAC_SKEW_SECS {
+        return false;
+    }
+    let Some(sig_hex) = req.header("x-elektrine-signature") else {
+        return false;
+    };
+    let sig_clean = sig_hex.trim().to_ascii_lowercase();
+    let Ok(sig_bytes) = HEXLOWER.decode(sig_clean.as_bytes()) else {
+        return false;
+    };
+    if sig_bytes.len() != 32 {
+        return false;
+    }
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(admin_token.as_bytes()) else {
+        return false;
+    };
+    mac.update(ts.to_string().as_bytes());
+    mac.update(b"\n");
+    mac.update(&req.body);
+    mac.verify_slice(&sig_bytes).is_ok()
+}
+
+pub fn verify_signed_admin_request_now(admin_token: &str, req: &HttpRequest) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    verify_signed_admin_request(admin_token, req, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signed_req(token: &str, ts: i64, body: &[u8]) -> HttpRequest {
+        let sig = compute_admin_hmac_hex(token, ts, body).unwrap();
+        let mut headers = HashMap::new();
+        headers.insert("authorization".to_string(), format!("Bearer {token}"));
+        headers.insert("x-elektrine-timestamp".to_string(), ts.to_string());
+        headers.insert("x-elektrine-signature".to_string(), sig);
+        HttpRequest {
+            method: "POST".to_string(),
+            path: "/api/admin/theme".to_string(),
+            query: String::new(),
+            headers,
+            body: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn verify_signed_admin_request_enforces_hmac_and_freshness() {
+        let tok = "admin_secret_tok";
+        let now = 1_770_000_000i64;
+        let body = br##"{"preset":"obsidian","accent":"#ff6a24"}"##;
+
+        let ok_req = signed_req(tok, now - 10, body);
+        assert!(verify_signed_admin_request(tok, &ok_req, now));
+
+        // Stale timestamp (> 300s) rejected.
+        let stale_req = signed_req(tok, now - 301, body);
+        assert!(!verify_signed_admin_request(tok, &stale_req, now));
+
+        // Future timestamp (> 300s) rejected.
+        let future_req = signed_req(tok, now + 301, body);
+        assert!(!verify_signed_admin_request(tok, &future_req, now));
+
+        // Tampered body rejected.
+        let mut tampered = signed_req(tok, now, body);
+        tampered.body = br#"{"preset":"brutalist"}"#.to_vec();
+        assert!(!verify_signed_admin_request(tok, &tampered, now));
+
+        // Missing signature header rejected even with valid bearer token.
+        let mut bearer_only = signed_req(tok, now, body);
+        bearer_only.headers.remove("x-elektrine-signature");
+        assert!(!verify_signed_admin_request(tok, &bearer_only, now));
+
+        // Wrong token rejected.
+        assert!(!verify_signed_admin_request("wrong_tok", &ok_req, now));
+    }
+}

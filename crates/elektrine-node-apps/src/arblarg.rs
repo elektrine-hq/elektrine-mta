@@ -1,0 +1,1356 @@
+//! Self-hosted Arblarg 1.0 Federation Node (`arblarg_node`).
+//!
+//! - Exact Arblarg 1.0 event envelope schema (`external/arblarg/schemas/v1/envelope.json`)
+//! - Signed discovery (`/.well-known/_arblarg`, `/.well-known/_arblarg/1.0`)
+//! - Remote peer discovery + key-continuity state machine (`trusted` / `rotated`
+//!   / `replaced` quarantine per Section 4.5 of `docs/arblarg-1.0.md`)
+//! - Real RFC 6455 WebSocket `/_arblarg/session` (`arblarg.session.v1`) and
+//!   live browser chat WebSocket (`/_arblarg/client-ws`) via `broadcast`
+//! - Real RFC 5389 UDP STUN Binding responder on `UDP :3478` when
+//!   `ARBLARG_VOICE_RELAY=true`
+//! - Dual RAM-only ring buffer vs `uki-seal` `ELKRAW01` persistence
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, RwLock};
+
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::broadcast;
+
+use crate::http::{HttpRequest, HttpResponse, serve_with_ws};
+use crate::ssrf::safe_https_get;
+use crate::storage::{RetentionMode, SealedStoreConfig, encrypt_export_snapshot};
+use crate::theme::{STRICT_HTML_CSP, ThemeConfig, escape_html};
+use crate::timefmt::{format_rfc3339, unix_now};
+use crate::ws::{WsMessage, read_ws_frame, send_upgrade_response, write_ws_frame, write_ws_text};
+
+const MAX_REPLAY_IDS: usize = 4096;
+const MAX_CLOCK_SKEW_SECS: i64 = 300;
+const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArblargIdentity {
+    pub key_id: String,
+    pub secret_key_b64: String,
+    pub public_key_b64: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArblargChannel {
+    pub id: String,
+    pub name: String,
+    pub topic: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerTrustState {
+    Trusted,
+    Rotated,
+    QuarantinedReplaced,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerTrustRecord {
+    pub domain: String,
+    pub keys: BTreeMap<String, String>, // key_id -> base64url Ed25519 pubkey
+    pub state: PeerTrustState,
+    pub updated_at: u64,
+}
+
+/// Normative Arblarg 1.0 Durable Event Envelope (`external/arblarg/schemas/v1/envelope.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArblargEventEnvelope {
+    pub protocol: String,
+    pub protocol_id: String,
+    pub protocol_version: String,
+    pub event_type: String,
+    pub event_id: String,
+    pub origin_domain: String,
+    pub stream_id: String,
+    pub sequence: u64,
+    pub sent_at: String,
+    pub idempotency_key: String,
+    pub payload: serde_json::Value,
+    pub signature: ArblargSignature,
+    #[serde(skip)]
+    pub created_ts: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArblargSignature {
+    pub algorithm: String,
+    pub key_id: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArblargPersistedState {
+    pub theme: ThemeConfig,
+    pub server_id: String,
+    pub server_name: String,
+    pub invite_code: String,
+    pub channels: Vec<ArblargChannel>,
+    pub events: Vec<ArblargEventEnvelope>,
+    pub next_seq: u64,
+    pub peers: BTreeMap<String, PeerTrustRecord>,
+}
+
+pub struct ArblargRuntime {
+    pub domain: String,
+    pub admin_token: String,
+    pub retention: RetentionMode,
+    pub persistent_identity: bool,
+    pub voice_relay: bool,
+    pub voice_port: u16,
+    pub max_ring_events: usize,
+    pub retention_hours: u64,
+    pub sev_snp_attested: bool,
+    pub store: SealedStoreConfig,
+    pub identity: ArblargIdentity,
+    pub state: RwLock<ArblargPersistedState>,
+    pub replay_cache: RwLock<HashMap<String, u64>>,
+    pub live_tx: broadcast::Sender<String>,
+}
+
+impl ArblargRuntime {
+    pub fn from_env() -> Result<Self, String> {
+        let domain = std::env::var("ARBLARG_DOMAIN")
+            .or_else(|_| std::env::var("NODE_HOSTNAME"))
+            .unwrap_or_else(|_| "chat.localhost".to_string())
+            .trim()
+            .to_ascii_lowercase();
+        let admin_token = std::env::var("ARBLARG_ADMIN_TOKEN")
+            .or_else(|_| std::env::var("NODE_API_KEY"))
+            .unwrap_or_default();
+        let store = SealedStoreConfig::from_env("arblarg");
+        let persistent_identity = env_bool("ARBLARG_PERSISTENT_IDENTITY", true);
+        let voice_relay = env_bool("ARBLARG_VOICE_RELAY", false);
+        let voice_port = std::env::var("ARBLARG_VOICE_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(3478);
+        let max_ring_events = std::env::var("ARBLARG_MAX_RING_EVENTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(10_000)
+            .clamp(100, 100_000);
+        let retention_hours = std::env::var("ARBLARG_RETENTION_HOURS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(24)
+            .clamp(1, 8760);
+        let sev_snp_attested = std::path::Path::new("/dev/sev-guest").exists()
+            || env_bool("NODE_SEV_SNP_ATTESTED", false);
+
+        let env_theme = std::env::var("NODE_THEME_JSON")
+            .ok()
+            .and_then(|raw| serde_json::from_str::<ThemeConfig>(&raw).ok())
+            .map(ThemeConfig::sanitized);
+
+        Self::new(
+            domain,
+            admin_token,
+            store,
+            persistent_identity,
+            voice_relay,
+            voice_port,
+            max_ring_events,
+            retention_hours,
+            sev_snp_attested,
+            env_theme,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        domain: String,
+        admin_token: String,
+        store: SealedStoreConfig,
+        persistent_identity: bool,
+        voice_relay: bool,
+        voice_port: u16,
+        max_ring_events: usize,
+        retention_hours: u64,
+        sev_snp_attested: bool,
+        env_theme: Option<ThemeConfig>,
+    ) -> Result<Self, String> {
+        let retention = store.retention;
+        let identity = if let Some(saved) = store.load_json::<ArblargIdentity>("identity.json")
+            && (retention == RetentionMode::SealedNvme || persistent_identity)
+        {
+            saved
+        } else {
+            let generated = generate_identity(&domain)?;
+            if retention == RetentionMode::SealedNvme || persistent_identity {
+                let _ = store.save_json("identity.json", &generated, true);
+            }
+            generated
+        };
+
+        let mut persisted = if retention == RetentionMode::SealedNvme {
+            store.load_json::<ArblargPersistedState>("state.json")
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            let mut theme = env_theme
+                .clone()
+                .unwrap_or_else(|| ThemeConfig::for_preset("minimal"));
+            if theme.title == "Sovereign Node" {
+                theme.title = format!("{domain} Chat");
+            }
+            ArblargPersistedState {
+                theme: theme.sanitized(),
+                server_id: format!("srv-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+                server_name: domain.clone(),
+                invite_code: uuid::Uuid::new_v4().to_string()[..12].to_string(),
+                channels: vec![
+                    ArblargChannel {
+                        id: "general".to_string(),
+                        name: "general".to_string(),
+                        topic: "Federated Arblarg 1.0 lobby".to_string(),
+                    },
+                    ArblargChannel {
+                        id: "ops".to_string(),
+                        name: "ops".to_string(),
+                        topic: "Node governance & moderation".to_string(),
+                    },
+                ],
+                events: Vec::new(),
+                next_seq: 1,
+                peers: BTreeMap::new(),
+            }
+        });
+
+        if let Some(t) = env_theme {
+            persisted.theme = t.sanitized();
+        }
+
+        let (live_tx, _) = broadcast::channel(256);
+
+        Ok(Self {
+            domain,
+            admin_token,
+            retention,
+            persistent_identity,
+            voice_relay,
+            voice_port,
+            max_ring_events,
+            retention_hours,
+            sev_snp_attested,
+            store,
+            identity,
+            state: RwLock::new(persisted),
+            replay_cache: RwLock::new(HashMap::new()),
+            live_tx,
+        })
+    }
+
+    pub fn signing_key(&self) -> Result<SigningKey, String> {
+        let bytes = BASE64URL_NOPAD
+            .decode(self.identity.secret_key_b64.as_bytes())
+            .map_err(|_| "corrupt identity secret key".to_string())?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| "invalid identity secret key length".to_string())?;
+        Ok(SigningKey::from_bytes(&arr))
+    }
+
+    pub fn is_admin(&self, req: &HttpRequest) -> bool {
+        if self.admin_token.is_empty() {
+            return false;
+        }
+        let Some(tok) = req.bearer_token() else {
+            return false;
+        };
+        tok.len() == self.admin_token.len()
+            && bool::from(tok.as_bytes().ct_eq(self.admin_token.as_bytes()))
+    }
+
+    pub fn discovery_document(&self) -> serde_json::Value {
+        let base = format!("https://{}", self.domain);
+        let state = self.state.read().unwrap();
+        let mut unsigned = serde_json::json!({
+            "protocol": "arblarg",
+            "protocol_id": "arblarg",
+            "default_protocol_version": "1.0",
+            "protocol_versions": ["1.0"],
+            "default_protocol_label": "arblarg/1.0",
+            "domain": self.domain,
+            "identity": {
+                "keys": [{
+                    "key_id": self.identity.key_id,
+                    "algorithm": "ed25519",
+                    "public_key": self.identity.public_key_b64,
+                    "created_at": format_rfc3339(self.identity.created_at)
+                }]
+            },
+            "endpoints": {
+                "well_known": format!("{base}/.well-known/_arblarg"),
+                "well_known_versioned": format!("{base}/.well-known/_arblarg/1.0"),
+                "profiles": format!("{base}/_arblarg/profiles"),
+                "events": format!("{base}/_arblarg/events"),
+                "events_batch": format!("{base}/_arblarg/events/batch"),
+                "ephemeral": format!("{base}/_arblarg/ephemeral"),
+                "sync": format!("{base}/_arblarg/sync"),
+                "stream_events": format!("{base}/_arblarg/streams/events"),
+                "session_websocket": format!("wss://{}/_arblarg/session", self.domain),
+                "public_servers": format!("{base}/_arblarg/servers"),
+                "snapshot_template": format!("{base}/_arblarg/servers/{{server_id}}/snapshot"),
+                "schema_template": format!("{base}/_arblarg/schemas/{{name}}"),
+                "schemas": format!("{base}/_arblarg/schemas")
+            },
+            "features": {
+                "retention_mode": self.retention.as_str(),
+                "retention_hours": self.retention_hours,
+                "persistent_identity": self.persistent_identity,
+                "voice_relay": self.voice_relay,
+                "stun_endpoint": if self.voice_relay { Some(format!("stun:{}:{}", self.domain, self.voice_port)) } else { None },
+                "sev_snp_attested": self.sev_snp_attested,
+                "theme": {
+                    "preset": state.theme.preset,
+                    "title": state.theme.title,
+                    "tagline": state.theme.tagline,
+                    "accent_color": state.theme.accent_color,
+                    "background_color": state.theme.background_color,
+                    "surface_color": state.theme.surface_color,
+                    "text_color": state.theme.text_color,
+                    "font_family": state.theme.font_family,
+                    "radius": state.theme.radius,
+                    "color_scheme": state.theme.color_scheme,
+                    "custom_emoji_count": state.theme.custom_emoji.len()
+                }
+            }
+        });
+        let sig = self
+            .signing_key()
+            .ok()
+            .map(|sk| {
+                let canonical = serde_json::to_vec(&unsigned).unwrap_or_default();
+                BASE64URL_NOPAD.encode(&sk.sign(&canonical).to_bytes())
+            })
+            .unwrap_or_default();
+        unsigned["signature"] = serde_json::json!({
+            "key_id": self.identity.key_id,
+            "algorithm": "ed25519",
+            "value": sig
+        });
+        unsigned
+    }
+
+    /// Applies Arblarg 1.0 Section 4.5 key continuity rules (`trusted`,
+    /// `rotated` when overlapping key material exists, `quarantined_replaced`
+    /// when a known peer replaces keys with zero overlap).
+    pub fn apply_peer_discovery_keys(
+        &self,
+        domain: &str,
+        discovered_keys: BTreeMap<String, String>,
+    ) -> Result<PeerTrustState, String> {
+        if discovered_keys.is_empty() {
+            return Err("peer discovery returned zero valid keys".to_string());
+        }
+        let mut st = self.state.write().unwrap();
+        let existing_opt = st.peers.get(domain).cloned();
+        let next_state = match existing_opt {
+            None => PeerTrustState::Trusted,
+            Some(existing) if existing.state == PeerTrustState::QuarantinedReplaced => {
+                return Err("peer is quarantined pending manual approval".to_string());
+            }
+            Some(existing) => {
+                let old_set: BTreeSet<&String> = existing.keys.values().collect();
+                let new_set: BTreeSet<&String> = discovered_keys.values().collect();
+                if old_set == new_set {
+                    PeerTrustState::Trusted
+                } else if !old_set.is_disjoint(&new_set) {
+                    PeerTrustState::Rotated
+                } else {
+                    st.peers.insert(
+                        domain.to_string(),
+                        PeerTrustRecord {
+                            domain: domain.to_string(),
+                            keys: existing.keys,
+                            state: PeerTrustState::QuarantinedReplaced,
+                            updated_at: unix_now(),
+                        },
+                    );
+                    let _ = self.store.save_json("state.json", &*st, false);
+                    return Err("peer replaced keys without overlap; quarantined".to_string());
+                }
+            }
+        };
+
+        st.peers.insert(
+            domain.to_string(),
+            PeerTrustRecord {
+                domain: domain.to_string(),
+                keys: discovered_keys,
+                state: next_state.clone(),
+                updated_at: unix_now(),
+            },
+        );
+        let _ = self.store.save_json("state.json", &*st, false);
+        Ok(next_state)
+    }
+
+    /// Resolves a peer's Ed25519 verifying key from local trust store or live
+    /// SSRF-guarded `/.well-known/_arblarg/1.0` discovery. Returns `(vk, discovered_keys)`
+    /// so newly discovered keys are persisted only after request signature verification succeeds.
+    pub async fn resolve_peer_key(
+        &self,
+        domain: &str,
+        key_id: &str,
+    ) -> Result<(VerifyingKey, Option<BTreeMap<String, String>>), String> {
+        if let Some(rec) = self.state.read().unwrap().peers.get(domain).cloned() {
+            if rec.state == PeerTrustState::QuarantinedReplaced {
+                return Err("peer is quarantined".to_string());
+            }
+            if let Some(pk_b64) = rec.keys.get(key_id) {
+                return Ok((decode_ed25519_pubkey(pk_b64)?, None));
+            }
+            return Err("key_id not found in pinned peer keys".to_string());
+        }
+
+        let url = format!("https://{domain}/.well-known/_arblarg/1.0");
+        let resp = safe_https_get(&url, "application/json", 128 * 1024).await?;
+        if resp.status != 200 {
+            return Err(format!("peer discovery HTTP {}", resp.status));
+        }
+        let doc: serde_json::Value =
+            serde_json::from_slice(&resp.body).map_err(|_| "invalid peer discovery JSON".to_string())?;
+        if let Some(doc_domain) = doc["domain"].as_str()
+            && !doc_domain.trim().eq_ignore_ascii_case(domain)
+        {
+            return Err("peer discovery domain mismatch".to_string());
+        }
+        let mut keys = BTreeMap::new();
+        if let Some(arr) = doc["identity"]["keys"].as_array() {
+            for k in arr {
+                if let (Some(kid), Some(pk)) = (k["key_id"].as_str(), k["public_key"].as_str())
+                    && decode_ed25519_pubkey(pk).is_ok()
+                {
+                    keys.insert(kid.to_string(), pk.to_string());
+                }
+            }
+        }
+        let pk_b64 = keys
+            .get(key_id)
+            .ok_or_else(|| "key_id not present in peer discovery".to_string())?;
+        Ok((decode_ed25519_pubkey(pk_b64)?, Some(keys)))
+    }
+
+    pub async fn verify_federation_request(&self, req: &HttpRequest) -> Result<String, String> {
+        let domain = req
+            .header("x-arblarg-domain")
+            .ok_or_else(|| "missing x-arblarg-domain".to_string())?
+            .trim()
+            .to_ascii_lowercase();
+        let key_id = req
+            .header("x-arblarg-key-id")
+            .ok_or_else(|| "missing x-arblarg-key-id".to_string())?;
+        let ts_raw = req
+            .header("x-arblarg-timestamp")
+            .ok_or_else(|| "missing x-arblarg-timestamp".to_string())?;
+        let digest_hdr = req
+            .header("x-arblarg-content-digest")
+            .ok_or_else(|| "missing x-arblarg-content-digest".to_string())?;
+        let request_id = req
+            .header("x-arblarg-request-id")
+            .ok_or_else(|| "missing x-arblarg-request-id".to_string())?;
+        let sig_b64 = req
+            .header("x-arblarg-signature")
+            .ok_or_else(|| "missing x-arblarg-signature".to_string())?;
+
+        let ts: i64 = ts_raw
+            .parse()
+            .map_err(|_| "invalid x-arblarg-timestamp".to_string())?;
+        let now = unix_now() as i64;
+        if (now - ts).abs() > MAX_CLOCK_SKEW_SECS {
+            return Err("stale request timestamp".to_string());
+        }
+
+        let expected_digest = format!("sha-256={}", HEXLOWER.encode(&Sha256::digest(&req.body)));
+        if !bool::from(digest_hdr.as_bytes().ct_eq(expected_digest.as_bytes())) {
+            return Err("content digest mismatch".to_string());
+        }
+
+        let replay_key = format!("{domain}:{request_id}");
+        {
+            let now_u = unix_now();
+            let replays = self.replay_cache.read().unwrap();
+            if let Some(&seen_ts) = replays.get(&replay_key)
+                && now_u.saturating_sub(seen_ts) <= MAX_CLOCK_SKEW_SECS as u64
+            {
+                return Err("replayed request id".to_string());
+            }
+        }
+
+        let (vk, discovered_keys) = self.resolve_peer_key(&domain, key_id).await?;
+        let sig_bytes = BASE64URL_NOPAD
+            .decode(sig_b64.as_bytes())
+            .map_err(|_| "invalid signature base64url".to_string())?;
+        let sig = Signature::from_slice(&sig_bytes).map_err(|_| "invalid signature".to_string())?;
+
+        let canonical = canonical_request_string(
+            &domain,
+            &req.method,
+            &req.path,
+            &req.query,
+            ts_raw,
+            digest_hdr,
+            request_id,
+        );
+        vk.verify_strict(canonical.as_bytes(), &sig)
+            .map_err(|_| "request signature verification failed".to_string())?;
+
+        // Persist newly discovered peer and record replay ID ONLY AFTER signature verifies.
+        if let Some(keys) = discovered_keys {
+            let can_add = self.state.read().unwrap().peers.len() < 4096;
+            if can_add {
+                self.apply_peer_discovery_keys(&domain, keys)?;
+            }
+        }
+        {
+            let now_u = unix_now();
+            let mut replays = self.replay_cache.write().unwrap();
+            replays.retain(|_, ts| now_u.saturating_sub(*ts) <= MAX_CLOCK_SKEW_SECS as u64);
+            if replays.contains_key(&replay_key) {
+                return Err("replayed request id".to_string());
+            }
+            if replays.len() < MAX_REPLAY_IDS {
+                replays.insert(replay_key, now_u);
+            }
+        }
+
+        Ok(domain)
+    }
+
+    pub fn append_event(
+        &self,
+        stream_id: String,
+        origin_domain: String,
+        actor: String,
+        event_type: String,
+        body: String,
+    ) -> ArblargEventEnvelope {
+        let mut st = self.state.write().unwrap();
+        let sequence = st.next_seq;
+        st.next_seq = st.next_seq.saturating_add(1);
+        let now = unix_now();
+        let event_id = format!("ev-{}", uuid::Uuid::new_v4());
+        let sent_at = format_rfc3339(now);
+        let payload = serde_json::json!({
+            "room_id": stream_id,
+            "actor": actor,
+            "body": body
+        });
+        let sig_val = self
+            .signing_key()
+            .ok()
+            .map(|sk| {
+                let sign_input = format!(
+                    "arblarg/1.0\n{event_id}\n{origin_domain}\n{stream_id}\n{sequence}\n{event_type}\n{sent_at}"
+                );
+                BASE64URL_NOPAD.encode(&sk.sign(sign_input.as_bytes()).to_bytes())
+            })
+            .unwrap_or_default();
+
+        let ev = ArblargEventEnvelope {
+            protocol: "arblarg".to_string(),
+            protocol_id: "arblarg".to_string(),
+            protocol_version: "1.0".to_string(),
+            event_type,
+            event_id: event_id.clone(),
+            origin_domain,
+            stream_id,
+            sequence,
+            sent_at,
+            idempotency_key: event_id,
+            payload,
+            signature: ArblargSignature {
+                algorithm: "ed25519".to_string(),
+                key_id: self.identity.key_id.clone(),
+                value: sig_val,
+            },
+            created_ts: now,
+        };
+        st.events.push(ev.clone());
+        let cutoff = now.saturating_sub(self.retention_hours * 3600);
+        if self.retention == RetentionMode::RamOnly {
+            let mut ring: VecDeque<ArblargEventEnvelope> = st
+                .events
+                .drain(..)
+                .filter(|e| e.created_ts == 0 || e.created_ts >= cutoff)
+                .collect();
+            while ring.len() > self.max_ring_events {
+                ring.pop_front();
+            }
+            st.events = ring.into_iter().collect();
+        } else if st.events.len() > self.max_ring_events {
+            let drop_count = st.events.len() - self.max_ring_events;
+            st.events.drain(0..drop_count);
+        }
+        let _ = self.store.save_json("state.json", &*st, false);
+
+        if let Ok(frame) = serde_json::to_string(&serde_json::json!({"op": "event", "event": &ev})) {
+            let _ = self.live_tx.send(frame);
+        }
+        ev
+    }
+
+    pub async fn handle_ws(self: Arc<Self>, req: HttpRequest, mut stream: TcpStream) {
+        let Some(ws_key) = req.header("sec-websocket-key").map(str::to_string) else {
+            return;
+        };
+        let proto = req
+            .header("sec-websocket-protocol")
+            .and_then(|p| p.split(',').map(str::trim).find(|s| *s == "arblarg.session.v1"));
+
+        if send_upgrade_response(&mut stream, &ws_key, proto).await.is_err() {
+            return;
+        }
+
+        // Send initial hello + recent history replay.
+        let hello = {
+            let st = self.state.read().unwrap();
+            let recent: Vec<&ArblargEventEnvelope> = st.events.iter().rev().take(30).rev().collect();
+            serde_json::json!({
+                "op": "hello",
+                "protocol": "arblarg/1.0",
+                "domain": self.domain,
+                "channels": st.channels,
+                "events": recent
+            })
+            .to_string()
+        };
+        if write_ws_text(&mut stream, &hello).await.is_err() {
+            return;
+        }
+
+        let mut rx = self.live_tx.subscribe();
+        loop {
+            tokio::select! {
+                msg = read_ws_frame(&mut stream) => {
+                    match msg {
+                        Ok(WsMessage::Ping(p)) => {
+                            let _ = write_ws_frame(&mut stream, 0xA, &p).await;
+                        }
+                        Ok(WsMessage::Close) | Err(_) => break,
+                        Ok(WsMessage::Text(txt)) => {
+                            if let Ok(cmd) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                if cmd["op"].as_str() == Some("ping") {
+                                    let _ = write_ws_text(&mut stream, "{\"op\":\"pong\"}").await;
+                                } else if cmd["op"].as_str() == Some("send") {
+                                    let tok = cmd["token"].as_str().unwrap_or("");
+                                    if !self.admin_token.is_empty()
+                                        && tok.len() == self.admin_token.len()
+                                        && bool::from(tok.as_bytes().ct_eq(self.admin_token.as_bytes()))
+                                    {
+                                        let room = cmd["room_id"].as_str().unwrap_or("general").to_string();
+                                        let body = cmd["body"].as_str().unwrap_or("").trim().to_string();
+                                        let actor = cmd["actor"].as_str().map(String::from)
+                                            .unwrap_or_else(|| format!("owner@{}", self.domain));
+                                        if !body.is_empty() && body.len() <= 4000 {
+                                            let _ = self.append_event(room, self.domain.clone(), actor, "message.create".into(), body);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                live = rx.recv() => {
+                    match live {
+                        Ok(frame) => {
+                            if write_ws_text(&mut stream, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn handle(&self, req: HttpRequest) -> HttpResponse {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/health") => HttpResponse::json(
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "role": "arblarg_node",
+                    "domain": self.domain,
+                    "retention": self.retention.as_str(),
+                    "voice_relay": self.voice_relay,
+                    "sev_snp_attested": self.sev_snp_attested
+                }),
+            ),
+            ("GET", "/.well-known/_arblarg") | ("GET", "/.well-known/_arblarg/1.0") => {
+                HttpResponse::json(200, &self.discovery_document())
+            }
+            ("GET", "/_arblarg/profiles") => HttpResponse::json(
+                200,
+                &serde_json::json!({
+                    "protocol": "arblarg",
+                    "protocol_version": "1.0",
+                    "compatibility": ["arblarg/1.0"],
+                    "supported_event_types": [
+                        "message.create", "message.update", "message.delete",
+                        "reaction.add", "reaction.remove", "membership.upsert",
+                        "urn:arblarg:ext:voice:1#dm.call.invite"
+                    ],
+                    "transport_profiles": {
+                        "preferred_order": ["websocket", "http"],
+                        "fallback_order": ["http"]
+                    },
+                    "features": {
+                        "retention_mode": self.retention.as_str(),
+                        "voice_relay": self.voice_relay,
+                        "sev_snp_attested": self.sev_snp_attested
+                    }
+                }),
+            ),
+            ("GET", "/_arblarg/servers") => {
+                let st = self.state.read().unwrap();
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "domain": self.domain,
+                        "servers": [{
+                            "server_id": st.server_id,
+                            "name": st.server_name,
+                            "channels": st.channels,
+                            "retention_mode": self.retention.as_str(),
+                            "theme": st.theme
+                        }]
+                    }),
+                )
+            }
+            ("GET", "/_arblarg/streams/events") => {
+                let since = req
+                    .query_param("since")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let limit = req
+                    .query_param("limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(100)
+                    .clamp(1, 500);
+                let st = self.state.read().unwrap();
+                let items: Vec<&ArblargEventEnvelope> = st
+                    .events
+                    .iter()
+                    .filter(|e| e.sequence > since)
+                    .take(limit)
+                    .collect();
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "protocol": "arblarg",
+                        "domain": self.domain,
+                        "cursor": items.last().map(|e| e.sequence).unwrap_or(since),
+                        "events": items
+                    }),
+                )
+            }
+            ("POST", "/_arblarg/events") => match self.verify_federation_request(&req).await {
+                Ok(peer_domain) => {
+                    let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return HttpResponse::json(
+                                400,
+                                &serde_json::json!({"ok": false, "error": "invalid_json"}),
+                            );
+                        }
+                    };
+                    let room_id = parsed["stream_id"]
+                        .as_str()
+                        .or_else(|| parsed["room_id"].as_str())
+                        .unwrap_or("general")
+                        .to_string();
+                    let actor = parsed["payload"]["actor"]
+                        .as_str()
+                        .or_else(|| parsed["actor"].as_str())
+                        .unwrap_or("remote@peer")
+                        .to_string();
+                    let event_type = parsed["event_type"]
+                        .as_str()
+                        .unwrap_or("message.create")
+                        .to_string();
+                    let body = parsed["payload"]["body"]
+                        .as_str()
+                        .or_else(|| parsed["body"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let ev = self.append_event(room_id, peer_domain, actor, event_type, body);
+                    HttpResponse::json(
+                        200,
+                        &serde_json::json!({"ok": true, "status": "applied", "event": ev}),
+                    )
+                }
+                Err(reason) => {
+                    HttpResponse::json(401, &serde_json::json!({"ok": false, "error": reason}))
+                }
+            },
+            ("POST", "/_arblarg/events/batch") => match self.verify_federation_request(&req).await {
+                Ok(peer_domain) => {
+                    let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            return HttpResponse::json(
+                                400,
+                                &serde_json::json!({"ok": false, "error": "invalid_json"}),
+                            );
+                        }
+                    };
+                    let mut applied = 0usize;
+                    if let Some(arr) = parsed["events"].as_array() {
+                        for item in arr.iter().take(100) {
+                            let room_id = item["stream_id"]
+                                .as_str()
+                                .or_else(|| item["room_id"].as_str())
+                                .unwrap_or("general")
+                                .to_string();
+                            let actor = item["payload"]["actor"]
+                                .as_str()
+                                .or_else(|| item["actor"].as_str())
+                                .unwrap_or("remote@peer")
+                                .to_string();
+                            let event_type = item["event_type"]
+                                .as_str()
+                                .unwrap_or("message.create")
+                                .to_string();
+                            let body = item["payload"]["body"]
+                                .as_str()
+                                .or_else(|| item["body"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let _ = self.append_event(
+                                room_id,
+                                peer_domain.clone(),
+                                actor,
+                                event_type,
+                                body,
+                            );
+                            applied += 1;
+                        }
+                    }
+                    HttpResponse::json(200, &serde_json::json!({"ok": true, "applied": applied}))
+                }
+                Err(reason) => {
+                    HttpResponse::json(401, &serde_json::json!({"ok": false, "error": reason}))
+                }
+            },
+            ("POST", "/_arblarg/ephemeral") => match self.verify_federation_request(&req).await {
+                Ok(_) => HttpResponse::json(202, &serde_json::json!({"ok": true})),
+                Err(reason) => {
+                    HttpResponse::json(401, &serde_json::json!({"ok": false, "error": reason}))
+                }
+            },
+            ("GET", "/theme.css") => {
+                let st = self.state.read().unwrap();
+                HttpResponse::css(200, st.theme.render_css())
+            }
+            ("GET", "/app.js") => HttpResponse::text(
+                200,
+                "application/javascript; charset=utf-8",
+                ARBLARG_APP_JS.as_bytes(),
+            ),
+            ("POST", "/api/admin/theme") => {
+                if !crate::http::verify_signed_admin_request_now(&self.admin_token, &req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                match serde_json::from_slice::<ThemeConfig>(&req.body) {
+                    Ok(theme) => {
+                        let clean = theme.sanitized();
+                        let mut st = self.state.write().unwrap();
+                        st.theme = clean.clone();
+                        let _ = self.store.save_json("state.json", &*st, false);
+                        HttpResponse::json(200, &serde_json::json!({"ok": true, "theme": clean}))
+                    }
+                    Err(_) => HttpResponse::json(
+                        400,
+                        &serde_json::json!({"ok": false, "error": "invalid_theme"}),
+                    ),
+                }
+            }
+            ("POST", "/api/admin/peers") => {
+                if !self.is_admin(&req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(_) => return HttpResponse::json(400, &serde_json::json!({"ok": false})),
+                };
+                let Some(peer) = parsed["domain"].as_str().map(|s| s.trim().to_ascii_lowercase())
+                else {
+                    return HttpResponse::json(400, &serde_json::json!({"ok": false}));
+                };
+                let Some(pubkey) = parsed["public_key"].as_str() else {
+                    return HttpResponse::json(400, &serde_json::json!({"ok": false}));
+                };
+                let key_id = parsed["key_id"].as_str().unwrap_or("default").to_string();
+                let mut keys = BTreeMap::new();
+                keys.insert(key_id, pubkey.to_string());
+                match self.apply_peer_discovery_keys(&peer, keys) {
+                    Ok(state) => HttpResponse::json(200, &serde_json::json!({"ok": true, "state": state})),
+                    Err(e) => HttpResponse::json(409, &serde_json::json!({"ok": false, "error": e})),
+                }
+            }
+            ("POST", "/api/admin/messages") => {
+                if !self.is_admin(&req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(_) => return HttpResponse::json(400, &serde_json::json!({"ok": false})),
+                };
+                let room_id = parsed["room_id"].as_str().unwrap_or("general").to_string();
+                let actor = parsed["actor"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("owner@{}", self.domain));
+                let body = parsed["body"].as_str().unwrap_or("").to_string();
+                let ev = self.append_event(
+                    room_id,
+                    self.domain.clone(),
+                    actor,
+                    "message.create".to_string(),
+                    body,
+                );
+                HttpResponse::json(201, &serde_json::json!({"ok": true, "event": ev}))
+            }
+            ("POST", "/api/admin/export") => {
+                if !self.is_admin(&req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(_) => return HttpResponse::json(400, &serde_json::json!({"ok": false})),
+                };
+                let passphrase = parsed["passphrase"].as_str().unwrap_or("");
+                let st = self.state.read().unwrap();
+                let raw = serde_json::to_vec(&*st).unwrap_or_default();
+                match encrypt_export_snapshot(&raw, passphrase) {
+                    Ok(snap) => HttpResponse::json(200, &snap),
+                    Err(e) => {
+                        HttpResponse::json(422, &serde_json::json!({"ok": false, "error": e}))
+                    }
+                }
+            }
+            ("GET", path)
+                if path.starts_with("/_arblarg/servers/") && path.ends_with("/snapshot") =>
+            {
+                let st = self.state.read().unwrap();
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "protocol": "arblarg",
+                        "domain": self.domain,
+                        "server_id": st.server_id,
+                        "channels": st.channels,
+                        "events": st.events,
+                        "cursor": st.next_seq.saturating_sub(1)
+                    }),
+                )
+            }
+            ("GET", path) if path.starts_with("/invite/") => {
+                let st = self.state.read().unwrap();
+                let badge = self.attestation_badge();
+                let body = format!(
+                    "<section class=\"card\"><h2>You're invited to {}</h2>\
+                     <p class=\"muted\">Federated Arblarg 1.0 community hosted on <code>{}</code>.</p>\
+                     <p>Retention: <strong>{}</strong></p>\
+                     <div style=\"display:flex;gap:0.75rem;flex-wrap:wrap;margin-top:1rem;\">\
+                     <a class=\"btn\" href=\"https://elektrine.com/chat?join={}\">Join in Elektrine Chat</a>\
+                     <a class=\"btn\" style=\"background:transparent;color:var(--elk-text);border:1px solid currentColor;\" href=\"/\">Open Community Home</a>\
+                     </div></section>",
+                    escape_html(&st.server_name),
+                    escape_html(&self.domain),
+                    if self.retention == RetentionMode::RamOnly {
+                        format!("Zero-Retention RAM-Only ({}h ring buffer)", self.retention_hours)
+                    } else {
+                        "Hardware-Sealed Encrypted NVMe (uki-seal)".to_string()
+                    },
+                    escape_html(&self.domain)
+                );
+                let html = st
+                    .theme
+                    .render_page(&format!("Join {}", st.theme.title), &badge, &body);
+                HttpResponse::html(200, html, STRICT_HTML_CSP)
+            }
+            ("GET", "/") => {
+                let st = self.state.read().unwrap();
+                let badge = self.attestation_badge();
+                let mut channels_html = String::new();
+                for ch in &st.channels {
+                    channels_html.push_str(&format!(
+                        "<button type=\"button\" class=\"btn\" data-room=\"{}\" style=\"margin-right:0.4rem;padding:0.25rem 0.65rem;font-size:0.85rem;\">#{}</button>",
+                        escape_html(&ch.id),
+                        escape_html(&ch.name)
+                    ));
+                }
+                let body = format!(
+                    "<section class=\"card\"><div style=\"display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.5rem;\">\
+                     <div>{}</div>\
+                     <span class=\"muted\">Invite: <a href=\"/invite/{}\">/invite/{}</a> · <a href=\"/.well-known/_arblarg/1.0\">Discovery</a></span>\
+                     </div></section>\
+                     <section id=\"chat-log\" class=\"card\" style=\"min-height:220px;\"><p class=\"muted\">Connecting live WebSocket...</p></section>\
+                     <section class=\"card\"><form id=\"chat-form\" style=\"display:flex;gap:0.5rem;flex-wrap:wrap;\">\
+                     <input id=\"chat-token\" type=\"password\" placeholder=\"Node token\" style=\"width:180px;background:transparent;color:inherit;border:1px solid color-mix(in srgb,currentColor 20%,transparent);border-radius:var(--elk-radius);padding:0.45rem 0.6rem;\" />\
+                     <input id=\"chat-input\" type=\"text\" placeholder=\"Message #general...\" style=\"flex:1;background:transparent;color:inherit;border:1px solid color-mix(in srgb,currentColor 20%,transparent);border-radius:var(--elk-radius);padding:0.45rem 0.6rem;\" />\
+                     <button class=\"btn\" type=\"submit\">Send</button></form></section>\
+                     <script src=\"/app.js\" defer></script>",
+                    channels_html,
+                    escape_html(&st.invite_code),
+                    escape_html(&st.invite_code)
+                );
+                let html = st.theme.render_page(&st.theme.title, &badge, &body);
+                HttpResponse::html(200, html, STRICT_HTML_CSP)
+            }
+            _ => HttpResponse::json(404, &serde_json::json!({"ok": false, "error": "not_found"})),
+        }
+    }
+
+    fn attestation_badge(&self) -> String {
+        let mode = match self.retention {
+            RetentionMode::RamOnly => format!("RAM-Only {}h", self.retention_hours),
+            RetentionMode::SealedNvme => "Sealed NVMe".to_string(),
+        };
+        if self.sev_snp_attested {
+            format!("Verified AMD SEV-SNP · {mode}")
+        } else {
+            format!("Arblarg 1.0 · {mode}")
+        }
+    }
+}
+
+const ARBLARG_APP_JS: &str = r#"(() => {
+  let room = 'general';
+  const log = document.getElementById('chat-log');
+  const form = document.getElementById('chat-form');
+  const input = document.getElementById('chat-input');
+  const tokInput = document.getElementById('chat-token');
+  const events = [];
+  const saved = sessionStorage.getItem('arblarg_token');
+  if (saved && tokInput) tokInput.value = saved;
+
+  function render() {
+    if (!log) return;
+    const filtered = events.filter(e => e.stream_id === room);
+    log.textContent = '';
+    if (!filtered.length) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = 'No messages in #' + room + ' yet.';
+      log.appendChild(p);
+      return;
+    }
+    for (const ev of filtered) {
+      const row = document.createElement('div');
+      row.style.marginBottom = '0.5rem';
+      const meta = document.createElement('div');
+      meta.className = 'muted';
+      meta.textContent = (ev.payload?.actor || ev.origin_domain) + ' · ' + ev.sent_at;
+      const body = document.createElement('div');
+      body.textContent = ev.payload?.body || '';
+      row.appendChild(meta);
+      row.appendChild(body);
+      log.appendChild(row);
+    }
+  }
+
+  document.querySelectorAll('[data-room]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      room = btn.getAttribute('data-room') || 'general';
+      if (input) input.placeholder = 'Message #' + room + '...';
+      render();
+    });
+  });
+
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(proto + '//' + location.host + '/_arblarg/session', ['arblarg.session.v1']);
+  ws.onmessage = (e) => {
+    try {
+      const msg = JSON.parse(e.data);
+      if (msg.op === 'hello' && Array.isArray(msg.events)) {
+        events.push(...msg.events);
+        render();
+      } else if (msg.op === 'event' && msg.event) {
+        events.push(msg.event);
+        render();
+      }
+    } catch (_) {}
+  };
+
+  if (form) {
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const token = (tokInput.value || '').trim();
+      const body = (input.value || '').trim();
+      if (!token || !body) return;
+      sessionStorage.setItem('arblarg_token', token);
+      ws.send(JSON.stringify({ op: 'send', token, room_id: room, body }));
+      input.value = '';
+    });
+  }
+})();
+"#;
+
+/// Builds a normative RFC 5389 STUN Binding Success Response (`0x0101`) with
+/// `XOR-MAPPED-ADDRESS` (`0x0020`) for a valid STUN Binding Request (`0x0001`).
+pub fn build_stun_binding_response(req: &[u8], peer: SocketAddr) -> Option<Vec<u8>> {
+    if req.len() < 20 || req[0] != 0x00 || req[1] != 0x01 || req[4..8] != STUN_MAGIC_COOKIE {
+        return None;
+    }
+    let tx_id = &req[8..20];
+    let mut attr = Vec::with_capacity(20);
+    let xport = peer.port() ^ 0x2112;
+    match peer.ip() {
+        IpAddr::V4(v4) => {
+            attr.extend_from_slice(&[0x00, 0x20, 0x00, 0x08]); // XOR-MAPPED-ADDRESS, len 8
+            attr.push(0x00);
+            attr.push(0x01); // IPv4
+            attr.extend_from_slice(&xport.to_be_bytes());
+            let octs = v4.octets();
+            for i in 0..4 {
+                attr.push(octs[i] ^ STUN_MAGIC_COOKIE[i]);
+            }
+        }
+        IpAddr::V6(v6) => {
+            attr.extend_from_slice(&[0x00, 0x20, 0x00, 0x14]); // XOR-MAPPED-ADDRESS, len 20
+            attr.push(0x00);
+            attr.push(0x02); // IPv6
+            attr.extend_from_slice(&xport.to_be_bytes());
+            let octs = v6.octets();
+            let mut mask = [0u8; 16];
+            mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE);
+            mask[4..16].copy_from_slice(tx_id);
+            for i in 0..16 {
+                attr.push(octs[i] ^ mask[i]);
+            }
+        }
+    }
+
+    let mut resp = Vec::with_capacity(20 + attr.len());
+    resp.extend_from_slice(&[0x01, 0x01]); // Binding Success Response
+    resp.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+    resp.extend_from_slice(&STUN_MAGIC_COOKIE);
+    resp.extend_from_slice(tx_id);
+    resp.extend_from_slice(&attr);
+    Some(resp)
+}
+
+async fn run_stun_listener(port: u16) {
+    let bind_addr: SocketAddr = ([0, 0, 0, 0], port).into();
+    let Ok(sock) = UdpSocket::bind(bind_addr).await else {
+        return;
+    };
+    let mut buf = [0u8; 1500];
+    loop {
+        if let Ok((n, peer)) = sock.recv_from(&mut buf).await
+            && let Some(resp) = build_stun_binding_response(&buf[..n], peer)
+        {
+            let _ = sock.send_to(&resp, peer).await;
+        }
+    }
+}
+
+pub fn canonical_request_string(
+    domain: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    timestamp: &str,
+    content_digest: &str,
+    request_id: &str,
+) -> String {
+    format!(
+        "{domain}\n{}\n{path}\n{query}\n{timestamp}\n{content_digest}\n{request_id}",
+        method.to_ascii_uppercase()
+    )
+}
+
+fn decode_ed25519_pubkey(b64: &str) -> Result<VerifyingKey, String> {
+    let bytes = BASE64URL_NOPAD
+        .decode(b64.as_bytes())
+        .map_err(|_| "invalid peer pubkey base64url".to_string())?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "invalid peer pubkey length".to_string())?;
+    VerifyingKey::from_bytes(&arr).map_err(|_| "invalid Ed25519 key".to_string())
+}
+
+fn generate_identity(domain: &str) -> Result<ArblargIdentity, String> {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| format!("rng failed: {e}"))?;
+    let sk = SigningKey::from_bytes(&seed);
+    let vk = sk.verifying_key();
+    let now = unix_now();
+    Ok(ArblargIdentity {
+        key_id: format!("{domain}#ed25519-{now}"),
+        secret_key_b64: BASE64URL_NOPAD.encode(&sk.to_bytes()),
+        public_key_b64: BASE64URL_NOPAD.encode(vk.as_bytes()),
+        created_at: now,
+    })
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => default,
+    }
+}
+
+pub async fn run_server(listen: SocketAddr) -> Result<(), String> {
+    let runtime = Arc::new(ArblargRuntime::from_env()?);
+    if runtime.voice_relay {
+        let port = runtime.voice_port;
+        tokio::spawn(async move {
+            run_stun_listener(port).await;
+        });
+    }
+    let http_rt = Arc::clone(&runtime);
+    let ws_rt = Arc::clone(&runtime);
+    serve_with_ws(
+        listen,
+        move |req| {
+            let rt = Arc::clone(&http_rt);
+            async move { rt.handle(req).await }
+        },
+        move |req, stream| {
+            let rt = Arc::clone(&ws_rt);
+            async move { rt.handle_ws(req, stream).await }
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_runtime(retention: RetentionMode) -> ArblargRuntime {
+        let dir = std::env::temp_dir().join(format!("arblarg-test-{}", uuid::Uuid::new_v4()));
+        let store = SealedStoreConfig {
+            retention,
+            state_root: dir,
+        };
+        ArblargRuntime::new(
+            "chat.guild.test".to_string(),
+            "adm-secret-12345".to_string(),
+            store,
+            true,
+            true,
+            3478,
+            100,
+            24,
+            true,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn arblarg_enforces_key_continuity_quarantine_and_schema_envelope() {
+        let rt = test_runtime(RetentionMode::RamOnly);
+
+        let sk1 = SigningKey::from_bytes(&[7u8; 32]);
+        let pk1 = BASE64URL_NOPAD.encode(sk1.verifying_key().as_bytes());
+        let sk2 = SigningKey::from_bytes(&[8u8; 32]);
+        let pk2 = BASE64URL_NOPAD.encode(sk2.verifying_key().as_bytes());
+        let sk3 = SigningKey::from_bytes(&[9u8; 32]);
+        let pk3 = BASE64URL_NOPAD.encode(sk3.verifying_key().as_bytes());
+
+        // Initial trust -> Trusted.
+        let mut k1 = BTreeMap::new();
+        k1.insert("k1".into(), pk1.clone());
+        assert_eq!(
+            rt.apply_peer_discovery_keys("elektrine.com", k1).unwrap(),
+            PeerTrustState::Trusted
+        );
+
+        // Overlapping rotation -> Rotated.
+        let mut k12 = BTreeMap::new();
+        k12.insert("k1".into(), pk1.clone());
+        k12.insert("k2".into(), pk2.clone());
+        assert_eq!(
+            rt.apply_peer_discovery_keys("elektrine.com", k12).unwrap(),
+            PeerTrustState::Rotated
+        );
+
+        // Signed inbound event produces full Arblarg 1.0 schema envelope.
+        let body = br#"{"stream_id":"general","payload":{"actor":"alice@elektrine.com","body":"hello"}}"#.to_vec();
+        let digest = format!("sha-256={}", HEXLOWER.encode(&Sha256::digest(&body)));
+        let ts = unix_now().to_string();
+        let req_id = "req-001";
+        let canonical = canonical_request_string(
+            "elektrine.com",
+            "POST",
+            "/_arblarg/events",
+            "",
+            &ts,
+            &digest,
+            req_id,
+        );
+        let sig = BASE64URL_NOPAD.encode(&sk2.sign(canonical.as_bytes()).to_bytes());
+        let mut headers = HashMap::new();
+        headers.insert("x-arblarg-domain".into(), "elektrine.com".into());
+        headers.insert("x-arblarg-key-id".into(), "k2".into());
+        headers.insert("x-arblarg-timestamp".into(), ts);
+        headers.insert("x-arblarg-content-digest".into(), digest);
+        headers.insert("x-arblarg-request-id".into(), req_id.into());
+        headers.insert("x-arblarg-signature".into(), sig);
+
+        let resp = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/events".into(),
+                query: String::new(),
+                headers,
+                body,
+            })
+            .await;
+        assert_eq!(resp.status, 200);
+        let resp_json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(resp_json["event"]["protocol_version"], "1.0");
+        assert!(resp_json["event"]["sent_at"].as_str().unwrap().contains('T'));
+        assert_eq!(resp_json["event"]["signature"]["algorithm"], "ed25519");
+
+        // Disjoint key replacement -> quarantined!
+        let mut k3 = BTreeMap::new();
+        k3.insert("k3".into(), pk3);
+        assert!(rt.apply_peer_discovery_keys("elektrine.com", k3).is_err());
+        assert_eq!(
+            rt.state.read().unwrap().peers["elektrine.com"].state,
+            PeerTrustState::QuarantinedReplaced
+        );
+    }
+
+    #[test]
+    fn rfc5389_stun_binding_response_xors_peer_address_correctly() {
+        let mut req = [0u8; 20];
+        req[0..2].copy_from_slice(&[0x00, 0x01]);
+        req[4..8].copy_from_slice(&STUN_MAGIC_COOKIE);
+        req[8..20].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let peer: SocketAddr = "203.0.113.7:54321".parse().unwrap();
+        let resp = build_stun_binding_response(&req, peer).unwrap();
+        assert_eq!(&resp[0..2], &[0x01, 0x01]); // Binding Success
+        assert_eq!(&resp[8..20], &req[8..20]); // Matching TxID
+        assert_eq!(&resp[20..24], &[0x00, 0x20, 0x00, 0x08]); // XOR-MAPPED-ADDRESS IPv4
+        let xport = u16::from_be_bytes([resp[26], resp[27]]);
+        assert_eq!(xport ^ 0x2112, 54321);
+    }
+}

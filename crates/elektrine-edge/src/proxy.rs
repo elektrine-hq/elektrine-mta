@@ -1251,20 +1251,45 @@ async fn handle_ohttp_request(
                         ("content-type".to_string(), "message/ohttp-req".to_string()),
                         ("accept".to_string(), "message/ohttp-res".to_string()),
                     ];
-                    match timeout(
-                        UPSTREAM_HEAD_TIMEOUT,
-                        forward_http(
-                            &state.tls_connector,
-                            peer_base,
-                            "POST",
-                            peer_path,
-                            peer_host,
-                            &forward_headers,
-                            &inner.body,
-                        ),
-                    )
-                    .await
-                    {
+                    let relay_res = if !state.allow_private_origins {
+                        match parse_base_url(peer_base) {
+                            Ok(("https", host, port)) => {
+                                timeout(
+                                    UPSTREAM_HEAD_TIMEOUT,
+                                    dial_public_and_forward_bhttp(
+                                        state,
+                                        &state.tls_connector,
+                                        "https",
+                                        host,
+                                        port,
+                                        host,
+                                        "POST",
+                                        peer_path,
+                                        peer_host,
+                                        &forward_headers,
+                                        &inner.body,
+                                    ),
+                                )
+                                .await
+                            }
+                            _ => Ok(Err(EdgeProxyError)),
+                        }
+                    } else {
+                        timeout(
+                            UPSTREAM_HEAD_TIMEOUT,
+                            forward_http(
+                                &state.tls_connector,
+                                peer_base,
+                                "POST",
+                                peer_path,
+                                peer_host,
+                                &forward_headers,
+                                &inner.body,
+                            ),
+                        )
+                        .await
+                    };
+                    match relay_res {
                         Ok(Ok(resp)) => {
                             let resp_ct = first_header(&resp.headers, "content-type")
                                 .filter(|v| !v.contains(['\r', '\n']) && !v.trim().is_empty())
@@ -1398,7 +1423,7 @@ async fn handle_ohttp_request(
                 sni_host,
                 &inner.method,
                 &inner.path,
-                &inner.authority,
+                sni_host,
                 &stripped,
                 &inner.body,
             )
@@ -1507,6 +1532,32 @@ async fn read_bounded_upstream_response<R: AsyncRead + Unpin>(
     Ok(raw_resp)
 }
 
+fn is_safe_http1_request_line_parts(method: &str, path: &str, host_header: &str) -> bool {
+    !method.is_empty()
+        && method.len() <= 16
+        && method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !path.is_empty()
+        && (path.starts_with('/') || path == "*")
+        && !path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        && !host_header.is_empty()
+        && !host_header
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'@'))
+}
+
+fn is_hop_by_hop_or_framing_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("proxy-connection")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dial_public_and_forward_bhttp(
     state: &EdgeProxyState,
@@ -1521,15 +1572,17 @@ async fn dial_public_and_forward_bhttp(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<BhttpResponse, EdgeProxyError> {
+    if !is_safe_http1_request_line_parts(method, path, authority) {
+        return Err(EdgeProxyError);
+    }
     let mut upstream = connect_public_upstream(state, tls, scheme, host, port, sni_host).await?;
     let mut req_bytes =
         format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
     for (k, v) in headers {
-        if !k.eq_ignore_ascii_case("host")
-            && !k.eq_ignore_ascii_case("connection")
-            && !k.eq_ignore_ascii_case("content-length")
-            && !k.contains(['\r', '\n'])
-            && !v.contains(['\r', '\n'])
+        if !is_hop_by_hop_or_framing_header(k)
+            && !k.is_empty()
+            && !k.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':')
+            && !v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
         {
             req_bytes.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -2638,16 +2691,18 @@ pub async fn forward_http_with_timeouts(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<BhttpResponse, EdgeProxyError> {
+    if !is_safe_http1_request_line_parts(method, path, host_header) {
+        return Err(EdgeProxyError);
+    }
     let (scheme, host, port) = parse_base_url(base_url)?;
 
     let mut req_bytes =
         format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
     for (k, v) in headers {
-        if !k.eq_ignore_ascii_case("host")
-            && !k.eq_ignore_ascii_case("connection")
-            && !k.eq_ignore_ascii_case("content-length")
-            && !k.contains(['\r', '\n'])
-            && !v.contains(['\r', '\n'])
+        if !is_hop_by_hop_or_framing_header(k)
+            && !k.is_empty()
+            && !k.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':')
+            && !v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
         {
             req_bytes.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -4556,12 +4611,13 @@ mod tests {
             9,
             None,
         ));
-        let hop1_state = EdgeProxyState::new(
+        let mut hop1_state = EdgeProxyState::new(
             hop1_identity.clone(),
             Arc::new(RwLock::new(table)),
             Arc::new(EdgeMetrics::default()),
             None,
         );
+        hop1_state.allow_private_origins = true;
 
         let hop1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hop1_addr = hop1_listener.local_addr().unwrap();

@@ -241,6 +241,7 @@ impl EdgeRuntimeIdentity {
         let ech_sha = self.ech_sha256();
         let ohttp_sha = self.ohttp_sha256();
         let invariants_digest = runtime_invariants.invariants_digest_hex.clone();
+        let vault_seqs = elektrine_core::runtime_invariants::read_canonical_vault_seqs();
 
         let mut canonical_fields: BTreeMap<&str, String> = BTreeMap::new();
         canonical_fields.insert("attested_at", attested_at.clone());
@@ -262,6 +263,9 @@ impl EdgeRuntimeIdentity {
         canonical_fields.insert("swap_bytes", swap_bytes.to_string());
         if let Some(ref spki) = self.tls_spki_sha256 {
             canonical_fields.insert("tls_spki_sha256", spki.clone());
+        }
+        if let Some(ref vs) = vault_seqs {
+            canonical_fields.insert("vault_seqs", vs.clone());
         }
 
         let mut canonical = String::from(EDGE_ATTEST_VERSION);
@@ -298,6 +302,9 @@ impl EdgeRuntimeIdentity {
         }
         if let Some(ref spki) = self.tls_spki_sha256 {
             measurements["tls_spki_sha256"] = serde_json::Value::String(spki.clone());
+        }
+        if let Some(ref vs) = vault_seqs {
+            measurements["vault_seqs"] = serde_json::Value::String(vs.clone());
         }
 
         serde_json::json!({
@@ -367,11 +374,13 @@ pub fn load_tls_spki_sha256(
         return Some(spki);
     }
     if let Some(dir) = platform_cert_dir {
-        let fullchain = dir.join("fullchain.pem");
-        if let Ok(pem) = fs::read_to_string(fullchain)
-            && let Some(spki) = spki_sha256_from_pem(&pem)
-        {
-            return Some(spki);
+        for candidate in ["acme-leaf.crt", "fullchain.pem"] {
+            let path = dir.join(candidate);
+            if let Ok(pem) = fs::read_to_string(path)
+                && let Some(spki) = spki_sha256_from_pem(&pem)
+            {
+                return Some(spki);
+            }
         }
     }
     None
