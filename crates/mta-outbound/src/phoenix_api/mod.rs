@@ -1900,8 +1900,10 @@ impl PhoenixOutboundServer {
                 zeroize_with_fence(&mut *sanitized);
                 sanitized = rewritten;
             }
-            let msg_id = extract_header_value(&sanitized, "message-id")
-                .unwrap_or_else(|| generate_msg_id(&sign_domain));
+            let msg_id = match extract_header_value(&sanitized, "message-id") {
+                Some(id) => id,
+                None => generate_msg_id(&sign_domain).map_err(|e| (500, e))?,
+            };
             (sanitized, msg_id)
         } else {
             let date_override =

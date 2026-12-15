@@ -93,8 +93,10 @@ impl ShamirShard {
 
     pub fn from_code(code: &str) -> Result<Self, CoreError> {
         let trimmed = code.trim();
-        let after_prefix = if trimmed.len() >= SHAMIR_WIRE_PREFIX.len()
-            && trimmed[..SHAMIR_WIRE_PREFIX.len()].eq_ignore_ascii_case(SHAMIR_WIRE_PREFIX)
+        let after_prefix = if trimmed
+            .as_bytes()
+            .get(..SHAMIR_WIRE_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SHAMIR_WIRE_PREFIX.as_bytes()))
         {
             &trimmed[SHAMIR_WIRE_PREFIX.len()..]
         } else {
@@ -509,5 +511,17 @@ mod tests {
             reconstruct_secret(&[shards[0].clone(), shards[2].clone(), shards[4].clone()])
                 .unwrap();
         assert_eq!(*recovered, secret);
+    }
+
+    #[test]
+    fn shamir_from_code_rejects_multibyte_utf8_prefix_without_panicking() {
+        assert!(matches!(
+            ShamirShard::from_code("🚀🚀🚀"),
+            Err(CoreError::InvalidShamirShard)
+        ));
+        assert!(matches!(
+            ShamirShard::from_code("ELKSH€-1234"),
+            Err(CoreError::InvalidShamirShard)
+        ));
     }
 }

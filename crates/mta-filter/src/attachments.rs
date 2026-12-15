@@ -730,10 +730,12 @@ fn strip_rfc2231_prefix(val: &str) -> String {
 
 fn decode_rfc2047_simple(val: &str) -> String {
     let trimmed = val.trim();
-    if !(trimmed.starts_with("=?") && trimmed.ends_with("?=")) {
+    let Some(inner) = trimmed
+        .strip_prefix("=?")
+        .and_then(|s| s.strip_suffix("?="))
+    else {
         return trimmed.to_string();
-    }
-    let inner = &trimmed[2..trimmed.len() - 2];
+    };
     let mut parts = inner.splitn(3, '?');
     let _charset = parts.next();
     let enc = parts.next().unwrap_or("");
@@ -895,5 +897,15 @@ mod tests {
             BASE64.encode(b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n")
         );
         assert!(scan_attachments(clean_pdf.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn decode_rfc2047_handles_short_overlapping_delimiters_without_panicking() {
+        assert_eq!(decode_rfc2047_simple("=?="), "=?=");
+        assert_eq!(decode_rfc2047_simple("=?=?"), "=?=?");
+        let msg = "From: a@example.com\r\nTo: b@elektrine.com\r\n\
+            Content-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=\"=?=\"\r\n\r\nhello";
+        assert!(scan_attachments(msg.as_bytes()).is_empty());
     }
 }

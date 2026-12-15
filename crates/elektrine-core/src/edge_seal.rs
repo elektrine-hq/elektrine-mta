@@ -9,7 +9,7 @@ use aes_gcm::{Aes256Gcm, KeyInit as AesKeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use crypto_bigint::BoxedUint;
 use data_encoding::{BASE64, HEXLOWER};
-use ed25519_dalek::{Signature as EdSignature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature as EdSignature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use ml_kem::{B32, EncapsulationKey, MlKem768};
 use rsa::hazmat::{rsa_decrypt_and_check, rsa_encrypt};
@@ -775,7 +775,7 @@ pub fn verify_outbound_bundle_seal_key_descriptor(
         xwing_algorithm,
         xwing_public_key,
     );
-    vk.verify(&transcript, &sig).is_ok()
+    vk.verify_strict(&transcript, &sig).is_ok()
 }
 
 pub fn verify_outbound_seal_key_descriptor(
@@ -790,7 +790,7 @@ pub fn verify_outbound_seal_key_descriptor(
     };
     let sig = EdSignature::from_bytes(signature);
     let transcript = build_outbound_seal_key_transcript(key_id, algorithm, public_key);
-    vk.verify(&transcript, &sig).is_ok()
+    vk.verify_strict(&transcript, &sig).is_ok()
 }
 
 pub fn verify_outbound_xwing_seal_key_descriptor(
@@ -805,7 +805,7 @@ pub fn verify_outbound_xwing_seal_key_descriptor(
     };
     let sig = EdSignature::from_bytes(signature);
     let transcript = build_outbound_xwing_seal_key_transcript(key_id, algorithm, xwing_public_key);
-    vk.verify(&transcript, &sig).is_ok()
+    vk.verify_strict(&transcript, &sig).is_ok()
 }
 
 impl OutboundEphemeralSealKey {

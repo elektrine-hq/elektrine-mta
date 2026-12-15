@@ -35,7 +35,7 @@ use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::sev_snp::{HardwareSealingKey, derive_hardware_sealing_key, fetch_attestation_report};
 use crate::vault::{
@@ -75,14 +75,14 @@ pub struct SignedBootstrapEnvelope {
     pub ed25519_sig_b64: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct BootstrapFileEntry {
     pub path: String,
     pub mode: u32,
     pub content_b64: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct BootstrapSecretBundle {
     pub files: Vec<BootstrapFileEntry>,
 }
@@ -421,9 +421,11 @@ pub fn verify_and_decrypt_bootstrap_envelope(
         if !is_allowed_secret_path(&entry.path) {
             return Err(format!("disallowed secret file path: {}", entry.path));
         }
-        let decoded = BASE64
-            .decode(entry.content_b64.trim().as_bytes())
-            .map_err(|_| format!("invalid base64 content for {}", entry.path))?;
+        let decoded = Zeroizing::new(
+            BASE64
+                .decode(entry.content_b64.trim().as_bytes())
+                .map_err(|_| format!("invalid base64 content for {}", entry.path))?,
+        );
         if decoded.len() > MAX_FILE_BYTES {
             return Err(format!("secret file {} exceeds max size", entry.path));
         }

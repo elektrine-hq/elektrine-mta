@@ -18,6 +18,15 @@ use crate::sev_snp::HardwareSealingKey;
 pub const VAULT_MAGIC: &[u8; 8] = b"ELKUKI01";
 pub const VAULT_VERSION: u8 = 1;
 pub const BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT: u8 = 1;
+/// Binding mode 2: `VCEK(GUEST_POLICY | TCB_VERSION)` (non-debug, TCB-floored,
+/// chip-bound, omitting `MEASUREMENT`) mixed via keyed BLAKE3 with a per-host
+/// wrap secret loaded from the `MEASUREMENT`-sealed `secrets` vault. Permitted
+/// strictly for non-secret caches (`caddy-cache`) so ACME certificates survive
+/// UKI upgrades without letting an unbootstrapped image decrypt the cache.
+pub const BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP: u8 = 2;
+pub const MIN_WRAP_SECRET_BYTES: usize = 16;
+const MAX_WRAP_ENV_FILE_BYTES: u64 = 256 * 1024;
+const UPGRADE_WRAP_KDF_CONTEXT: &[u8] = b"elektrine-uki-seal-v2:upgrade-wrap-key\0";
 /// Header flag byte (`header[11]`) indicating that the `ELKRAW01` monotonic
 /// slot sequence number is cryptographically bound into both the AEAD AAD
 /// (`header || "ELKSEQ01" || seq_le64`) and the authenticated `VaultPayload`.
@@ -79,6 +88,10 @@ impl VaultDomain {
             Self::KtWitnessState => b"elektrine-uki-seal-v2:domain:kt-witness-state\0",
             Self::NodeAppsState => b"elektrine-uki-seal-v2:domain:node-apps-state\0",
         }
+    }
+
+    pub fn allows_upgrade_wrap_binding(self) -> bool {
+        matches!(self, Self::CaddyCache)
     }
 
     pub fn allows_path(self, rel: &str) -> bool {
@@ -216,6 +229,120 @@ pub fn derive_aead_key_for_domain(
     Zeroizing::new(*out.as_bytes())
 }
 
+/// Mixes a chip+policy+TCB hardware key (`SEALING_FIELD_SELECT_UPGRADE_WRAP`)
+/// with a high-entropy wrap secret from the `MEASUREMENT`-sealed `secrets`
+/// vault so `caddy-cache` survives UKI upgrades while staying bound to both
+/// the physical AMD SEV-SNP chip and the operator-attested host secrets.
+pub fn derive_wrapped_hardware_sealing_key(
+    chip_hw: &HardwareSealingKey,
+    wrap_secret: &[u8],
+) -> Result<HardwareSealingKey, String> {
+    if wrap_secret.len() < MIN_WRAP_SECRET_BYTES {
+        return Err(format!(
+            "caddy-cache wrap secret too short ({} bytes, minimum {MIN_WRAP_SECRET_BYTES})",
+            wrap_secret.len()
+        ));
+    }
+    let mut hasher = blake3::Hasher::new_keyed(&chip_hw.key);
+    hasher.update(UPGRADE_WRAP_KDF_CONTEXT);
+    hasher.update(wrap_secret);
+    let out = hasher.finalize();
+    Ok(HardwareSealingKey {
+        key: Zeroizing::new(*out.as_bytes()),
+        measurement: chip_hw.measurement,
+    })
+}
+
+/// Loads the per-host `caddy-cache` wrap secret directly from a sealed runtime
+/// env file (`/etc/elektrine-edge/env` or `/run/elektrine/node.env`) without
+/// passing secret material through argv or shell variables. Prefers
+/// `EDGE_CADDY_CACHE_WRAP_KEY` and falls back to `EDGE_SITE_TOKEN`.
+pub fn load_caddy_wrap_secret_from_env_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat wrap-key env {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "wrap-key env path is not a regular file: {}",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_WRAP_ENV_FILE_BYTES {
+        return Err(format!(
+            "wrap-key env {} ({} bytes) exceeds limit",
+            path.display(),
+            meta.len()
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+
+    let mut raw = Zeroizing::new(String::new());
+    opts.open(path)
+        .map_err(|e| format!("failed opening wrap-key env {}: {e}", path.display()))?
+        .take(MAX_WRAP_ENV_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("failed reading wrap-key env {}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_WRAP_ENV_FILE_BYTES {
+        return Err(format!("wrap-key env {} exceeds limit", path.display()));
+    }
+
+    let mut dedicated: Option<Zeroizing<Vec<u8>>> = None;
+    let mut fallback: Option<Zeroizing<Vec<u8>>> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key != "EDGE_CADDY_CACHE_WRAP_KEY" && key != "EDGE_SITE_TOKEN" {
+            continue;
+        }
+        let mut val = v.trim();
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = &val[1..val.len() - 1];
+        }
+        if val.len() < MIN_WRAP_SECRET_BYTES {
+            continue;
+        }
+        if key == "EDGE_CADDY_CACHE_WRAP_KEY" {
+            dedicated = Some(Zeroizing::new(val.as_bytes().to_vec()));
+        } else {
+            fallback = Some(Zeroizing::new(val.as_bytes().to_vec()));
+        }
+    }
+
+    dedicated.or(fallback).ok_or_else(|| {
+        format!(
+            "no valid EDGE_CADDY_CACHE_WRAP_KEY or EDGE_SITE_TOKEN (>= {MIN_WRAP_SECRET_BYTES} bytes) found in {}",
+            path.display()
+        )
+    })
+}
+
+/// Validates the `ELKUKI01` magic/version header and returns the binding mode byte (`header[9]`).
+pub fn peek_vault_binding_mode(vault_bytes: &[u8]) -> Result<u8, String> {
+    if vault_bytes.len() <= VAULT_HEADER_LEN {
+        return Err("sealed vault truncated or missing header".to_string());
+    }
+    if &vault_bytes[0..8] != VAULT_MAGIC {
+        return Err("invalid sealed vault magic".to_string());
+    }
+    if vault_bytes[8] != VAULT_VERSION {
+        return Err(format!("unsupported vault version {}", vault_bytes[8]));
+    }
+    Ok(vault_bytes[9])
+}
+
 pub fn encrypt_payload_with_key(
     payload: &VaultPayload,
     hw: &HardwareSealingKey,
@@ -237,6 +364,36 @@ pub fn encrypt_payload_with_key_domain_and_seq(
     domain: VaultDomain,
     raw_seq: Option<u64>,
 ) -> Result<Vec<u8>, String> {
+    encrypt_payload_with_key_domain_seq_and_binding(
+        payload,
+        hw,
+        domain,
+        raw_seq,
+        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT,
+    )
+}
+
+pub fn encrypt_payload_with_key_domain_seq_and_binding(
+    payload: &VaultPayload,
+    hw: &HardwareSealingKey,
+    domain: VaultDomain,
+    raw_seq: Option<u64>,
+    binding_mode: u8,
+) -> Result<Vec<u8>, String> {
+    match binding_mode {
+        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT => {}
+        BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP => {
+            if !domain.allows_upgrade_wrap_binding() {
+                return Err(format!(
+                    "upgrade-wrap vault binding mode is disallowed for domain '{}'",
+                    domain.as_str()
+                ));
+            }
+        }
+        other => {
+            return Err(format!("unsupported vault binding mode {other}"));
+        }
+    }
     if let Some(seq) = raw_seq
         && (seq == 0 || seq == u64::MAX)
     {
@@ -282,7 +439,7 @@ pub fn encrypt_payload_with_key_domain_and_seq(
     let mut header = [0u8; VAULT_HEADER_LEN];
     header[0..8].copy_from_slice(VAULT_MAGIC);
     header[8] = VAULT_VERSION;
-    header[9] = BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT;
+    header[9] = binding_mode;
     header[10] = domain.tag_byte();
     header[11] = if raw_seq.is_some() {
         VAULT_FLAG_SEQ_BOUND
@@ -349,6 +506,38 @@ pub fn decrypt_payload_with_key_domain_and_seq(
     expected_raw_seq: Option<u64>,
     require_seq_bound: bool,
 ) -> Result<VaultPayload, String> {
+    decrypt_payload_with_key_domain_seq_and_binding(
+        vault_bytes,
+        hw,
+        expected_domain,
+        expected_raw_seq,
+        require_seq_bound,
+        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT,
+    )
+}
+
+pub fn decrypt_payload_with_key_domain_seq_and_binding(
+    vault_bytes: &[u8],
+    hw: &HardwareSealingKey,
+    expected_domain: VaultDomain,
+    expected_raw_seq: Option<u64>,
+    require_seq_bound: bool,
+    expected_binding_mode: u8,
+) -> Result<VaultPayload, String> {
+    match expected_binding_mode {
+        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT => {}
+        BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP => {
+            if !expected_domain.allows_upgrade_wrap_binding() {
+                return Err(format!(
+                    "upgrade-wrap vault binding mode is disallowed for domain '{}'",
+                    expected_domain.as_str()
+                ));
+            }
+        }
+        other => {
+            return Err(format!("unsupported vault binding mode {other}"));
+        }
+    }
     if vault_bytes.len() > MAX_VAULT_BYTES {
         return Err(format!(
             "vault size ({} bytes) exceeds MAX_VAULT_BYTES ({MAX_VAULT_BYTES})",
@@ -368,8 +557,11 @@ pub fn decrypt_payload_with_key_domain_and_seq(
     if header[8] != VAULT_VERSION {
         return Err(format!("unsupported vault version {}", header[8]));
     }
-    if header[9] != BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT {
-        return Err(format!("unsupported vault binding mode {}", header[9]));
+    if header[9] != expected_binding_mode {
+        return Err(format!(
+            "vault binding mode mismatch: expected {}, found {}",
+            expected_binding_mode, header[9]
+        ));
     }
 
     let header_domain_tag = header[10];
@@ -432,6 +624,12 @@ pub fn decrypt_payload_with_key_domain_and_seq(
     ) {
         Ok(pt) => Zeroizing::new(pt),
         Err(_) => {
+            if expected_binding_mode == BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP {
+                return Err(
+                    "AEAD decryption failed: ciphertext tampered, forged raw slot sequence number, wrong SEV-SNP chip/policy/TCB, or wrong caddy-cache wrap key"
+                        .to_string(),
+                );
+            }
             if vault_meas_prefix != cur_meas_prefix {
                 return Err(format!(
                     "AEAD decryption failed: vault was sealed for measurement prefix {}, current guest is {}; re-seal required for UKI upgrade",
@@ -896,12 +1094,33 @@ pub fn unseal_bytes_to_directory_with_key_domain_and_seq(
     expected_raw_seq: Option<u64>,
     require_seq_bound: bool,
 ) -> Result<usize, String> {
-    let payload = decrypt_payload_with_key_domain_and_seq(
+    unseal_bytes_to_directory_with_key_domain_seq_and_binding(
+        raw,
+        dest_dir,
+        hw,
+        expected_domain,
+        expected_raw_seq,
+        require_seq_bound,
+        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT,
+    )
+}
+
+pub fn unseal_bytes_to_directory_with_key_domain_seq_and_binding(
+    raw: &[u8],
+    dest_dir: &Path,
+    hw: &HardwareSealingKey,
+    expected_domain: VaultDomain,
+    expected_raw_seq: Option<u64>,
+    require_seq_bound: bool,
+    expected_binding_mode: u8,
+) -> Result<usize, String> {
+    let payload = decrypt_payload_with_key_domain_seq_and_binding(
         raw,
         hw,
         expected_domain,
         expected_raw_seq,
         require_seq_bound,
+        expected_binding_mode,
     )?;
 
     if !dest_dir.exists() {
@@ -1184,5 +1403,188 @@ mod tests {
             decrypt_payload_with_key_and_domain(&legacy_blob, &hw, VaultDomain::KtWitnessState)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn caddy_cache_upgrade_wrap_binding_survives_measurement_change_and_rejects_other_domains() {
+        let chip_hw_old = HardwareSealingKey {
+            key: Zeroizing::new([0x33u8; 32]),
+            measurement: [0xAAu8; 48],
+        };
+        let chip_hw_new = HardwareSealingKey {
+            key: Zeroizing::new([0x33u8; 32]),
+            measurement: [0xBBu8; 48],
+        };
+        let other_chip_hw = HardwareSealingKey {
+            key: Zeroizing::new([0x44u8; 32]),
+            measurement: [0xBBu8; 48],
+        };
+        let wrap_secret = b"ess_0123456789abcdef0123456789abcdef";
+        let wrong_secret = b"ess_fedcba9876543210fedcba9876543210";
+
+        let wrapped_old = derive_wrapped_hardware_sealing_key(&chip_hw_old, wrap_secret).unwrap();
+        let wrapped_new = derive_wrapped_hardware_sealing_key(&chip_hw_new, wrap_secret).unwrap();
+        let wrapped_wrong_secret =
+            derive_wrapped_hardware_sealing_key(&chip_hw_new, wrong_secret).unwrap();
+        let wrapped_other_chip =
+            derive_wrapped_hardware_sealing_key(&other_chip_hw, wrap_secret).unwrap();
+
+        // Short wrap secrets must fail closed.
+        assert!(derive_wrapped_hardware_sealing_key(&chip_hw_old, b"short").is_err());
+
+        let caddy_payload = VaultPayload {
+            version: VAULT_VERSION,
+            files: vec![VaultFile {
+                path: "run/caddy/certificates/acme/elektrine.com.crt".to_string(),
+                mode: 0o600,
+                data_b64: BASE64.encode(b"CERT-PEM"),
+            }],
+            raw_seq: None,
+        };
+
+        // Seal under UKI measurement A with BINDING=2, then unseal under UKI measurement B.
+        let blob = encrypt_payload_with_key_domain_seq_and_binding(
+            &caddy_payload,
+            &wrapped_old,
+            VaultDomain::CaddyCache,
+            Some(7),
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+        )
+        .unwrap();
+        assert_eq!(
+            peek_vault_binding_mode(&blob).unwrap(),
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP
+        );
+
+        let unsealed = decrypt_payload_with_key_domain_seq_and_binding(
+            &blob,
+            &wrapped_new,
+            VaultDomain::CaddyCache,
+            Some(7),
+            true,
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+        )
+        .unwrap();
+        assert_eq!(unsealed.files.len(), 1);
+        assert_eq!(
+            unsealed.files[0].path,
+            "run/caddy/certificates/acme/elektrine.com.crt"
+        );
+
+        // Wrong wrap secret, wrong chip key, or wrong binding mode MUST fail closed.
+        assert!(
+            decrypt_payload_with_key_domain_seq_and_binding(
+                &blob,
+                &wrapped_wrong_secret,
+                VaultDomain::CaddyCache,
+                Some(7),
+                true,
+                BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+            )
+            .is_err()
+        );
+        assert!(
+            decrypt_payload_with_key_domain_seq_and_binding(
+                &blob,
+                &wrapped_other_chip,
+                VaultDomain::CaddyCache,
+                Some(7),
+                true,
+                BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+            )
+            .is_err()
+        );
+        assert!(
+            decrypt_payload_with_key_domain_seq_and_binding(
+                &blob,
+                &wrapped_new,
+                VaultDomain::CaddyCache,
+                Some(7),
+                true,
+                BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT,
+            )
+            .is_err()
+        );
+
+        // Non-CaddyCache domains MUST refuse upgrade-wrap binding on encrypt and decrypt.
+        let secret_payload = VaultPayload {
+            version: VAULT_VERSION,
+            files: vec![VaultFile {
+                path: "etc/elektrine-edge/env".to_string(),
+                mode: 0o600,
+                data_b64: BASE64.encode(b"EDGE_SITE_TOKEN=secret\n"),
+            }],
+            raw_seq: None,
+        };
+        assert!(
+            encrypt_payload_with_key_domain_seq_and_binding(
+                &secret_payload,
+                &wrapped_old,
+                VaultDomain::Secrets,
+                Some(1),
+                BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+            )
+            .is_err()
+        );
+        assert!(
+            decrypt_payload_with_key_domain_seq_and_binding(
+                &blob,
+                &wrapped_new,
+                VaultDomain::Secrets,
+                Some(7),
+                true,
+                BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn load_caddy_wrap_secret_prefers_dedicated_key_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "uki-seal-wrap-env-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let env_fallback = dir.join("fallback.env");
+        fs::write(
+            &env_fallback,
+            "# comment\nEDGE_SITE_TOKEN=\"ess_token_0123456789abcdef\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_caddy_wrap_secret_from_env_file(&env_fallback)
+                .unwrap()
+                .as_slice(),
+            b"ess_token_0123456789abcdef"
+        );
+
+        let env_dedicated = dir.join("dedicated.env");
+        fs::write(
+            &env_dedicated,
+            "EDGE_SITE_TOKEN=ess_token_0123456789abcdef\nEDGE_CADDY_CACHE_WRAP_KEY='wrap_key_998877665544332211'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_caddy_wrap_secret_from_env_file(&env_dedicated)
+                .unwrap()
+                .as_slice(),
+            b"wrap_key_998877665544332211"
+        );
+
+        let env_short = dir.join("short.env");
+        fs::write(&env_short, "EDGE_SITE_TOKEN=tooshort\n").unwrap();
+        assert!(load_caddy_wrap_secret_from_env_file(&env_short).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.env");
+            std::os::unix::fs::symlink(&env_dedicated, &link).unwrap();
+            assert!(load_caddy_wrap_secret_from_env_file(&link).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

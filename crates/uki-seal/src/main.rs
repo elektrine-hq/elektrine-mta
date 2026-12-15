@@ -22,21 +22,26 @@ use uki_seal::node_helpers::{
     run_node_attested_bootstrap_from_env,
 };
 use uki_seal::raw_store::{
-    RawNetworkUnit, RawNodeMeta, init_raw_store, is_valid_raw_node_id, probe_raw_store,
-    read_raw_meta, seal_directory_to_raw_store, unseal_from_raw_store_with_min_seq,
+    RawNetworkUnit, RawNodeMeta, init_raw_store, is_valid_raw_node_id,
+    peek_raw_store_binding_mode, probe_raw_store, read_raw_meta,
+    seal_directory_to_raw_store_with_binding, unseal_from_raw_store_with_min_seq_and_binding,
     write_raw_meta, write_seq_file,
 };
-use uki_seal::sev_snp::derive_hardware_sealing_key;
+use uki_seal::sev_snp::{derive_hardware_sealing_key, derive_hardware_upgrade_wrap_key};
 use uki_seal::stage_tree::{StageTreeConfig, stage_tree};
-use uki_seal::vault::{VaultDomain, harden_process_memory};
+use uki_seal::vault::{
+    BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT, BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP, VaultDomain,
+    derive_wrapped_hardware_sealing_key, harden_process_memory,
+    load_caddy_wrap_secret_from_env_file,
+};
 
 fn usage() -> &'static str {
     "Usage:
   uki-seal check-hardware
   uki-seal raw-probe --device <dev>
   uki-seal raw-init --device <dev> [--force]
-  uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>] [--seq-file <path>]
-  uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>] [--min-seq <u64>] [--seq-file <path>]
+  uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>] [--seq-file <path>] [--wrap-key-env <env_file>]
+  uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>] [--min-seq <u64>] [--seq-file <path>] [--wrap-key-env <env_file>]
   uki-seal raw-meta-get --device <dev> [--out-network-dir <dir>]
   uki-seal raw-meta-set --device <dev> [--node-id <id>] [--network-dir <dir>]
   uki-seal bootstrap-listen --node-id <id> --bootstrap-pubkey <path> --out-vault <vault_path> --dest-dir <dir> [--listen [::]:8449] [--timeout-secs 300]
@@ -143,20 +148,48 @@ fn run() -> Result<(), (u8, String)> {
             let device = take_flag(rest, "--device").map_err(map_err)?;
             let src_dir = take_flag(rest, "--src-dir").map_err(map_err)?;
             let seq_file = take_optional_flag(rest, "--seq-file").map_err(map_err)?;
+            let wrap_key_env = take_optional_flag(rest, "--wrap-key-env").map_err(map_err)?;
             let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
                 Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
                 None => VaultDomain::Secrets,
             };
-            let mut hw = derive_hardware_sealing_key().map_err(map_err)?;
+            let (mut hw, binding_mode, binding_label) = if let Some(ref env_path) = wrap_key_env {
+                if !domain.allows_upgrade_wrap_binding() {
+                    return Err((
+                        1,
+                        format!(
+                            "--wrap-key-env is disallowed for domain '{}' (only caddy-cache supports upgrade-wrap binding)",
+                            domain.as_str()
+                        ),
+                    ));
+                }
+                let wrap_secret = load_caddy_wrap_secret_from_env_file(env_path).map_err(map_err)?;
+                let mut chip_hw = derive_hardware_upgrade_wrap_key().map_err(map_err)?;
+                let wrapped = derive_wrapped_hardware_sealing_key(&chip_hw, &wrap_secret);
+                chip_hw.zeroize();
+                drop(wrap_secret);
+                (
+                    wrapped.map_err(map_err)?,
+                    BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+                    "vcek-policy-tcb-wrap",
+                )
+            } else {
+                (
+                    derive_hardware_sealing_key().map_err(map_err)?,
+                    BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT,
+                    "vcek-policy-measurement",
+                )
+            };
             let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
-            let res = seal_directory_to_raw_store(&src_dir, &device, &hw, domain);
+            let res =
+                seal_directory_to_raw_store_with_binding(&src_dir, &device, &hw, domain, binding_mode);
             hw.zeroize();
             let (count, seq) = res.map_err(map_err)?;
             if let Some(ref sf) = seq_file {
                 write_seq_file(sf, seq).map_err(map_err)?;
             }
             println!(
-                "raw_sealed_files={count} seq={seq} domain={} measurement_prefix={prefix}",
+                "raw_sealed_files={count} seq={seq} domain={} binding={binding_label} measurement_prefix={prefix}",
                 domain.as_str()
             );
             Ok(())
@@ -165,6 +198,7 @@ fn run() -> Result<(), (u8, String)> {
             let device = take_flag(rest, "--device").map_err(map_err)?;
             let dest_dir = take_flag(rest, "--dest-dir").map_err(map_err)?;
             let seq_file = take_optional_flag(rest, "--seq-file").map_err(map_err)?;
+            let wrap_key_env = take_optional_flag(rest, "--wrap-key-env").map_err(map_err)?;
             let min_seq = match take_optional_str_flag(rest, "--min-seq").map_err(map_err)? {
                 Some(raw) => Some(
                     raw.trim()
@@ -177,16 +211,64 @@ fn run() -> Result<(), (u8, String)> {
                 Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
                 None => VaultDomain::Secrets,
             };
-            let mut hw = derive_hardware_sealing_key().map_err(map_err)?;
+            let slot_binding = peek_raw_store_binding_mode(&device, domain).map_err(map_err)?;
+            let (mut hw, binding_mode, binding_label) = match slot_binding {
+                BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT => (
+                    derive_hardware_sealing_key().map_err(map_err)?,
+                    BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT,
+                    "vcek-policy-measurement",
+                ),
+                BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP => {
+                    if !domain.allows_upgrade_wrap_binding() {
+                        return Err((
+                            1,
+                            format!(
+                                "refusing upgrade-wrap vault binding mode for domain '{}'",
+                                domain.as_str()
+                            ),
+                        ));
+                    }
+                    let env_path = wrap_key_env.as_ref().ok_or_else(|| {
+                        (
+                            1,
+                            format!(
+                                "raw vault slot for domain '{}' uses upgrade-wrap binding and requires --wrap-key-env",
+                                domain.as_str()
+                            ),
+                        )
+                    })?;
+                    let wrap_secret =
+                        load_caddy_wrap_secret_from_env_file(env_path).map_err(map_err)?;
+                    let mut chip_hw = derive_hardware_upgrade_wrap_key().map_err(map_err)?;
+                    let wrapped = derive_wrapped_hardware_sealing_key(&chip_hw, &wrap_secret);
+                    chip_hw.zeroize();
+                    drop(wrap_secret);
+                    (
+                        wrapped.map_err(map_err)?,
+                        BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+                        "vcek-policy-tcb-wrap",
+                    )
+                }
+                other => {
+                    return Err((1, format!("unsupported vault binding mode {other}")));
+                }
+            };
             let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
-            let res = unseal_from_raw_store_with_min_seq(&device, &dest_dir, &hw, domain, min_seq);
+            let res = unseal_from_raw_store_with_min_seq_and_binding(
+                &device,
+                &dest_dir,
+                &hw,
+                domain,
+                min_seq,
+                binding_mode,
+            );
             hw.zeroize();
             let (count, seq) = res.map_err(map_err)?;
             if let Some(ref sf) = seq_file {
                 write_seq_file(sf, seq).map_err(map_err)?;
             }
             println!(
-                "raw_unsealed_files={count} seq={seq} domain={} measurement_prefix={prefix}",
+                "raw_unsealed_files={count} seq={seq} domain={} binding={binding_label} measurement_prefix={prefix}",
                 domain.as_str()
             );
             Ok(())

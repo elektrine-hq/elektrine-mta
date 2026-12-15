@@ -126,10 +126,22 @@ pub struct ClassifierResult {
     pub matched_features: usize,
 }
 
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
 /// Scores message subject + plain/stripped text using bounded deduplicated unigram
 /// and bigram log-odds features, clamped safely to `[-2.5, 6.5]`.
 pub fn classify_text(text: &str) -> ClassifierResult {
-    let lower = Zeroizing::new(text[..text.len().min(64 * 1024)].to_ascii_lowercase());
+    let end = floor_char_boundary(text, 64 * 1024);
+    let lower = Zeroizing::new(text[..end].to_ascii_lowercase());
     let mut tokens: Vec<&str> = Vec::with_capacity(MAX_TOKENS);
     for tok in lower
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -206,5 +218,14 @@ mod tests {
             ham.score < 0.0,
             "expected negative ham score for normal mail, got {ham:?}"
         );
+    }
+
+    #[test]
+    fn classify_text_truncates_multibyte_utf8_at_64kib_without_panicking() {
+        let mut s = "a".repeat(64 * 1024 - 1);
+        s.push('€'); // 3-byte UTF-8 char straddling the 64 KiB boundary
+        s.push_str(" trailing text");
+        let res = classify_text(&s);
+        assert_eq!(res.matched_features, 0);
     }
 }

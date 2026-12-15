@@ -23,10 +23,11 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::atproto::{
-    cid_to_string, encode_bsky_post_record, export_repo_car, generate_p256_keypair,
+    cid_to_string, decode_base58btc, encode_bsky_post_record, export_repo_car,
+    generate_p256_keypair,
 };
 use crate::http::{HttpRequest, HttpResponse, serve};
-use crate::ssrf::{parse_https_url, safe_https_get, safe_https_post};
+use crate::ssrf::{parse_https_url, safe_https_get_same_host, safe_https_post};
 use crate::storage::{RetentionMode, SealedStoreConfig, encrypt_export_snapshot};
 use crate::theme::{ThemeConfig, escape_html};
 use crate::timefmt::{format_http_date, format_rfc3339, parse_http_date, unix_now};
@@ -388,7 +389,8 @@ impl SocialPdsRuntime {
             return Ok(cached);
         }
         let actor_url = key_id.split('#').next().unwrap_or(key_id);
-        let resp = safe_https_get(
+        let expected_host = parse_https_url(actor_url)?.host;
+        let resp = safe_https_get_same_host(
             actor_url,
             "application/activity+json, application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"",
             256 * 1024,
@@ -397,27 +399,13 @@ impl SocialPdsRuntime {
         if resp.status != 200 {
             return Err(format!("remote actor key fetch HTTP {}", resp.status));
         }
+        let final_host = parse_https_url(&resp.final_url)?.host;
+        if final_host != expected_host {
+            return Err("remote actor key fetch redirected across hosts".to_string());
+        }
         let doc: serde_json::Value =
             serde_json::from_slice(&resp.body).map_err(|_| "invalid remote actor JSON".to_string())?;
-        if let Some(doc_id) = doc["id"].as_str()
-            && doc_id.trim_end_matches('/') != actor_url.trim_end_matches('/')
-        {
-            return Err("remote actor document id does not match keyId actor URI".to_string());
-        }
-        if let Some(pk_id) = doc["publicKey"]["id"].as_str()
-            && pk_id != key_id
-        {
-            return Err("remote actor publicKey.id does not match Signature keyId".to_string());
-        }
-        let key = if let Some(pem) = doc["publicKey"]["publicKeyPem"].as_str() {
-            CachedActorKey::RsaPem(pem.to_string())
-        } else if let Some(mb) = doc["publicKey"]["publicKeyMultibase"].as_str() {
-            let trimmed = mb.strip_prefix('z').unwrap_or(mb);
-            CachedActorKey::Ed25519B64Url(trimmed.to_string())
-        } else {
-            return Err("remote actor has no supported publicKey".to_string());
-        };
-        Ok(key)
+        parse_remote_actor_document_key(&doc, actor_url, key_id)
     }
 
     /// Single-gate ActivityPub inbound verification:
@@ -442,6 +430,23 @@ impl SocialPdsRuntime {
             .header("host")
             .ok_or_else(|| "missing Host header".to_string())?;
 
+        // 0. Verify signed/sent Host matches this node's authoritative domain.
+        let sent_host = host_hdr
+            .trim()
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let expected_domain = self
+            .domain
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if sent_host.is_empty() || sent_host != expected_domain {
+            return Err("Host header does not match node domain".to_string());
+        }
+
         // 1. Raw-body SHA-256 digest verification.
         let expected_digest = format!("SHA-256={}", BASE64.encode(&Sha256::digest(&req.body)));
         if !bool::from(digest_hdr.as_bytes().ct_eq(expected_digest.as_bytes())) {
@@ -450,8 +455,7 @@ impl SocialPdsRuntime {
 
         // 2. RFC 7231 Date freshness check.
         let req_ts = parse_http_date(date_hdr).ok_or_else(|| "invalid RFC 7231 Date header".to_string())?;
-        let skew = (unix_now() as i64 - req_ts as i64).abs();
-        if skew > MAX_CLOCK_SKEW_SECS {
+        if unix_now().abs_diff(req_ts) > MAX_CLOCK_SKEW_SECS as u64 {
             return Err("stale ActivityPub Date header".to_string());
         }
 
@@ -540,9 +544,10 @@ impl SocialPdsRuntime {
             if cache.contains_key(&rkey) {
                 return Err("replayed ActivityPub delivery".to_string());
             }
-            if cache.len() < MAX_REPLAY_KEYS {
-                cache.insert(rkey, now);
+            if cache.len() >= MAX_REPLAY_KEYS {
+                return Err("replay cache saturated".to_string());
             }
+            cache.insert(rkey, now);
         }
 
         let activity: serde_json::Value =
@@ -777,7 +782,12 @@ impl SocialPdsRuntime {
                         HttpResponse::json(202, &serde_json::json!({"ok": true}))
                     }
                     Err(reason) => {
-                        HttpResponse::json(401, &serde_json::json!({"ok": false, "error": reason}))
+                        let status = if reason == "replay cache saturated" {
+                            429
+                        } else {
+                            401
+                        };
+                        HttpResponse::json(status, &serde_json::json!({"ok": false, "error": reason}))
                     }
                 }
             }
@@ -1124,10 +1134,68 @@ fn build_http_signing_string(
         .join("\n")
 }
 
+fn parse_remote_actor_document_key(
+    doc: &serde_json::Value,
+    actor_url: &str,
+    key_id: &str,
+) -> Result<CachedActorKey, String> {
+    let Some(doc_id) = doc["id"].as_str() else {
+        return Err("remote actor document missing id".to_string());
+    };
+    if doc_id.trim_end_matches('/') != actor_url.trim_end_matches('/') {
+        return Err("remote actor document id does not match keyId actor URI".to_string());
+    }
+    let Some(pk_id) = doc["publicKey"]["id"].as_str() else {
+        return Err("remote actor document missing publicKey.id".to_string());
+    };
+    if pk_id != key_id {
+        return Err("remote actor publicKey.id does not match Signature keyId".to_string());
+    }
+    let Some(pk_owner) = doc["publicKey"]["owner"].as_str() else {
+        return Err("remote actor document missing publicKey.owner".to_string());
+    };
+    if pk_owner.trim_end_matches('/') != actor_url.trim_end_matches('/') {
+        return Err("remote actor publicKey.owner does not match actor URI".to_string());
+    }
+
+    if let Some(pem) = doc["publicKey"]["publicKeyPem"].as_str() {
+        Ok(CachedActorKey::RsaPem(pem.to_string()))
+    } else if let Some(mb) = doc["publicKey"]["publicKeyMultibase"].as_str() {
+        let raw = if let Some(rest) = mb.strip_prefix('z') {
+            decode_base58btc(rest).map_err(|_| "invalid base58btc publicKeyMultibase".to_string())?
+        } else if let Some(rest) = mb.strip_prefix('u') {
+            BASE64URL_NOPAD
+                .decode(rest.as_bytes())
+                .map_err(|_| "invalid base64url publicKeyMultibase".to_string())?
+        } else {
+            return Err("unsupported publicKeyMultibase prefix".to_string());
+        };
+        let key_bytes: [u8; 32] = if raw.len() == 34 && raw[0] == 0xed && raw[1] == 0x01 {
+            raw[2..34].try_into().unwrap()
+        } else if raw.len() == 32 {
+            raw.try_into().unwrap()
+        } else {
+            return Err("unsupported or invalid Ed25519 multibase key length".to_string());
+        };
+        VerifyingKey::from_bytes(&key_bytes)
+            .map_err(|_| "invalid Ed25519 key in publicKeyMultibase".to_string())?;
+        Ok(CachedActorKey::Ed25519B64Url(
+            BASE64URL_NOPAD.encode(&key_bytes),
+        ))
+    } else {
+        Err("remote actor has no supported publicKey".to_string())
+    }
+}
+
 fn extract_host_from_https(uri: &str) -> Option<String> {
     let rest = uri.strip_prefix("https://")?;
     let host_port = rest.split('/').next()?;
-    let host = host_port.split(':').next()?.trim().to_ascii_lowercase();
+    let host = host_port
+        .split(':')
+        .next()?
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host.is_empty() { None } else { Some(host) }
 }
 
@@ -1369,5 +1437,133 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&fedi.body).unwrap();
         assert_eq!(json["type"].as_str(), Some("Person"));
         assert_eq!(json["url"].as_str(), Some("https://elektrine.com/@alice"));
+    }
+
+    #[tokio::test]
+    async fn h10_enforces_host_match_actor_doc_fields_multibase_and_fail_closed_replay() {
+        let pds = test_pds();
+        assert_eq!(
+            extract_host_from_https("https://Blocked.Example./users/bob#main-key").as_deref(),
+            Some("blocked.example")
+        );
+
+        // Actor document validation must fail closed when id / publicKey.id / publicKey.owner missing or mismatched.
+        let actor_url = "https://remote.example/users/bob";
+        let key_id = "https://remote.example/users/bob#main-key";
+        let sk = SigningKey::from_bytes(&[23u8; 32]);
+        let mut mc = vec![0xed, 0x01];
+        mc.extend_from_slice(sk.verifying_key().as_bytes());
+        let mb = format!("z{}", crate::atproto::encode_base58btc(&mc));
+
+        let missing_owner = serde_json::json!({
+            "id": actor_url,
+            "publicKey": { "id": key_id, "publicKeyMultibase": mb }
+        });
+        assert!(parse_remote_actor_document_key(&missing_owner, actor_url, key_id).is_err());
+
+        let wrong_owner = serde_json::json!({
+            "id": actor_url,
+            "publicKey": {
+                "id": key_id,
+                "owner": "https://other.example/users/mallory",
+                "publicKeyMultibase": mb
+            }
+        });
+        assert!(parse_remote_actor_document_key(&wrong_owner, actor_url, key_id).is_err());
+
+        let bad_prefix = serde_json::json!({
+            "id": actor_url,
+            "publicKey": {
+                "id": key_id,
+                "owner": actor_url,
+                "publicKeyMultibase": "fdeadbeef"
+            }
+        });
+        assert!(parse_remote_actor_document_key(&bad_prefix, actor_url, key_id).is_err());
+
+        let valid_doc = serde_json::json!({
+            "id": actor_url,
+            "publicKey": {
+                "id": key_id,
+                "owner": actor_url,
+                "publicKeyMultibase": mb
+            }
+        });
+        let parsed_key = parse_remote_actor_document_key(&valid_doc, actor_url, key_id).unwrap();
+        match parsed_key {
+            CachedActorKey::Ed25519B64Url(b64) => {
+                assert_eq!(b64, BASE64URL_NOPAD.encode(sk.verifying_key().as_bytes()));
+            }
+            _ => panic!("expected Ed25519B64Url"),
+        }
+
+        // Host header mismatch rejected.
+        let (remote_sk, remote_pem) = generate_rsa_2048_spki_keypair().unwrap();
+        pds.state
+            .write()
+            .unwrap()
+            .cached_actor_keys
+            .insert(key_id.to_string(), CachedActorKey::RsaPem(remote_pem));
+
+        let body = br#"{"type":"Follow","actor":"https://remote.example/users/bob","object":"https://social.alice.org/users/alice"}"#.to_vec();
+        let digest = format!("SHA-256={}", BASE64.encode(&Sha256::digest(&body)));
+        let date = format_http_date(unix_now());
+        let signer = RsaSigningKey::<Sha256>::new(remote_sk);
+
+        let wrong_host = "other.victim.org";
+        let signing_wrong = format!(
+            "(request-target): post /users/alice/inbox\nhost: {wrong_host}\ndate: {date}\ndigest: {digest}"
+        );
+        let sig_wrong = BASE64.encode(&signer.sign(signing_wrong.as_bytes()).to_bytes());
+        let wrong_req = HttpRequest {
+            method: "POST".into(),
+            path: "/users/alice/inbox".into(),
+            query: String::new(),
+            headers: HashMap::from([
+                ("host".into(), wrong_host.into()),
+                ("date".into(), date.clone()),
+                ("digest".into(), digest.clone()),
+                (
+                    "signature".into(),
+                    format!(
+                        "keyId=\"{key_id}\",algorithm=\"rsa-sha256\",headers=\"(request-target) host date digest\",signature=\"{sig_wrong}\""
+                    ),
+                ),
+            ]),
+            body: body.clone(),
+        };
+        assert_eq!(pds.handle(wrong_req).await.status, 401);
+
+        // Saturated replay cache fails closed with 429.
+        let now_u = unix_now();
+        {
+            let mut cache = pds.replay_cache.write().unwrap();
+            for i in 0..MAX_REPLAY_KEYS {
+                cache.insert(format!("fill-{i}"), now_u);
+            }
+        }
+        let good_host = "social.alice.org";
+        let signing_ok = format!(
+            "(request-target): post /users/alice/inbox\nhost: {good_host}\ndate: {date}\ndigest: {digest}"
+        );
+        let sig_ok = BASE64.encode(&signer.sign(signing_ok.as_bytes()).to_bytes());
+        let sat_req = HttpRequest {
+            method: "POST".into(),
+            path: "/users/alice/inbox".into(),
+            query: String::new(),
+            headers: HashMap::from([
+                ("host".into(), good_host.into()),
+                ("date".into(), date),
+                ("digest".into(), digest),
+                (
+                    "signature".into(),
+                    format!(
+                        "keyId=\"{key_id}\",algorithm=\"rsa-sha256\",headers=\"(request-target) host date digest\",signature=\"{sig_ok}\""
+                    ),
+                ),
+            ]),
+            body,
+        };
+        assert_eq!(pds.handle(sat_req).await.status, 429);
     }
 }

@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -21,6 +22,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::broadcast;
+use tokio::time::timeout;
 
 use crate::http::{HttpRequest, HttpResponse, serve_with_ws};
 use crate::ssrf::safe_https_get;
@@ -31,6 +33,8 @@ use crate::ws::{WsMessage, read_ws_frame, send_upgrade_response, write_ws_frame,
 
 const MAX_REPLAY_IDS: usize = 4096;
 const MAX_CLOCK_SKEW_SECS: i64 = 300;
+const MAX_EVENT_BODY_BYTES: usize = 4096;
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -450,6 +454,9 @@ impl ArblargRuntime {
             .ok_or_else(|| "missing x-arblarg-domain".to_string())?
             .trim()
             .to_ascii_lowercase();
+        if !is_valid_rfc1035_hostname(&domain) {
+            return Err("invalid x-arblarg-domain".to_string());
+        }
         let key_id = req
             .header("x-arblarg-key-id")
             .ok_or_else(|| "missing x-arblarg-key-id".to_string())?;
@@ -470,7 +477,7 @@ impl ArblargRuntime {
             .parse()
             .map_err(|_| "invalid x-arblarg-timestamp".to_string())?;
         let now = unix_now() as i64;
-        if (now - ts).abs() > MAX_CLOCK_SKEW_SECS {
+        if now.abs_diff(ts) > MAX_CLOCK_SKEW_SECS as u64 {
             return Err("stale request timestamp".to_string());
         }
 
@@ -522,9 +529,10 @@ impl ArblargRuntime {
             if replays.contains_key(&replay_key) {
                 return Err("replayed request id".to_string());
             }
-            if replays.len() < MAX_REPLAY_IDS {
-                replays.insert(replay_key, now_u);
+            if replays.len() >= MAX_REPLAY_IDS {
+                return Err("replay cache saturated".to_string());
             }
+            replays.insert(replay_key, now_u);
         }
 
         Ok(domain)
@@ -536,8 +544,15 @@ impl ArblargRuntime {
         origin_domain: String,
         actor: String,
         event_type: String,
-        body: String,
+        mut body: String,
     ) -> ArblargEventEnvelope {
+        if body.len() > MAX_EVENT_BODY_BYTES {
+            let mut end = MAX_EVENT_BODY_BYTES;
+            while end > 0 && !body.is_char_boundary(end) {
+                end -= 1;
+            }
+            body.truncate(end);
+        }
         let mut st = self.state.write().unwrap();
         let sequence = st.next_seq;
         st.next_seq = st.next_seq.saturating_add(1);
@@ -549,12 +564,14 @@ impl ArblargRuntime {
             "actor": actor,
             "body": body
         });
+        let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+        let payload_sha256 = HEXLOWER.encode(&Sha256::digest(&payload_bytes));
         let sig_val = self
             .signing_key()
             .ok()
             .map(|sk| {
                 let sign_input = format!(
-                    "arblarg/1.0\n{event_id}\n{origin_domain}\n{stream_id}\n{sequence}\n{event_type}\n{sent_at}"
+                    "arblarg/1.0\n{event_id}\n{origin_domain}\n{stream_id}\n{sequence}\n{event_type}\n{sent_at}\n{payload_sha256}"
                 );
                 BASE64URL_NOPAD.encode(&sk.sign(sign_input.as_bytes()).to_bytes())
             })
@@ -635,16 +652,18 @@ impl ArblargRuntime {
         let mut rx = self.live_tx.subscribe();
         loop {
             tokio::select! {
-                msg = read_ws_frame(&mut stream) => {
+                msg = timeout(WS_IDLE_TIMEOUT, read_ws_frame(&mut stream)) => {
                     match msg {
-                        Ok(WsMessage::Ping(p)) => {
-                            let _ = write_ws_frame(&mut stream, 0xA, &p).await;
+                        Ok(Ok(WsMessage::Ping(p))) => {
+                            if timeout(WS_IDLE_TIMEOUT, write_ws_frame(&mut stream, 0xA, &p)).await.is_err() {
+                                break;
+                            }
                         }
-                        Ok(WsMessage::Close) | Err(_) => break,
-                        Ok(WsMessage::Text(txt)) => {
+                        Ok(Ok(WsMessage::Close)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(WsMessage::Text(txt))) => {
                             if let Ok(cmd) = serde_json::from_str::<serde_json::Value>(&txt) {
                                 if cmd["op"].as_str() == Some("ping") {
-                                    let _ = write_ws_text(&mut stream, "{\"op\":\"pong\"}").await;
+                                    let _ = timeout(WS_IDLE_TIMEOUT, write_ws_text(&mut stream, "{\"op\":\"pong\"}")).await;
                                 } else if cmd["op"].as_str() == Some("send") {
                                     let tok = cmd["token"].as_str().unwrap_or("");
                                     if !self.admin_token.is_empty()
@@ -655,7 +674,7 @@ impl ArblargRuntime {
                                         let body = cmd["body"].as_str().unwrap_or("").trim().to_string();
                                         let actor = cmd["actor"].as_str().map(String::from)
                                             .unwrap_or_else(|| format!("owner@{}", self.domain));
-                                        if !body.is_empty() && body.len() <= 4000 {
+                                        if !body.is_empty() && body.len() <= MAX_EVENT_BODY_BYTES {
                                             let _ = self.append_event(room, self.domain.clone(), actor, "message.create".into(), body);
                                         }
                                     }
@@ -667,7 +686,7 @@ impl ArblargRuntime {
                 live = rx.recv() => {
                     match live {
                         Ok(frame) => {
-                            if write_ws_text(&mut stream, &frame).await.is_err() {
+                            if !matches!(timeout(WS_IDLE_TIMEOUT, write_ws_text(&mut stream, &frame)).await, Ok(Ok(()))) {
                                 break;
                             }
                         }
@@ -790,6 +809,12 @@ impl ArblargRuntime {
                         .or_else(|| parsed["body"].as_str())
                         .unwrap_or("")
                         .to_string();
+                    if body.len() > MAX_EVENT_BODY_BYTES {
+                        return HttpResponse::json(
+                            413,
+                            &serde_json::json!({"ok": false, "error": "event_body_too_large"}),
+                        );
+                    }
                     let ev = self.append_event(room_id, peer_domain, actor, event_type, body);
                     HttpResponse::json(
                         200,
@@ -797,7 +822,12 @@ impl ArblargRuntime {
                     )
                 }
                 Err(reason) => {
-                    HttpResponse::json(401, &serde_json::json!({"ok": false, "error": reason}))
+                    let status = if reason == "replay cache saturated" {
+                        429
+                    } else {
+                        401
+                    };
+                    HttpResponse::json(status, &serde_json::json!({"ok": false, "error": reason}))
                 }
             },
             ("POST", "/_arblarg/events/batch") => match self.verify_federation_request(&req).await {
@@ -813,6 +843,19 @@ impl ArblargRuntime {
                     };
                     let mut applied = 0usize;
                     if let Some(arr) = parsed["events"].as_array() {
+                        for item in arr.iter().take(100) {
+                            let body_len = item["payload"]["body"]
+                                .as_str()
+                                .or_else(|| item["body"].as_str())
+                                .map(str::len)
+                                .unwrap_or(0);
+                            if body_len > MAX_EVENT_BODY_BYTES {
+                                return HttpResponse::json(
+                                    413,
+                                    &serde_json::json!({"ok": false, "error": "event_body_too_large"}),
+                                );
+                            }
+                        }
                         for item in arr.iter().take(100) {
                             let room_id = item["stream_id"]
                                 .as_str()
@@ -846,13 +889,23 @@ impl ArblargRuntime {
                     HttpResponse::json(200, &serde_json::json!({"ok": true, "applied": applied}))
                 }
                 Err(reason) => {
-                    HttpResponse::json(401, &serde_json::json!({"ok": false, "error": reason}))
+                    let status = if reason == "replay cache saturated" {
+                        429
+                    } else {
+                        401
+                    };
+                    HttpResponse::json(status, &serde_json::json!({"ok": false, "error": reason}))
                 }
             },
             ("POST", "/_arblarg/ephemeral") => match self.verify_federation_request(&req).await {
                 Ok(_) => HttpResponse::json(202, &serde_json::json!({"ok": true})),
                 Err(reason) => {
-                    HttpResponse::json(401, &serde_json::json!({"ok": false, "error": reason}))
+                    let status = if reason == "replay cache saturated" {
+                        429
+                    } else {
+                        401
+                    };
+                    HttpResponse::json(status, &serde_json::json!({"ok": false, "error": reason}))
                 }
             },
             ("GET", "/theme.css") | ("GET", "/_arblarg/theme.css") | ("GET", "/chat/theme.css") => {
@@ -888,6 +941,12 @@ impl ArblargRuntime {
                 else {
                     return HttpResponse::json(400, &serde_json::json!({"ok": false}));
                 };
+                if !is_valid_rfc1035_hostname(&peer) {
+                    return HttpResponse::json(
+                        400,
+                        &serde_json::json!({"ok": false, "error": "invalid_domain"}),
+                    );
+                }
                 let Some(pubkey) = parsed["public_key"].as_str() else {
                     return HttpResponse::json(400, &serde_json::json!({"ok": false}));
                 };
@@ -913,6 +972,12 @@ impl ArblargRuntime {
                     .map(String::from)
                     .unwrap_or_else(|| format!("owner@{}", self.domain));
                 let body = parsed["body"].as_str().unwrap_or("").to_string();
+                if body.len() > MAX_EVENT_BODY_BYTES {
+                    return HttpResponse::json(
+                        413,
+                        &serde_json::json!({"ok": false, "error": "event_body_too_large"}),
+                    );
+                }
                 let ev = self.append_event(
                     room_id,
                     self.domain.clone(),
@@ -1024,6 +1089,33 @@ async fn run_stun_listener(port: u16) {
             let _ = sock.send_to(&resp, peer).await;
         }
     }
+}
+
+pub fn is_valid_rfc1035_hostname(domain: &str) -> bool {
+    if domain.is_empty()
+        || domain.len() > 253
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || !domain.contains('.')
+    {
+        return false;
+    }
+    for label in domain.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn canonical_request_string(
@@ -1235,10 +1327,19 @@ mod tests {
 
         let body = br#"{"preset":"brutalist","title":"Prefixed Chat"}"#.to_vec();
         let ts = unix_now() as i64;
-        let sig = crate::http::compute_admin_hmac_hex("adm-secret-12345", ts, &body).unwrap();
+        let sig = crate::http::compute_admin_hmac_hex(
+            "adm-secret-12345",
+            "POST",
+            "/_arblarg/api/admin/theme",
+            ts,
+            Some("arblarg-nonce-0001"),
+            &body,
+        )
+        .unwrap();
         let mut headers = HashMap::new();
         headers.insert("authorization".into(), "Bearer adm-secret-12345".into());
         headers.insert("x-elektrine-timestamp".into(), ts.to_string());
+        headers.insert("x-elektrine-nonce".into(), "arblarg-nonce-0001".into());
         headers.insert("x-elektrine-signature".into(), sig);
         let theme_resp = rt
             .handle(HttpRequest {
@@ -1266,5 +1367,126 @@ mod tests {
         assert_eq!(&resp[20..24], &[0x00, 0x20, 0x00, 0x08]); // XOR-MAPPED-ADDRESS IPv4
         let xport = u16::from_be_bytes([resp[26], resp[27]]);
         assert_eq!(xport ^ 0x2112, 54321);
+    }
+
+    #[tokio::test]
+    async fn arblarg_rejects_i64_min_ts_invalid_domain_saturated_replay_and_binds_payload_sig() {
+        let rt = test_runtime(RetentionMode::RamOnly);
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let pk = BASE64URL_NOPAD.encode(sk.verifying_key().as_bytes());
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".into(), pk);
+        rt.apply_peer_discovery_keys("peer.example", keys).unwrap();
+
+        // M15: RFC 1035 hostname validation.
+        assert!(is_valid_rfc1035_hostname("peer.example"));
+        assert!(!is_valid_rfc1035_hostname("peer.example."));
+        assert!(!is_valid_rfc1035_hostname("peer.example/evil"));
+        assert!(!is_valid_rfc1035_hostname("peer.example?x=1"));
+        assert!(!is_valid_rfc1035_hostname("peer.example#frag"));
+        assert!(!is_valid_rfc1035_hostname("bad host.example"));
+
+        let body = br#"{"stream_id":"general","payload":{"actor":"a@peer.example","body":"hi"}}"#.to_vec();
+        let digest = format!("sha-256={}", HEXLOWER.encode(&Sha256::digest(&body)));
+
+        // C5: i64::MIN timestamp fails cleanly without overflow panic.
+        let mut headers_min = HashMap::new();
+        headers_min.insert("x-arblarg-domain".into(), "peer.example".into());
+        headers_min.insert("x-arblarg-key-id".into(), "k1".into());
+        headers_min.insert("x-arblarg-timestamp".into(), i64::MIN.to_string());
+        headers_min.insert("x-arblarg-content-digest".into(), digest.clone());
+        headers_min.insert("x-arblarg-request-id".into(), "req-min".into());
+        headers_min.insert("x-arblarg-signature".into(), "AAAA".into());
+        let min_res = rt
+            .verify_federation_request(&HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/events".into(),
+                query: String::new(),
+                headers: headers_min,
+                body: body.clone(),
+            })
+            .await;
+        assert_eq!(min_res.unwrap_err(), "stale request timestamp");
+
+        // M15: invalid x-arblarg-domain rejected before discovery.
+        let mut headers_bad_dom = HashMap::new();
+        headers_bad_dom.insert("x-arblarg-domain".into(), "evil.com/path#x".into());
+        headers_bad_dom.insert("x-arblarg-key-id".into(), "k1".into());
+        headers_bad_dom.insert("x-arblarg-timestamp".into(), unix_now().to_string());
+        headers_bad_dom.insert("x-arblarg-content-digest".into(), digest.clone());
+        headers_bad_dom.insert("x-arblarg-request-id".into(), "req-bad-dom".into());
+        headers_bad_dom.insert("x-arblarg-signature".into(), "AAAA".into());
+        let bad_dom = rt
+            .verify_federation_request(&HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/events".into(),
+                query: String::new(),
+                headers: headers_bad_dom,
+                body: body.clone(),
+            })
+            .await;
+        assert_eq!(bad_dom.unwrap_err(), "invalid x-arblarg-domain");
+
+        // M15: append_event signature binds SHA-256(canonical_payload).
+        let ev = rt.append_event(
+            "general".into(),
+            "chat.guild.test".into(),
+            "alice@chat.guild.test".into(),
+            "message.create".into(),
+            "signed payload".into(),
+        );
+        let payload_sha = HEXLOWER.encode(&Sha256::digest(serde_json::to_vec(&ev.payload).unwrap()));
+        let expected_input = format!(
+            "arblarg/1.0\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            ev.event_id,
+            ev.origin_domain,
+            ev.stream_id,
+            ev.sequence,
+            ev.event_type,
+            ev.sent_at,
+            payload_sha
+        );
+        let vk = rt.signing_key().unwrap().verifying_key();
+        let sig_bytes = BASE64URL_NOPAD.decode(ev.signature.value.as_bytes()).unwrap();
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        assert!(vk.verify_strict(expected_input.as_bytes(), &sig).is_ok());
+
+        // H10: Replay cache saturation fails closed with 429.
+        let now_u = unix_now();
+        {
+            let mut replays = rt.replay_cache.write().unwrap();
+            for i in 0..MAX_REPLAY_IDS {
+                replays.insert(format!("peer.example:fill-{i}"), now_u);
+            }
+        }
+        let ts = now_u.to_string();
+        let req_id = "req-over-cap";
+        let canonical = canonical_request_string(
+            "peer.example",
+            "POST",
+            "/_arblarg/events",
+            "",
+            &ts,
+            &digest,
+            req_id,
+        );
+        let sig_b64 = BASE64URL_NOPAD.encode(&sk.sign(canonical.as_bytes()).to_bytes());
+        let mut headers_cap = HashMap::new();
+        headers_cap.insert("x-arblarg-domain".into(), "peer.example".into());
+        headers_cap.insert("x-arblarg-key-id".into(), "k1".into());
+        headers_cap.insert("x-arblarg-timestamp".into(), ts);
+        headers_cap.insert("x-arblarg-content-digest".into(), digest);
+        headers_cap.insert("x-arblarg-request-id".into(), req_id.into());
+        headers_cap.insert("x-arblarg-signature".into(), sig_b64);
+        let resp = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/events".into(),
+                query: String::new(),
+                headers: headers_cap,
+                body,
+            })
+            .await;
+        assert_eq!(resp.status, 429);
     }
 }

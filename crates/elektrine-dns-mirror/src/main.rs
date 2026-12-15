@@ -7,14 +7,15 @@
 //! never recursive).
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use data_encoding::{BASE64, HEXLOWER};
 use ed25519_dalek::{Signature, VerifyingKey};
 use hickory_resolver::proto::dnssec::rdata::DNSSECRData;
 use hickory_resolver::proto::op::{Edns, Message, MessageType, Metadata, OpCode, ResponseCode};
+use hickory_resolver::proto::rr::rdata::HINFO;
 use hickory_resolver::proto::rr::{LowerName, Name, RData, Record, RecordType};
 use hickory_resolver::proto::serialize::binary::{BinDecodable, BinEncodable};
 use rustls::ClientConfig;
@@ -24,6 +25,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsConnector;
 
 const MAX_UDP_PACKET: usize = 4096;
@@ -32,6 +34,11 @@ const MAX_EDNS_UDP_PAYLOAD: usize = 1232;
 const MAX_TCP_MSG_LEN: usize = 65_535;
 const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 const SYNC_TIMEOUT: Duration = Duration::from_secs(20);
+const TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_UDP_TASKS: usize = 512;
+const MAX_CONCURRENT_TCP_CONNS: usize = 256;
+const UDP_RRL_MAX_PER_SEC: u32 = 50;
+const UDP_RRL_MAX_PREFIXES: usize = 65_536;
 
 #[derive(Debug, Clone)]
 struct Config {
@@ -194,7 +201,12 @@ impl ZoneTable {
         }
     }
 
+    #[cfg(test)]
     fn answer_query(&self, request: &Message) -> Message {
+        self.answer_query_for_transport(request, false)
+    }
+
+    fn answer_query_for_transport(&self, request: &Message, is_udp: bool) -> Message {
         let mut response = Message::response(request.metadata.id, request.metadata.op_code);
         let mut metadata = Metadata::response_from_request(&request.metadata);
         metadata.message_type = MessageType::Response;
@@ -284,6 +296,16 @@ impl ZoneTable {
                 }
             }
             Some(owner_rrs) => {
+                if is_udp && qtype == RecordType::ANY {
+                    // RFC 8482 minimal-ANY response over UDP to prevent amplification.
+                    response.metadata.response_code = ResponseCode::NoError;
+                    response.add_answer(Record::from_rdata(
+                        query.name().clone(),
+                        300,
+                        RData::HINFO(HINFO::new("RFC8482".to_string(), String::new())),
+                    ));
+                    return response;
+                }
                 let mut answers = Vec::new();
                 let mut answered_types = Vec::new();
                 let target_name = query.name().clone();
@@ -701,7 +723,7 @@ async fn read_bounded<S: AsyncReadExt + Unpin>(
 
 fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let mut pos = 0;
+    let mut pos = 0usize;
     while pos < raw.len() {
         let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
             return Err("malformed chunked encoding".to_string());
@@ -712,17 +734,33 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
             .next()
             .unwrap_or("")
             .trim();
+        if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hex chunk size: {size_str}"));
+        }
         let chunk_len = usize::from_str_radix(size_str, 16)
             .map_err(|_| format!("invalid hex chunk size: {size_str}"))?;
-        pos += rel_end + 2;
+        pos = pos
+            .checked_add(rel_end)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| "chunk header overflow".to_string())?;
         if chunk_len == 0 {
             break;
         }
-        if pos + chunk_len + 2 > raw.len() {
-            return Err("truncated chunk body".to_string());
+        if chunk_len > MAX_SNAPSHOT_BYTES || out.len().saturating_add(chunk_len) > MAX_SNAPSHOT_BYTES
+        {
+            return Err("chunked snapshot exceeded maximum size".to_string());
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
+        let end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| "chunk overflow".to_string())?;
+        let next = end
+            .checked_add(2)
+            .ok_or_else(|| "chunk overflow".to_string())?;
+        if next > raw.len() || &raw[end..next] != b"\r\n" {
+            return Err("truncated or malformed chunk body".to_string());
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = next;
     }
     Ok(out)
 }
@@ -772,6 +810,78 @@ fn encode_udp_response(req: &Message, resp: Message) -> Option<Vec<u8>> {
     resp.truncate().to_bytes().ok()
 }
 
+fn should_drop_packet(req: &Message) -> bool {
+    req.metadata.message_type != MessageType::Query || req.metadata.op_code != OpCode::Query
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RrlPrefix {
+    V4([u8; 3]),
+    V6([u8; 6]),
+}
+
+impl RrlPrefix {
+    fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                Self::V4([o[0], o[1], o[2]])
+            }
+            IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    let o = mapped.octets();
+                    Self::V4([o[0], o[1], o[2]])
+                } else {
+                    let o = v6.octets();
+                    Self::V6([o[0], o[1], o[2], o[3], o[4], o[5]])
+                }
+            }
+        }
+    }
+}
+
+struct UdpRrl {
+    max_per_sec: u32,
+    buckets: Mutex<HashMap<RrlPrefix, (u64, u32)>>,
+}
+
+impl UdpRrl {
+    fn new(max_per_sec: u32) -> Self {
+        Self {
+            max_per_sec: max_per_sec.max(1),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow(&self, ip: IpAddr, now_secs: u64) -> bool {
+        let prefix = RrlPrefix::from_ip(ip);
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= UDP_RRL_MAX_PREFIXES && !map.contains_key(&prefix) {
+            map.retain(|_, (win, _)| *win == now_secs);
+            if map.len() >= UDP_RRL_MAX_PREFIXES {
+                return false;
+            }
+        }
+        let entry = map.entry(prefix).or_insert((now_secs, 0));
+        if entry.0 != now_secs {
+            *entry = (now_secs, 1);
+            true
+        } else if entry.1 < self.max_per_sec {
+            entry.1 += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 async fn serve_udp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Result<(), String> {
     let sock = Arc::new(
         UdpSocket::bind(bind_addr)
@@ -780,21 +890,34 @@ async fn serve_udp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Resu
     );
     eprintln!("elektrine-dns-mirror: UDP listening on {bind_addr}");
 
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_TASKS));
+    let rrl = Arc::new(UdpRrl::new(UDP_RRL_MAX_PER_SEC));
     let mut buf = [0u8; MAX_UDP_PACKET];
     loop {
         let Ok((len, peer)) = sock.recv_from(&mut buf).await else {
             continue;
         };
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            continue;
+        };
+        if !rrl.allow(peer.ip(), unix_now_secs()) {
+            drop(permit);
+            continue;
+        }
         let packet = buf[..len].to_vec();
         let sock_c = Arc::clone(&sock);
         let table_c = Arc::clone(&table);
         tokio::spawn(async move {
+            let _permit = permit;
             let Ok(req) = Message::from_bytes(&packet) else {
                 return;
             };
+            if should_drop_packet(&req) {
+                return;
+            }
             let resp = {
                 let guard = table_c.read().unwrap_or_else(|e| e.into_inner());
-                guard.answer_query(&req)
+                guard.answer_query_for_transport(&req, true)
             };
             if let Some(wire) = encode_udp_response(&req, resp) {
                 let _ = sock_c.send_to(&wire, peer).await;
@@ -809,17 +932,22 @@ async fn serve_tcp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Resu
         .map_err(|e| format!("TCP bind {bind_addr}: {e}"))?;
     eprintln!("elektrine-dns-mirror: TCP listening on {bind_addr}");
 
+    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNS));
     loop {
         let Ok((mut stream, _peer)) = listener.accept().await else {
             continue;
         };
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let table_c = Arc::clone(&table);
         tokio::spawn(async move {
+            let _permit = permit;
             let mut len_buf = [0u8; 2];
             for _ in 0..16 {
                 let read_res =
-                    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut len_buf))
-                        .await;
+                    tokio::time::timeout(TCP_IO_TIMEOUT, stream.read_exact(&mut len_buf)).await;
                 if !matches!(read_res, Ok(Ok(_))) {
                     break;
                 }
@@ -829,8 +957,7 @@ async fn serve_tcp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Resu
                 }
                 let mut packet = vec![0u8; msg_len];
                 if !matches!(
-                    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut packet))
-                        .await,
+                    tokio::time::timeout(TCP_IO_TIMEOUT, stream.read_exact(&mut packet)).await,
                     Ok(Ok(_))
                 ) {
                     break;
@@ -838,9 +965,12 @@ async fn serve_tcp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Resu
                 let Ok(req) = Message::from_bytes(&packet) else {
                     break;
                 };
+                if should_drop_packet(&req) {
+                    break;
+                }
                 let resp = {
                     let guard = table_c.read().unwrap_or_else(|e| e.into_inner());
-                    guard.answer_query(&req)
+                    guard.answer_query_for_transport(&req, false)
                 };
                 let Ok(wire) = resp.to_bytes() else {
                     break;
@@ -849,9 +979,12 @@ async fn serve_tcp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Resu
                     break;
                 }
                 let frame_len = (wire.len() as u16).to_be_bytes();
-                if stream.write_all(&frame_len).await.is_err()
-                    || stream.write_all(&wire).await.is_err()
-                {
+                let write_res = tokio::time::timeout(TCP_IO_TIMEOUT, async {
+                    stream.write_all(&frame_len).await?;
+                    stream.write_all(&wire).await
+                })
+                .await;
+                if !matches!(write_res, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -1106,5 +1239,42 @@ mod tests {
         let mut cfg_no_ed = cfg;
         cfg_no_ed.ed25519_pubkey_hex = None;
         assert!(verify_snapshot_signatures_at(&cfg_no_ed, body, &snap, Some(&hmac), None, 1_790_000_000).is_err());
+    }
+
+    #[test]
+    fn decode_chunked_rejects_overflow_and_invalid_hex() {
+        assert!(decode_chunked(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
+        assert_eq!(decode_chunked(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn drops_non_query_packets_and_serves_rfc8482_minimal_any_and_rrl() {
+        let table = ZoneTable::from_snapshot(&sample_snapshot()).unwrap();
+
+        let resp_msg = Message::response(1, OpCode::Query);
+        assert!(should_drop_packet(&resp_msg));
+        let notify_msg = Message::new(2, MessageType::Query, OpCode::Notify);
+        assert!(should_drop_packet(&notify_msg));
+        let ok_query = Message::new(3, MessageType::Query, OpCode::Query);
+        assert!(!should_drop_packet(&ok_query));
+
+        let mut any_q = Message::new(4, MessageType::Query, OpCode::Query);
+        any_q.add_query(Query::query(
+            Name::from_ascii("www.example.test.").unwrap(),
+            RecordType::ANY,
+        ));
+        let udp_any = table.answer_query_for_transport(&any_q, true);
+        assert_eq!(udp_any.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(udp_any.answers.len(), 1);
+        assert_eq!(udp_any.answers[0].record_type(), RecordType::HINFO);
+
+        let rrl = UdpRrl::new(2);
+        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.200".parse().unwrap();
+        assert!(rrl.allow(ip1, 100));
+        assert!(rrl.allow(ip2, 100)); // same /24 prefix
+        assert!(!rrl.allow(ip1, 100)); // 3rd in same second blocked
+        assert!(rrl.allow(ip1, 101)); // next second allowed
     }
 }

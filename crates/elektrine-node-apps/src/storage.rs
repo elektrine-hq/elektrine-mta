@@ -20,7 +20,14 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use data_encoding::BASE64;
+use elektrine_core::vault::derive_argon2id_raw;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+const EXPORT_VERSION: &str = "elektrine-node-export-v2";
+const EXPORT_ARGON2_M_COST_KIB: u32 = 65_536; // 64 MiB
+const EXPORT_ARGON2_T_COST: u32 = 3;
+const EXPORT_ARGON2_P_COST: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,7 +104,7 @@ impl SealedStoreConfig {
 }
 
 /// Encrypts a JSON snapshot for client-keyed Soma backup export using
-/// XChaCha20-Poly1305 keyed via BLAKE3(passphrase).
+/// XChaCha20-Poly1305 keyed via Argon2id (64 MiB, t=3, p=1).
 pub fn encrypt_export_snapshot(
     plaintext: &[u8],
     passphrase: &str,
@@ -110,26 +117,35 @@ pub fn encrypt_export_snapshot(
     let mut nonce = [0u8; 24];
     getrandom::fill(&mut nonce).map_err(|e| format!("rng failed: {e}"))?;
 
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"elektrine-node-export-v1\0");
-    hasher.update(&salt);
-    hasher.update(passphrase.as_bytes());
-    let key = *hasher.finalize().as_bytes();
+    let key: Zeroizing<[u8; 32]> = derive_argon2id_raw(
+        passphrase.as_bytes(),
+        &salt,
+        EXPORT_ARGON2_M_COST_KIB,
+        EXPORT_ARGON2_T_COST,
+        EXPORT_ARGON2_P_COST,
+    )
+    .map_err(|_| "snapshot Argon2id key derivation failed".to_string())?;
 
-    let cipher = XChaCha20Poly1305::new((&key).into());
+    let cipher = XChaCha20Poly1305::new((&*key).into());
     let ct = cipher
         .encrypt(
             (&nonce).into(),
             Payload {
                 msg: plaintext,
-                aad: b"elektrine-node-export-v1",
+                aad: EXPORT_VERSION.as_bytes(),
             },
         )
         .map_err(|_| "snapshot AEAD encryption failed".to_string())?;
 
     Ok(serde_json::json!({
-        "version": "elektrine-node-export-v1",
+        "version": EXPORT_VERSION,
         "cipher": "xchacha20poly1305",
+        "kdf": "argon2id",
+        "kdf_params": {
+            "m_cost_kib": EXPORT_ARGON2_M_COST_KIB,
+            "t_cost": EXPORT_ARGON2_T_COST,
+            "p_cost": EXPORT_ARGON2_P_COST
+        },
         "salt_b64": BASE64.encode(&salt),
         "nonce_b64": BASE64.encode(&nonce),
         "ciphertext_b64": BASE64.encode(&ct)
@@ -141,8 +157,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn export_snapshot_roundtrips_with_xchacha20poly1305() {
+    fn export_snapshot_roundtrips_with_argon2id_and_xchacha20poly1305() {
         let snap = encrypt_export_snapshot(b"{\"posts\":[]}", "correct-horse-battery").unwrap();
+        assert_eq!(snap["version"], EXPORT_VERSION);
+        assert_eq!(snap["kdf"], "argon2id");
+        assert_eq!(snap["kdf_params"]["m_cost_kib"], EXPORT_ARGON2_M_COST_KIB);
+        assert_eq!(snap["kdf_params"]["t_cost"], EXPORT_ARGON2_T_COST);
+        assert_eq!(snap["kdf_params"]["p_cost"], EXPORT_ARGON2_P_COST);
+
         let salt = BASE64
             .decode(snap["salt_b64"].as_str().unwrap().as_bytes())
             .unwrap();
@@ -153,22 +175,45 @@ mod tests {
             .decode(snap["ciphertext_b64"].as_str().unwrap().as_bytes())
             .unwrap();
 
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"elektrine-node-export-v1\0");
-        hasher.update(&salt);
-        hasher.update(b"correct-horse-battery");
-        let key = *hasher.finalize().as_bytes();
-        let cipher = XChaCha20Poly1305::new((&key).into());
+        let key = derive_argon2id_raw(
+            b"correct-horse-battery",
+            &salt,
+            EXPORT_ARGON2_M_COST_KIB,
+            EXPORT_ARGON2_T_COST,
+            EXPORT_ARGON2_P_COST,
+        )
+        .unwrap();
+        let cipher = XChaCha20Poly1305::new((&*key).into());
         let nonce_arr: [u8; 24] = nonce.try_into().unwrap();
         let pt = cipher
             .decrypt(
                 (&nonce_arr).into(),
                 Payload {
                     msg: &ct,
-                    aad: b"elektrine-node-export-v1",
+                    aad: EXPORT_VERSION.as_bytes(),
                 },
             )
             .unwrap();
         assert_eq!(pt, b"{\"posts\":[]}");
+
+        // Wrong passphrase must fail AEAD authentication.
+        let wrong_key = derive_argon2id_raw(
+            b"wrong-horse-battery!!",
+            &salt,
+            EXPORT_ARGON2_M_COST_KIB,
+            EXPORT_ARGON2_T_COST,
+            EXPORT_ARGON2_P_COST,
+        )
+        .unwrap();
+        let wrong_cipher = XChaCha20Poly1305::new((&*wrong_key).into());
+        assert!(wrong_cipher
+            .decrypt(
+                (&nonce_arr).into(),
+                Payload {
+                    msg: &ct,
+                    aad: EXPORT_VERSION.as_bytes(),
+                },
+            )
+            .is_err());
     }
 }

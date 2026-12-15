@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use data_encoding::HEXLOWER;
@@ -10,11 +10,14 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+const MAX_ADMIN_REPLAY_NONCES: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -218,15 +221,34 @@ where
         .map_err(|e| format!("failed to bind {listen_addr}: {e}"))?;
     let handler = Arc::new(handler);
     let ws_handler = Arc::new(ws_handler);
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     loop {
-        let (stream, _) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("accept error: {e}"))?;
+        let (mut stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => match e.kind() {
+                std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::WouldBlock => continue,
+                _ => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+        };
+        let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+            let resp = HttpResponse::json(
+                503,
+                &serde_json::json!({"ok": false, "error": "server_busy"}),
+            );
+            let _ = timeout(Duration::from_secs(1), write_http_response(&mut stream, &resp)).await;
+            continue;
+        };
         let handler = Arc::clone(&handler);
         let ws_handler = Arc::clone(&ws_handler);
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_connection(stream, handler, ws_handler).await;
         });
     }
@@ -369,18 +391,70 @@ async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Res
 
 pub const MAX_ADMIN_HMAC_SKEW_SECS: i64 = 300;
 
-/// Computes lowercase hex `HMAC-SHA256(token, "{timestamp}\n" || body)`.
-pub fn compute_admin_hmac_hex(token: &str, timestamp: i64, body: &[u8]) -> Option<String> {
+#[derive(Debug, Default)]
+pub struct AdminReplayCache {
+    seen: HashMap<String, i64>,
+}
+
+impl AdminReplayCache {
+    pub fn check_and_insert(&mut self, nonce: &str, now_unix: i64) -> bool {
+        self.seen
+            .retain(|_, ts| now_unix.abs_diff(*ts) <= MAX_ADMIN_HMAC_SKEW_SECS as u64);
+        if self.seen.contains_key(nonce) {
+            return false;
+        }
+        if self.seen.len() >= MAX_ADMIN_REPLAY_NONCES {
+            return false;
+        }
+        self.seen.insert(nonce.to_string(), now_unix);
+        true
+    }
+}
+
+fn global_admin_replay_cache() -> &'static Mutex<AdminReplayCache> {
+    static CACHE: OnceLock<Mutex<AdminReplayCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AdminReplayCache::default()))
+}
+
+/// Computes lowercase hex `HMAC-SHA256` binding `METHOD`, `path`, `timestamp`,
+/// optional `nonce`, and raw `body`.
+pub fn compute_admin_hmac_hex(
+    token: &str,
+    method: &str,
+    path: &str,
+    timestamp: i64,
+    nonce: Option<&str>,
+    body: &[u8],
+) -> Option<String> {
     let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).ok()?;
+    mac.update(method.to_ascii_uppercase().as_bytes());
+    mac.update(b"\n");
+    mac.update(path.as_bytes());
+    mac.update(b"\n");
     mac.update(timestamp.to_string().as_bytes());
     mac.update(b"\n");
+    if let Some(n) = nonce {
+        mac.update(n.as_bytes());
+        mac.update(b"\n");
+    }
     mac.update(body);
     Some(HEXLOWER.encode(&mac.finalize().into_bytes()))
 }
 
-/// Verifies constant-time bearer auth plus replay-resistant `X-Elektrine-Timestamp`
-/// (+/- 300s) and `X-Elektrine-Signature` (`HMAC-SHA256(token, ts || "\n" || body)`).
+/// Verifies constant-time bearer auth plus `X-Elektrine-Timestamp` (+/- 300s),
+/// optional `X-Elektrine-Nonce` (with fail-closed replay protection when present),
+/// and `X-Elektrine-Signature` bound to `METHOD`, `path`, `ts`, optional `nonce`,
+/// and raw `body`.
 pub fn verify_signed_admin_request(admin_token: &str, req: &HttpRequest, now_unix: i64) -> bool {
+    verify_signed_admin_request_with_cache(admin_token, req, now_unix, None)
+}
+
+pub fn verify_signed_admin_request_with_cache(
+    admin_token: &str,
+    req: &HttpRequest,
+    now_unix: i64,
+    replay_cache: Option<&Mutex<AdminReplayCache>>,
+) -> bool {
     if admin_token.is_empty() {
         return false;
     }
@@ -396,9 +470,22 @@ pub fn verify_signed_admin_request(admin_token: &str, req: &HttpRequest, now_uni
     let Ok(ts) = ts_str.trim().parse::<i64>() else {
         return false;
     };
-    if (now_unix - ts).abs() > MAX_ADMIN_HMAC_SKEW_SECS {
+    if now_unix.abs_diff(ts) > MAX_ADMIN_HMAC_SKEW_SECS as u64 {
         return false;
     }
+    let nonce = match req.header("x-elektrine-nonce") {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.len() < 8
+                || trimmed.len() > 128
+                || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return false;
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
     let Some(sig_hex) = req.header("x-elektrine-signature") else {
         return false;
     };
@@ -412,10 +499,27 @@ pub fn verify_signed_admin_request(admin_token: &str, req: &HttpRequest, now_uni
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(admin_token.as_bytes()) else {
         return false;
     };
+    mac.update(req.method.to_ascii_uppercase().as_bytes());
+    mac.update(b"\n");
+    mac.update(req.path.as_bytes());
+    mac.update(b"\n");
     mac.update(ts.to_string().as_bytes());
     mac.update(b"\n");
+    if let Some(n) = nonce {
+        mac.update(n.as_bytes());
+        mac.update(b"\n");
+    }
     mac.update(&req.body);
-    mac.verify_slice(&sig_bytes).is_ok()
+    if mac.verify_slice(&sig_bytes).is_err() {
+        return false;
+    }
+    if let (Some(n), Some(cache_lock)) = (nonce, replay_cache) {
+        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.check_and_insert(n, now_unix) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn verify_signed_admin_request_now(admin_token: &str, req: &HttpRequest) -> bool {
@@ -423,18 +527,27 @@ pub fn verify_signed_admin_request_now(admin_token: &str, req: &HttpRequest) -> 
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    verify_signed_admin_request(admin_token, req, now)
+    verify_signed_admin_request_with_cache(
+        admin_token,
+        req,
+        now,
+        Some(global_admin_replay_cache()),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn signed_req(token: &str, ts: i64, body: &[u8]) -> HttpRequest {
-        let sig = compute_admin_hmac_hex(token, ts, body).unwrap();
+    fn signed_req(token: &str, ts: i64, nonce: Option<&str>, body: &[u8]) -> HttpRequest {
+        let sig = compute_admin_hmac_hex(token, "POST", "/api/admin/theme", ts, nonce, body)
+            .unwrap();
         let mut headers = HashMap::new();
         headers.insert("authorization".to_string(), format!("Bearer {token}"));
         headers.insert("x-elektrine-timestamp".to_string(), ts.to_string());
+        if let Some(n) = nonce {
+            headers.insert("x-elektrine-nonce".to_string(), n.to_string());
+        }
         headers.insert("x-elektrine-signature".to_string(), sig);
         HttpRequest {
             method: "POST".to_string(),
@@ -446,29 +559,58 @@ mod tests {
     }
 
     #[test]
-    fn verify_signed_admin_request_enforces_hmac_and_freshness() {
+    fn verify_signed_admin_request_enforces_hmac_freshness_binding_and_nonce_replay() {
         let tok = "admin_secret_tok";
         let now = 1_770_000_000i64;
         let body = br##"{"preset":"obsidian","accent":"#ff6a24"}"##;
 
-        let ok_req = signed_req(tok, now - 10, body);
+        let ok_req = signed_req(tok, now - 10, None, body);
         assert!(verify_signed_admin_request(tok, &ok_req, now));
 
+        // C5: i64::MIN timestamp rejected cleanly without overflow panic.
+        let min_ts_req = signed_req(tok, i64::MIN, None, body);
+        assert!(!verify_signed_admin_request(tok, &min_ts_req, now));
+
         // Stale timestamp (> 300s) rejected.
-        let stale_req = signed_req(tok, now - 301, body);
+        let stale_req = signed_req(tok, now - 301, None, body);
         assert!(!verify_signed_admin_request(tok, &stale_req, now));
 
         // Future timestamp (> 300s) rejected.
-        let future_req = signed_req(tok, now + 301, body);
+        let future_req = signed_req(tok, now + 301, None, body);
         assert!(!verify_signed_admin_request(tok, &future_req, now));
 
+        // M14: Cross-endpoint or cross-method replay rejected.
+        let mut wrong_path = signed_req(tok, now, None, body);
+        wrong_path.path = "/_arblarg/api/admin/theme".to_string();
+        assert!(!verify_signed_admin_request(tok, &wrong_path, now));
+
+        let mut wrong_method = signed_req(tok, now, None, body);
+        wrong_method.method = "PUT".to_string();
+        assert!(!verify_signed_admin_request(tok, &wrong_method, now));
+
+        // M14: Nonce replay rejected (fail-closed).
+        let cache = Mutex::new(AdminReplayCache::default());
+        let nonce_req = signed_req(tok, now, Some("nonce-12345678"), body);
+        assert!(verify_signed_admin_request_with_cache(
+            tok,
+            &nonce_req,
+            now,
+            Some(&cache)
+        ));
+        assert!(!verify_signed_admin_request_with_cache(
+            tok,
+            &nonce_req,
+            now,
+            Some(&cache)
+        ));
+
         // Tampered body rejected.
-        let mut tampered = signed_req(tok, now, body);
+        let mut tampered = signed_req(tok, now, None, body);
         tampered.body = br#"{"preset":"brutalist"}"#.to_vec();
         assert!(!verify_signed_admin_request(tok, &tampered, now));
 
         // Missing signature header rejected even with valid bearer token.
-        let mut bearer_only = signed_req(tok, now, body);
+        let mut bearer_only = signed_req(tok, now, None, body);
         bearer_only.headers.remove("x-elektrine-signature");
         assert!(!verify_signed_admin_request(tok, &bearer_only, now));
 

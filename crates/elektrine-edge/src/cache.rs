@@ -88,8 +88,13 @@ impl EdgeResponseCache {
             {
                 return false;
             }
-            if lower == "vary" && val_lower.contains('*') {
-                return false;
+            if lower == "vary" {
+                for part in val_lower.split(',') {
+                    let token = part.trim();
+                    if !token.is_empty() && token != "accept-encoding" {
+                        return false;
+                    }
+                }
             }
         }
         true
@@ -221,5 +226,23 @@ mod tests {
         );
         let hit = cache.get(&key).expect("cache hit");
         assert_eq!(hit.body, b"cached-body");
+
+        // Vary rules: Accept-Encoding is keyed, any other Vary header disables caching.
+        assert!(EdgeResponseCache::is_cacheable_response(
+            200,
+            &[("Vary".to_string(), "Accept-Encoding".to_string())]
+        ));
+        assert!(!EdgeResponseCache::is_cacheable_response(
+            200,
+            &[("Vary".to_string(), "Accept-Encoding, Origin".to_string())]
+        ));
+        assert!(!EdgeResponseCache::is_cacheable_response(
+            200,
+            &[("Vary".to_string(), "Cookie".to_string())]
+        ));
+        assert!(!EdgeResponseCache::is_cacheable_response(
+            200,
+            &[("Vary".to_string(), "*".to_string())]
+        ));
     }
 }

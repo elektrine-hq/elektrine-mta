@@ -114,6 +114,33 @@ pub fn encode_base58btc(input: &[u8]) -> String {
     out
 }
 
+pub fn decode_base58btc(input: &str) -> Result<Vec<u8>, String> {
+    if input.is_empty() {
+        return Err("empty base58btc input".to_string());
+    }
+    let leading_ones = input.bytes().take_while(|&b| b == b'1').count();
+    let mut bytes: Vec<u8> = Vec::new();
+    for ch in input.bytes() {
+        let val = BASE58_ALPHABET
+            .iter()
+            .position(|&c| c == ch)
+            .ok_or_else(|| "invalid base58btc character".to_string())? as u32;
+        let mut carry = val;
+        for b in &mut bytes {
+            carry += (*b as u32) * 58;
+            *b = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            bytes.push((carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+    let mut out = vec![0u8; leading_ones];
+    out.extend(bytes.into_iter().rev());
+    Ok(out)
+}
+
 /// DAG-CBOR value supporting the exact subset required for ATProto records,
 /// MST nodes, signed commits, and CARv1 headers.
 #[derive(Debug, Clone)]

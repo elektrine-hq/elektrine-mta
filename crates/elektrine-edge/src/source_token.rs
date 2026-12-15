@@ -41,7 +41,7 @@ impl EdgeSourceHasher {
         epoch_secs: u64,
     ) -> Self {
         let mut ram_key = Zeroizing::new([0u8; 32]);
-        let _ = getrandom::fill(&mut *ram_key);
+        getrandom::fill(&mut *ram_key).expect("OS CSPRNG unavailable for EdgeSourceHasher key");
         Self {
             ram_key,
             site_hmac_secret,

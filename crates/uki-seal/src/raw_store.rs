@@ -16,8 +16,10 @@ use subtle::ConstantTimeEq;
 
 use crate::sev_snp::HardwareSealingKey;
 use crate::vault::{
-    VaultDomain, collect_allowlisted_files, decrypt_payload_with_key_domain_and_seq,
-    encrypt_payload_with_key_domain_and_seq, unseal_bytes_to_directory_with_key_domain_and_seq,
+    BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT, VaultDomain, collect_allowlisted_files,
+    decrypt_payload_with_key_domain_seq_and_binding,
+    encrypt_payload_with_key_domain_seq_and_binding, peek_vault_binding_mode,
+    unseal_bytes_to_directory_with_key_domain_seq_and_binding,
 };
 
 pub const RAW_SUPER_MAGIC: &[u8; 8] = b"ELKRAW01";
@@ -314,6 +316,22 @@ pub fn seal_directory_to_raw_store(
     hw: &HardwareSealingKey,
     domain: VaultDomain,
 ) -> Result<(usize, u64), String> {
+    seal_directory_to_raw_store_with_binding(
+        src_dir,
+        device,
+        hw,
+        domain,
+        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT,
+    )
+}
+
+pub fn seal_directory_to_raw_store_with_binding(
+    src_dir: &Path,
+    device: &Path,
+    hw: &HardwareSealingKey,
+    domain: VaultDomain,
+    binding_mode: u8,
+) -> Result<(usize, u64), String> {
     probe_raw_store(device)?;
     let payload = collect_allowlisted_files(src_dir)?;
     let count = payload.files.len();
@@ -329,7 +347,13 @@ pub fn seal_directory_to_raw_store(
     // authenticated payload so a hostile hypervisor cannot bypass `--min-seq` by
     // copying an older ELKUKI01 ciphertext into an ELKSLT01 frame with a forged
     // higher outer sequence number and recomputed unkeyed BLAKE3 checksum.
-    let sealed_bytes = encrypt_payload_with_key_domain_and_seq(&payload, hw, domain, Some(seq))?;
+    let sealed_bytes = encrypt_payload_with_key_domain_seq_and_binding(
+        &payload,
+        hw,
+        domain,
+        Some(seq),
+        binding_mode,
+    )?;
     write_half_frame(&mut f, target_off, domain, seq, &sealed_bytes)?;
     drop(f);
 
@@ -341,7 +365,14 @@ pub fn seal_directory_to_raw_store(
             "raw store verification seq mismatch: wrote {seq}, read {read_seq}"
         ));
     }
-    let verified = decrypt_payload_with_key_domain_and_seq(read_bytes, hw, domain, Some(seq), true)?;
+    let verified = decrypt_payload_with_key_domain_seq_and_binding(
+        read_bytes,
+        hw,
+        domain,
+        Some(seq),
+        true,
+        binding_mode,
+    )?;
     if verified.files.len() != count {
         return Err(format!(
             "raw store verification file count mismatch: sealed {count}, read {}",
@@ -349,6 +380,11 @@ pub fn seal_directory_to_raw_store(
         ));
     }
     Ok((count, seq))
+}
+
+pub fn peek_raw_store_binding_mode(device: &Path, domain: VaultDomain) -> Result<u8, String> {
+    let candidates = read_raw_vault_candidates(device, domain)?;
+    peek_vault_binding_mode(&candidates[0].1)
 }
 
 pub fn unseal_from_raw_store(
@@ -367,6 +403,24 @@ pub fn unseal_from_raw_store_with_min_seq(
     domain: VaultDomain,
     min_seq: Option<u64>,
 ) -> Result<(usize, u64), String> {
+    unseal_from_raw_store_with_min_seq_and_binding(
+        device,
+        dest_dir,
+        hw,
+        domain,
+        min_seq,
+        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT,
+    )
+}
+
+pub fn unseal_from_raw_store_with_min_seq_and_binding(
+    device: &Path,
+    dest_dir: &Path,
+    hw: &HardwareSealingKey,
+    domain: VaultDomain,
+    min_seq: Option<u64>,
+    expected_binding_mode: u8,
+) -> Result<(usize, u64), String> {
     let candidates = read_raw_vault_candidates(device, domain)?;
     // `read_raw_vault_candidates` already rejected torn/corrupt half-slots via
     // BLAKE3 and sorted intact frames highest-sequence first. Only decrypt the
@@ -383,13 +437,14 @@ pub fn unseal_from_raw_store_with_min_seq(
             domain.as_str()
         ));
     }
-    let count = unseal_bytes_to_directory_with_key_domain_and_seq(
+    let count = unseal_bytes_to_directory_with_key_domain_seq_and_binding(
         bytes,
         dest_dir,
         hw,
         domain,
         Some(*seq),
         min_seq.is_some(),
+        expected_binding_mode,
     )
     .map_err(|err| {
         format!(
@@ -415,25 +470,29 @@ pub fn write_seq_file(path: &Path, seq: u64) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating parent dir {}: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut rand_bytes = [0u8; 8];
+    getrandom::fill(&mut rand_bytes).map_err(|e| format!("getrandom failed: {e}"))?;
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        data_encoding::HEXLOWER.encode(&rand_bytes)
+    ));
     let content = format!("{seq}\n");
     {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW).mode(0o644);
+        }
+        let mut f = opts
             .open(&tmp)
             .map_err(|e| format!("failed creating {}: {e}", tmp.display()))?;
         f.write_all(content.as_bytes())
             .map_err(|e| format!("failed writing {}: {e}", tmp.display()))?;
         f.sync_all()
             .map_err(|e| format!("failed syncing {}: {e}", tmp.display()))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
-            .map_err(|e| format!("failed setting mode on {}: {e}", tmp.display()))?;
     }
     std::fs::rename(&tmp, path)
         .map_err(|e| format!("failed renaming {} -> {}: {e}", tmp.display(), path.display()))?;
@@ -837,6 +896,77 @@ mod tests {
             network_units: vec![],
         };
         assert!(write_raw_meta(&img, &bad_meta).is_err());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn raw_store_caddy_cache_upgrade_wrap_roundtrip_across_uki_measurements() {
+        use crate::vault::{
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP, derive_wrapped_hardware_sealing_key,
+        };
+
+        let img = make_raw_backing_file("caddy-upgrade-wrap");
+        let root = img.parent().unwrap();
+        init_raw_store(&img, false).unwrap();
+
+        let src = root.join("src");
+        fs::create_dir_all(src.join("run/caddy/certificates/acme")).unwrap();
+        fs::write(
+            src.join("run/caddy/certificates/acme/elektrine.com.crt"),
+            b"LEAF-CERT",
+        )
+        .unwrap();
+
+        let chip_old = HardwareSealingKey {
+            key: zeroize::Zeroizing::new([0x55u8; 32]),
+            measurement: [0x11u8; 48],
+        };
+        let chip_new = HardwareSealingKey {
+            key: zeroize::Zeroizing::new([0x55u8; 32]),
+            measurement: [0x22u8; 48],
+        };
+        let wrap_secret = b"ess_host_secret_0123456789abcdef";
+        let wrapped_old = derive_wrapped_hardware_sealing_key(&chip_old, wrap_secret).unwrap();
+        let wrapped_new = derive_wrapped_hardware_sealing_key(&chip_new, wrap_secret).unwrap();
+
+        let (count, seq) = seal_directory_to_raw_store_with_binding(
+            &src,
+            &img,
+            &wrapped_old,
+            VaultDomain::CaddyCache,
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(seq, 1);
+        assert_eq!(
+            peek_raw_store_binding_mode(&img, VaultDomain::CaddyCache).unwrap(),
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP
+        );
+
+        let dest = root.join("dest_new_uki");
+        let (unsealed_count, unsealed_seq) = unseal_from_raw_store_with_min_seq_and_binding(
+            &img,
+            &dest,
+            &wrapped_new,
+            VaultDomain::CaddyCache,
+            None,
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+        )
+        .unwrap();
+        assert_eq!(unsealed_count, 1);
+        assert_eq!(unsealed_seq, 1);
+        assert_eq!(
+            fs::read(dest.join("run/caddy/certificates/acme/elektrine.com.crt")).unwrap(),
+            b"LEAF-CERT"
+        );
+
+        // Measurement-bound unseal against the BINDING=2 slot must fail closed.
+        assert!(
+            unseal_from_raw_store(&img, &root.join("dest_wrong_mode"), &wrapped_new, VaultDomain::CaddyCache)
+                .is_err()
+        );
 
         let _ = fs::remove_dir_all(root);
     }

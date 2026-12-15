@@ -836,25 +836,43 @@ fn decode_chunked_prefix(raw: &[u8], max_bytes: usize) -> Vec<u8> {
         let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
             break;
         };
-        let line_end = pos + rel_end;
+        let Some(line_end) = pos.checked_add(rel_end) else {
+            break;
+        };
         let Ok(line) = std::str::from_utf8(&raw[pos..line_end]) else {
             break;
         };
         let size_hex = line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            break;
+        }
         let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
             break;
         };
-        pos = line_end + 2;
+        let Some(data_start) = line_end.checked_add(2) else {
+            break;
+        };
+        pos = data_start;
         if chunk_len == 0 {
             break;
         }
         let available = raw.len().saturating_sub(pos);
-        let copy_len = chunk_len.min(available).min(max_bytes - out.len());
+        let remaining_cap = max_bytes.saturating_sub(out.len());
+        let copy_len = chunk_len.min(available).min(remaining_cap);
         out.extend_from_slice(&raw[pos..pos + copy_len]);
-        if available < chunk_len + 2 {
+        if out.len() >= max_bytes {
             break;
         }
-        pos += chunk_len + 2;
+        let Some(chunk_with_crlf) = chunk_len.checked_add(2) else {
+            break;
+        };
+        if available < chunk_with_crlf {
+            break;
+        }
+        let Some(next_pos) = pos.checked_add(chunk_with_crlf) else {
+            break;
+        };
+        pos = next_pos;
     }
     out
 }
@@ -1652,5 +1670,14 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, UnfurlError::ForbiddenHost);
+    }
+
+    #[test]
+    fn decode_chunked_prefix_handles_usize_max_chunk_size_without_overflow() {
+        let out = decode_chunked_prefix(b"ffffffffffffffff\r\nhello\r\n0\r\n\r\n", 1024);
+        assert_eq!(out, b"hello\r\n0\r\n\r\n");
+        let capped = decode_chunked_prefix(b"ffffffffffffffff\r\nhello world", 5);
+        assert_eq!(capped, b"hello");
+        assert!(decode_chunked_prefix(b"+5\r\nhello\r\n0\r\n\r\n", 1024).is_empty());
     }
 }

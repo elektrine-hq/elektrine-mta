@@ -145,7 +145,8 @@ impl SmtpFloodGuard {
         enforce_loopback: bool,
     ) -> Self {
         let mut salt = Zeroizing::new([0u8; 32]);
-        let _ = getrandom::fill(&mut salt[..]);
+        getrandom::fill(&mut salt[..])
+            .expect("OS CSPRNG unavailable for SmtpFloodGuard subnet salt");
         Self {
             global_connections: Arc::new(tokio::sync::Semaphore::new(max_connections.max(1))),
             data_streams: Arc::new(tokio::sync::Semaphore::new(max_concurrent_data.max(1))),

@@ -153,7 +153,7 @@ pub fn extract_uri_domains(body_text: &str) -> Vec<String> {
         } else if rest.starts_with("http://") {
             7
         } else {
-            i += 1;
+            i += rest.chars().next().map_or(1, char::len_utf8);
             continue;
         };
 
@@ -168,7 +168,12 @@ pub fn extract_uri_domains(body_text: &str) -> Vec<String> {
         if is_queryable_public_domain(host) && seen.insert(host.to_string()) {
             out.push(host.to_string());
         }
-        i += scheme_len + host_end.max(1);
+        let advance = if host_end > 0 {
+            host_end
+        } else {
+            after.chars().next().map_or(1, char::len_utf8)
+        };
+        i += scheme_len + advance;
     }
 
     out
@@ -341,5 +346,19 @@ mod tests {
                     and https://example.test/ok and https://PHISH.EVIL-DOMAIN.NET/dup";
         let doms = extract_uri_domains(body);
         assert_eq!(doms, vec!["phish.evil-domain.net".to_string()]);
+    }
+
+    #[test]
+    fn extracts_uri_domains_safely_around_multibyte_utf8() {
+        let body = "🚀 café 日本語 https://phish.evil-domain.net/login 日本語 http://🚨/x \
+                    €€€ https://second.example-site.org/path";
+        let doms = extract_uri_domains(body);
+        assert_eq!(
+            doms,
+            vec![
+                "phish.evil-domain.net".to_string(),
+                "second.example-site.org".to_string(),
+            ]
+        );
     }
 }

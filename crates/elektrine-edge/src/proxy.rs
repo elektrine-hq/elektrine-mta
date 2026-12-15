@@ -1362,118 +1362,235 @@ async fn handle_ohttp_request(
     } else if let Ok(Some((origin, rules_snapshot))) =
         lookup_origin_and_rules(&state.origins, &inner.authority)
     {
-        let rule_blocked = if !rules_snapshot.is_empty() {
-            match evaluate_rules(
-                &rules_snapshot,
-                &state.rate_limiter,
-                &inner.authority,
-                &inner.method,
-                &inner.path,
-                source_token,
-                now,
-            ) {
-                RuleOutcome::Redirect { status, location } => Some(BhttpResponse {
-                    status,
-                    headers: vec![
-                        ("location".to_string(), location),
-                        ("cache-control".to_string(), "no-store".to_string()),
-                    ],
-                    body: Vec::new(),
-                }),
-                RuleOutcome::Deny { status, message } => Some(BhttpResponse {
-                    status,
-                    headers: vec![("content-type".to_string(), "text/plain".to_string())],
-                    body: message.as_bytes().to_vec(),
-                }),
-                RuleOutcome::RateLimited { retry_after_secs } => Some(BhttpResponse {
-                    status: 429,
-                    headers: vec![
-                        ("content-type".to_string(), "text/plain".to_string()),
-                        ("retry-after".to_string(), retry_after_secs.to_string()),
-                    ],
-                    body: b"Too Many Requests\n".to_vec(),
-                }),
-                RuleOutcome::Allow { .. } => None,
-            }
-        } else {
-            None
-        };
-
-        if let Some(blocked_resp) = rule_blocked {
-            blocked_resp
-        } else if origin.origin_type == "public" {
-            let host = origin.origin_host.as_deref().unwrap_or(&origin.host);
-            let scheme = origin.origin_scheme.as_deref().unwrap_or("https");
-            let port = origin
-                .origin_port
-                .unwrap_or(if scheme == "http" { 80 } else { 443 });
-            let sni_host = origin.origin_host_header.as_deref().unwrap_or(host);
-            let stripped = strip_client_ip_headers(&inner.headers);
-            let tls = if origin.origin_tls_verify {
-                &state.tls_connector
-            } else {
-                &state.insecure_tls_connector
-            };
-            match dial_public_and_forward_bhttp(
-                state,
-                tls,
-                scheme,
-                host,
-                port,
-                sni_host,
-                &inner.method,
-                &inner.path,
-                sni_host,
-                &stripped,
-                &inner.body,
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => BhttpResponse {
-                    status: 502,
-                    headers: vec![],
-                    body: b"Upstream unreachable".to_vec(),
-                },
-            }
-        } else if let Some(ref upstream) = state.default_ohttp_upstream {
-            let stripped = strip_client_ip_headers(&inner.headers);
-            match forward_http(
-                &state.tls_connector,
-                upstream,
-                &inner.method,
-                &inner.path,
-                &inner.authority,
-                &stripped,
-                &inner.body,
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => BhttpResponse {
-                    status: 502,
-                    headers: vec![],
-                    body: b"Upstream unreachable".to_vec(),
-                },
-            }
-        } else {
+        if origin.mode == "blind_l4" {
             BhttpResponse {
-                status: 502,
-                headers: vec![],
-                body: b"Missing tunnel upstream".to_vec(),
+                status: 421,
+                headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                body: b"Misdirected Request\n".to_vec(),
+            }
+        } else {
+            let (rule_blocked, force_gate) = if !rules_snapshot.is_empty() {
+                match evaluate_rules(
+                    &rules_snapshot,
+                    &state.rate_limiter,
+                    &inner.authority,
+                    &inner.method,
+                    &inner.path,
+                    source_token,
+                    now,
+                ) {
+                    RuleOutcome::Redirect { status, location } => (
+                        Some(BhttpResponse {
+                            status,
+                            headers: vec![
+                                ("location".to_string(), location),
+                                ("cache-control".to_string(), "no-store".to_string()),
+                            ],
+                            body: Vec::new(),
+                        }),
+                        false,
+                    ),
+                    RuleOutcome::Deny { status, message } => (
+                        Some(BhttpResponse {
+                            status,
+                            headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                            body: message.as_bytes().to_vec(),
+                        }),
+                        false,
+                    ),
+                    RuleOutcome::RateLimited { retry_after_secs } => (
+                        Some(BhttpResponse {
+                            status: 429,
+                            headers: vec![
+                                ("content-type".to_string(), "text/plain".to_string()),
+                                ("retry-after".to_string(), retry_after_secs.to_string()),
+                            ],
+                            body: b"Too Many Requests\n".to_vec(),
+                        }),
+                        false,
+                    ),
+                    RuleOutcome::Allow {
+                        force_atomine_gate, ..
+                    } => (None, force_atomine_gate),
+                }
+            } else {
+                (None, false)
+            };
+
+            let mut consumed_edge_auth = false;
+            let gate_blocked = if rule_blocked.is_none()
+                && matches!(origin.origin_type.as_str(), "public" | "platform")
+                && state.atomine_gate_enabled
+                && (origin.atomine_gate || force_gate)
+                && !is_atomine_exempt(&inner.path, &inner.headers)
+            {
+                let ua = first_header(&inner.headers, "user-agent").unwrap_or("");
+                match evaluate_atomine_gate(state, &inner.authority, ua, &inner.headers, now) {
+                    AtomineGateVerdict::Pass {
+                        consumed_edge_auth: consumed,
+                    } => {
+                        consumed_edge_auth = consumed;
+                        state
+                            .metrics
+                            .atomine_passed
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        None
+                    }
+                    AtomineGateVerdict::RlnSlashed {
+                        slashed_commitment_hex,
+                    } => {
+                        state
+                            .metrics
+                            .atomine_blocked
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let body = serde_json::json!({
+                            "error": "rln_slashed",
+                            "slashed_commitment_hex": slashed_commitment_hex,
+                        })
+                        .to_string();
+                        Some(BhttpResponse {
+                            status: 403,
+                            headers: vec![
+                                ("content-type".to_string(), "application/json".to_string()),
+                                ("cache-control".to_string(), "no-store".to_string()),
+                            ],
+                            body: body.into_bytes(),
+                        })
+                    }
+                    AtomineGateVerdict::RlnRejected { reason } => {
+                        state
+                            .metrics
+                            .atomine_blocked
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let body = serde_json::json!({
+                            "error": "rln_rejected",
+                            "reason": reason,
+                        })
+                        .to_string();
+                        Some(BhttpResponse {
+                            status: 403,
+                            headers: vec![
+                                ("content-type".to_string(), "application/json".to_string()),
+                                ("cache-control".to_string(), "no-store".to_string()),
+                            ],
+                            body: body.into_bytes(),
+                        })
+                    }
+                    AtomineGateVerdict::Challenge { pp_first_b64, .. } => {
+                        state
+                            .metrics
+                            .atomine_blocked
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let mut hdrs = vec![
+                            ("content-type".to_string(), "text/plain".to_string()),
+                            ("cache-control".to_string(), "no-store".to_string()),
+                        ];
+                        if let Some(key_b64) = pp_first_b64.as_deref() {
+                            hdrs.push((
+                                "www-authenticate".to_string(),
+                                build_www_authenticate_header(&inner.authority, key_b64),
+                            ));
+                        }
+                        Some(BhttpResponse {
+                            status: 403,
+                            headers: hdrs,
+                            body: b"Verification Failed\n".to_vec(),
+                        })
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(blocked_resp) = rule_blocked.or(gate_blocked) {
+                blocked_resp
+            } else if origin.origin_type == "public" {
+                let host = origin.origin_host.as_deref().unwrap_or(&origin.host);
+                let scheme = origin.origin_scheme.as_deref().unwrap_or("https");
+                let port = origin
+                    .origin_port
+                    .unwrap_or(if scheme == "http" { 80 } else { 443 });
+                let forward_host = origin
+                    .origin_host_header
+                    .as_deref()
+                    .filter(|h| !h.trim().is_empty() && !h.starts_with("*."))
+                    .unwrap_or(&inner.authority);
+                let sni_host = origin
+                    .origin_host_header
+                    .as_deref()
+                    .filter(|h| {
+                        h.parse::<IpAddr>().is_err() && !h.trim().is_empty() && !h.starts_with("*.")
+                    })
+                    .unwrap_or(host);
+                let scrubbed =
+                    prepare_ohttp_upstream_headers(&inner.headers, consumed_edge_auth, true);
+                let tls = if origin.origin_tls_verify {
+                    &state.tls_connector
+                } else {
+                    &state.insecure_tls_connector
+                };
+                match dial_public_and_forward_bhttp(
+                    state,
+                    tls,
+                    scheme,
+                    host,
+                    port,
+                    sni_host,
+                    &inner.method,
+                    &inner.path,
+                    forward_host,
+                    &scrubbed,
+                    &inner.body,
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => BhttpResponse {
+                        status: 502,
+                        headers: vec![],
+                        body: b"Upstream unreachable".to_vec(),
+                    },
+                }
+            } else if let Some(ref upstream) = state.default_ohttp_upstream {
+                let scrubbed =
+                    prepare_ohttp_upstream_headers(&inner.headers, consumed_edge_auth, true);
+                match forward_http(
+                    &state.tls_connector,
+                    upstream,
+                    &inner.method,
+                    &inner.path,
+                    &inner.authority,
+                    &scrubbed,
+                    &inner.body,
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => BhttpResponse {
+                        status: 502,
+                        headers: vec![],
+                        body: b"Upstream unreachable".to_vec(),
+                    },
+                }
+            } else {
+                BhttpResponse {
+                    status: 502,
+                    headers: vec![],
+                    body: b"Missing tunnel upstream".to_vec(),
+                }
             }
         }
     } else if let Some(ref upstream) = state.default_ohttp_upstream
         && is_allowed_default_ohttp_authority(&inner.authority, upstream)
     {
-        let stripped = strip_client_ip_headers(&inner.headers);
+        let scrubbed = prepare_ohttp_upstream_headers(&inner.headers, false, true);
         match forward_http(
             &state.tls_connector,
             upstream,
             &inner.method,
             &inner.path,
             &inner.authority,
-            &stripped,
+            &scrubbed,
             &inner.body,
         )
         .await
@@ -1702,169 +1819,104 @@ async fn proxy_http_stream(
         && (origin.atomine_gate || force_gate)
         && !is_atomine_exempt(&head.path, &head.headers)
     {
-        let cookie_hdr = join_headers(&head.headers, "cookie", "; ");
-        let auth_hdr = first_header(&head.headers, "authorization").unwrap_or("");
-        let (shared_secret, pp_keys, pp_first_b64, rln_keys, wasm_integrity_json) =
-            match state.origins.read() {
-                Ok(t) => (
-                    t.atomine_secret().copied(),
-                    t.privacy_pass_keys().clone(),
-                    t.first_privacy_pass_key_b64url().map(str::to_string),
-                    t.attested_rln_keys().clone(),
-                    t.wasm_integrity_json().map(str::to_string),
-                ),
-                Err(_) => (None, Default::default(), None, Default::default(), None),
-            };
-        let privacy_pass_ok = !auth_hdr.is_empty()
-            && state
-                .privacy_pass
-                .verify_authorization_header(auth_hdr, host, &pp_keys);
-        let is_explicit_rln_scheme = {
-            let t = auth_hdr.trim_start();
-            t.len() >= 12 && t[..12].eq_ignore_ascii_case("attestedrln ")
-        };
-        let attested_rln_ok = if !privacy_pass_ok && is_explicit_rln_scheme {
-            match state
-                .attested_rln
-                .verify_authorization_header(auth_hdr, host, &rln_keys, now)
-            {
-                EdgeRlnOutcome::Allowed { .. } => true,
-                EdgeRlnOutcome::Slashed {
-                    recovered_secret_hex,
-                    slashed_commitment_hex,
-                    ..
-                } => {
-                    if let Some(cp_url) = state.control_plane_url.clone() {
-                        let tls = state.tls_connector.clone();
-                        let secret_hex = recovered_secret_hex;
-                        let commitment_hex = slashed_commitment_hex.clone();
-                        tokio::spawn(async move {
-                            let host_header = cp_url
-                                .split_once("://")
-                                .map(|(_, r)| r.split('/').next().unwrap_or("elektrine.com"))
-                                .unwrap_or("elektrine.com")
-                                .to_string();
-                            let payload = serde_json::json!({
-                                "secret_hex": secret_hex,
-                                "commitment_hex": commitment_hex,
-                            });
-                            let body = serde_json::to_vec(&payload).unwrap_or_default();
-                            let headers = vec![(
-                                "content-type".to_string(),
-                                "application/json".to_string(),
-                            )];
-                            let _ = timeout(
-                                Duration::from_secs(5),
-                                forward_http(
-                                    &tls,
-                                    cp_url.trim_end_matches('/'),
-                                    "POST",
-                                    "/api/atomine/rln/slash",
-                                    &host_header,
-                                    &headers,
-                                    &body,
-                                ),
-                            )
-                            .await;
-                        });
+        match evaluate_atomine_gate(state, host, ua, &head.headers, now) {
+            AtomineGateVerdict::Pass {
+                consumed_edge_auth: consumed,
+            } => {
+                consumed_edge_auth = consumed;
+                state
+                    .metrics
+                    .atomine_passed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            AtomineGateVerdict::RlnSlashed {
+                slashed_commitment_hex,
+            } => {
+                state
+                    .metrics
+                    .atomine_blocked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let resp_body = serde_json::json!({
+                    "error": "rln_slashed",
+                    "slashed_commitment_hex": slashed_commitment_hex,
+                })
+                .to_string();
+                state.metrics.record_response(403, resp_body.len());
+                return write_http_response(
+                    client,
+                    403,
+                    "application/json",
+                    resp_body.as_bytes(),
+                )
+                .await;
+            }
+            AtomineGateVerdict::RlnRejected { reason } => {
+                state
+                    .metrics
+                    .atomine_blocked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let resp_body = serde_json::json!({
+                    "error": "rln_rejected",
+                    "reason": reason,
+                })
+                .to_string();
+                state.metrics.record_response(403, resp_body.len());
+                return write_http_response(
+                    client,
+                    403,
+                    "application/json",
+                    resp_body.as_bytes(),
+                )
+                .await;
+            }
+            AtomineGateVerdict::Challenge {
+                pp_first_b64,
+                shared_secret,
+                wasm_integrity_json,
+            } => {
+                if head.method == "GET" || head.method == "HEAD" {
+                    state
+                        .metrics
+                        .atomine_issued
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.metrics.record_response(200, 0);
+                    let chal = state.atomine_gate.issue_challenge_with_key(
+                        host,
+                        ua,
+                        now,
+                        shared_secret.as_ref(),
+                    );
+                    let html = state.atomine_gate.render_challenge_html_with_meta(
+                        host,
+                        &head.path,
+                        &chal,
+                        wasm_integrity_json.as_deref(),
+                    );
+                    let www_auth_hdr = match pp_first_b64.as_deref() {
+                        Some(key_b64) => format!(
+                            "WWW-Authenticate: {}\r\n",
+                            build_www_authenticate_header(host, key_b64)
+                        ),
+                        None => String::new(),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{www_auth_hdr}Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        html.len()
+                    );
+                    client.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+                    if head.method != "HEAD" {
+                        client.write_all(&html).await.map_err(|_| ())?;
                     }
-                    state
-                        .metrics
-                        .atomine_blocked
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let resp_body = serde_json::json!({
-                        "error": "rln_slashed",
-                        "slashed_commitment_hex": slashed_commitment_hex,
-                    })
-                    .to_string();
-                    state.metrics.record_response(403, resp_body.len());
-                    return write_http_response(
-                        client,
-                        403,
-                        "application/json",
-                        resp_body.as_bytes(),
-                    )
-                    .await;
+                    return client.flush().await.map_err(|_| ());
                 }
-                EdgeRlnOutcome::Rejected(reason) => {
-                    state
-                        .metrics
-                        .atomine_blocked
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let resp_body = serde_json::json!({
-                        "error": "rln_rejected",
-                        "reason": reason,
-                    })
-                    .to_string();
-                    state.metrics.record_response(403, resp_body.len());
-                    return write_http_response(
-                        client,
-                        403,
-                        "application/json",
-                        resp_body.as_bytes(),
-                    )
+                state
+                    .metrics
+                    .atomine_blocked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.metrics.record_response(403, 20);
+                return write_http_response(client, 403, "text/plain", b"Verification Failed\n")
                     .await;
-                }
             }
-        } else {
-            false
-        };
-        if privacy_pass_ok
-            || attested_rln_ok
-            || state.atomine_gate.verify_clearance_cookie_with_key(
-                host,
-                ua,
-                &cookie_hdr,
-                now,
-                shared_secret.as_ref(),
-            )
-        {
-            consumed_edge_auth = privacy_pass_ok || attested_rln_ok;
-            state
-                .metrics
-                .atomine_passed
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else if head.method == "GET" || head.method == "HEAD" {
-            state
-                .metrics
-                .atomine_issued
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            state.metrics.record_response(200, 0);
-            let chal = state.atomine_gate.issue_challenge_with_key(
-                host,
-                ua,
-                now,
-                shared_secret.as_ref(),
-            );
-            let html = state.atomine_gate.render_challenge_html_with_meta(
-                host,
-                &head.path,
-                &chal,
-                wasm_integrity_json.as_deref(),
-            );
-            let www_auth_hdr = match pp_first_b64.as_deref() {
-                Some(key_b64) => format!(
-                    "WWW-Authenticate: {}\r\n",
-                    build_www_authenticate_header(host, key_b64)
-                ),
-                None => String::new(),
-            };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{www_auth_hdr}Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                html.len()
-            );
-            client.write_all(resp.as_bytes()).await.map_err(|_| ())?;
-            if head.method != "HEAD" {
-                client.write_all(&html).await.map_err(|_| ())?;
-            }
-            return client.flush().await.map_err(|_| ());
-        } else {
-            state
-                .metrics
-                .atomine_blocked
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            state.metrics.record_response(403, 20);
-            return write_http_response(client, 403, "text/plain", b"Verification Failed\n").await;
         }
     }
 
@@ -1919,19 +1971,7 @@ async fn proxy_http_stream(
     };
 
     let upstream_headers: Vec<(String, String)> = if consumed_edge_auth {
-        head.headers
-            .iter()
-            .filter(|(k, v)| {
-                if !k.eq_ignore_ascii_case("authorization") {
-                    return true;
-                }
-                let trimmed = v.trim_start();
-                let is_pp = trimmed.len() >= 13 && trimmed[..13].eq_ignore_ascii_case("privatetoken ");
-                let is_rln = trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("attestedrln ");
-                !(is_pp || is_rln)
-            })
-            .cloned()
-            .collect()
+        strip_consumed_edge_auth_headers(&head.headers)
     } else {
         head.headers.clone()
     };
@@ -1999,6 +2039,7 @@ async fn proxy_http_stream(
         || (100..200).contains(&status);
 
     let cache_miss_hdr = cache_lookup_key.is_some();
+    let mut initial_body = resp_leftover;
     if head.method == "GET"
         && let Some((ref cache_key, ttl_seconds)) = cache_lookup_key
         && !bodyless
@@ -2007,29 +2048,35 @@ async fn proxy_http_stream(
     {
         let content_len_opt = first_header(&resp_headers, "content-length")
             .and_then(|v| v.trim().parse::<usize>().ok());
-        if content_len_opt.is_none_or(|len| len <= MAX_CACHE_ENTRY_BYTES)
-            && let Some(full_body) =
-                try_buffer_for_cache(&mut upstream, &resp_leftover, state.stream_idle_timeout).await?
-        {
-            state.cache.put(
-                cache_key.clone(),
-                status,
-                reason.clone(),
-                resp_headers.clone(),
-                full_body.clone(),
-                ttl_seconds,
-            );
-            return write_proxied_head_and_body(
-                client,
-                state,
-                status,
-                &reason,
-                &resp_headers,
-                &rewrites.response,
-                Some("MISS"),
-                &full_body,
-            )
-            .await;
+        if content_len_opt.is_none_or(|len| len <= MAX_CACHE_ENTRY_BYTES) {
+            match try_buffer_for_cache(&mut upstream, &initial_body, state.stream_idle_timeout)
+                .await?
+            {
+                CacheBufferOutcome::Complete(full_body) => {
+                    state.cache.put(
+                        cache_key.clone(),
+                        status,
+                        reason.clone(),
+                        resp_headers.clone(),
+                        full_body.clone(),
+                        ttl_seconds,
+                    );
+                    return write_proxied_head_and_body(
+                        client,
+                        state,
+                        status,
+                        &reason,
+                        &resp_headers,
+                        &rewrites.response,
+                        Some("MISS"),
+                        &full_body,
+                    )
+                    .await;
+                }
+                CacheBufferOutcome::Overflow(buffered) => {
+                    initial_body = buffered;
+                }
+            }
         }
     }
 
@@ -2047,9 +2094,9 @@ async fn proxy_http_stream(
 
     let mut forwarded_bytes = 0usize;
     if !bodyless {
-        if !resp_leftover.is_empty() {
-            forwarded_bytes = forwarded_bytes.saturating_add(resp_leftover.len());
-            if timeout(state.stream_idle_timeout, client.write_all(&resp_leftover))
+        if !initial_body.is_empty() {
+            forwarded_bytes = forwarded_bytes.saturating_add(initial_body.len());
+            if timeout(state.stream_idle_timeout, client.write_all(&initial_body))
                 .await
                 .is_err()
             {
@@ -2067,13 +2114,18 @@ async fn proxy_http_stream(
     client.flush().await.map_err(|_| ())
 }
 
+enum CacheBufferOutcome {
+    Complete(Vec<u8>),
+    Overflow(Vec<u8>),
+}
+
 async fn try_buffer_for_cache(
     upstream: &mut UpstreamStream,
     leftover: &[u8],
     idle_timeout: Duration,
-) -> Result<Option<Vec<u8>>, ()> {
+) -> Result<CacheBufferOutcome, ()> {
     if leftover.len() > MAX_CACHE_ENTRY_BYTES {
-        return Ok(None);
+        return Ok(CacheBufferOutcome::Overflow(leftover.to_vec()));
     }
     let mut body = Vec::with_capacity(leftover.len().min(64 * 1024));
     body.extend_from_slice(leftover);
@@ -2084,12 +2136,12 @@ async fn try_buffer_for_cache(
             .map_err(|_| ())?
             .map_err(|_| ())?;
         if n == 0 {
-            return Ok(Some(body));
-        }
-        if body.len() + n > MAX_CACHE_ENTRY_BYTES {
-            return Ok(None);
+            return Ok(CacheBufferOutcome::Complete(body));
         }
         body.extend_from_slice(&chunk[..n]);
+        if body.len() > MAX_CACHE_ENTRY_BYTES {
+            return Ok(CacheBufferOutcome::Overflow(body));
+        }
     }
 }
 
@@ -2257,7 +2309,7 @@ async fn connect_origin_upstream(
         let sni_host = origin
             .origin_host_header
             .as_deref()
-            .filter(|h| h.parse::<IpAddr>().is_err() && !h.trim().is_empty())
+            .filter(|h| h.parse::<IpAddr>().is_err() && !h.trim().is_empty() && !h.starts_with("*."))
             .unwrap_or(target_host);
         let tls = if origin.origin_tls_verify {
             &state.tls_connector
@@ -2346,17 +2398,173 @@ enum BodyFraming {
     Chunked,
 }
 
-fn inspect_body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
-    let has_chunked = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding")
-            && v.to_ascii_lowercase().contains("chunked")
-    });
-    let cl_values: Vec<usize> = headers
+enum AtomineGateVerdict {
+    Pass {
+        consumed_edge_auth: bool,
+    },
+    RlnSlashed {
+        slashed_commitment_hex: String,
+    },
+    RlnRejected {
+        reason: String,
+    },
+    Challenge {
+        pp_first_b64: Option<String>,
+        shared_secret: Option<[u8; 32]>,
+        wasm_integrity_json: Option<String>,
+    },
+}
+
+fn evaluate_atomine_gate(
+    state: &EdgeProxyState,
+    host: &str,
+    ua: &str,
+    headers: &[(String, String)],
+    now: u64,
+) -> AtomineGateVerdict {
+    let cookie_hdr = join_headers(headers, "cookie", "; ");
+    let auth_hdr = first_header(headers, "authorization").unwrap_or("");
+    let (shared_secret, pp_keys, pp_first_b64, rln_keys, wasm_integrity_json) =
+        match state.origins.read() {
+            Ok(t) => (
+                t.atomine_secret().copied(),
+                t.privacy_pass_keys().clone(),
+                t.first_privacy_pass_key_b64url().map(str::to_string),
+                t.attested_rln_keys().clone(),
+                t.wasm_integrity_json().map(str::to_string),
+            ),
+            Err(_) => (None, Default::default(), None, Default::default(), None),
+        };
+    let privacy_pass_ok = !auth_hdr.is_empty()
+        && state
+            .privacy_pass
+            .verify_authorization_header(auth_hdr, host, &pp_keys);
+    let is_explicit_rln_scheme = {
+        let t = auth_hdr.trim_start();
+        t.len() >= 12 && t[..12].eq_ignore_ascii_case("attestedrln ")
+    };
+    let attested_rln_ok = if !privacy_pass_ok && is_explicit_rln_scheme {
+        match state
+            .attested_rln
+            .verify_authorization_header(auth_hdr, host, &rln_keys, now)
+        {
+            EdgeRlnOutcome::Allowed { .. } => true,
+            EdgeRlnOutcome::Slashed {
+                recovered_secret_hex,
+                slashed_commitment_hex,
+                ..
+            } => {
+                if let Some(cp_url) = state.control_plane_url.clone() {
+                    let tls = state.tls_connector.clone();
+                    let secret_hex = recovered_secret_hex;
+                    let commitment_hex = slashed_commitment_hex.clone();
+                    tokio::spawn(async move {
+                        let host_header = cp_url
+                            .split_once("://")
+                            .map(|(_, r)| r.split('/').next().unwrap_or("elektrine.com"))
+                            .unwrap_or("elektrine.com")
+                            .to_string();
+                        let payload = serde_json::json!({
+                            "secret_hex": secret_hex,
+                            "commitment_hex": commitment_hex,
+                        });
+                        let body = serde_json::to_vec(&payload).unwrap_or_default();
+                        let headers = vec![(
+                            "content-type".to_string(),
+                            "application/json".to_string(),
+                        )];
+                        let _ = timeout(
+                            Duration::from_secs(5),
+                            forward_http(
+                                &tls,
+                                cp_url.trim_end_matches('/'),
+                                "POST",
+                                "/api/atomine/rln/slash",
+                                &host_header,
+                                &headers,
+                                &body,
+                            ),
+                        )
+                        .await;
+                    });
+                }
+                return AtomineGateVerdict::RlnSlashed {
+                    slashed_commitment_hex,
+                };
+            }
+            EdgeRlnOutcome::Rejected(reason) => {
+                return AtomineGateVerdict::RlnRejected {
+                    reason: reason.to_string(),
+                };
+            }
+        }
+    } else {
+        false
+    };
+
+    if privacy_pass_ok
+        || attested_rln_ok
+        || state.atomine_gate.verify_clearance_cookie_with_key(
+            host,
+            ua,
+            &cookie_hdr,
+            now,
+            shared_secret.as_ref(),
+        )
+    {
+        AtomineGateVerdict::Pass {
+            consumed_edge_auth: privacy_pass_ok || attested_rln_ok,
+        }
+    } else {
+        AtomineGateVerdict::Challenge {
+            pp_first_b64,
+            shared_secret,
+            wasm_integrity_json,
+        }
+    }
+}
+
+fn strip_consumed_edge_auth_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
         .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .map(|(_, v)| v.trim().parse::<usize>())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ())?;
+        .filter(|(k, v)| {
+            if !k.eq_ignore_ascii_case("authorization") {
+                return true;
+            }
+            let trimmed = v.trim_start();
+            let is_pp = trimmed.len() >= 13 && trimmed[..13].eq_ignore_ascii_case("privatetoken ");
+            let is_rln = trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("attestedrln ");
+            !(is_pp || is_rln)
+        })
+        .cloned()
+        .collect()
+}
+
+fn inspect_body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
+    let te_values: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+        .map(|(_, v)| v.trim())
+        .collect();
+    if te_values.len() > 1 {
+        return Err(());
+    }
+    let has_chunked = match te_values.first() {
+        Some(v) if v.eq_ignore_ascii_case("chunked") => true,
+        Some(_) => return Err(()),
+        None => false,
+    };
+
+    let mut cl_values = Vec::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-length") {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            cl_values.push(trimmed.parse::<usize>().map_err(|_| ())?);
+        }
+    }
 
     if has_chunked && !cl_values.is_empty() {
         return Err(());
@@ -2436,26 +2644,35 @@ async fn stream_request_body(
 
                 let size_line = std::str::from_utf8(&buf[..line_end]).map_err(|_| ())?;
                 let size_hex = size_line.split(';').next().unwrap_or("").trim();
+                if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(());
+                }
                 let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| ())?;
                 total_decoded = total_decoded.checked_add(chunk_len).ok_or(())?;
                 if total_decoded > MAX_PROXY_BODY_BYTES {
                     return Err(());
                 }
 
-                upstream
-                    .write_all(&buf[..line_end + 2])
+                timeout(idle_timeout, upstream.write_all(&buf[..line_end + 2]))
                     .await
+                    .map_err(|_| ())?
                     .map_err(|_| ())?;
                 buf.drain(..line_end + 2);
 
                 if chunk_len == 0 {
                     loop {
                         if buf.starts_with(b"\r\n") {
-                            upstream.write_all(b"\r\n").await.map_err(|_| ())?;
+                            timeout(idle_timeout, upstream.write_all(b"\r\n"))
+                                .await
+                                .map_err(|_| ())?
+                                .map_err(|_| ())?;
                             return Ok(());
                         }
                         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            upstream.write_all(&buf[..pos + 4]).await.map_err(|_| ())?;
+                            timeout(idle_timeout, upstream.write_all(&buf[..pos + 4]))
+                                .await
+                                .map_err(|_| ())?
+                                .map_err(|_| ())?;
                             return Ok(());
                         }
                         if buf.len() > 16 * 1024 {
@@ -2472,16 +2689,18 @@ async fn stream_request_body(
                     }
                 }
 
-                let need = chunk_len + 2;
-                let mut sent_chunk = 0usize;
+                let mut sent_payload = 0usize;
                 if !buf.is_empty() {
-                    let take = buf.len().min(need);
-                    upstream.write_all(&buf[..take]).await.map_err(|_| ())?;
+                    let take = buf.len().min(chunk_len);
+                    timeout(idle_timeout, upstream.write_all(&buf[..take]))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
                     buf.drain(..take);
-                    sent_chunk += take;
+                    sent_payload += take;
                 }
-                while sent_chunk < need {
-                    let want = (need - sent_chunk).min(tmp.len());
+                while sent_payload < chunk_len {
+                    let want = (chunk_len - sent_payload).min(tmp.len());
                     let n = timeout(idle_timeout, client.read(&mut tmp[..want]))
                         .await
                         .map_err(|_| ())?
@@ -2489,9 +2708,33 @@ async fn stream_request_body(
                     if n == 0 {
                         return Err(());
                     }
-                    upstream.write_all(&tmp[..n]).await.map_err(|_| ())?;
-                    sent_chunk += n;
+                    timeout(idle_timeout, upstream.write_all(&tmp[..n]))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    sent_payload += n;
                 }
+
+                // Strictly validate trailing `\r\n` after chunk payload.
+                while buf.len() < 2 {
+                    let need_crlf = 2 - buf.len();
+                    let n = timeout(idle_timeout, client.read(&mut tmp[..need_crlf]))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    if n == 0 {
+                        return Err(());
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                if &buf[..2] != b"\r\n" {
+                    return Err(());
+                }
+                timeout(idle_timeout, upstream.write_all(b"\r\n"))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                buf.drain(..2);
             }
         }
     }
@@ -2535,38 +2778,21 @@ fn is_atomine_exempt(path_with_query: &str, _headers: &[(String, String)]) -> bo
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_upstream_request_head(
-    method: &str,
-    path: &str,
-    forward_host: &str,
+fn scrub_upstream_request_headers(
     headers: &[(String, String)],
     request_rewrites: &[(String, String)],
     strip_client_ip: bool,
-    mark_edge_proxy: bool,
     is_ws_upgrade: bool,
-    edge_source: Option<(&str, &str)>,
-) -> String {
+) -> Vec<(String, String)> {
     let conn_nominated = connection_nominated_headers(headers);
-    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {forward_host}\r\n");
-
-    if is_ws_upgrade {
-        out.push_str("Connection: Upgrade\r\n");
-    } else {
-        out.push_str("Connection: close\r\n");
-    }
-
-    if mark_edge_proxy {
-        out.push_str("X-Elektrine-Edge-Proxy: 1\r\n");
-    }
-    if let Some((token, auth)) = edge_source {
-        out.push_str(&format!("X-Elektrine-Edge-Source: {token}\r\n"));
-        out.push_str(&format!("X-Elektrine-Edge-Source-Auth: {auth}\r\n"));
-    }
-    out.push_str("X-Forwarded-Proto: https\r\n");
-
+    let mut out = Vec::with_capacity(headers.len());
     for (k, v) in headers {
-        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+        if k.is_empty()
+            || k.contains(['\r', '\n'])
+            || v.contains(['\r', '\n'])
+            || k.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':')
+            || v.bytes().any(|b| b == 0)
+        {
             continue;
         }
         let lower = k.to_ascii_lowercase();
@@ -2586,6 +2812,64 @@ fn build_upstream_request_head(
         if HOP_BY_HOP_HEADERS.contains(&lower.as_str()) && !(is_ws_upgrade && lower == "upgrade") {
             continue;
         }
+        out.push((k.clone(), v.clone()));
+    }
+    out
+}
+
+fn prepare_ohttp_upstream_headers(
+    headers: &[(String, String)],
+    consumed_edge_auth: bool,
+    mark_edge_proxy: bool,
+) -> Vec<(String, String)> {
+    let filtered = if consumed_edge_auth {
+        strip_consumed_edge_auth_headers(headers)
+    } else {
+        headers.to_vec()
+    };
+    let mut scrubbed = scrub_upstream_request_headers(&filtered, &[], true, false);
+    scrubbed.push(("X-Forwarded-Proto".to_string(), "https".to_string()));
+    if mark_edge_proxy {
+        scrubbed.push(("X-Elektrine-Edge-Proxy".to_string(), "1".to_string()));
+    }
+    scrubbed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_upstream_request_head(
+    method: &str,
+    path: &str,
+    forward_host: &str,
+    headers: &[(String, String)],
+    request_rewrites: &[(String, String)],
+    strip_client_ip: bool,
+    mark_edge_proxy: bool,
+    is_ws_upgrade: bool,
+    edge_source: Option<(&str, &str)>,
+) -> String {
+    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {forward_host}\r\n");
+
+    if is_ws_upgrade {
+        out.push_str("Connection: Upgrade\r\n");
+    } else {
+        out.push_str("Connection: close\r\n");
+    }
+
+    if mark_edge_proxy {
+        out.push_str("X-Elektrine-Edge-Proxy: 1\r\n");
+    }
+    if let Some((token, auth)) = edge_source {
+        out.push_str(&format!("X-Elektrine-Edge-Source: {token}\r\n"));
+        out.push_str(&format!("X-Elektrine-Edge-Source-Auth: {auth}\r\n"));
+    }
+    out.push_str("X-Forwarded-Proto: https\r\n");
+
+    for (k, v) in scrub_upstream_request_headers(
+        headers,
+        request_rewrites,
+        strip_client_ip,
+        is_ws_upgrade,
+    ) {
         out.push_str(&format!("{k}: {v}\r\n"));
     }
 
@@ -2616,7 +2900,16 @@ fn connection_nominated_headers(headers: &[(String, String)]) -> Vec<String> {
         if k.eq_ignore_ascii_case("connection") {
             for token in v.split(',') {
                 let lower = token.trim().to_ascii_lowercase();
-                if !lower.is_empty() && lower != "close" && lower != "keep-alive" && lower != "upgrade"
+                if !lower.is_empty()
+                    && !matches!(
+                        lower.as_str(),
+                        "close"
+                            | "keep-alive"
+                            | "upgrade"
+                            | "content-length"
+                            | "transfer-encoding"
+                            | "host"
+                    )
                 {
                     nominated.push(lower);
                 }
@@ -2798,20 +3091,29 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, ()> {
     let mut out = Vec::new();
     while pos < raw.len() {
         let rel_end = raw[pos..].windows(2).position(|w| w == b"\r\n").ok_or(())?;
-        let line_end = pos + rel_end;
+        let line_end = pos.checked_add(rel_end).ok_or(())?;
         let line = std::str::from_utf8(&raw[pos..line_end]).map_err(|_| ())?;
         let size_hex = line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(());
+        }
         let len = usize::from_str_radix(size_hex, 16).map_err(|_| ())?;
-        pos = line_end + 2;
+        pos = line_end.checked_add(2).ok_or(())?;
         if len == 0 {
             return Ok(out);
         }
+        if len > MAX_UPSTREAM_RESPONSE_BYTES
+            || out.len().saturating_add(len) > MAX_UPSTREAM_RESPONSE_BYTES
+        {
+            return Err(());
+        }
         let end = pos.checked_add(len).ok_or(())?;
-        if end + 2 > raw.len() {
+        let next = end.checked_add(2).ok_or(())?;
+        if next > raw.len() || &raw[end..next] != b"\r\n" {
             return Err(());
         }
         out.extend_from_slice(&raw[pos..end]);
-        pos = end + 2;
+        pos = next;
     }
     Err(())
 }
@@ -4756,5 +5058,222 @@ mod tests {
             started.elapsed()
         );
         hold_server.abort();
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_usize_max_overflow_and_bad_hex() {
+        assert!(decode_chunked_body(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"5\r\nhelloXX0\r\n\r\n").is_err());
+        assert_eq!(decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn h8_framing_and_connection_nomination_hardening() {
+        // Connection header must never nominate Content-Length, Transfer-Encoding, or Host.
+        let nominated = connection_nominated_headers(&[(
+            "Connection".to_string(),
+            "keep-alive, Content-Length, Transfer-Encoding, Host, X-Custom-Hop".to_string(),
+        )]);
+        assert_eq!(nominated, vec!["x-custom-hop".to_string()]);
+
+        // Reject non-chunked TE + CL smuggling, duplicate TE, and signed CL.
+        assert!(inspect_body_framing(&[
+            ("Transfer-Encoding".to_string(), "gzip".to_string()),
+            ("Content-Length".to_string(), "5".to_string()),
+        ])
+        .is_err());
+        assert!(inspect_body_framing(&[
+            ("Transfer-Encoding".to_string(), "chunked".to_string()),
+            ("Transfer-Encoding".to_string(), "chunked".to_string()),
+        ])
+        .is_err());
+        assert!(inspect_body_framing(&[(
+            "Transfer-Encoding".to_string(),
+            "gzip, chunked".to_string(),
+        )])
+        .is_err());
+        assert!(inspect_body_framing(&[(
+            "Content-Length".to_string(),
+            "+10".to_string(),
+        )])
+        .is_err());
+        assert_eq!(
+            inspect_body_framing(&[(
+                "Transfer-Encoding".to_string(),
+                "chunked".to_string(),
+            )]),
+            Ok(BodyFraming::Chunked)
+        );
+    }
+
+    #[tokio::test]
+    async fn h9_ohttp_scrubs_headers_blocks_blind_l4_and_enforces_atomine_gate() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = origin_listener.accept().await.unwrap();
+            let (head, leftover) =
+                read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            let _ = read_bounded_body(&mut sock, &head.headers, leftover, 65536)
+                .await
+                .unwrap();
+            assert!(!head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-original-url")));
+            assert!(!head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for")));
+            assert_eq!(first_header(&head.headers, "x-forwarded-proto"), Some("https"));
+            assert_eq!(first_header(&head.headers, "x-elektrine-edge-proxy"), Some("1"));
+            assert_eq!(first_header(&head.headers, "host"), Some("sub.wild.test"));
+            let _ = write_http_response(&mut sock, 200, "text/plain", b"scrubbed-ok").await;
+        });
+
+        let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-ohttp-sec", 5, None));
+        let mut table_inner = OriginTable::default();
+        let mut blind = public_origin("blind.test", origin_addr.port());
+        blind.mode = "blind_l4".to_string();
+        table_inner.insert_for_test(blind);
+
+        let mut gated = public_origin("gated.test", origin_addr.port());
+        gated.atomine_gate = true;
+        table_inner.insert_for_test(gated);
+
+        let mut wild = public_origin("*.wild.test", origin_addr.port());
+        wild.origin_host_header = Some("*.wild.test".to_string());
+        table_inner.insert_for_test(wild);
+
+        let state = EdgeProxyState::new(
+            identity.clone(),
+            Arc::new(RwLock::new(table_inner)),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        )
+        .with_allow_private_origins_for_test(true)
+        .with_atomine_gate(true, Arc::new(AtomineEdgeGate::generate(4)));
+
+        let send_ohttp = |req: BhttpRequest, sk: [u8; 32]| {
+            let identity = identity.clone();
+            let state = state.clone();
+            async move {
+                let raw = encode_bhttp_request(&req).unwrap();
+                let (enc, ctx) =
+                    encapsulate_request_deterministic(&identity.ohttp_key_config, &sk, &raw)
+                        .unwrap();
+                let (status, _, body) = handle_ohttp_request(&state, "src-tok", &enc).await;
+                assert_eq!(status, 200);
+                let dec = decapsulate_response(&ctx, &body).unwrap();
+                decode_bhttp_response(&dec).unwrap()
+            }
+        };
+
+        // 1. blind_l4 rejected with 421
+        let r_blind = send_ohttp(
+            BhttpRequest {
+                method: "GET".into(),
+                scheme: "https".into(),
+                authority: "blind.test".into(),
+                path: "/".into(),
+                headers: vec![],
+                body: vec![],
+            },
+            [0x11; 32],
+        )
+        .await;
+        assert_eq!(r_blind.status, 421);
+
+        // 2. atomine_gate enforced on unauthenticated OHTTP
+        let r_gated = send_ohttp(
+            BhttpRequest {
+                method: "GET".into(),
+                scheme: "https".into(),
+                authority: "gated.test".into(),
+                path: "/private".into(),
+                headers: vec![],
+                body: vec![],
+            },
+            [0x22; 32],
+        )
+        .await;
+        assert_eq!(r_gated.status, 403);
+
+        // 3. wildcard origin_host_header guarded & untrusted headers scrubbed
+        let r_wild = send_ohttp(
+            BhttpRequest {
+                method: "GET".into(),
+                scheme: "https".into(),
+                authority: "sub.wild.test".into(),
+                path: "/ok".into(),
+                headers: vec![
+                    ("X-Original-URL".into(), "/admin".into()),
+                    ("X-Forwarded-For".into(), "1.2.3.4".into()),
+                ],
+                body: vec![],
+            },
+            [0x33; 32],
+        )
+        .await;
+        assert_eq!(r_wild.status, 200);
+        assert_eq!(r_wild.body, b"scrubbed-ok");
+    }
+
+    #[tokio::test]
+    async fn m12_cache_buffer_overflow_flushes_already_buffered_bytes_intact() {
+        let payload_len = MAX_CACHE_ENTRY_BYTES + 65_536;
+        let expected_body: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+        let origin_body = expected_body.clone();
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = origin_listener.accept().await.unwrap();
+            let _ = read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                .await
+                .unwrap();
+            // Omit Content-Length so proxy attempts to buffer for cache and hits overflow mid-stream.
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&origin_body).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-cache-ovf", 6, None));
+        let mut table_inner = OriginTable::default();
+        table_inner.insert_for_test(public_origin("big.test", origin_addr.port()));
+        table_inner.insert_rule_for_test(EdgeRuleEntry {
+            id: 1,
+            zone_id: 1,
+            zone_domain: "big.test".to_string(),
+            name: "cache-big".to_string(),
+            priority: 1,
+            match_cfg: RuleMatch::default(),
+            action: serde_json::json!({ "type": "cache", "ttl_seconds": 60 }),
+        });
+
+        let state = EdgeProxyState::new(
+            identity,
+            Arc::new(RwLock::new(table_inner)),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        )
+        .with_allow_private_origins_for_test(true)
+        .with_cache(true, DEFAULT_CACHE_MAX_BYTES)
+        .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)));
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        let mut client = TcpStream::connect(edge_addr).await.unwrap();
+        client
+            .write_all(b"GET /huge HTTP/1.1\r\nHost: big.test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let raw_resp = read_raw_http_response(&mut client).await;
+        let parsed = parse_http_response(&raw_resp).unwrap();
+        assert_eq!(parsed.status, 200);
+        assert_eq!(parsed.body.len(), expected_body.len());
+        assert_eq!(parsed.body, expected_body);
     }
 }

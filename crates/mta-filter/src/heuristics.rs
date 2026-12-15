@@ -302,8 +302,20 @@ pub fn evaluate_outbound_heuristics(subject_and_body: &str, html_snippet: Option
     hits
 }
 
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
 fn evaluate_html_heuristics(html: &str, hits: &mut Vec<HeuristicHit>) {
-    let lower = Zeroizing::new(html[..html.len().min(128 * 1024)].to_ascii_lowercase());
+    let end = floor_char_boundary(html, 128 * 1024);
+    let lower = Zeroizing::new(html[..end].to_ascii_lowercase());
 
     // Hidden text spam-poisoning (`display:none`, `font-size:0`, `opacity:0`)
     let hidden_count = lower.matches("display:none").count()
@@ -498,5 +510,15 @@ mod tests {
         assert!(syms.contains(&"PHISH_ANCHOR_DOMAIN_MISMATCH"));
         assert!(syms.contains(&"URI_IP_LITERAL"));
         assert!(hits.iter().any(|h| h.hard_reject));
+    }
+
+    #[test]
+    fn evaluate_html_heuristics_handles_multibyte_utf8_straddling_128kib() {
+        let mut html = " ".repeat(128 * 1024 - 1);
+        html.push('€'); // 3-byte UTF-8 char straddling the 128 KiB boundary
+        html.push_str("<html></html>");
+        let mut hits = Vec::new();
+        evaluate_html_heuristics(&html, &mut hits);
+        assert!(hits.is_empty());
     }
 }

@@ -117,20 +117,32 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
         let line = std::str::from_utf8(&raw[pos..pos + rel])
             .map_err(|_| "non-UTF-8 chunk size".to_string())?;
         let size_hex = line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid chunk size: {size_hex}"));
+        }
         let len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| format!("invalid chunk size: {size_hex}"))?;
-        pos += rel + 2;
+        pos = pos
+            .checked_add(rel)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| "chunk header overflow".to_string())?;
         if len == 0 {
             return Ok(out);
+        }
+        if len > MAX_RESPONSE_BYTES || out.len().saturating_add(len) > MAX_RESPONSE_BYTES {
+            return Err("chunked HTTP response exceeded 4 MiB limit".to_string());
         }
         let end = pos
             .checked_add(len)
             .ok_or_else(|| "chunk overflow".to_string())?;
-        if end + 2 > raw.len() {
-            return Err("truncated chunk body".to_string());
+        let next = end
+            .checked_add(2)
+            .ok_or_else(|| "chunk overflow".to_string())?;
+        if next > raw.len() || &raw[end..next] != b"\r\n" {
+            return Err("truncated or malformed chunk body".to_string());
         }
         out.extend_from_slice(&raw[pos..end]);
-        pos = end + 2;
+        pos = next;
     }
     Err("missing terminal zero chunk".to_string())
 }
@@ -238,5 +250,18 @@ pub fn http_request(
         tcp.flush()
             .map_err(|e| format!("TCP flush failed: {e}"))?;
         read_response(&mut tcp, deadline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_chunked_rejects_usize_max_overflow_without_panicking() {
+        assert!(decode_chunked(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(b"fffffffffffffffe\r\nabc\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
+        assert_eq!(decode_chunked(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), b"hello");
     }
 }

@@ -178,12 +178,12 @@ pub fn encapsulate_request_deterministic(
     let eph = X25519StaticSecret::from(*ephemeral_sk);
     let enc = X25519PublicKey::from(&eph).to_bytes();
     let pk_r = X25519PublicKey::from(config.public_key);
-    let dh = eph.diffie_hellman(&pk_r);
-    if dh.as_bytes().iter().all(|&b| b == 0) {
+    let dh = Zeroizing::new(*eph.diffie_hellman(&pk_r).as_bytes());
+    if dh.iter().all(|&b| b == 0) {
         return Err(OhttpError::DecapsulationFailed);
     }
 
-    let shared = dhkem_extract_and_expand(dh.as_bytes(), &enc, &config.public_key)?;
+    let shared = dhkem_extract_and_expand(&*dh, &enc, &config.public_key)?;
     let hdr = request_header(config.key_id);
     let mut info = Vec::with_capacity(REQUEST_INFO_PREFIX.len() + hdr.len());
     info.extend_from_slice(REQUEST_INFO_PREFIX);
@@ -241,12 +241,12 @@ pub fn decapsulate_request(
     let sk_r = X25519StaticSecret::from(*recipient_sk);
     let pk_rm = X25519PublicKey::from(&sk_r).to_bytes();
     let pk_e = X25519PublicKey::from(enc);
-    let dh = sk_r.diffie_hellman(&pk_e);
-    if dh.as_bytes().iter().all(|&b| b == 0) {
+    let dh = Zeroizing::new(*sk_r.diffie_hellman(&pk_e).as_bytes());
+    if dh.iter().all(|&b| b == 0) {
         return Err(OhttpError::DecapsulationFailed);
     }
 
-    let shared = dhkem_extract_and_expand(dh.as_bytes(), &enc, &pk_rm)?;
+    let shared = dhkem_extract_and_expand(&*dh, &enc, &pk_rm)?;
     let mut info = Vec::with_capacity(REQUEST_INFO_PREFIX.len() + hdr.len());
     info.extend_from_slice(REQUEST_INFO_PREFIX);
     info.extend_from_slice(hdr);
@@ -579,7 +579,9 @@ fn labeled_extract(
     label: &[u8],
     ikm: &[u8],
 ) -> Zeroizing<[u8; 32]> {
-    let mut labeled_ikm = Vec::with_capacity(HPKE_VERSION.len() + suite_id.len() + label.len() + ikm.len());
+    let mut labeled_ikm = Zeroizing::new(Vec::with_capacity(
+        HPKE_VERSION.len() + suite_id.len() + label.len() + ikm.len(),
+    ));
     labeled_ikm.extend_from_slice(HPKE_VERSION);
     labeled_ikm.extend_from_slice(suite_id);
     labeled_ikm.extend_from_slice(label);
@@ -650,11 +652,12 @@ fn encode_len_bytes(val: &[u8], out: &mut Vec<u8>) -> Result<(), OhttpError> {
 
 fn decode_len_bytes(bytes: &[u8], pos: &mut usize) -> Result<Vec<u8>, OhttpError> {
     let len = usize::try_from(decode_varint(bytes, pos)?).map_err(|_| OhttpError::InvalidBhttp)?;
-    if *pos + len > bytes.len() {
+    let end = pos.checked_add(len).ok_or(OhttpError::InvalidBhttp)?;
+    if end > bytes.len() {
         return Err(OhttpError::InvalidBhttp);
     }
-    let slice = bytes[*pos..*pos + len].to_vec();
-    *pos += len;
+    let slice = bytes[*pos..end].to_vec();
+    *pos = end;
     Ok(slice)
 }
 
@@ -844,5 +847,13 @@ mod tests {
             "0029010020{}000400010001",
             hex(&cfg.public_key)
         ));
+    }
+
+    #[test]
+    fn decode_len_bytes_rejects_overflow_without_panicking() {
+        // 8-byte QUIC varint encoding 2^62 - 1 (0x3fff_ffff_ffff_ffff)
+        let malicious = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let mut pos = 0usize;
+        assert_eq!(decode_len_bytes(&malicious, &mut pos), Err(OhttpError::InvalidBhttp));
     }
 }

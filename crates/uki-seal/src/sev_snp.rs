@@ -9,6 +9,12 @@ pub const GUEST_FIELD_MEASUREMENT: u64 = 1 << 3;
 pub const GUEST_FIELD_TCB_VERSION: u64 = 1 << 5;
 pub const SEALING_FIELD_SELECT: u64 =
     GUEST_FIELD_GUEST_POLICY | GUEST_FIELD_MEASUREMENT | GUEST_FIELD_TCB_VERSION;
+/// Chip + non-debug policy + TCB-floor hardware sealing key (omits `MEASUREMENT`),
+/// strictly intended to be mixed with an operator-attested per-host wrap secret
+/// (from the measurement-sealed `secrets` vault) so non-secret caches like
+/// `caddy-cache` survive UKI upgrades without weakening SEV-SNP isolation.
+pub const SEALING_FIELD_SELECT_UPGRADE_WRAP: u64 =
+    GUEST_FIELD_GUEST_POLICY | GUEST_FIELD_TCB_VERSION;
 pub const POLICY_SMT_BIT: u64 = 1 << 16;
 pub const POLICY_MIGRATE_MA_BIT: u64 = 1 << 18;
 pub const POLICY_DEBUG_BIT: u64 = 1 << 19;
@@ -508,6 +514,23 @@ pub fn parse_derived_key_response(raw_resp: &[u8; 64]) -> Result<Zeroizing<[u8; 
 /// Derives the VCEK + `GUEST_POLICY | MEASUREMENT | TCB_VERSION` sealing key directly from `/dev/sev-guest`.
 #[cfg(target_os = "linux")]
 pub fn derive_hardware_sealing_key() -> Result<HardwareSealingKey, String> {
+    derive_hardware_sealing_key_with_fields(SEALING_FIELD_SELECT)
+}
+
+/// Derives the VCEK + `GUEST_POLICY | TCB_VERSION` chip-bound key directly from
+/// `/dev/sev-guest` (enforcing the exact same `DEBUG == 0`, `MIGRATE_MA == 0`,
+/// `VMPL == 0`, and minimum TCB checks as `derive_hardware_sealing_key`).
+/// Must ONLY be used when mixed with an operator-attested wrap secret from the
+/// measurement-bound `secrets` vault.
+#[cfg(target_os = "linux")]
+pub fn derive_hardware_upgrade_wrap_key() -> Result<HardwareSealingKey, String> {
+    derive_hardware_sealing_key_with_fields(SEALING_FIELD_SELECT_UPGRADE_WRAP)
+}
+
+#[cfg(target_os = "linux")]
+fn derive_hardware_sealing_key_with_fields(
+    guest_field_select: u64,
+) -> Result<HardwareSealingKey, String> {
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
     use std::path::Path;
@@ -573,7 +596,7 @@ pub fn derive_hardware_sealing_key() -> Result<HardwareSealingKey, String> {
     let key_req = SnpDerivedKeyReq {
         root_key_select: ROOT_KEY_SELECT_VCEK,
         rsvd: 0,
-        guest_field_select: SEALING_FIELD_SELECT,
+        guest_field_select,
         vmpl: 0,
         guest_svn: 0,
         tcb_version: min_tcb_u64,
@@ -697,6 +720,11 @@ pub fn derive_hardware_sealing_key() -> Result<HardwareSealingKey, String> {
     Err("/dev/sev-guest is only available on Linux AMD SEV-SNP guests".to_string())
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn derive_hardware_upgrade_wrap_key() -> Result<HardwareSealingKey, String> {
+    Err("/dev/sev-guest is only available on Linux AMD SEV-SNP guests".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +745,7 @@ mod tests {
         assert_eq!(offset_of!(SnpDerivedKeyReq, tcb_version), 24);
         assert_eq!(size_of::<SnpDerivedKeyResp>(), 64);
         assert_eq!(SEALING_FIELD_SELECT, 0x29);
+        assert_eq!(SEALING_FIELD_SELECT_UPGRADE_WRAP, 0x21);
     }
 
     fn make_fake_report_resp(

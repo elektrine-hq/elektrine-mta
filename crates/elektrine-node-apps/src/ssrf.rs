@@ -40,8 +40,8 @@ pub struct FetchedResponse {
 
 pub fn parse_https_url(raw: &str) -> Result<ParsedUrl, String> {
     let trimmed = raw.trim();
-    if trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
-        return Err("invalid URL length or control characters".to_string());
+    if trimmed.len() > 2048 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("invalid URL length, whitespace, or control characters".to_string());
     }
     let rest = trimmed
         .strip_prefix("https://")
@@ -54,7 +54,7 @@ pub fn parse_https_url(raw: &str) -> Result<ParsedUrl, String> {
         return Err("userinfo or empty authority not allowed".to_string());
     }
 
-    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+    let (raw_host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let end = bracketed
             .find(']')
             .ok_or_else(|| "unterminated IPv6 literal".to_string())?;
@@ -75,8 +75,12 @@ pub fn parse_https_url(raw: &str) -> Result<ParsedUrl, String> {
         (authority.to_ascii_lowercase(), 443)
     };
 
+    let host = raw_host.trim_end_matches('.').to_string();
     if host.is_empty()
         || host == "localhost"
+        || host == "internal"
+        || host == "local"
+        || host == "onion"
         || host.ends_with(".localhost")
         || host.ends_with(".internal")
         || host.ends_with(".local")
@@ -181,11 +185,32 @@ pub async fn safe_https_get(
     accept: &str,
     max_bytes: usize,
 ) -> Result<FetchedResponse, String> {
+    safe_https_get_inner(url, accept, max_bytes, true).await
+}
+
+pub async fn safe_https_get_same_host(
+    url: &str,
+    accept: &str,
+    max_bytes: usize,
+) -> Result<FetchedResponse, String> {
+    safe_https_get_inner(url, accept, max_bytes, false).await
+}
+
+async fn safe_https_get_inner(
+    url: &str,
+    accept: &str,
+    max_bytes: usize,
+    allow_cross_host_redirects: bool,
+) -> Result<FetchedResponse, String> {
     let max_bytes = max_bytes.clamp(1024, 2 * 1024 * 1024);
+    let initial_host = parse_https_url(url)?.host;
     let mut current_url = url.to_string();
 
     for _ in 0..=MAX_REDIRECTS {
         let parsed = parse_https_url(&current_url)?;
+        if !allow_cross_host_redirects && parsed.host != initial_host {
+            return Err("cross-host redirect disallowed".to_string());
+        }
         let ips = resolve_and_validate_host(&parsed.host).await?;
         let sock = SocketAddr::new(ips[0], parsed.port);
 
@@ -375,17 +400,27 @@ fn decode_chunked(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String>
             .next()
             .unwrap_or("")
             .trim();
+        if line.is_empty() || !line.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid hex chunk size".to_string());
+        }
         let size = usize::from_str_radix(line, 16)
             .map_err(|_| "invalid hex chunk size".to_string())?;
         input = &input[crlf + 2..];
         if size == 0 {
             break;
         }
-        if out.len().saturating_add(size) > max_bytes || input.len() < size + 2 {
+        let needed = size
+            .checked_add(2)
+            .ok_or_else(|| "chunk size overflow".to_string())?;
+        if size > max_bytes
+            || out.len().saturating_add(size) > max_bytes
+            || input.len() < needed
+            || &input[size..needed] != b"\r\n"
+        {
             return Err("chunked body exceeds limit or truncated".to_string());
         }
         out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        input = &input[needed..];
     }
     Ok(out)
 }
@@ -420,5 +455,13 @@ mod tests {
         assert_eq!(ok.host, "mastodon.social");
         assert_eq!(ok.port, 443);
         assert_eq!(ok.path_and_query, "/.well-known/webfinger?resource=a");
+
+        // M16: trailing dots on blocked TLDs and ASCII spaces (0x20) in URLs must be rejected.
+        assert!(parse_https_url("https://evil.onion./actor").is_err());
+        assert!(parse_https_url("https://host.local./actor").is_err());
+        assert!(parse_https_url("https://svc.internal./actor").is_err());
+        assert!(parse_https_url("https://localhost./actor").is_err());
+        assert!(parse_https_url("https://example.com/path with space").is_err());
+        assert!(decode_chunked(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n", 1024).is_err());
     }
 }

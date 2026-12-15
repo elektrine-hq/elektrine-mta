@@ -48,7 +48,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use data_encoding::BASE64URL_NOPAD;
-use ed25519_dalek::{Signature as EdSignature, Verifier as EdVerifier, VerifyingKey};
+use ed25519_dalek::{Signature as EdSignature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -2447,7 +2447,7 @@ pub fn verify_root_bundle(
             continue;
         };
         let sig = EdSignature::from_bytes(&sig_arr);
-        if vk.verify(payload.as_bytes(), &sig).is_ok() {
+        if vk.verify_strict(payload.as_bytes(), &sig).is_ok() {
             verified_keys.push(*trusted_id);
         }
     }

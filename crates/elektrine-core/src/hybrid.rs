@@ -6,7 +6,7 @@ use core::fmt;
 use aes_gcm::aead::Aead;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use data_encoding::BASE32_NOPAD;
-use ed25519_dalek::{Signature as EdSignature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature as EdSignature, VerifyingKey};
 use hkdf::Hkdf;
 use kem::{Decapsulate, KeyExport};
 #[allow(deprecated)]
@@ -87,7 +87,7 @@ impl HybridPublicKeyBundle {
             compute_pubkey_leaf_transcript(self.key_epoch, &self.x25519_pk, &self.mlkem768_ek);
         let sig = EdSignature::from_bytes(&self.merkle_leaf_sig);
         verifying_key
-            .verify(&digest, &sig)
+            .verify_strict(&digest, &sig)
             .map_err(|_| CoreError::PubkeyMerkleSignatureInvalid)
     }
 

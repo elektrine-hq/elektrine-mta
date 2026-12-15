@@ -388,13 +388,16 @@ pub(crate) fn build_structured_mime_with_date_override(
     let from_domain = extract_email_domain(&extract_angle_or_bare_email(from_hdr))
         .unwrap_or_else(|| fallback_domain.to_string());
 
-    let message_id = req
+    let message_id = match req
         .message_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ensure_angle_brackets)
-        .unwrap_or_else(|| generate_msg_id(&from_domain));
+    {
+        Some(id) => id,
+        None => generate_msg_id(&from_domain)?,
+    };
 
     let effective_delay_ms = req.min_delay_ms.unwrap_or(0).min(MAX_OUTBOUND_MIN_DELAY_MS);
     let date_hdr = if let Some(forced_date) = override_date {
@@ -770,12 +773,12 @@ pub(crate) fn random_mime_boundary(kind: &str) -> Result<String, String> {
     Ok(format!("elektrine-{kind}-{}", HEXUPPER.encode(&rnd)))
 }
 
-pub(crate) fn generate_msg_id(domain: &str) -> String {
+pub(crate) fn generate_msg_id(domain: &str) -> Result<String, String> {
     let mut rnd = [0u8; 16];
-    let _ = getrandom::fill(&mut rnd);
+    getrandom::fill(&mut rnd).map_err(|_| "CSPRNG unavailable".to_string())?;
     let hex = HEXUPPER.encode(&rnd).to_ascii_lowercase();
     zeroize_with_fence(&mut rnd);
-    format!("<{hex}@{domain}>")
+    Ok(format!("<{hex}@{domain}>"))
 }
 
 pub(crate) fn ensure_angle_brackets(s: &str) -> String {

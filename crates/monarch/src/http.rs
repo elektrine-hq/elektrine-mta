@@ -234,7 +234,7 @@ impl HmacReplayVerifier {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        if (now_secs - ts).abs() > HTTP_HMAC_MAX_SKEW_SECS {
+        if now_secs.abs_diff(ts) > HTTP_HMAC_MAX_SKEW_SECS as u64 {
             return Err("expired X-Elektrine-Timestamp");
         }
 
@@ -1866,5 +1866,24 @@ mod tests {
         assert!(!resolve_allow_mesh_admin(Some("0")));
         assert!(resolve_allow_mesh_admin(Some("1")));
         assert!(resolve_allow_mesh_admin(Some("true")));
+    }
+
+    #[test]
+    fn hmac_timestamp_i64_min_is_rejected_without_overflow() {
+        let verifier = HmacReplayVerifier::new(Zeroizing::new(b"secret".to_vec()), true);
+        let head = ParsedHttpHead {
+            method: "POST".to_string(),
+            raw_target: "/api/v1/blind/seal".to_string(),
+            content_length: 0,
+            client_wants_close: true,
+            api_key_hdr: None,
+            hmac_timestamp: Some(i64::MIN.to_string()),
+            hmac_nonce: Some("nonce-12345678".to_string()),
+            hmac_signature: Some("0".repeat(64)),
+        };
+        assert_eq!(
+            verifier.preflight_headers(&head),
+            Err("expired X-Elektrine-Timestamp")
+        );
     }
 }

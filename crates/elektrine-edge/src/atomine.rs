@@ -104,7 +104,7 @@ pub const EDGE_CHECK_SCRIPT: &str = r#"(async () => {
     const finish = () => { if (!done) { done = true; r(); } };
     const timer = setTimeout(finish, timeoutMs);
     const img = new Image();
-    img.src = '/__atomine_gate/art/guard.webp';
+    img.src = '/__atomine_gate/art/guard.webp?v=2';
     const ready = () => {
       if (typeof img.decode === 'function') {
         img.decode().catch(() => {}).finally(() => { clearTimeout(timer); finish(); });
@@ -210,7 +210,7 @@ pub struct AtomineEdgeGate {
 impl AtomineEdgeGate {
     pub fn generate(difficulty: u8) -> Self {
         let mut secret = Zeroizing::new([0u8; 32]);
-        let _ = getrandom::fill(&mut *secret);
+        getrandom::fill(&mut *secret).expect("OS CSPRNG unavailable for Atomine edge secret");
         Self {
             secret,
             difficulty: difficulty.clamp(1, 26),
@@ -245,7 +245,7 @@ impl AtomineEdgeGate {
     ) -> String {
         let exp = now_secs.saturating_add(ATOMINE_CHALLENGE_TTL_SECS);
         let mut nonce = [0u8; 16];
-        let _ = getrandom::fill(&mut nonce);
+        getrandom::fill(&mut nonce).expect("OS CSPRNG unavailable for Atomine challenge nonce");
         let nonce_hex = HEXLOWER.encode(&nonce);
         let (scope_host, _) = cookie_scope(host);
         let ua_hash = ua_sha256_hex(user_agent);
@@ -426,7 +426,7 @@ impl AtomineEdgeGate {
 <link rel="preload" as="font" type="font/woff2" crossorigin href="{asset_base}/__atomine_gate/fonts/Geist-latin.woff2">
 <link rel="preload" as="font" type="font/woff2" crossorigin href="{asset_base}/__atomine_gate/fonts/GeistMono-latin.woff2">
 <link rel="preload" as="font" type="font/woff2" crossorigin href="{asset_base}/__atomine_gate/fonts/GeistPixel-latin.woff2">
-<link rel="preload" as="image" href="{asset_base}/__atomine_gate/art/guard.webp">
+<link rel="preload" as="image" href="{asset_base}/__atomine_gate/art/guard.webp?v=2">
 <script>
 {theme_script}
 </script>
@@ -539,7 +539,7 @@ impl AtomineEdgeGate {
     content: "";
     position: absolute;
     inset: 0;
-    background-image: url('{asset_base}/__atomine_gate/art/guard.webp');
+    background-image: url('{asset_base}/__atomine_gate/art/guard.webp?v=2');
     background-position: center top;
     background-repeat: no-repeat;
     background-size: contain;
@@ -563,11 +563,11 @@ impl AtomineEdgeGate {
         transparent 62%,
         color-mix(in srgb, var(--color-primary) 12%, transparent) 100%
       );
-    -webkit-mask-image: url('{asset_base}/__atomine_gate/art/guard.webp');
+    -webkit-mask-image: url('{asset_base}/__atomine_gate/art/guard.webp?v=2');
     -webkit-mask-position: center top;
     -webkit-mask-repeat: no-repeat;
     -webkit-mask-size: contain;
-    mask-image: url('{asset_base}/__atomine_gate/art/guard.webp');
+    mask-image: url('{asset_base}/__atomine_gate/art/guard.webp?v=2');
     mask-position: center top;
     mask-repeat: no-repeat;
     mask-size: contain;
