@@ -312,6 +312,7 @@ fn is_known_key(key: &str) -> bool {
             | "AP_RELAY_TOKEN"
             | "MAIL_BRIDGE_BIND_MODE"
             | "MAIL_BRIDGE_LEASE_URL"
+            | "MAIL_BRIDGE_WG_IP"
     )
 }
 
@@ -449,6 +450,20 @@ pub fn verify_node_env_str(content: &str, require_digest: bool) -> Result<Verifi
     let lease_url = get("MAIL_BRIDGE_LEASE_URL");
     if !lease_url.is_empty() && !is_allowed_api_url(lease_url) {
         return Err(format!("untrusted MAIL_BRIDGE_LEASE_URL: {lease_url}"));
+    }
+
+    let bridge_wg_ip = get("MAIL_BRIDGE_WG_IP");
+    if !bridge_wg_ip.is_empty() {
+        let parsed: std::net::Ipv4Addr = bridge_wg_ip
+            .parse()
+            .map_err(|_| format!("invalid MAIL_BRIDGE_WG_IP: {bridge_wg_ip}"))?;
+        let [a, b, _, _] = parsed.octets();
+        let is_cgnat = a == 100 && (64..=127).contains(&b);
+        if !(parsed.is_private() || is_cgnat || parsed == std::net::Ipv4Addr::LOCALHOST) {
+            return Err(format!(
+                "non-private MAIL_BRIDGE_WG_IP disallowed: {bridge_wg_ip}"
+            ));
+        }
     }
 
     let maid_id = get("MAID_SERVER_ID");
@@ -673,6 +688,25 @@ mod tests {
             assert!(err.contains("symlink"), "{err}");
         }
         assert!(verify_node_env_file(&real, true).is_ok());
+
+        let ok_wg_ip = format!(
+            "{}MAIL_BRIDGE_WG_IP=10.200.0.1\n",
+            valid_env("maid_exit,mail_bridge", false)
+        );
+        assert!(verify_node_env_str(&ok_wg_ip, true).is_ok());
+
+        let bad_wg_ip = format!(
+            "{}MAIL_BRIDGE_WG_IP=8.8.8.8\n",
+            valid_env("maid_exit,mail_bridge", false)
+        );
+        let err = verify_node_env_str(&bad_wg_ip, true).unwrap_err();
+        assert!(err.contains("MAIL_BRIDGE_WG_IP"), "{err}");
+
+        let zero_wg_ip = format!(
+            "{}MAIL_BRIDGE_WG_IP=0.0.0.0\n",
+            valid_env("maid_exit,mail_bridge", false)
+        );
+        assert!(verify_node_env_str(&zero_wg_ip, true).is_err());
 
         let no_digest = valid_env("mta_relay", false)
             .lines()

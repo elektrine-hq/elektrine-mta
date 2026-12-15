@@ -339,6 +339,29 @@ async fn async_main() {
             initial_tls_spki,
         ),
     )));
+    {
+        let ohttp_out_path = env::var("EDGE_OHTTP_KEY_CONFIG_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/run/elektrine-edge/ohttp-key-config.b64"));
+        if ohttp_out_path.parent().is_some_and(|p| p.is_dir()) {
+            let ohttp_b64 = {
+                let guard = shared_identity.read().expect("identity lock poisoned");
+                BASE64.encode(&guard.ohttp_key_config_list)
+            };
+            let tmp = ohttp_out_path.with_extension("b64.tmp");
+            if let Err(err) = std::fs::write(&tmp, format!("{ohttp_b64}\n"))
+                .and_then(|()| std::fs::rename(&tmp, &ohttp_out_path))
+            {
+                let _ = std::fs::remove_file(&tmp);
+                eprintln!(
+                    "[elektrine-edge] WARN failed writing OHTTP key config to {}: {err}",
+                    ohttp_out_path.display()
+                );
+            }
+        }
+    }
     let origins = Arc::new(RwLock::new(OriginTable::default()));
     let metrics = Arc::new(EdgeMetrics::default());
     let atomine_gate = Arc::new(AtomineEdgeGate::generate(atomine_difficulty));
