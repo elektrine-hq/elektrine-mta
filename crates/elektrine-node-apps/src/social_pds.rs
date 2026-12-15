@@ -569,6 +569,45 @@ impl SocialPdsRuntime {
         Ok(activity)
     }
 
+    pub fn build_accept_activity(&self, follow_activity: &serde_json::Value) -> serde_json::Value {
+        let actor = format!("https://{}/users/{}", self.domain, self.identity.handle);
+        let accept_id = format!("{actor}/accepts/{}", uuid::Uuid::new_v4());
+        serde_json::json!({
+            "@context": "https://www.w3.org/ns/activitystreams",
+            "id": accept_id,
+            "type": "Accept",
+            "actor": actor,
+            "object": follow_activity
+        })
+    }
+
+    pub fn spawn_accept_follow(rt: Arc<Self>, follower_actor: String, follow_activity: serde_json::Value) {
+        let trimmed = follower_actor.trim_end_matches('/');
+        if !trimmed.starts_with("https://") {
+            return;
+        }
+        let inbox = format!("{trimmed}/inbox");
+        tokio::spawn(async move {
+            let blocked = rt.state.read().unwrap().blocked_domains.clone();
+            if let Some(host) = extract_host_from_https(&inbox)
+                && blocked.contains(&host)
+            {
+                return;
+            }
+            let accept = rt.build_accept_activity(&follow_activity);
+            let body = serde_json::to_vec(&accept).unwrap_or_default();
+            if let Ok(headers) = rt.sign_outbound_activity_headers(&inbox, &body) {
+                let _ = safe_https_post(
+                    &inbox,
+                    "application/activity+json; charset=utf-8",
+                    &headers,
+                    &body,
+                )
+                .await;
+            }
+        });
+    }
+
     pub fn spawn_outbound_fanout(rt: Arc<Self>, post: SocialPost) {
         if post.visibility != "public" {
             return;
@@ -773,10 +812,22 @@ impl SocialPdsRuntime {
                             && target_ok
                             && let Some(actor) = activity["actor"].as_str()
                         {
-                            let mut st = self.state.write().unwrap();
-                            if st.followers.len() < 100_000 {
-                                st.followers.insert(actor.to_string());
-                                let _ = self.store.save_json("state.json", &*st, false);
+                            let added_or_existing = {
+                                let mut st = self.state.write().unwrap();
+                                if st.followers.contains(actor) || st.followers.len() < 100_000 {
+                                    st.followers.insert(actor.to_string());
+                                    let _ = self.store.save_json("state.json", &*st, false);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if added_or_existing {
+                                Self::spawn_accept_follow(
+                                    Arc::clone(self),
+                                    actor.to_string(),
+                                    activity.clone(),
+                                );
                             }
                         }
                         HttpResponse::json(202, &serde_json::json!({"ok": true}))
