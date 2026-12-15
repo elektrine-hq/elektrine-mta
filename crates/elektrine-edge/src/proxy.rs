@@ -136,6 +136,7 @@ const ATOMINE_EXEMPT_PATHS: &[&str] = &[
 
 const ATOMINE_EXEMPT_PREFIXES: &[&str] = &[
     "/.well-known/",
+    "/_arblarg/",
     "/api/",
     "/_edge/",
     "/__atomine_edge/",
