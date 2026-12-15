@@ -288,7 +288,10 @@ impl ArblargRuntime {
             "default_protocol_label": "arblarg/1.0",
             "domain": self.domain,
             "identity": {
+                "algorithm": "ed25519",
+                "current_key_id": self.identity.key_id,
                 "keys": [{
+                    "id": self.identity.key_id,
                     "key_id": self.identity.key_id,
                     "algorithm": "ed25519",
                     "public_key": self.identity.public_key_b64,
@@ -736,7 +739,7 @@ impl ArblargRuntime {
                     }
                 }),
             ),
-            ("GET", "/_arblarg/servers") => {
+            ("GET", "/_arblarg/servers") | ("GET", "/_arblarg/servers/public") => {
                 let st = self.state.read().unwrap();
                 HttpResponse::json(
                     200,
