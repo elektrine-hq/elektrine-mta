@@ -923,6 +923,9 @@ impl ArblargRuntime {
                     Ok(clean) => {
                         let mut st = self.state.write().unwrap();
                         st.theme = clean.clone();
+                        if !clean.title.trim().is_empty() {
+                            st.server_name = clean.title.trim().to_string();
+                        }
                         let _ = self.store.save_json("state.json", &*st, false);
                         HttpResponse::json(200, &serde_json::json!({"ok": true, "theme": clean}))
                     }
