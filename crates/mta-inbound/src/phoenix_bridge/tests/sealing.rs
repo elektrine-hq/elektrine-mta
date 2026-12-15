@@ -596,7 +596,9 @@ fn kt_enforces_freshness_monotonicity_epoch_subaddress_and_default_edge_seal() {
     let kt_signing = SigningKey::from_bytes(&[0x43u8; 32]);
     let kt_verifying = kt_signing.verifying_key();
 
-    // Default require_edge_seal = true when kt_verify_pubkey is configured
+    // require_edge_seal defaults to false even when kt_verify_pubkey is configured
+    // so forwarding and non-private-storage recipients are not 451-rejected, while
+    // strict E2EE-only deployments can opt in via with_require_edge_seal(true).
     let cfg = PhoenixBridgeConfig::new(
         "mx.elektrine.com".into(),
         "http://127.0.0.1:9".into(),
@@ -609,9 +611,11 @@ fn kt_enforces_freshness_monotonicity_epoch_subaddress_and_default_edge_seal() {
     .unwrap()
     .with_kt_verify_pubkey(kt_verifying);
     assert!(
-        cfg.require_edge_seal,
-        "require_edge_seal must default to true when kt_verify_pubkey is configured"
+        !cfg.require_edge_seal,
+        "require_edge_seal must default to false so forwarding and plaintext mailboxes work alongside KT-verified edge_seal"
     );
+    let strict_cfg = cfg.clone().with_require_edge_seal(true);
+    assert!(strict_cfg.require_edge_seal);
 
     let x25519_pub = [0x11u8; X25519_KEY_LEN];
     let mlkem768_ek = Box::new([0x22u8; MLKEM768_EK_LEN]);

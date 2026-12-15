@@ -256,7 +256,7 @@ pub fn derive_wrapped_hardware_sealing_key(
 /// Loads the per-host `caddy-cache` wrap secret directly from a sealed runtime
 /// env file (`/etc/elektrine-edge/env` or `/run/elektrine/node.env`) without
 /// passing secret material through argv or shell variables. Prefers
-/// `EDGE_CADDY_CACHE_WRAP_KEY` and falls back to `EDGE_SITE_TOKEN`.
+/// `EDGE_CADDY_CACHE_WRAP_KEY`, then `EDGE_SITE_TOKEN`, then `NODE_API_KEY`.
 pub fn load_caddy_wrap_secret_from_env_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("failed to stat wrap-key env {}: {e}", path.display()))?;
@@ -290,7 +290,8 @@ pub fn load_caddy_wrap_secret_from_env_file(path: &Path) -> Result<Zeroizing<Vec
     }
 
     let mut dedicated: Option<Zeroizing<Vec<u8>>> = None;
-    let mut fallback: Option<Zeroizing<Vec<u8>>> = None;
+    let mut site_fallback: Option<Zeroizing<Vec<u8>>> = None;
+    let mut node_fallback: Option<Zeroizing<Vec<u8>>> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -301,7 +302,10 @@ pub fn load_caddy_wrap_secret_from_env_file(path: &Path) -> Result<Zeroizing<Vec
             continue;
         };
         let key = k.trim();
-        if key != "EDGE_CADDY_CACHE_WRAP_KEY" && key != "EDGE_SITE_TOKEN" {
+        if key != "EDGE_CADDY_CACHE_WRAP_KEY"
+            && key != "EDGE_SITE_TOKEN"
+            && key != "NODE_API_KEY"
+        {
             continue;
         }
         let mut val = v.trim();
@@ -314,19 +318,29 @@ pub fn load_caddy_wrap_secret_from_env_file(path: &Path) -> Result<Zeroizing<Vec
         if val.len() < MIN_WRAP_SECRET_BYTES {
             continue;
         }
-        if key == "EDGE_CADDY_CACHE_WRAP_KEY" {
-            dedicated = Some(Zeroizing::new(val.as_bytes().to_vec()));
-        } else {
-            fallback = Some(Zeroizing::new(val.as_bytes().to_vec()));
+        match key {
+            "EDGE_CADDY_CACHE_WRAP_KEY" => {
+                dedicated = Some(Zeroizing::new(val.as_bytes().to_vec()));
+            }
+            "EDGE_SITE_TOKEN" => {
+                site_fallback = Some(Zeroizing::new(val.as_bytes().to_vec()));
+            }
+            "NODE_API_KEY" => {
+                node_fallback = Some(Zeroizing::new(val.as_bytes().to_vec()));
+            }
+            _ => {}
         }
     }
 
-    dedicated.or(fallback).ok_or_else(|| {
-        format!(
-            "no valid EDGE_CADDY_CACHE_WRAP_KEY or EDGE_SITE_TOKEN (>= {MIN_WRAP_SECRET_BYTES} bytes) found in {}",
-            path.display()
-        )
-    })
+    dedicated
+        .or(site_fallback)
+        .or(node_fallback)
+        .ok_or_else(|| {
+            format!(
+                "no valid EDGE_CADDY_CACHE_WRAP_KEY, EDGE_SITE_TOKEN, or NODE_API_KEY (>= {MIN_WRAP_SECRET_BYTES} bytes) found in {}",
+                path.display()
+            )
+        })
 }
 
 /// Validates the `ELKUKI01` magic/version header and returns the binding mode byte (`header[9]`).
@@ -1572,6 +1586,19 @@ mod tests {
                 .unwrap()
                 .as_slice(),
             b"wrap_key_998877665544332211"
+        );
+
+        let env_node_only = dir.join("node_only.env");
+        fs::write(
+            &env_node_only,
+            "NODE_API_KEY=node_secret_key_0123456789abcdef\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_caddy_wrap_secret_from_env_file(&env_node_only)
+                .unwrap()
+                .as_slice(),
+            b"node_secret_key_0123456789abcdef"
         );
 
         let env_short = dir.join("short.env");

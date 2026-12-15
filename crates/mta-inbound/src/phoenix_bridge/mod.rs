@@ -253,11 +253,15 @@ impl PhoenixBridgeConfig {
             zeroize_with_fence(bm);
         }
 
+        // Strict edge-seal enforcement (rejecting forwarding and non-private-storage
+        // mailboxes) is opt-in via ELEKTRINE_REQUIRE_EDGE_SEAL=1. When
+        // kt_verify_pubkey is configured, every returned edge_seal is still
+        // strictly verified against KT proofs, witnesses, and monotonic pins.
         let require_edge_seal = match std::env::var("ELEKTRINE_REQUIRE_EDGE_SEAL").ok() {
             Some(v) if !v.trim().is_empty() => {
                 matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
             }
-            _ => kt_verify_pubkey.is_some(),
+            _ => false,
         };
 
         let kt_witness_pubkeys = parse_kt_witness_pubkeys_env(
@@ -331,14 +335,6 @@ impl PhoenixBridgeConfig {
 
     pub fn with_kt_verify_pubkey(mut self, key: KtVerifyingKey) -> Self {
         self.kt_verify_pubkey = Some(key);
-        let explicit_disable = std::env::var("ELEKTRINE_REQUIRE_EDGE_SEAL")
-            .ok()
-            .is_some_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no")
-            });
-        if !explicit_disable {
-            self.require_edge_seal = true;
-        }
         self
     }
 
