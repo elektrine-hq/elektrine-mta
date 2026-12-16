@@ -586,6 +586,8 @@ pub struct PhoenixOutboundServer {
     started_instant: Instant,
     pub metrics: HttpApiMetrics,
     dkim_dir: Option<PathBuf>,
+    dkim_seal_key: Option<Zeroizing<[u8; 32]>>,
+    default_dkim_selector: String,
     dkim_keys: RwLock<HashMap<String, Arc<LoadedDomainDkim>>>,
     dkim_write_mutex: Mutex<()>,
     builtin_filter_enabled: bool,
@@ -923,6 +925,7 @@ impl PhoenixOutboundServer {
             None
         };
 
+        let dkim_seal_key = resolve_dkim_seal_key_from_env();
         let mut initial_keys = HashMap::new();
         if !monarch.oracle_only {
             for legacy_dir in &cfg.legacy_dkim_dirs {
@@ -930,6 +933,7 @@ impl PhoenixOutboundServer {
                     legacy_dir,
                     &cfg.primary_domain,
                     &cfg.default_dkim_selector,
+                    dkim_seal_key.as_deref(),
                     &mut initial_keys,
                 );
             }
@@ -938,6 +942,7 @@ impl PhoenixOutboundServer {
                     writable_dir,
                     &cfg.primary_domain,
                     &cfg.default_dkim_selector,
+                    dkim_seal_key.as_deref(),
                     &mut initial_keys,
                 );
             }
@@ -1016,6 +1021,8 @@ impl PhoenixOutboundServer {
             started_instant: Instant::now(),
             metrics: HttpApiMetrics::default(),
             dkim_dir: effective_dkim_dir,
+            dkim_seal_key,
+            default_dkim_selector: cfg.default_dkim_selector,
             dkim_keys: RwLock::new(initial_keys),
             dkim_write_mutex: Mutex::new(()),
             builtin_filter_enabled,
@@ -1212,6 +1219,54 @@ impl PhoenixOutboundServer {
         Arc::new(inner)
     }
 
+    pub fn has_dkim_seal_key(&self) -> bool {
+        self.dkim_seal_key.is_some()
+    }
+
+    pub fn with_dkim_seal_key(self: Arc<Self>, key: [u8; 32]) -> Arc<Self> {
+        let mut inner = Arc::try_unwrap(self)
+            .unwrap_or_else(|_| panic!("with_dkim_seal_key requires unique Arc"));
+        inner.dkim_seal_key = Some(Zeroizing::new(key));
+        Arc::new(inner)
+    }
+
+    /// Generates an RSA-2048 DKIM signing keypair strictly inside enclave RAM,
+    /// seals it at rest under `dkim_seal_key` (if configured), loads it into
+    /// memory, and returns only the loaded public metadata. The private key
+    /// never leaves `mta-outbound` and is zeroized immediately after sealing.
+    pub async fn generate_enclave_dkim_domain(
+        &self,
+        domain: &str,
+        selector: Option<&str>,
+    ) -> Result<Arc<LoadedDomainDkim>, DkimDomainError> {
+        use rsa::pkcs1::EncodeRsaPrivateKey as _;
+
+        let clean_domain = sanitize_domain_name(domain).map_err(DkimDomainError::Invalid)?;
+        let raw_sel = selector
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.default_dkim_selector.as_str());
+        let clean_selector = sanitize_selector_name(raw_sel).map_err(DkimDomainError::Invalid)?;
+
+        let pem_zeroized = tokio::task::spawn_blocking(move || -> Result<Zeroizing<String>, String> {
+            let (rsa_sk, _spki_pem) = elektrine_core::edge_seal::generate_rsa_2048_spki_keypair()
+                .map_err(|_| "RSA-2048 DKIM key generation failed".to_string())?;
+            let pem = rsa_sk
+                .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+                .map_err(|e| format!("DKIM PKCS#1 PEM encode failed: {e}"))?;
+            Ok(Zeroizing::new(pem.as_str().to_string()))
+        })
+        .await
+        .map_err(|e| DkimDomainError::Invalid(format!("DKIM keygen task failed: {e}")))?
+        .map_err(DkimDomainError::Invalid)?;
+
+        let res = self
+            .upsert_dkim_domain(&clean_domain, &clean_selector, &pem_zeroized)
+            .await;
+        drop(pem_zeroized);
+        res
+    }
+
     pub async fn upsert_dkim_domain(
         &self,
         domain: &str,
@@ -1251,12 +1306,14 @@ impl PhoenixOutboundServer {
             let domain_owned = clean_domain.clone();
             let selector_owned = clean_selector.clone();
             let pem_owned = Zeroizing::new(private_key_pem.to_string());
+            let seal_key_owned = self.dkim_seal_key.clone();
             tokio::task::spawn_blocking(move || {
                 persist_dkim_key_on_disk(
                     &base_dir_owned,
                     &domain_owned,
                     &selector_owned,
                     &pem_owned,
+                    seal_key_owned.as_deref(),
                 )
             })
             .await

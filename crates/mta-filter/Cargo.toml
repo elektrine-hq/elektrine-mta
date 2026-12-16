@@ -8,12 +8,15 @@ publish.workspace = true
 description = "Zero-disk pure-Rust spam, malware, archive, DNSBL, and SPF/DKIM/DMARC email filter replacing Rspamd in Elektrine-MTA"
 
 [dependencies]
+chacha20poly1305.workspace = true
 data-encoding.workspace = true
 elektrine-core = { workspace = true, features = ["std"] }
+getrandom.workspace = true
 hickory-resolver.workspace = true
 mail-auth.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
+sha2.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 

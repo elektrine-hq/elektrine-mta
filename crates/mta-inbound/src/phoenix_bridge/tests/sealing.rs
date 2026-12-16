@@ -1652,6 +1652,11 @@ async fn edge_sealed_webhook_includes_verified_seal_receipt_when_attestation_ide
         .unwrap();
     let vk = VerifyingKey::from_bytes(&pub_bytes.try_into().unwrap()).unwrap();
     let sig = Signature::from_bytes(&sig_bytes.try_into().unwrap());
+    assert_eq!(receipt["spf"], "none");
+    assert_eq!(receipt["dkim"], "none");
+    assert_eq!(receipt["dmarc"], "none");
+    assert_eq!(receipt["kt_epoch"], "1");
+
     let mut fields = BTreeMap::new();
     for key in [
         "boot_id",
@@ -1662,6 +1667,19 @@ async fn edge_sealed_webhook_includes_verified_seal_receipt_when_attestation_ide
         "sealed_at",
     ] {
         fields.insert(key.to_string(), receipt[key].as_str().unwrap().to_string());
+    }
+    for key in [
+        "dkim",
+        "dmarc",
+        "kt_epoch",
+        "kt_tree_size",
+        "sender_hash",
+        "spam_score",
+        "spf",
+    ] {
+        if let Some(val) = receipt.get(key).and_then(|v| v.as_str()) {
+            fields.insert(key.to_string(), val.to_string());
+        }
     }
     let canonical = build_seal_receipt_canonical_payload(&fields);
     assert!(vk.verify(canonical.as_bytes(), &sig).is_ok());
@@ -2062,6 +2080,11 @@ async fn edge_sealed_webhook_with_delivery_token_omits_plaintext_rcpt_and_bucket
         .unwrap();
     let vk = VerifyingKey::from_bytes(&pub_bytes.try_into().unwrap()).unwrap();
     let sig = Signature::from_bytes(&sig_bytes.try_into().unwrap());
+    assert_eq!(receipt["spf"], "none");
+    assert_eq!(receipt["dkim"], "none");
+    assert_eq!(receipt["dmarc"], "none");
+    assert_eq!(receipt["kt_epoch"], "1");
+
     let mut fields = BTreeMap::new();
     for key in [
         "boot_id",
@@ -2072,6 +2095,19 @@ async fn edge_sealed_webhook_with_delivery_token_omits_plaintext_rcpt_and_bucket
         "sealed_at",
     ] {
         fields.insert(key.to_string(), receipt[key].as_str().unwrap().to_string());
+    }
+    for key in [
+        "dkim",
+        "dmarc",
+        "kt_epoch",
+        "kt_tree_size",
+        "sender_hash",
+        "spam_score",
+        "spf",
+    ] {
+        if let Some(val) = receipt.get(key).and_then(|v| v.as_str()) {
+            fields.insert(key.to_string(), val.to_string());
+        }
     }
     let canonical = build_seal_receipt_canonical_payload(&fields);
     assert!(vk.verify(canonical.as_bytes(), &sig).is_ok());

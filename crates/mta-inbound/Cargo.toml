@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 blake3 = { workspace = true, features = ["std"] }
+chacha20poly1305.workspace = true
 data-encoding = { workspace = true, features = ["std"] }
 ed25519-dalek.workspace = true
 elektrine-core = { workspace = true, features = ["std"] }
@@ -24,11 +25,13 @@ getrandom = { workspace = true, features = ["std"] }
 httparse.workspace = true
 libc.workspace = true
 mta-filter.workspace = true
+ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 sha2.workspace = true
+subtle.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 uuid = { workspace = true, features = ["std"] }

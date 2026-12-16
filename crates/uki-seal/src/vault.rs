@@ -136,6 +136,7 @@ pub const EXACT_ALLOWLIST: &[&str] = &[
     "etc/elektrine-maid-credentials.env",
     "etc/elektrine-kt-witness.env",
     "etc/elektrine-node/node.env",
+    "etc/systemd/network/10-elektrine-disk-wan.network",
     "etc/wireguard/wg-mesh.conf",
     "opt/elektrine-mta/mta.env",
     "opt/elektrine-monarch/monarch.env",
@@ -253,11 +254,14 @@ pub fn derive_wrapped_hardware_sealing_key(
     })
 }
 
-/// Loads the per-host `caddy-cache` wrap secret directly from a sealed runtime
-/// env file (`/etc/elektrine-edge/env` or `/run/elektrine/node.env`) without
-/// passing secret material through argv or shell variables. Prefers
-/// `EDGE_CADDY_CACHE_WRAP_KEY`, then `EDGE_SITE_TOKEN`, then `NODE_API_KEY`.
-pub fn load_caddy_wrap_secret_from_env_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+/// Loads the dedicated per-host `caddy-cache` wrap secret (`EDGE_CADDY_CACHE_WRAP_KEY`)
+/// directly from a sealed runtime env file without passing secret material through argv
+/// or shell variables. Never falls back to control-plane-shared bearer tokens
+/// (`EDGE_SITE_TOKEN` or `NODE_API_KEY`) so a compromised control plane + tampered VM on
+/// the same chip cannot unseal Caddy's ACME TLS private keys.
+pub fn load_optional_caddy_wrap_secret_from_env_file(
+    path: &Path,
+) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("failed to stat wrap-key env {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -290,8 +294,6 @@ pub fn load_caddy_wrap_secret_from_env_file(path: &Path) -> Result<Zeroizing<Vec
     }
 
     let mut dedicated: Option<Zeroizing<Vec<u8>>> = None;
-    let mut site_fallback: Option<Zeroizing<Vec<u8>>> = None;
-    let mut node_fallback: Option<Zeroizing<Vec<u8>>> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -301,11 +303,7 @@ pub fn load_caddy_wrap_secret_from_env_file(path: &Path) -> Result<Zeroizing<Vec
         let Some((k, v)) = trimmed.split_once('=') else {
             continue;
         };
-        let key = k.trim();
-        if key != "EDGE_CADDY_CACHE_WRAP_KEY"
-            && key != "EDGE_SITE_TOKEN"
-            && key != "NODE_API_KEY"
-        {
+        if k.trim() != "EDGE_CADDY_CACHE_WRAP_KEY" {
             continue;
         }
         let mut val = v.trim();
@@ -316,31 +314,25 @@ pub fn load_caddy_wrap_secret_from_env_file(path: &Path) -> Result<Zeroizing<Vec
             val = &val[1..val.len() - 1];
         }
         if val.len() < MIN_WRAP_SECRET_BYTES {
-            continue;
+            return Err(format!(
+                "EDGE_CADDY_CACHE_WRAP_KEY in {} is shorter than {MIN_WRAP_SECRET_BYTES} bytes",
+                path.display()
+            ));
         }
-        match key {
-            "EDGE_CADDY_CACHE_WRAP_KEY" => {
-                dedicated = Some(Zeroizing::new(val.as_bytes().to_vec()));
-            }
-            "EDGE_SITE_TOKEN" => {
-                site_fallback = Some(Zeroizing::new(val.as_bytes().to_vec()));
-            }
-            "NODE_API_KEY" => {
-                node_fallback = Some(Zeroizing::new(val.as_bytes().to_vec()));
-            }
-            _ => {}
-        }
+        dedicated = Some(Zeroizing::new(val.as_bytes().to_vec()));
     }
 
-    dedicated
-        .or(site_fallback)
-        .or(node_fallback)
-        .ok_or_else(|| {
-            format!(
-                "no valid EDGE_CADDY_CACHE_WRAP_KEY, EDGE_SITE_TOKEN, or NODE_API_KEY (>= {MIN_WRAP_SECRET_BYTES} bytes) found in {}",
-                path.display()
-            )
-        })
+    Ok(dedicated)
+}
+
+/// Requires a dedicated `EDGE_CADDY_CACHE_WRAP_KEY` in `path`.
+pub fn load_caddy_wrap_secret_from_env_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    load_optional_caddy_wrap_secret_from_env_file(path)?.ok_or_else(|| {
+        format!(
+            "no valid dedicated EDGE_CADDY_CACHE_WRAP_KEY (>= {MIN_WRAP_SECRET_BYTES} bytes) found in {}",
+            path.display()
+        )
+    })
 }
 
 /// Validates the `ELKUKI01` magic/version header and returns the binding mode byte (`header[9]`).
@@ -909,18 +901,15 @@ fn write_atomic_file_0600(dest: &Path, bytes: &[u8]) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("invalid filename: {}", dest.display()))?;
-    let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-    if let Ok(meta) = fs::symlink_metadata(&tmp)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!("refusing symlink temp path {}", tmp.display()));
-    }
+    let mut rand_bytes = [0u8; 8];
+    getrandom::fill(&mut rand_bytes).map_err(|e| format!("getrandom failed: {e}"))?;
+    let tmp = parent.join(format!(".{file_name}.tmp.{}", HEXLOWER.encode(&rand_bytes)));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
 
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
+    let mut f = opts
         .open(&tmp)
         .map_err(|e| format!("failed creating {}: {e}", tmp.display()))?;
     f.set_permissions(fs::Permissions::from_mode(0o600))
@@ -1562,18 +1551,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let env_fallback = dir.join("fallback.env");
+        let env_token_only = dir.join("token_only.env");
         fs::write(
-            &env_fallback,
+            &env_token_only,
             "# comment\nEDGE_SITE_TOKEN=\"ess_token_0123456789abcdef\"\n",
         )
         .unwrap();
-        assert_eq!(
-            load_caddy_wrap_secret_from_env_file(&env_fallback)
+        // Control-plane-shared bearer tokens must never be accepted as caddy-cache wrap secrets.
+        assert!(
+            load_optional_caddy_wrap_secret_from_env_file(&env_token_only)
                 .unwrap()
-                .as_slice(),
-            b"ess_token_0123456789abcdef"
+                .is_none()
         );
+        assert!(load_caddy_wrap_secret_from_env_file(&env_token_only).is_err());
 
         let env_dedicated = dir.join("dedicated.env");
         fs::write(
@@ -1594,15 +1584,16 @@ mod tests {
             "NODE_API_KEY=node_secret_key_0123456789abcdef\n",
         )
         .unwrap();
-        assert_eq!(
-            load_caddy_wrap_secret_from_env_file(&env_node_only)
+        assert!(
+            load_optional_caddy_wrap_secret_from_env_file(&env_node_only)
                 .unwrap()
-                .as_slice(),
-            b"node_secret_key_0123456789abcdef"
+                .is_none()
         );
+        assert!(load_caddy_wrap_secret_from_env_file(&env_node_only).is_err());
 
         let env_short = dir.join("short.env");
-        fs::write(&env_short, "EDGE_SITE_TOKEN=tooshort\n").unwrap();
+        fs::write(&env_short, "EDGE_CADDY_CACHE_WRAP_KEY=tooshort\n").unwrap();
+        assert!(load_optional_caddy_wrap_secret_from_env_file(&env_short).is_err());
         assert!(load_caddy_wrap_secret_from_env_file(&env_short).is_err());
 
         #[cfg(unix)]

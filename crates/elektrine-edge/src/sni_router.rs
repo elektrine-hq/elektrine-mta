@@ -1,14 +1,17 @@
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::config_sync::{EdgeMetrics, OriginEntry, SharedOriginTable};
 use crate::proxy::{accept_next, copy_bidirectional_with_idle_timeout};
-use crate::source_token::{ConnSourceMap, EdgeSourceHasher};
+use crate::source_token::{ConnSourceGuard, ConnSourceMap, EdgeSourceHasher};
 use crate::ssrf;
 
 const MAX_CLIENT_HELLO_BUF: usize = 16 * 1024;
@@ -16,6 +19,8 @@ const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONNECTIONS: usize = 2048;
 const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const QUIC_MAX_DATAGRAM_BYTES: usize = 65_535;
+const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct SniRouterState {
@@ -93,6 +98,230 @@ pub async fn serve_sni_router(listener: TcpListener, state: SniRouterState) -> s
     }
 }
 
+struct QuicUdpSession {
+    upstream: Arc<UdpSocket>,
+    last_active_ms: Arc<AtomicU64>,
+    _source_guard: Option<ConnSourceGuard>,
+}
+
+/// Forwards HTTP/3 (QUIC) UDP datagrams on port 443 to the local L7 TLS/QUIC backend
+/// (Caddy on `127.0.0.1:18443`) while preserving rotating `ConnSourceMap` tokens per
+/// loopback ephemeral port and bounding concurrent UDP sessions.
+pub async fn serve_quic_udp_router(
+    socket: UdpSocket,
+    state: SniRouterState,
+) -> std::io::Result<()> {
+    let front = Arc::new(socket);
+    let backend_addr: SocketAddr = tokio::net::lookup_host(&state.l7_tls_backend)
+        .await?
+        .next()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid EDGE_L7_TLS_BACKEND address",
+            )
+        })?;
+    let idle_timeout = state.stream_idle_timeout.min(QUIC_MAX_IDLE_TIMEOUT);
+    let max_sessions = state.max_connections.max(1);
+    let sessions: Arc<Mutex<HashMap<SocketAddr, QuicUdpSession>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let start_time = Instant::now();
+    let mut recv_buf = vec![0u8; QUIC_MAX_DATAGRAM_BYTES];
+
+    loop {
+        let (n, peer_addr) = match front.recv_from(&mut recv_buf).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::ConnectionReset
+                ) {
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        if n == 0 {
+            continue;
+        }
+        let now_ms = start_time.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let idle_ms = idle_timeout.as_millis().min(u64::MAX as u128) as u64;
+
+        let existing_upstream = {
+            let guard = sessions.lock().ok();
+            guard.and_then(|map| {
+                map.get(&peer_addr).map(|s| {
+                    s.last_active_ms.store(now_ms, Ordering::Relaxed);
+                    Arc::clone(&s.upstream)
+                })
+            })
+        };
+
+        let upstream = if let Some(sock) = existing_upstream {
+            sock
+        } else {
+            let mut needs_create = true;
+            if let Ok(mut map) = sessions.lock() {
+                if map.len() >= max_sessions {
+                    map.retain(|_, s| {
+                        now_ms.saturating_sub(s.last_active_ms.load(Ordering::Relaxed)) <= idle_ms
+                    });
+                }
+                if map.len() >= max_sessions {
+                    needs_create = false;
+                }
+            }
+            if !needs_create {
+                continue;
+            }
+
+            let bind_addr = if backend_addr.is_ipv6() {
+                "[::1]:0"
+            } else {
+                "127.0.0.1:0"
+            };
+            let Ok(up_sock) = UdpSocket::bind(bind_addr).await else {
+                continue;
+            };
+            if up_sock.connect(backend_addr).await.is_err() {
+                continue;
+            }
+            let source_guard = if let (Some(hasher), Some(conn_sources), Ok(local_addr)) = (
+                state.source_hasher.as_ref(),
+                state.conn_sources.as_ref(),
+                up_sock.local_addr(),
+            ) {
+                let token = hasher.hash_ip(peer_addr.ip());
+                Some(conn_sources.register(local_addr.port(), token))
+            } else {
+                None
+            };
+
+            let up_arc = Arc::new(up_sock);
+            let last_active = Arc::new(AtomicU64::new(now_ms));
+            let inserted = if let Ok(mut map) = sessions.lock() {
+                if map.len() < max_sessions {
+                    map.insert(
+                        peer_addr,
+                        QuicUdpSession {
+                            upstream: Arc::clone(&up_arc),
+                            last_active_ms: Arc::clone(&last_active),
+                            _source_guard: source_guard,
+                        },
+                    );
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !inserted {
+                continue;
+            }
+
+            let front_clone = Arc::clone(&front);
+            let up_reader = Arc::clone(&up_arc);
+            let sessions_clone = Arc::clone(&sessions);
+            let last_active_reader = Arc::clone(&last_active);
+            tokio::spawn(async move {
+                let mut down_buf = vec![0u8; QUIC_MAX_DATAGRAM_BYTES];
+                loop {
+                    match timeout(idle_timeout, up_reader.recv(&mut down_buf)).await {
+                        Ok(Ok(m)) if m > 0 => {
+                            let cur_ms =
+                                start_time.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                            last_active_reader.store(cur_ms, Ordering::Relaxed);
+                            if front_clone.send_to(&down_buf[..m], peer_addr).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(Ok(_)) => continue,
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            let cur_ms =
+                                start_time.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                            let last = last_active_reader.load(Ordering::Relaxed);
+                            if cur_ms.saturating_sub(last) >= idle_ms {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut map) = sessions_clone.lock() {
+                    map.remove(&peer_addr);
+                }
+            });
+
+            up_arc
+        };
+
+        let _ = upstream.send(&recv_buf[..n]).await;
+    }
+}
+
+async fn connect_blind_l4_origin(
+    origin: &OriginEntry,
+    state: &SniRouterState,
+) -> Result<TcpStream, ()> {
+    let mut candidates: Vec<(String, u16)> = Vec::new();
+    if origin.origin_type == "platform" {
+        let Some((h, p)) = state.platform_origin_target.as_ref() else {
+            return Err(());
+        };
+        candidates.push((h.clone(), *p));
+    } else {
+        candidates.push((
+            origin
+                .origin_host
+                .as_deref()
+                .unwrap_or(&origin.host)
+                .to_string(),
+            origin.origin_port.unwrap_or(443),
+        ));
+        for backup_url in &origin.backup_origin_urls {
+            if let Some(hp) = parse_origin_host_port(backup_url) {
+                candidates.push(hp);
+            }
+        }
+    }
+
+    let blocked = if state.allow_private_origins {
+        Vec::new()
+    } else {
+        state
+            .origins
+            .read()
+            .ok()
+            .map(|g| g.blocked_edge_ips().to_vec())
+            .unwrap_or_default()
+    };
+
+    for (host, port) in candidates {
+        let connected = if state.allow_private_origins {
+            timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+        } else {
+            match ssrf::resolve_safe_public_addr(&host, port, &blocked).await {
+                Ok(addr) => timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect(addr))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok()),
+                Err(_) => None,
+            }
+        };
+        if let Some(stream) = connected {
+            return Ok(stream);
+        }
+    }
+
+    Err(())
+}
+
 async fn handle_sni_connection(
     mut client: TcpStream,
     peer_ip: std::net::IpAddr,
@@ -107,39 +336,7 @@ async fn handle_sni_connection(
 
     let mut _source_guard = None;
     let mut upstream = match blind_origin {
-        Some(origin) => {
-            let (host, port) = if origin.origin_type == "platform" {
-                let Some((h, p)) = state.platform_origin_target.as_ref() else {
-                    return Err(());
-                };
-                (h.as_str(), *p)
-            } else {
-                (
-                    origin.origin_host.as_deref().unwrap_or(&origin.host),
-                    origin.origin_port.unwrap_or(443),
-                )
-            };
-            if state.allow_private_origins {
-                timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect((host, port)))
-                    .await
-                    .map_err(|_| ())?
-                    .map_err(|_| ())?
-            } else {
-                let blocked = state
-                    .origins
-                    .read()
-                    .ok()
-                    .map(|g| g.blocked_edge_ips().to_vec())
-                    .unwrap_or_default();
-                let addr = ssrf::resolve_safe_public_addr(host, port, &blocked)
-                    .await
-                    .map_err(|_| ())?;
-                timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect(addr))
-                    .await
-                    .map_err(|_| ())?
-                    .map_err(|_| ())?
-            }
-        }
+        Some(origin) => connect_blind_l4_origin(&origin, &state).await?,
         None => {
             let stream = timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect(&state.l7_tls_backend))
                 .await
@@ -425,6 +622,7 @@ mod tests {
             strip_client_ip: true,
             origin_tls_verify: true,
             send_edge_source_token: false,
+            ..OriginEntry::default()
         });
         table.insert_for_test(OriginEntry {
             host: "l7.example.com".to_string(),
@@ -438,6 +636,7 @@ mod tests {
             strip_client_ip: true,
             origin_tls_verify: true,
             send_edge_source_token: false,
+            ..OriginEntry::default()
         });
 
         let origins = Arc::new(RwLock::new(table));
@@ -490,6 +689,7 @@ mod tests {
             strip_client_ip: true,
             origin_tls_verify: true,
             send_edge_source_token: false,
+            ..OriginEntry::default()
         });
 
         let state = SniRouterState::new(
@@ -514,5 +714,112 @@ mod tests {
         let mut buf = Vec::new();
         let res = timeout(Duration::from_secs(1), client.read_to_end(&mut buf)).await;
         assert!(res.is_ok(), "stalled stream should close before 1s");
+    }
+
+    #[tokio::test]
+    async fn blind_l4_fails_over_to_backup_origin_when_primary_unreachable() {
+        // Bind and immediately drop a listener to get a guaranteed-closed port for primary.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let backup_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_port = backup_origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = backup_origin.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            assert_eq!(
+                parse_tls_client_hello_sni(&buf[..n]).as_deref(),
+                Some("failover.example.com")
+            );
+            sock.write_all(b"BACKUP_ORIGIN_OK").await.unwrap();
+        });
+
+        let mut table = OriginTable::default();
+        table.insert_for_test(OriginEntry {
+            host: "failover.example.com".to_string(),
+            origin_type: "public".to_string(),
+            origin_scheme: Some("https".to_string()),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(dead_port),
+            origin_host_header: Some("failover.example.com".to_string()),
+            mode: "blind_l4".to_string(),
+            backup_origin_urls: vec![format!("https://127.0.0.1:{backup_port}")],
+            ..OriginEntry::default()
+        });
+
+        let state = SniRouterState::new(
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            "127.0.0.1:1".to_string(),
+        )
+        .with_allow_private_origins_for_test(true);
+
+        let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_sni_router(router_listener, state).await;
+        });
+
+        let mut client = TcpStream::connect(router_addr).await.unwrap();
+        client
+            .write_all(&build_synthetic_client_hello("failover.example.com"))
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"BACKUP_ORIGIN_OK");
+    }
+
+    #[tokio::test]
+    async fn quic_udp_router_forwards_datagrams_and_registers_source_token() {
+        let backend_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_udp.local_addr().unwrap();
+
+        let conn_sources = Arc::new(ConnSourceMap::default());
+        let hasher = Arc::new(EdgeSourceHasher::from_seed_for_test([0x44u8; 32], None));
+        let conn_sources_check = Arc::clone(&conn_sources);
+        let hasher_check = Arc::clone(&hasher);
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let (n, src) = backend_udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"QUIC_INITIAL_PACKET");
+            let expected_tok = hasher_check.hash_ip(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::new(127, 0, 0, 1),
+            ));
+            assert_eq!(
+                conn_sources_check.lookup(src.port()).as_deref(),
+                Some(expected_tok.as_str())
+            );
+            backend_udp.send_to(b"QUIC_SERVER_HELLO", src).await.unwrap();
+        });
+
+        let front_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front_udp.local_addr().unwrap();
+        let state = SniRouterState::new(
+            Arc::new(RwLock::new(OriginTable::default())),
+            Arc::new(EdgeMetrics::default()),
+            backend_addr.to_string(),
+        )
+        .with_source_tracking(hasher, conn_sources)
+        .with_limits(16, Duration::from_secs(5));
+
+        tokio::spawn(async move {
+            let _ = serve_quic_udp_router(front_udp, state).await;
+        });
+
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client_udp
+            .send_to(b"QUIC_INITIAL_PACKET", front_addr)
+            .await
+            .unwrap();
+        let mut resp = [0u8; 256];
+        let (n, _) = timeout(Duration::from_secs(2), client_udp.recv_from(&mut resp))
+            .await
+            .expect("timed out waiting for QUIC reply")
+            .unwrap();
+        assert_eq!(&resp[..n], b"QUIC_SERVER_HELLO");
     }
 }

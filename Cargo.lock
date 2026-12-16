@@ -664,6 +664,7 @@ dependencies = [
  "hmac",
  "httparse",
  "libc",
+ "ring",
  "rsa 0.10.0",
  "rustls",
  "rustls-pki-types",
@@ -1425,13 +1426,16 @@ dependencies = [
 name = "mta-filter"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
  "data-encoding",
  "elektrine-core",
+ "getrandom 0.4.3",
  "hickory-resolver",
  "mail-auth",
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "zeroize",
 ]
@@ -1441,6 +1445,7 @@ name = "mta-inbound"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "chacha20poly1305",
  "data-encoding",
  "ed25519-dalek",
  "elektrine-core",
@@ -1448,11 +1453,13 @@ dependencies = [
  "httparse",
  "libc",
  "mta-filter",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tokio",
  "tokio-rustls",
  "uuid",

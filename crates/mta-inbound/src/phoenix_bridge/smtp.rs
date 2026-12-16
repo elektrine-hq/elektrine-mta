@@ -1659,6 +1659,28 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
 
         let mut payload = JsonMap::new();
         if let Some(edge_seal) = maybe_edge_seal {
+            let (receipt_kt_epoch, receipt_kt_tree_size) = match edge_seal {
+                EdgeSealConfig::HybridPqV4 {
+                    epoch, kt_proof, ..
+                } => (
+                    Some(epoch.as_u8()),
+                    kt_proof.as_ref().and_then(|v| {
+                        v.get("head")
+                            .and_then(|h| h.get("size"))
+                            .or_else(|| v.get("tree_size"))
+                            .and_then(|s| s.as_u64())
+                    }),
+                ),
+                EdgeSealConfig::RsaOaepV2 { kt_proof, .. } => (
+                    None,
+                    kt_proof.as_ref().and_then(|v| {
+                        v.get("head")
+                            .and_then(|h| h.get("size"))
+                            .or_else(|| v.get("tree_size"))
+                            .and_then(|s| s.as_u64())
+                    }),
+                ),
+            };
             let seal_cfg = edge_seal.clone();
             let parsed_arc = Arc::clone(&parsed);
             let raw_b64_arc = Arc::clone(&raw_b64);
@@ -1741,11 +1763,27 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
             if let Some(pq_valid) = pq_x3dh_envelope_valid {
                 payload.insert("pq_x3dh_envelope_valid".into(), JsonValue::Bool(pq_valid));
             }
-            if let Some(ref att_id) = cfg.attestation_identity
-                && let Some(receipt) = att_id
-                    .sign_seal_receipt_bucketed(&sealed.client_encrypted_payload, timestamp_bucket_secs)
-            {
-                payload.insert("seal_receipt".into(), receipt);
+            if let Some(ref att_id) = cfg.attestation_identity {
+                let receipt_meta = crate::attestation::SealReceiptMetadata {
+                    spf: Some(rspamd.spf.clone().unwrap_or_else(|| "none".into())),
+                    dkim: Some(rspamd.dkim.clone().unwrap_or_else(|| "none".into())),
+                    dmarc: Some(rspamd.dmarc.clone().unwrap_or_else(|| "none".into())),
+                    spam_score: if rspamd.ran {
+                        Some(rspamd.score)
+                    } else {
+                        None
+                    },
+                    kt_epoch: receipt_kt_epoch,
+                    kt_tree_size: receipt_kt_tree_size,
+                    sender_hash: att_id.daily_sender_hash(mail_from),
+                };
+                if let Some(receipt) = att_id.sign_seal_receipt_with_metadata(
+                    &sealed.client_encrypted_payload,
+                    timestamp_bucket_secs,
+                    &receipt_meta,
+                ) {
+                    payload.insert("seal_receipt".into(), receipt);
+                }
             }
             payload.insert(
                 "client_encrypted_payload".into(),

@@ -187,15 +187,19 @@ fn is_protected_route(ip: IpAddr, prefix: u8) -> bool {
         return false;
     }
     const PROTECTED_V4: &[(Ipv4Addr, u8)] = &[
+        (Ipv4Addr::new(10, 0, 0, 0), 8),
         (Ipv4Addr::new(100, 64, 0, 0), 10),
         (Ipv4Addr::new(127, 0, 0, 0), 8),
         (Ipv4Addr::new(169, 254, 0, 0), 16),
+        (Ipv4Addr::new(172, 16, 0, 0), 12),
+        (Ipv4Addr::new(192, 168, 0, 0), 16),
         (Ipv4Addr::new(9, 9, 9, 9), 32),
         (Ipv4Addr::new(149, 112, 112, 112), 32),
         (Ipv4Addr::new(194, 242, 2, 2), 32),
     ];
     const PROTECTED_V6: &[(&str, u8)] = &[
         ("::1", 128),
+        ("fc00::", 7),
         ("fe80::", 10),
         ("2620:fe::fe", 128),
         ("2620:fe::9", 128),
@@ -681,6 +685,11 @@ Name=eth* en*
 [Network]
 Address=68.164.17.50/23
 Address=100.127.250.3/30
+Address=10.200.0.1/24
+Address=10.8.0.1/24
+Address=172.16.5.1/24
+Address=192.168.1.5/24
+Address=fd42::1/64
 Address=127.0.0.53/32
 Address=9.9.9.9/32
 Address=169.254.1.2/16
@@ -699,6 +708,12 @@ UseDNS=yes
 Address=100.127.250.9/31
 [Route]
 Destination=100.127.250.0/24
+Gateway=68.164.16.1
+[Route]
+Destination=10.200.0.0/24
+Gateway=68.164.16.1
+[Route]
+Destination=fd00::/8
 Gateway=68.164.16.1
 [Route]
 Destination=9.9.9.9/32
@@ -746,6 +761,12 @@ Gateway=68.164.16.1
         assert!(!body.contains("\nDomains="));
         assert!(!body.contains("wg-mesh"));
         assert!(!body.contains("100.127.250."));
+        assert!(!body.contains("10.200.0."));
+        assert!(!body.contains("10.8.0."));
+        assert!(!body.contains("172.16.5."));
+        assert!(!body.contains("192.168.1."));
+        assert!(!body.contains("fd42::"));
+        assert!(!body.contains("fd00::"));
         assert!(!body.contains("127.0.0."));
         assert!(!body.contains("169.254."));
         assert!(!body.contains("fe80::1234"));

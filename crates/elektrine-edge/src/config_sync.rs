@@ -19,6 +19,9 @@ use crate::attested_rln::{AttestedRlnKeySet, RlnTrustedKeyEntry};
 use crate::privacy_pass::PrivacyPassKeySet;
 use crate::rules::EdgeRuleEntry;
 
+const MAX_ATOMINE_EXEMPT_ENTRIES: usize = 64;
+const MAX_ATOMINE_EXEMPT_LEN: usize = 128;
+
 #[derive(Debug, Default)]
 pub struct EdgeMetrics {
     pub requests_total: AtomicU64,
@@ -63,6 +66,10 @@ impl EdgeMetrics {
     }
 }
 
+pub const DEFAULT_STALE_IF_ERROR_SECS: u64 = 86_400;
+pub const MAX_CUSTOM_ERROR_PAGE_BYTES: usize = 32 * 1024;
+pub const MAX_BACKUP_ORIGINS: usize = 4;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct OriginEntry {
     pub host: String,
@@ -86,6 +93,56 @@ pub struct OriginEntry {
     pub origin_tls_verify: bool,
     #[serde(default)]
     pub send_edge_source_token: bool,
+    /// Optional per-origin secret for Authenticated Origin Pulls (`X-Elektrine-Origin-Auth`).
+    #[serde(default)]
+    pub origin_auth_secret: Option<String>,
+    /// Optional 64-hex SHA-256 leaf SPKI pin verified during edge -> origin TLS handshakes.
+    #[serde(default)]
+    pub origin_tls_spki_sha256: Option<String>,
+    /// Optional ordered backup origin URLs (`https://host[:port]` or `http://host[:port]`) for automatic failover.
+    #[serde(default)]
+    pub backup_origin_urls: Vec<String>,
+    /// Monotonic cache purge epoch incremented by control-plane purge calls to invalidate remote edge caches.
+    #[serde(default)]
+    pub cache_epoch: u64,
+    /// Seconds past TTL a cached GET/HEAD response may be served on origin outage (`stale-if-error`).
+    #[serde(default = "default_stale_if_error_secs")]
+    pub stale_if_error_seconds: u64,
+    /// Optional custom HTML error pages keyed by HTTP status (`"403"`, `"429"`, `"502"`, `"503"`, `"504"`).
+    #[serde(default)]
+    pub custom_error_pages: HashMap<String, String>,
+    /// Optional exact paths exempted from the Atomine JS PoW challenge (from signed ConfigBundle).
+    #[serde(default)]
+    pub atomine_exempt_paths: Vec<String>,
+    /// Optional path prefixes exempted from the Atomine JS PoW challenge (from signed ConfigBundle).
+    #[serde(default)]
+    pub atomine_exempt_prefixes: Vec<String>,
+}
+
+impl Default for OriginEntry {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            origin_type: "public".to_string(),
+            origin_scheme: None,
+            origin_host: None,
+            origin_port: None,
+            origin_host_header: None,
+            atomine_gate: true,
+            mode: default_mode(),
+            strip_client_ip: true,
+            origin_tls_verify: true,
+            send_edge_source_token: false,
+            origin_auth_secret: None,
+            origin_tls_spki_sha256: None,
+            backup_origin_urls: Vec::new(),
+            cache_epoch: 0,
+            stale_if_error_seconds: DEFAULT_STALE_IF_ERROR_SECS,
+            custom_error_pages: HashMap::new(),
+            atomine_exempt_paths: Vec::new(),
+            atomine_exempt_prefixes: Vec::new(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -94,6 +151,29 @@ fn default_true() -> bool {
 
 fn default_mode() -> String {
     "confidential_l7".to_string()
+}
+
+fn default_stale_if_error_secs() -> u64 {
+    DEFAULT_STALE_IF_ERROR_SECS
+}
+
+fn sanitize_atomine_exempt_list(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.len() >= 2
+            && trimmed.len() <= MAX_ATOMINE_EXEMPT_LEN
+            && trimmed.starts_with('/')
+            && !trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            && !out.iter().any(|existing: &String| existing == trimmed)
+        {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_ATOMINE_EXEMPT_ENTRIES {
+                break;
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -171,7 +251,48 @@ impl OriginTable {
                 sanitized.origin_host_header = None;
                 sanitized.strip_client_ip = true;
                 sanitized.origin_tls_verify = true;
+                sanitized.origin_auth_secret = None;
+                sanitized.origin_tls_spki_sha256 = None;
+                sanitized.backup_origin_urls.clear();
+            } else {
+                sanitized.origin_auth_secret = sanitized
+                    .origin_auth_secret
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| {
+                        s.len() >= 16
+                            && s.len() <= 256
+                            && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                    })
+                    .map(str::to_string);
+                sanitized.origin_tls_spki_sha256 = sanitized
+                    .origin_tls_spki_sha256
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+                sanitized.backup_origin_urls = sanitized
+                    .backup_origin_urls
+                    .iter()
+                    .map(|u| u.trim())
+                    .filter(|u| {
+                        (u.starts_with("https://") || u.starts_with("http://"))
+                            && u.len() <= 512
+                            && !u.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                    })
+                    .take(MAX_BACKUP_ORIGINS)
+                    .map(str::to_string)
+                    .collect();
             }
+            sanitized.stale_if_error_seconds = sanitized.stale_if_error_seconds.min(604_800);
+            sanitized.custom_error_pages.retain(|code, html| {
+                matches!(code.as_str(), "403" | "429" | "502" | "503" | "504")
+                    && !html.is_empty()
+                    && html.len() <= MAX_CUSTOM_ERROR_PAGE_BYTES
+            });
+            sanitized.atomine_exempt_paths =
+                sanitize_atomine_exempt_list(&sanitized.atomine_exempt_paths);
+            sanitized.atomine_exempt_prefixes =
+                sanitize_atomine_exempt_list(&sanitized.atomine_exempt_prefixes);
             by_host.insert(lower_host, sanitized);
         }
         let mut rules = bundle.rules.clone();
@@ -769,6 +890,7 @@ mod tests {
                 strip_client_ip: true,
                 origin_tls_verify: true,
                 send_edge_source_token: false,
+                ..OriginEntry::default()
             }],
         };
 
@@ -826,6 +948,7 @@ mod tests {
                 strip_client_ip: true,
                 origin_tls_verify: true,
                 send_edge_source_token: false,
+                ..OriginEntry::default()
             }],
         };
 
@@ -853,6 +976,7 @@ mod tests {
             strip_client_ip: true,
             origin_tls_verify: true,
             send_edge_source_token: true,
+            ..OriginEntry::default()
         });
         table.insert_for_test(OriginEntry {
             host: "git.elektrine.com".to_string(),
@@ -866,6 +990,7 @@ mod tests {
             strip_client_ip: true,
             origin_tls_verify: true,
             send_edge_source_token: false,
+            ..OriginEntry::default()
         });
 
         let wild = table.lookup("mta-sts.elektrine.com").expect("wildcard hit");

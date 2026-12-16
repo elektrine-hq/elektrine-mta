@@ -6,7 +6,8 @@ Elektrine.
 ## Workspace layout
 
 - `crates/elektrine-core`: `#![no_std]` `#![forbid(unsafe_code)]` crypto library
-  (X-Wing / ML-KEM-768 + X25519 sealing, AES-SIV aliases, MODP-4096 and
+  (X-Wing / ML-KEM-768 + X25519 sealing, independent forward-secret chained
+  epoch keys, AES-SIV aliases, MODP-4096 and
   Ristretto255 threshold VOPRF, Ristretto255 ECVRF for private Key Transparency,
   GF(256) Shamir secret sharing, RFC 9458 OHTTP + BHTTP, Privacy Pass blind RSA
   vouchers, Attested RLN STARKs, OPAQUE, and BLAKE3 franking).
@@ -22,12 +23,18 @@ Elektrine.
 - `crates/monarch`: Standalone RAM-locked threshold VOPRF and AES-SIV blind
   oracle daemon and CLI (`monarch`).
 - `crates/mta-filter`: In-process pure-Rust mail filter (SPF/DKIM/DMARC/FCrDNS,
-  DNSBL/URIBL, archive/magic-byte inspection, and static spam classifier) used
-  by `mta-inbound` and `mta-outbound`.
+  DNSBL/URIBL, archive/magic-byte inspection, static spam classifier, and
+  TEE-sealed online hashed-feature Bayesian model) used by `mta-inbound` and
+  `mta-outbound`.
 - `crates/mta-inbound`: Port 25/587/465 SMTP receiver with `memfd_secret` RAM
-  buffers, `mta-filter` scanning, edge sealing, signed delivery receipts, and
-  AMD SEV-SNP attestation.
-- `crates/mta-outbound`: Outbound HTTP relay API with Stealth Send batching and
+  buffers, enclave-generated ECDSA P-256 MX TLS keys (`ELEKTRINE_MX_ENCLAVE_TLS`)
+  attested for DANE `TLSA 3 1 1`, `mta-filter` scanning, authenticated local/mesh
+  control API (`/api/v1/bayes/train`, `/api/v1/tlsa`), edge sealing, signed
+  delivery receipts (including TEE-signed SPF/DKIM/DMARC verdicts, spam score,
+  and Key Transparency epoch), and AMD SEV-SNP attestation.
+- `crates/mta-outbound`: Outbound HTTP relay API with enclave-generated and
+  XChaCha20-Poly1305 sealed DKIM keys (`POST /api/v1/dkim/domains/:domain/generate`,
+  `ELEKTRINE_DKIM_SEAL_KEY_HEX`), Stealth Send batching and
   optional cover traffic, DANE TLSA / MTA-STS checks, SSRF filtering, encrypted
   RAM 4xx deferral ring, and embedded Monarch oracle endpoints.
 - `crates/uki-seal`: AMD SEV-SNP `/dev/sev-guest` `ELKRAW01` raw block vault
@@ -56,9 +63,10 @@ cargo +nightly fuzz run fuzz_mta_inbound_parsers
 ## Reproducing release binaries
 
 `Dockerfile` uses digest-pinned base images, `--locked`, fat LTO, single codegen
-unit, `SOURCE_DATE_EPOCH=0`, and path prefix remapping so local builds can be
-compared against the `binary_sha256` and AMD SEV-SNP reports published on
-`/transparency`:
+unit, `SOURCE_DATE_EPOCH=0`, pinned `snapshot.debian.org` APT timestamps
+(`MTA_DEBIAN_SNAPSHOT=20261201T000000Z`, fail-closed by default), and path prefix
+remapping so local builds can be compared bit-for-bit against the `binary_sha256`
+and AMD SEV-SNP reports published on `/transparency`:
 
 ```sh
 docker build --target mta-inbound -t elektrine-mta-inbound:repro .
@@ -67,9 +75,6 @@ docker run --rm --entrypoint sha256sum elektrine-mta-inbound:repro /usr/local/bi
 docker build --target mta-outbound -t elektrine-mta-outbound:repro .
 docker run --rm --entrypoint sha256sum elektrine-mta-outbound:repro /usr/local/bin/mta-outbound /usr/local/bin/monarch
 ```
-
-Note: bit-for-bit parity still requires matching the Debian Bookworm APT
-toolchain packages installed in `deps-stub`.
 
 ### Verifying AMD SEV-SNP attestation
 

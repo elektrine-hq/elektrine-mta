@@ -3,12 +3,14 @@
 
 pub mod attachments;
 pub mod auth;
+pub mod bayes;
 pub mod classifier;
 pub mod dnsbl;
 pub mod heuristics;
 
 use crate::attachments::{parse_unfolded_headers, scan_attachments, split_headers_body};
 use crate::auth::{AuthSummary, build_authenticator, parse_dns_servers_env, verify_inbound_auth};
+use crate::bayes::BayesianModel;
 use crate::classifier::classify_text;
 use crate::dnsbl::{
     DnsblZone, check_dnsbls, default_ip_zones, default_uri_zones, extract_uri_domains,
@@ -18,6 +20,7 @@ use crate::heuristics::{evaluate_inbound_heuristics, evaluate_outbound_heuristic
 use mail_auth::MessageAuthenticator;
 use serde::Serialize;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Default spam rejection score threshold (matches Rspamd's default `reject = 15`).
@@ -138,12 +141,27 @@ pub enum OutboundVerdict {
 pub struct MailFilter {
     cfg: FilterConfig,
     authenticator: MessageAuthenticator,
+    bayes: Arc<BayesianModel>,
 }
 
 impl MailFilter {
     pub fn new(cfg: FilterConfig) -> Result<Self, String> {
         let authenticator = build_authenticator(&cfg.dns_servers)?;
-        Ok(Self { cfg, authenticator })
+        let bayes = Arc::new(BayesianModel::from_env()?);
+        Ok(Self {
+            cfg,
+            authenticator,
+            bayes,
+        })
+    }
+
+    pub fn with_bayes(mut self, bayes: Arc<BayesianModel>) -> Self {
+        self.bayes = bayes;
+        self
+    }
+
+    pub fn bayes(&self) -> Arc<BayesianModel> {
+        Arc::clone(&self.bayes)
     }
 
     pub fn mode(&self) -> FilterMode {
@@ -247,6 +265,25 @@ impl MailFilter {
                     .to_string(),
                     score: cls.score,
                     detail: format!("{} text features matched", cls.matched_features),
+                });
+            }
+
+            // 3b. Runtime TEE-sealed online Bayesian classifier (hashed buckets)
+            let bayes_res = self.bayes.score_text(&subject_and_body);
+            if bayes_res.active && bayes_res.score.abs() >= 0.4 {
+                score += bayes_res.score;
+                symbols.push(SymbolHit {
+                    symbol: if bayes_res.score > 0.0 {
+                        "BAYES_SPAM"
+                    } else {
+                        "BAYES_HAM"
+                    }
+                    .to_string(),
+                    score: bayes_res.score,
+                    detail: format!(
+                        "{} trained anonymized feature buckets matched",
+                        bayes_res.matched_buckets
+                    ),
                 });
             }
 

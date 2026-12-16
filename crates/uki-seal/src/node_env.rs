@@ -103,7 +103,7 @@ fn is_valid_node_hostname(host: &str) -> bool {
 }
 
 fn is_valid_port(port: &str) -> bool {
-    !port.is_empty() && port.len() <= 5 && port.parse::<u16>().is_ok()
+    !port.is_empty() && port.len() <= 5 && port.parse::<u16>().is_ok_and(|p| p >= 1)
 }
 
 fn is_valid_url_path(path: &str) -> bool {
@@ -286,6 +286,7 @@ fn is_known_key(key: &str) -> bool {
             | "NODE_ONION_ADDRESS"
             | "EDGE_SITE_TOKEN"
             | "EDGE_SITE_HMAC_SECRET"
+            | "EDGE_CADDY_CACHE_WRAP_KEY"
             | "EDGE_CONTROL_PLANE_ED25519_PUBKEY_HEX"
             | "EDGE_OHTTP_GATEWAY_URL"
             | "MAID_SERVER_ID"

@@ -239,6 +239,7 @@ fn write_half_frame(
     Ok(())
 }
 
+#[cfg(test)]
 fn next_slot_target_and_seq(
     f: &mut File,
     domain: VaultDomain,
@@ -260,6 +261,79 @@ fn next_slot_target_and_seq(
         return Err("raw vault sequence reached saturation limit".to_string());
     }
     Ok((target_off, next_seq))
+}
+
+/// Selects the inactive A/B half-slot and next sequence number using only
+/// AEAD-authenticated frames so a hostile hypervisor cannot DoS `raw-seal`
+/// (with `seq = u64::MAX - 1`) or force overwriting the only valid half-slot
+/// by planting a forged unkeyed BLAKE3 frame in the inactive slot.
+///
+/// When neither half-slot authenticates under the current hardware key (for
+/// example right after a measured UKI upgrade where both halves still hold
+/// higher-sequence frames from the previous measurement), returns
+/// `clear_other_off = Some(off_b)` so the caller zeroes the stale inactive
+/// header after `off_a` (`seq = 1`) is written and synced.
+fn next_slot_target_and_seq_authenticated(
+    f: &mut File,
+    domain: VaultDomain,
+    hw: &HardwareSealingKey,
+    binding_mode: u8,
+) -> Result<(u64, u64, Option<u64>), String> {
+    let (off_a, off_b) = slot_offsets(domain);
+    let auth_seq = |file: &mut File, off: u64| -> Option<u64> {
+        let (seq, bytes) = read_half_frame(file, off, domain).ok()?;
+        decrypt_payload_with_key_domain_seq_and_binding(
+            &bytes,
+            hw,
+            domain,
+            Some(seq),
+            false,
+            binding_mode,
+        )
+        .ok()?;
+        Some(seq)
+    };
+    let seq_a = auth_seq(f, off_a);
+    let seq_b = auth_seq(f, off_b);
+
+    let (target_off, next_seq, clear_other_off) = match (seq_a, seq_b) {
+        (None, None) => (off_a, 1u64, Some(off_b)),
+        (Some(a), None) => (
+            off_b,
+            a.checked_add(1).ok_or("raw vault sequence overflow")?,
+            None,
+        ),
+        (None, Some(b)) => (
+            off_a,
+            b.checked_add(1).ok_or("raw vault sequence overflow")?,
+            None,
+        ),
+        (Some(a), Some(b)) if a >= b => (
+            off_b,
+            a.checked_add(1).ok_or("raw vault sequence overflow")?,
+            None,
+        ),
+        (Some(_), Some(b)) => (
+            off_a,
+            b.checked_add(1).ok_or("raw vault sequence overflow")?,
+            None,
+        ),
+    };
+    if next_seq == u64::MAX {
+        return Err("raw vault sequence reached saturation limit".to_string());
+    }
+    Ok((target_off, next_seq, clear_other_off))
+}
+
+fn zero_half_slot_header(f: &mut File, offset: u64) -> Result<(), String> {
+    let zero_hdr = [0u8; SLOT_HEADER_BYTES];
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seek stale slot header {offset} failed: {e}"))?;
+    f.write_all(&zero_hdr)
+        .map_err(|e| format!("zero stale slot header {offset} failed: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("sync zeroed slot header {offset} failed: {e}"))?;
+    Ok(())
 }
 
 /// Atomically writes sealed vault bytes into the inactive A/B half-slot for
@@ -341,7 +415,8 @@ pub fn seal_directory_to_raw_store_with_binding(
         .write(true)
         .open(device)
         .map_err(|e| format!("failed opening {} rw: {e}", device.display()))?;
-    let (target_off, seq) = next_slot_target_and_seq(&mut f, domain)?;
+    let (target_off, seq, clear_other_off) =
+        next_slot_target_and_seq_authenticated(&mut f, domain, hw, binding_mode)?;
 
     // Bind `seq` directly into the SEV-SNP hardware-keyed ELKUKI01 AEAD AAD and
     // authenticated payload so a hostile hypervisor cannot bypass `--min-seq` by
@@ -355,6 +430,9 @@ pub fn seal_directory_to_raw_store_with_binding(
         binding_mode,
     )?;
     write_half_frame(&mut f, target_off, domain, seq, &sealed_bytes)?;
+    if let Some(stale_off) = clear_other_off {
+        zero_half_slot_header(&mut f, stale_off)?;
+    }
     drop(f);
 
     // Read-back verification.
@@ -967,6 +1045,95 @@ mod tests {
             unseal_from_raw_store(&img, &root.join("dest_wrong_mode"), &wrapped_new, VaultDomain::CaddyCache)
                 .is_err()
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn forged_inactive_half_slot_cannot_dos_or_overwrite_active_slot() {
+        let img = make_raw_backing_file("forged-inactive-slot");
+        let root = img.parent().unwrap();
+        init_raw_store(&img, false).unwrap();
+
+        let src = root.join("src");
+        fs::create_dir_all(src.join("opt/elektrine-mta")).unwrap();
+        fs::write(src.join("opt/elektrine-mta/mta.env"), b"MTA_MODE=active\n").unwrap();
+
+        let hw = HardwareSealingKey {
+            key: zeroize::Zeroizing::new([0x33u8; 32]),
+            measurement: [0x44u8; 48],
+        };
+
+        // Seal seq=1 into half A.
+        let (_, seq1) =
+            seal_directory_to_raw_store(&src, &img, &hw, VaultDomain::Secrets).unwrap();
+        assert_eq!(seq1, 1);
+
+        // Hostile hypervisor plants a forged unkeyed frame with seq = u64::MAX - 1 in half B.
+        let (_, off_b) = slot_offsets(VaultDomain::Secrets);
+        let mut f = OpenOptions::new().read(true).write(true).open(&img).unwrap();
+        write_half_frame(&mut f, off_b, VaultDomain::Secrets, u64::MAX - 1, b"FORGED").unwrap();
+        drop(f);
+
+        // Next raw-seal must ignore the unauthenticated half B, overwrite half B with seq=2,
+        // and preserve half A intact.
+        let (_, seq2) =
+            seal_directory_to_raw_store(&src, &img, &hw, VaultDomain::Secrets).unwrap();
+        assert_eq!(seq2, 2);
+
+        let dest = root.join("dest");
+        let (count, unsealed_seq) =
+            unseal_from_raw_store(&img, &dest, &hw, VaultDomain::Secrets).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(unsealed_seq, 2);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn uki_upgrade_clears_stale_higher_seq_inactive_half_slot() {
+        let img = make_raw_backing_file("uki-upgrade-stale-half-b");
+        let root = img.parent().unwrap();
+        init_raw_store(&img, false).unwrap();
+
+        let src = root.join("src");
+        fs::create_dir_all(src.join("opt/elektrine-mta")).unwrap();
+        fs::write(src.join("opt/elektrine-mta/mta.env"), b"MTA_MODE=v1\n").unwrap();
+
+        let hw_old = HardwareSealingKey {
+            key: zeroize::Zeroizing::new([0x11u8; 32]),
+            measurement: [0xaa; 48],
+        };
+        let hw_new = HardwareSealingKey {
+            key: zeroize::Zeroizing::new([0x22u8; 32]),
+            measurement: [0xbb; 48],
+        };
+
+        // Previous UKI measurement populated both A (seq=1) and B (seq=2).
+        let (_, s1) = seal_directory_to_raw_store(&src, &img, &hw_old, VaultDomain::Secrets).unwrap();
+        let (_, s2) = seal_directory_to_raw_store(&src, &img, &hw_old, VaultDomain::Secrets).unwrap();
+        assert_eq!((s1, s2), (1, 2));
+
+        // Upgraded UKI measurement cannot decrypt either old slot; sealing must succeed with
+        // seq=1 in half A, clear the stale seq=2 header in half B, and unseal cleanly on reboot.
+        fs::write(src.join("opt/elektrine-mta/mta.env"), b"MTA_MODE=v2\n").unwrap();
+        let (count_new, s_new) =
+            seal_directory_to_raw_store(&src, &img, &hw_new, VaultDomain::Secrets).unwrap();
+        assert_eq!((count_new, s_new), (1, 1));
+
+        let dest = root.join("dest_v2");
+        let (unsealed_count, unsealed_seq) =
+            unseal_from_raw_store(&img, &dest, &hw_new, VaultDomain::Secrets).unwrap();
+        assert_eq!((unsealed_count, unsealed_seq), (1, 1));
+        assert_eq!(
+            fs::read_to_string(dest.join("opt/elektrine-mta/mta.env")).unwrap(),
+            "MTA_MODE=v2\n"
+        );
+
+        // Subsequent re-seal under the new measurement advances to seq=2 in half B.
+        let (_, s_new2) =
+            seal_directory_to_raw_store(&src, &img, &hw_new, VaultDomain::Secrets).unwrap();
+        assert_eq!(s_new2, 2);
 
         let _ = fs::remove_dir_all(root);
     }

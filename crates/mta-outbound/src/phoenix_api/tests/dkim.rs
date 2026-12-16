@@ -741,3 +741,91 @@ async fn stealth_send_defers_dkim_quantizes_date_and_returns_stealth_metadata() 
     let mins: u32 = time_part.split(':').nth(1).unwrap().parse().unwrap();
     assert_eq!(mins % 15, 0, "15m stealth Date minute not aligned: {date_val}");
 }
+
+#[tokio::test]
+async fn enclave_generate_dkim_endpoint_seals_at_rest_reloads_and_omits_private_key() {
+    let tmp_dkim = std::env::temp_dir().join(format!("elektrine-dkim-enclave-{}", uuid::Uuid::new_v4()));
+    let _ = fs::remove_dir_all(&tmp_dkim);
+
+    let seal_key = [0xA5u8; 32];
+    let mut cfg = base_test_outbound_cfg("enclave-dkim-key");
+    cfg.dkim_dir = Some(tmp_dkim.clone());
+    let srv = PhoenixOutboundServer::new(cfg)
+        .unwrap()
+        .with_dkim_seal_key(seal_key);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_clone = Arc::clone(&srv);
+    let server_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let _ = handle_http_connection(stream, srv_clone).await;
+        }
+    });
+
+    let body = r#"{"selector":"tee1"}"#;
+    let raw_req = format!(
+        "POST /api/v1/dkim/domains/sealed.example/generate HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         X-API-Key: enclave-dkim-key\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut client, raw_req.as_bytes())
+        .await
+        .unwrap();
+    let mut raw_resp = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut client, &mut raw_resp)
+        .await
+        .unwrap();
+    let _ = server_task.await;
+
+    let resp_str = String::from_utf8(raw_resp).unwrap();
+    assert!(resp_str.starts_with("HTTP/1.1 200"), "unexpected response: {resp_str}");
+    let json_body = resp_str.split("\r\n\r\n").nth(1).unwrap();
+    let parsed: JsonValue = serde_json::from_str(json_body).unwrap();
+
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(parsed["domain"], json!("sealed.example"));
+    assert_eq!(parsed["selector"], json!("tee1"));
+    assert_eq!(parsed["host"], json!("tee1._domainkey.sealed.example"));
+    assert_eq!(parsed["enclave_generated"], json!(true));
+    assert_eq!(parsed["sealed_at_rest"], json!(true));
+    assert!(parsed["value"].as_str().unwrap().starts_with("v=DKIM1; k=rsa; p="));
+    assert!(parsed["public_key"].as_str().unwrap().contains("BEGIN PUBLIC KEY"));
+    assert!(
+        parsed.get("private_key").is_none(),
+        "private_key must never be returned from enclave generate endpoint"
+    );
+
+    // Disk must contain encrypted ELKDKM01 blob and zero plaintext dkim.json.
+    let enc_path = tmp_dkim.join("sealed.example").join("dkim.enc");
+    let plain_path = tmp_dkim.join("sealed.example").join("dkim.json");
+    assert!(enc_path.is_file(), "dkim.enc must be persisted");
+    assert!(!plain_path.exists(), "plaintext dkim.json must not exist when sealed");
+    let enc_bytes = fs::read(&enc_path).unwrap();
+    assert_eq!(&enc_bytes[..8], DKIM_SEAL_MAGIC);
+    assert!(
+        !String::from_utf8_lossy(&enc_bytes).contains("BEGIN RSA PRIVATE KEY"),
+        "dkim.enc must not leak plaintext PEM"
+    );
+
+    // Reloading with the matching seal key restores the exact DKIM key.
+    let mut reloaded = HashMap::new();
+    load_dkim_directory(&tmp_dkim, "elektrine.com", "default", Some(&seal_key), &mut reloaded);
+    let restored = reloaded.get("sealed.example").expect("sealed DKIM must reload");
+    assert_eq!(restored.selector, "tee1");
+    assert_eq!(restored.dns_txt_value, parsed["value"].as_str().unwrap());
+
+    // Reloading with a wrong seal key fails closed.
+    let mut wrong_reload = HashMap::new();
+    load_dkim_directory(&tmp_dkim, "elektrine.com", "default", Some(&[0x00u8; 32]), &mut wrong_reload);
+    assert!(!wrong_reload.contains_key("sealed.example"));
+
+    let _ = fs::remove_dir_all(&tmp_dkim);
+}

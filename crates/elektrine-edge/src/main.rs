@@ -12,9 +12,10 @@ use elektrine_edge::config_sync::{
     write_platform_acme_caddy_snippet, ConfigBundle, EdgeMetrics, OriginTable,
 };
 use elektrine_edge::ech::load_validated_ech_b64;
+use elektrine_edge::enclave_tls::EdgeEnclaveTls;
 use elektrine_edge::masque::{serve_masque_udp_listener, MasqueConfig};
 use elektrine_edge::proxy::{build_tls_connector, forward_http, serve, EdgeProxyState};
-use elektrine_edge::sni_router::{serve_sni_router, SniRouterState};
+use elektrine_edge::sni_router::{serve_quic_udp_router, serve_sni_router, SniRouterState};
 use elektrine_edge::source_token::{
     ConnSourceMap, EdgeSourceHasher, DEFAULT_SOURCE_TOKEN_EPOCH_SECS,
 };
@@ -241,6 +242,10 @@ async fn async_main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(18);
+    let exempt_rate_limit_per_min: u64 = env::var("EDGE_EXEMPT_RATE_LIMIT_PER_MIN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
     let extra_tls_domains: Vec<String> = env::var("EDGE_EXTRA_TLS_DOMAINS")
         .ok()
         .map(|s| {
@@ -312,8 +317,50 @@ async fn async_main() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "elektrine.com".to_string());
+    let platform_cert_mode = env::var("EDGE_PLATFORM_CERT_MODE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "enclave_csr" | "acme_ram"))
+        .unwrap_or_else(|| {
+            if control_plane_url.is_some() && site_token.is_some() {
+                "enclave_csr".to_string()
+            } else {
+                "acme_ram".to_string()
+            }
+        });
+    let mut enclave_tls_state: Option<EdgeEnclaveTls> = None;
     if let Some(ref cert_dir) = platform_cert_dir {
-        if let Err(err) = write_platform_acme_caddy_snippet(cert_dir, &platform_cert_domain) {
+        if platform_cert_mode == "enclave_csr" {
+            match EdgeEnclaveTls::load_or_generate(cert_dir, &platform_cert_domain) {
+                Ok(enclave_tls) => {
+                    let now_unix = AtomineEdgeGate::unix_now();
+                    if enclave_tls.check_existing_cert(now_unix).is_some()
+                        && let Ok(existing_pem) = std::fs::read_to_string(&enclave_tls.fullchain_path)
+                    {
+                        let _ = enclave_tls.write_caddy_snippet(cert_dir, &existing_pem);
+                    }
+                    eprintln!(
+                        "elektrine-edge platform TLS mode=enclave_csr (domain={}, spki={})",
+                        enclave_tls.domain,
+                        &enclave_tls.spki_sha256[..16]
+                    );
+                    enclave_tls_state = Some(enclave_tls);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: [elektrine-edge] failed initializing enclave CSR TLS (falling back to acme_ram): {err}"
+                    );
+                    if let Err(fallback_err) =
+                        write_platform_acme_caddy_snippet(cert_dir, &platform_cert_domain)
+                    {
+                        eprintln!(
+                            "ERROR: [elektrine-edge] failed writing ACME-in-RAM fallback snippet: {fallback_err}"
+                        );
+                    }
+                }
+            }
+        } else if let Err(err) = write_platform_acme_caddy_snippet(cert_dir, &platform_cert_domain)
+        {
             eprintln!("ERROR: [elektrine-edge] failed writing ACME-in-RAM platform snippet: {err}");
         } else {
             eprintln!(
@@ -372,6 +419,8 @@ async fn async_main() {
     let conn_sources = Arc::new(ConnSourceMap::default());
 
     if let (Some(cp_url), Some(token)) = (control_plane_url.clone(), site_token.clone()) {
+        let cp_url_for_csr = cp_url.clone();
+        let token_for_csr = token.clone();
         let id_store = shared_identity.clone();
         let origins_cloned = origins.clone();
         let metrics_cloned = metrics.clone();
@@ -571,8 +620,122 @@ async fn async_main() {
                 }
             }
         });
+
+        if let (Some(enclave_tls), Some(cert_dir)) =
+            (enclave_tls_state.clone(), platform_cert_dir.clone())
+        {
+            let cp_url = cp_url_for_csr;
+            let token = token_for_csr;
+            tokio::spawn(async move {
+                let tls = build_tls_connector();
+                let host_header = cp_url
+                    .split_once("://")
+                    .map(|(_, r)| r.split('/').next().unwrap_or("elektrine.com"))
+                    .unwrap_or("elektrine.com")
+                    .to_string();
+                let req_body = serde_json::json!({ "csr_pem": enclave_tls.csr_pem })
+                    .to_string()
+                    .into_bytes();
+                let headers = [
+                    ("authorization".to_string(), format!("Bearer {}", *token)),
+                    ("content-type".to_string(), "application/json".to_string()),
+                ];
+                let mut retry_delay_secs: u64 = 15;
+                loop {
+                    let now_unix = AtomineEdgeGate::unix_now();
+                    if !enclave_tls.needs_renewal(now_unix) {
+                        retry_delay_secs = 15;
+                        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+                        continue;
+                    }
+                    match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        forward_http(
+                            &tls,
+                            cp_url.trim_end_matches('/'),
+                            "POST",
+                            "/_edge/site/v1/acme/signcsr",
+                            &host_header,
+                            &headers,
+                            &req_body,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) if resp.status == 200 => {
+                            let parsed = serde_json::from_slice::<serde_json::Value>(&resp.body);
+                            let fullchain = parsed
+                                .as_ref()
+                                .ok()
+                                .and_then(|v| v.get("fullchain_pem"))
+                                .and_then(|v| v.as_str());
+                            if let Some(pem) = fullchain {
+                                match enclave_tls.install_signed_fullchain(
+                                    &cert_dir,
+                                    pem,
+                                    AtomineEdgeGate::unix_now(),
+                                ) {
+                                    Ok(not_after) => {
+                                        eprintln!(
+                                            "[elektrine-edge] installed enclave CSR platform cert (domain={}, spki={}, not_after={not_after})",
+                                            enclave_tls.domain,
+                                            &enclave_tls.spki_sha256[..16]
+                                        );
+                                        retry_delay_secs = 15;
+                                        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "ERROR: [elektrine-edge] rejected signed platform cert: {err}"
+                                        );
+                                    }
+                                }
+                            } else {
+                                eprintln!(
+                                    "ERROR: [elektrine-edge] signcsr 200 response missing fullchain_pem"
+                                );
+                            }
+                        }
+                        Ok(Ok(resp)) if resp.status == 202 => {
+                            let wait_secs = serde_json::from_slice::<serde_json::Value>(&resp.body)
+                                .ok()
+                                .and_then(|v| v.get("retry_after_seconds").and_then(|n| n.as_u64()))
+                                .unwrap_or(15)
+                                .clamp(5, 60);
+                            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                            continue;
+                        }
+                        Ok(Ok(resp)) => {
+                            eprintln!(
+                                "WARNING: [elektrine-edge] signcsr returned HTTP {} (retrying in {}s)",
+                                resp.status, retry_delay_secs
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            eprintln!(
+                                "WARNING: [elektrine-edge] signcsr request failed: {err:?} (retrying in {}s)",
+                                retry_delay_secs
+                            );
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "WARNING: [elektrine-edge] signcsr request timed out (retrying in {}s)",
+                                retry_delay_secs
+                            );
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(retry_delay_secs)).await;
+                    retry_delay_secs = (retry_delay_secs.saturating_mul(2)).min(120);
+                }
+            });
+        }
     }
 
+    let h3_enabled = env::var("EDGE_H3_ENABLED")
+        .ok()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true);
     if let Some(sni_addr) = sni_listen_addr {
         let sni_listener = bind_tcp_listener_with_v4_fallback(&sni_addr)
             .await
@@ -581,6 +744,26 @@ async fn async_main() {
             .with_platform_origin_url(default_ohttp_upstream.as_deref())
             .with_source_tracking(source_hasher.clone(), conn_sources.clone())
             .with_limits(max_connections, stream_idle_timeout);
+        if h3_enabled {
+            match bind_udp_socket_with_v4_fallback(&sni_addr).await {
+                Ok(quic_socket) => {
+                    let quic_state = sni_state.clone();
+                    eprintln!("[elektrine-edge] HTTP/3 QUIC UDP router bound on {sni_addr}");
+                    tokio::spawn(async move {
+                        if let Err(err) = serve_quic_udp_router(quic_socket, quic_state).await {
+                            eprintln!(
+                                "WARNING: [elektrine-edge] HTTP/3 QUIC UDP router exited: {err}"
+                            );
+                        }
+                    });
+                }
+                Err(err) => {
+                    eprintln!(
+                        "WARNING: [elektrine-edge] failed to bind HTTP/3 QUIC UDP on {sni_addr} ({err}); continuing with TCP/H2 only"
+                    );
+                }
+            }
+        }
         tokio::spawn(async move {
             if let Err(err) = serve_sni_router(sni_listener, sni_state).await {
                 eprintln!("elektrine-edge SNI router exited with error: {err}");
@@ -648,6 +831,7 @@ async fn async_main() {
             .with_control_plane_url(control_plane_url)
             .with_site_token(site_token)
             .with_atomine_gate(atomine_gate_enabled, atomine_gate)
+            .with_exempt_rate_limit_per_min(exempt_rate_limit_per_min)
             .with_source_tracking(source_hasher, conn_sources)
             .with_extra_tls_domains(extra_tls_domains)
             .with_limits(max_connections, stream_idle_timeout)

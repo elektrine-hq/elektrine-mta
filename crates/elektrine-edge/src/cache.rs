@@ -12,6 +12,7 @@ pub struct CachedResponse {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub expires_at_secs: u64,
+    pub stale_until_secs: u64,
     pub inserted_seq: u64,
 }
 
@@ -41,6 +42,15 @@ impl EdgeResponseCache {
     }
 
     pub fn build_key(host: &str, path_with_query: &str, headers: &[(String, String)]) -> String {
+        Self::build_key_with_epoch(host, path_with_query, headers, 0)
+    }
+
+    pub fn build_key_with_epoch(
+        host: &str,
+        path_with_query: &str,
+        headers: &[(String, String)],
+        cache_epoch: u64,
+    ) -> String {
         let bare_host = host
             .split(':')
             .next()
@@ -52,14 +62,16 @@ impl EdgeResponseCache {
             .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
             .map(|(_, v)| v.to_ascii_lowercase())
             .unwrap_or_default();
-        let enc_tag = if ae.contains("br") {
+        let enc_tag = if ae.contains("zstd") {
+            "zstd"
+        } else if ae.contains("br") {
             "br"
         } else if ae.contains("gzip") {
             "gzip"
         } else {
             ""
         };
-        format!("{bare_host}|{path_with_query}|{enc_tag}")
+        format!("{bare_host}|e{cache_epoch}|{path_with_query}|{enc_tag}")
     }
 
     pub fn is_cacheable_request(method: &str, headers: &[(String, String)]) -> bool {
@@ -105,6 +117,23 @@ impl EdgeResponseCache {
         let mut inner = self.inner.lock().ok()?;
         let entry = inner.entries.get(key)?.clone();
         if entry.expires_at_secs <= now {
+            if entry.stale_until_secs <= now
+                && let Some(removed) = inner.entries.remove(key)
+            {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.body.len());
+            }
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// Returns a cached response (fresh or stale) when the origin is unreachable or
+    /// returns 5xx (`stale-if-error` / Always Online), bounded by `stale_until_secs`.
+    pub fn get_stale(&self, key: &str) -> Option<CachedResponse> {
+        let now = unix_now();
+        let mut inner = self.inner.lock().ok()?;
+        let entry = inner.entries.get(key)?.clone();
+        if entry.stale_until_secs <= now {
             if let Some(removed) = inner.entries.remove(key) {
                 inner.total_bytes = inner.total_bytes.saturating_sub(removed.body.len());
             }
@@ -122,7 +151,21 @@ impl EdgeResponseCache {
         body: Vec<u8>,
         ttl_seconds: u64,
     ) {
-        if body.len() > MAX_CACHE_ENTRY_BYTES || ttl_seconds == 0 {
+        self.put_with_stale(key, status, reason, headers, body, ttl_seconds, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_with_stale(
+        &self,
+        key: String,
+        status: u16,
+        reason: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        ttl_seconds: u64,
+        stale_if_error_seconds: u64,
+    ) {
+        if body.len() > MAX_CACHE_ENTRY_BYTES || (ttl_seconds == 0 && stale_if_error_seconds == 0) {
             return;
         }
         let now = unix_now();
@@ -130,11 +173,11 @@ impl EdgeResponseCache {
             return;
         };
 
-        // Drop expired entries first.
+        // Drop entries whose stale window has also expired first.
         let expired_keys: Vec<String> = inner
             .entries
             .iter()
-            .filter_map(|(k, v)| (v.expires_at_secs <= now).then_some(k.clone()))
+            .filter_map(|(k, v)| (v.stale_until_secs <= now).then_some(k.clone()))
             .collect();
         for ek in expired_keys {
             if let Some(removed) = inner.entries.remove(&ek) {
@@ -161,6 +204,9 @@ impl EdgeResponseCache {
             }
         }
 
+        let expires_at = now.saturating_add(ttl_seconds);
+        let stale_until = expires_at.saturating_add(stale_if_error_seconds);
+
         inner.seq = inner.seq.saturating_add(1);
         let seq = inner.seq;
         inner.total_bytes = inner.total_bytes.saturating_add(body.len());
@@ -171,7 +217,8 @@ impl EdgeResponseCache {
                 reason,
                 headers,
                 body,
-                expires_at_secs: now.saturating_add(ttl_seconds),
+                expires_at_secs: expires_at,
+                stale_until_secs: stale_until,
                 inserted_seq: seq,
             },
         );
@@ -244,5 +291,40 @@ mod tests {
             200,
             &[("Vary".to_string(), "*".to_string())]
         ));
+    }
+
+    #[test]
+    fn keys_cache_epoch_and_zstd_encoding_and_serves_stale_after_ttl() {
+        let cache = EdgeResponseCache::new(4 * 1024 * 1024);
+        let k_e0 = EdgeResponseCache::build_key_with_epoch(
+            "site.example",
+            "/index.html",
+            &[("Accept-Encoding".to_string(), "zstd, br, gzip".to_string())],
+            0,
+        );
+        let k_e1 = EdgeResponseCache::build_key_with_epoch(
+            "site.example",
+            "/index.html",
+            &[("Accept-Encoding".to_string(), "zstd, br, gzip".to_string())],
+            1,
+        );
+        assert!(k_e0.ends_with("|zstd"));
+        assert_ne!(k_e0, k_e1);
+
+        // Insert with ttl=0 (immediately expired for fresh lookup) and stale_if_error=60.
+        cache.put_with_stale(
+            k_e0.clone(),
+            200,
+            "OK".to_string(),
+            vec![("Content-Type".to_string(), "text/html".to_string())],
+            b"stale-ok".to_vec(),
+            0,
+            60,
+        );
+        assert!(cache.get(&k_e0).is_none());
+        let stale = cache.get_stale(&k_e0).expect("stale cache hit");
+        assert_eq!(stale.body, b"stale-ok");
+        // Cache epoch bump invalidates both fresh and stale lookups immediately.
+        assert!(cache.get_stale(&k_e1).is_none());
     }
 }

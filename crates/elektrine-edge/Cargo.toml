@@ -23,6 +23,7 @@ getrandom = { workspace = true, features = ["std"] }
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 httparse.workspace = true
 libc.workspace = true
+ring.workspace = true
 rsa.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

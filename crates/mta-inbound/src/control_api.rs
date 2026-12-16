@@ -1,0 +1,322 @@
+//! Authenticated local/mesh HTTP control API for `mta-inbound`:
+//!
+//! - `POST /api/v1/bayes/train`: accepts anonymized `{label, buckets}` feature
+//!   vectors extracted client-side (zero email plaintext) and updates the
+//!   in-TEE Bayesian spam classifier + sealed weights.
+//! - `GET /api/v1/bayes/stats`: returns aggregate document/bucket counters.
+//! - `GET /api/v1/tlsa`: returns this MX's active `TLSA 3 1 1` SPKI SHA-256
+//!   digest and whether the TLS private key was generated inside the TEE.
+//! - `GET /health`: returns `{ok: true, ...}`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::enclave_tls::DynamicEnclaveCertResolver;
+use mta_filter::bayes::{BAYES_MAX_BUCKETS_PER_DOC, BayesianModel, TrainLabel};
+use serde::Deserialize;
+use serde_json::json;
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+const MAX_REQ_BYTES: usize = 64 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct ControlApiState {
+    pub api_key: String,
+    pub hostname: String,
+    pub tls_spki_sha256: String,
+    pub tls_key_enclave_generated: bool,
+    pub tls_csr_pem: Option<String>,
+    pub cert_resolver: Option<Arc<DynamicEnclaveCertResolver>>,
+    pub bayes: Option<Arc<BayesianModel>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrainRequest {
+    label: String,
+    buckets: Vec<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InstallCertRequest {
+    fullchain_pem: String,
+}
+
+pub async fn serve_control_api(listener: TcpListener, state: Arc<ControlApiState>) {
+    loop {
+        let Ok((stream, _peer)) = listener.accept().await else {
+            continue;
+        };
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = handle_conn(stream, st).await;
+        });
+    }
+}
+
+async fn handle_conn(mut stream: TcpStream, state: Arc<ControlApiState>) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+
+    loop {
+        let n = match timeout(IO_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => n,
+            _ => return Ok(()),
+        };
+        if buf.len().saturating_add(n) > MAX_REQ_BYTES {
+            return write_json(&mut stream, 413, &json!({"ok": false, "error": "payload_too_large"})).await;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+
+        if header_end.is_none()
+            && let Some(pos) = find_header_end(&buf)
+        {
+            header_end = Some(pos);
+            content_len = parse_content_length(&buf[..pos]);
+            if content_len > MAX_REQ_BYTES {
+                return write_json(&mut stream, 413, &json!({"ok": false, "error": "payload_too_large"})).await;
+            }
+        }
+        if let Some(pos) = header_end
+            && buf.len() >= pos + content_len
+        {
+            break;
+        }
+    }
+
+    let Some(pos) = header_end else {
+        return write_json(&mut stream, 400, &json!({"ok": false, "error": "bad_request"})).await;
+    };
+
+    let mut headers_storage = [httparse::EMPTY_HEADER; 32];
+    let mut req = httparse::Request::new(&mut headers_storage);
+    if !matches!(req.parse(&buf[..pos]), Ok(httparse::Status::Complete(_))) {
+        return write_json(&mut stream, 400, &json!({"ok": false, "error": "bad_request"})).await;
+    }
+
+    let method = req.method.unwrap_or("");
+    let path = req.path.unwrap_or("").split('?').next().unwrap_or("");
+    let body = &buf[pos..buf.len().min(pos + content_len)];
+
+    let auth_header = req
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("authorization"))
+        .and_then(|h| std::str::from_utf8(h.value).ok())
+        .unwrap_or("");
+
+    let (status, resp) = dispatch_request(&state, method, path, auth_header, body);
+    write_json(&mut stream, status, &resp).await
+}
+
+pub fn dispatch_request(
+    state: &ControlApiState,
+    method: &str,
+    path: &str,
+    auth_header: &str,
+    body: &[u8],
+) -> (u16, serde_json::Value) {
+    if !is_authorized(&state.api_key, auth_header) {
+        return (401, json!({"ok": false, "error": "unauthorized"}));
+    }
+
+    match (method, path) {
+        ("GET", "/health") => (
+            200,
+            json!({
+                "ok": true,
+                "hostname": state.hostname,
+                "enclave_tls": state.tls_key_enclave_generated,
+                "bayes": state.bayes.as_ref().map(|b| b.stats())
+            }),
+        ),
+        ("GET", "/api/v1/tlsa") => (
+            200,
+            json!({
+                "ok": true,
+                "hostname": state.hostname,
+                "tls_spki_sha256": state.tls_spki_sha256,
+                "tlsa_record": format!("3 1 1 {}", state.tls_spki_sha256),
+                "enclave_generated": state.tls_key_enclave_generated,
+                "csr_pem": state.tls_csr_pem
+            }),
+        ),
+        ("POST", "/api/v1/tls/cert") => {
+            let Some(resolver) = &state.cert_resolver else {
+                return (503, json!({"ok": false, "error": "enclave_tls_not_enabled"}));
+            };
+            let parsed: InstallCertRequest = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(_) => return (400, json!({"ok": false, "error": "invalid_json"})),
+            };
+            match resolver.install_ca_chain_pem(&parsed.fullchain_pem) {
+                Ok(count) => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "certs_installed": count,
+                        "tls_spki_sha256": resolver.spki_sha256_hex()
+                    }),
+                ),
+                Err(e) => (422, json!({"ok": false, "error": e})),
+            }
+        }
+        ("GET", "/api/v1/bayes/stats") => match &state.bayes {
+            Some(model) => (200, json!({"ok": true, "stats": model.stats()})),
+            None => (503, json!({"ok": false, "error": "filter_disabled"})),
+        },
+        ("POST", "/api/v1/bayes/train") => {
+            let Some(model) = &state.bayes else {
+                return (503, json!({"ok": false, "error": "filter_disabled"}));
+            };
+            let parsed: TrainRequest = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(_) => return (400, json!({"ok": false, "error": "invalid_json"})),
+            };
+            let Some(label) = TrainLabel::parse(&parsed.label) else {
+                return (422, json!({"ok": false, "error": "invalid_label"}));
+            };
+            if parsed.buckets.is_empty() || parsed.buckets.len() > BAYES_MAX_BUCKETS_PER_DOC * 2 {
+                return (422, json!({"ok": false, "error": "invalid_buckets"}));
+            }
+            match model.train_buckets(label, &parsed.buckets) {
+                Ok(stats) => (200, json!({"ok": true, "stats": stats})),
+                Err(e) => (422, json!({"ok": false, "error": e})),
+            }
+        }
+        _ => (404, json!({"ok": false, "error": "not_found"})),
+    }
+}
+
+fn is_authorized(expected_key: &str, auth_header: &str) -> bool {
+    if expected_key.is_empty() {
+        return false;
+    }
+    let Some(token) = auth_header.strip_prefix("Bearer ").map(str::trim) else {
+        return false;
+    };
+    token.len() == expected_key.len() && bool::from(token.as_bytes().ct_eq(expected_key.as_bytes()))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+}
+
+fn parse_content_length(headers_raw: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(headers_raw);
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            return n;
+        }
+    }
+    0
+}
+
+async fn write_json(
+    stream: &mut TcpStream,
+    status: u16,
+    value: &serde_json::Value,
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_api_enforces_auth_trains_bayes_and_reports_tlsa() {
+        use crate::enclave_tls::{encode_cert_pem, load_or_generate_enclave_tls};
+
+        let mat = load_or_generate_enclave_tls("mx.elektrine.com", None, None, None).unwrap();
+        let leaf_pem = encode_cert_pem(mat.certs[0].as_ref());
+        let spki = mat.spki_sha256_hex.clone();
+        let csr = mat.csr_pem.clone();
+        let resolver = Arc::new(
+            DynamicEnclaveCertResolver::new(mat.certs, mat.priv_key, spki.clone(), None).unwrap(),
+        );
+
+        let model = Arc::new(BayesianModel::in_memory());
+        let state = ControlApiState {
+            api_key: "secret-control-key".to_string(),
+            hostname: "mx.elektrine.com".to_string(),
+            tls_spki_sha256: spki.clone(),
+            tls_key_enclave_generated: true,
+            tls_csr_pem: Some(csr.clone()),
+            cert_resolver: Some(resolver),
+            bayes: Some(Arc::clone(&model)),
+        };
+
+        let (s, _) = dispatch_request(&state, "GET", "/api/v1/tlsa", "", b"");
+        assert_eq!(s, 401);
+
+        let auth = "Bearer secret-control-key";
+        let (s, tlsa) = dispatch_request(&state, "GET", "/api/v1/tlsa", auth, b"");
+        assert_eq!(s, 200);
+        assert_eq!(tlsa["enclave_generated"], json!(true));
+        assert_eq!(tlsa["tlsa_record"], json!(format!("3 1 1 {spki}")));
+        assert_eq!(tlsa["csr_pem"], json!(csr));
+
+        // Installing matching cert chain succeeds; mismatched key fails with 422.
+        let install_body = serde_json::to_vec(&json!({"fullchain_pem": leaf_pem})).unwrap();
+        let (s, installed) =
+            dispatch_request(&state, "POST", "/api/v1/tls/cert", auth, &install_body);
+        assert_eq!(s, 200);
+        assert_eq!(installed["certs_installed"], json!(1));
+
+        let other = load_or_generate_enclave_tls("mx.elektrine.com", None, None, None).unwrap();
+        let wrong_body =
+            serde_json::to_vec(&json!({"fullchain_pem": encode_cert_pem(other.certs[0].as_ref())}))
+                .unwrap();
+        let (s, _) = dispatch_request(&state, "POST", "/api/v1/tls/cert", auth, &wrong_body);
+        assert_eq!(s, 422);
+
+        let (s, train) = dispatch_request(
+            &state,
+            "POST",
+            "/api/v1/bayes/train",
+            auth,
+            br#"{"label":"spam","buckets":[12,345,1024]}"#,
+        );
+        assert_eq!(s, 200);
+        assert_eq!(train["stats"]["spam_docs"], json!(1));
+        assert_eq!(train["stats"]["active_buckets"], json!(3));
+
+        let (s, _) = dispatch_request(
+            &state,
+            "POST",
+            "/api/v1/bayes/train",
+            auth,
+            br#"{"label":"bogus","buckets":[12]}"#,
+        );
+        assert_eq!(s, 422);
+    }
+}

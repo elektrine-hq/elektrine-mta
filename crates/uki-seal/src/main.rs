@@ -10,7 +10,7 @@ use uki_seal::bootstrap::{
     BootstrapSecretBundle, create_signed_bootstrap_envelope, parse_ed25519_signing_key,
     run_bootstrap_listener,
 };
-use uki_seal::edge_helpers::{acme_dns, export_ech};
+use uki_seal::edge_helpers::{acme_dns, export_acme_leaf, export_ech, sync_edge_platform_tls};
 use uki_seal::import_network::{render_sanitized_network_units, write_sanitized_network_units};
 use uki_seal::import_wireguard::import_wireguard_config;
 use uki_seal::node_env::verify_node_env_file;
@@ -32,7 +32,7 @@ use uki_seal::stage_tree::{StageTreeConfig, stage_tree};
 use uki_seal::vault::{
     BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT, BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP, VaultDomain,
     derive_wrapped_hardware_sealing_key, harden_process_memory,
-    load_caddy_wrap_secret_from_env_file,
+    load_caddy_wrap_secret_from_env_file, load_optional_caddy_wrap_secret_from_env_file,
 };
 
 fn usage() -> &'static str {
@@ -164,16 +164,27 @@ fn run() -> Result<(), (u8, String)> {
                         ),
                     ));
                 }
-                let wrap_secret = load_caddy_wrap_secret_from_env_file(env_path).map_err(map_err)?;
-                let mut chip_hw = derive_hardware_upgrade_wrap_key().map_err(map_err)?;
-                let wrapped = derive_wrapped_hardware_sealing_key(&chip_hw, &wrap_secret);
-                chip_hw.zeroize();
-                drop(wrap_secret);
-                (
-                    wrapped.map_err(map_err)?,
-                    BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
-                    "vcek-policy-tcb-wrap",
-                )
+                if let Some(wrap_secret) =
+                    load_optional_caddy_wrap_secret_from_env_file(env_path).map_err(map_err)?
+                {
+                    let mut chip_hw = derive_hardware_upgrade_wrap_key().map_err(map_err)?;
+                    let wrapped = derive_wrapped_hardware_sealing_key(&chip_hw, &wrap_secret);
+                    chip_hw.zeroize();
+                    drop(wrap_secret);
+                    (
+                        wrapped.map_err(map_err)?,
+                        BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+                        "vcek-policy-tcb-wrap",
+                    )
+                } else {
+                    // No dedicated EDGE_CADDY_CACHE_WRAP_KEY configured: stay strictly bound
+                    // to GUEST_FIELD_MEASUREMENT rather than falling back to control-plane tokens.
+                    (
+                        derive_hardware_sealing_key().map_err(map_err)?,
+                        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT,
+                        "vcek-policy-measurement",
+                    )
+                }
             } else {
                 (
                     derive_hardware_sealing_key().map_err(map_err)?,
@@ -406,6 +417,27 @@ fn run() -> Result<(), (u8, String)> {
                 .map_err(map_err)?
                 .unwrap_or_else(|| PathBuf::from("/run/elektrine-edge"));
             export_ech(&ech_dir, &out_dir).map_err(map_err)
+        }
+        "export-acme-leaf" => {
+            let src = take_flag(rest, "--src").map_err(map_err)?;
+            let out_dir = take_optional_flag(rest, "--out-dir")
+                .map_err(map_err)?
+                .unwrap_or_else(|| PathBuf::from("/run/elektrine/edge-acme"));
+            export_acme_leaf(&src, &out_dir).map_err(map_err)
+        }
+        "sync-edge-platform-tls" => {
+            let cert_dir = take_optional_flag(rest, "--cert-dir")
+                .map_err(map_err)?
+                .unwrap_or_else(|| PathBuf::from("/run/elektrine-edge/certs"));
+            let env_file = take_optional_flag(rest, "--env-file")
+                .map_err(map_err)?
+                .unwrap_or_else(|| PathBuf::from("/etc/elektrine-edge/env"));
+            let out_dir = take_optional_flag(rest, "--out-dir")
+                .map_err(map_err)?
+                .unwrap_or_else(|| PathBuf::from("/run/elektrine/caddy"));
+            let changed = sync_edge_platform_tls(&cert_dir, &env_file, &out_dir).map_err(map_err)?;
+            println!("changed={changed}");
+            Ok(())
         }
         "acme-dns" => {
             let env_file = take_optional_flag(rest, "--env-file")

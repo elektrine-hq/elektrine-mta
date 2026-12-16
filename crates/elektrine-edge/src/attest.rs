@@ -374,11 +374,16 @@ pub fn load_tls_spki_sha256(
         return Some(spki);
     }
     if let Some(dir) = platform_cert_dir {
-        let path = dir.join("acme-leaf.crt");
-        if let Ok(pem) = fs::read_to_string(path)
-            && let Some(spki) = spki_sha256_from_pem(&pem)
-        {
-            return Some(spki);
+        for path in [
+            dir.join("platform-enclave.fullchain.pem"),
+            std::path::PathBuf::from("/run/elektrine/edge-acme/acme-leaf.crt"),
+            dir.join("acme-leaf.crt"),
+        ] {
+            if let Ok(pem) = fs::read_to_string(path)
+                && let Some(spki) = spki_sha256_from_pem(&pem)
+            {
+                return Some(spki);
+            }
         }
     }
     None

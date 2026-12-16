@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use data_encoding::{BASE64, HEXLOWER};
@@ -22,10 +22,54 @@ pub const SEAL_RECEIPT_VERSION: &str = "mta-seal-receipt-v1";
 pub const RECEIVE_RECEIPT_VERSION: &str = "mta-receive-receipt-v1";
 pub const INBOUND_SEV_SNP_REPORT_DATA_VERSION: &str = "v2";
 pub const ATTESTATION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+const SENDER_HASH_SALT_ROTATION_SECS: u64 = 86_400;
+
+struct DailySenderSalt {
+    epoch_day: u64,
+    salt: Zeroizing<[u8; 32]>,
+}
+
+impl DailySenderSalt {
+    fn current_epoch_day(now: SystemTime) -> u64 {
+        now.duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            / SENDER_HASH_SALT_ROTATION_SECS
+    }
+
+    fn new_for_day(epoch_day: u64) -> Result<Self, AirlockError> {
+        let mut salt = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *salt)
+            .map_err(|_| AirlockError::Crypto(CoreError::EntropyUnavailable))?;
+        Ok(Self { epoch_day, salt })
+    }
+
+    fn hash_with_current(&mut self, sender: &str, now: SystemTime) -> Option<String> {
+        let trimmed = sender.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let day = Self::current_epoch_day(now);
+        if day != self.epoch_day {
+            let mut fresh = Zeroizing::new([0u8; 32]);
+            if getrandom::fill(&mut *fresh).is_ok() {
+                self.salt = fresh;
+                self.epoch_day = day;
+            }
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"mta-sender-v1\0");
+        hasher.update(*self.salt);
+        hasher.update(b"\0");
+        hasher.update(trimmed.as_bytes());
+        Some(HEXLOWER.encode(&hasher.finalize()))
+    }
+}
 
 #[derive(Clone)]
 pub struct AttestationIdentity {
     signing_seed: Arc<Zeroizing<[u8; 32]>>,
+    daily_sender_salt: Arc<Mutex<DailySenderSalt>>,
     public_key_b64: String,
     booted_at: String,
     boot_id: String,
@@ -37,6 +81,53 @@ pub struct AttestationIdentity {
     mlockall_active: bool,
     memfd_secret_active: bool,
     cached_sev_snp_report: Option<String>,
+    tls_spki_sha256: Option<String>,
+    tls_key_enclave_generated: bool,
+}
+
+/// Optional TEE-attested security verdicts and Key Transparency metadata
+/// signed inside a `mta-seal-receipt-v1` receipt so neither the app server
+/// nor any proxy can alter authentication verdicts, spam score, or KT epoch
+/// without invalidating the enclave's Ed25519 signature.
+#[derive(Debug, Clone, Default)]
+pub struct SealReceiptMetadata {
+    pub spf: Option<String>,
+    pub dkim: Option<String>,
+    pub dmarc: Option<String>,
+    pub spam_score: Option<f64>,
+    pub kt_epoch: Option<u8>,
+    pub kt_tree_size: Option<u64>,
+    pub sender_hash: Option<String>,
+}
+
+fn clean_sha256_hex(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase();
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn clean_auth_verdict(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase();
+    if s.is_empty()
+        || s.len() > 32
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(s)
+}
+
+fn format_spam_score(score: Option<f64>) -> Option<String> {
+    let v = score?;
+    if !v.is_finite() {
+        return None;
+    }
+    Some(format!("{v:.2}"))
 }
 
 impl AttestationIdentity {
@@ -67,9 +158,13 @@ impl AttestationIdentity {
             &boot_id,
         );
         let cached_sev_snp_report = capture_sev_snp_report(user_data);
+        let daily_sender_salt = DailySenderSalt::new_for_day(
+            DailySenderSalt::current_epoch_day(SystemTime::now()),
+        )?;
 
         Ok(Self {
             signing_seed: Arc::new(seed),
+            daily_sender_salt: Arc::new(Mutex::new(daily_sender_salt)),
             public_key_b64,
             booted_at,
             boot_id,
@@ -81,11 +176,38 @@ impl AttestationIdentity {
             mlockall_active,
             memfd_secret_active,
             cached_sev_snp_report,
+            tls_spki_sha256: None,
+            tls_key_enclave_generated: false,
         })
+    }
+
+    /// Binds this MX's active TLS SubjectPublicKeyInfo SHA-256 (`TLSA 3 1 1`)
+    /// and whether the private key was generated exclusively inside the TEE
+    /// into the signed `mta-ram-attest-v1` attestation manifest.
+    pub fn with_tls_identity(
+        mut self,
+        spki_sha256_hex: String,
+        enclave_generated: bool,
+    ) -> Self {
+        let clean = spki_sha256_hex.trim().to_ascii_lowercase();
+        if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.tls_spki_sha256 = Some(clean);
+            self.tls_key_enclave_generated = enclave_generated;
+        }
+        self
     }
 
     pub fn public_key_b64(&self) -> &str {
         &self.public_key_b64
+    }
+
+    /// Computes a non-reversible, daily-rotated RAM-salted sender commitment
+    /// (`SHA-256("mta-sender-v1\0" || daily_salt || "\0" || sender_lower)`) for
+    /// binding into `mta-seal-receipt-v1` without exposing plaintext sender
+    /// addresses outside the enclave.
+    pub fn daily_sender_hash(&self, sender: &str) -> Option<String> {
+        let mut guard = self.daily_sender_salt.lock().ok()?;
+        guard.hash_with_current(sender, SystemTime::now())
     }
 
     pub fn sign_seal_receipt(&self, sealed_payload: &JsonValue) -> Option<JsonValue> {
@@ -97,13 +219,39 @@ impl AttestationIdentity {
         sealed_payload: &JsonValue,
         bucket_secs: u64,
     ) -> Option<JsonValue> {
+        self.sign_seal_receipt_with_metadata(
+            sealed_payload,
+            bucket_secs,
+            &SealReceiptMetadata::default(),
+        )
+    }
+
+    pub fn sign_seal_receipt_with_metadata(
+        &self,
+        sealed_payload: &JsonValue,
+        bucket_secs: u64,
+        meta: &SealReceiptMetadata,
+    ) -> Option<JsonValue> {
         let payload_sha256 = canonical_sealed_payload_digest_hex(sealed_payload)?;
         let ts = bucket_unix_timestamp(SystemTime::now(), bucket_secs);
         let sealed_at = format_utc_iso8601(ts);
-        Some(self.sign_seal_receipt_at(&payload_sha256, &sealed_at))
+        Some(self.sign_seal_receipt_at_with_metadata(&payload_sha256, &sealed_at, meta))
     }
 
     pub fn sign_seal_receipt_at(&self, payload_sha256: &str, sealed_at: &str) -> JsonValue {
+        self.sign_seal_receipt_at_with_metadata(
+            payload_sha256,
+            sealed_at,
+            &SealReceiptMetadata::default(),
+        )
+    }
+
+    pub fn sign_seal_receipt_at_with_metadata(
+        &self,
+        payload_sha256: &str,
+        sealed_at: &str,
+        meta: &SealReceiptMetadata,
+    ) -> JsonValue {
         let mut fields = BTreeMap::new();
         fields.insert("boot_id".to_string(), self.boot_id.clone());
         fields.insert("hostname".to_string(), self.hostname.clone());
@@ -112,21 +260,72 @@ impl AttestationIdentity {
         fields.insert("role".to_string(), self.role.clone());
         fields.insert("sealed_at".to_string(), sealed_at.to_string());
 
+        let clean_spf = clean_auth_verdict(meta.spf.as_deref());
+        let clean_dkim = clean_auth_verdict(meta.dkim.as_deref());
+        let clean_dmarc = clean_auth_verdict(meta.dmarc.as_deref());
+        let clean_spam = format_spam_score(meta.spam_score);
+        let clean_kt_epoch = meta.kt_epoch.map(|e| e.to_string());
+        let clean_kt_tree_size = meta.kt_tree_size.map(|n| n.to_string());
+        let clean_sender_hash = clean_sha256_hex(meta.sender_hash.as_deref());
+
+        if let Some(ref v) = clean_dkim {
+            fields.insert("dkim".to_string(), v.clone());
+        }
+        if let Some(ref v) = clean_dmarc {
+            fields.insert("dmarc".to_string(), v.clone());
+        }
+        if let Some(ref v) = clean_kt_epoch {
+            fields.insert("kt_epoch".to_string(), v.clone());
+        }
+        if let Some(ref v) = clean_kt_tree_size {
+            fields.insert("kt_tree_size".to_string(), v.clone());
+        }
+        if let Some(ref v) = clean_sender_hash {
+            fields.insert("sender_hash".to_string(), v.clone());
+        }
+        if let Some(ref v) = clean_spam {
+            fields.insert("spam_score".to_string(), v.clone());
+        }
+        if let Some(ref v) = clean_spf {
+            fields.insert("spf".to_string(), v.clone());
+        }
+
         let canonical = build_seal_receipt_canonical_payload(&fields);
         let signing_key = SigningKey::from_bytes(&self.signing_seed);
         let sig = signing_key.sign(canonical.as_bytes());
         let sig_b64 = BASE64.encode(&sig.to_bytes());
 
-        json!({
-            "version": SEAL_RECEIPT_VERSION,
-            "hostname": self.hostname,
-            "role": self.role,
-            "boot_id": self.boot_id,
-            "public_key": self.public_key_b64,
-            "payload_sha256": payload_sha256,
-            "sealed_at": sealed_at,
-            "signature": sig_b64,
-        })
+        let mut receipt = serde_json::Map::new();
+        receipt.insert("version".to_string(), json!(SEAL_RECEIPT_VERSION));
+        receipt.insert("hostname".to_string(), json!(self.hostname));
+        receipt.insert("role".to_string(), json!(self.role));
+        receipt.insert("boot_id".to_string(), json!(self.boot_id));
+        receipt.insert("public_key".to_string(), json!(self.public_key_b64));
+        receipt.insert("payload_sha256".to_string(), json!(payload_sha256));
+        receipt.insert("sealed_at".to_string(), json!(sealed_at));
+        if let Some(v) = clean_spf {
+            receipt.insert("spf".to_string(), json!(v));
+        }
+        if let Some(v) = clean_dkim {
+            receipt.insert("dkim".to_string(), json!(v));
+        }
+        if let Some(v) = clean_dmarc {
+            receipt.insert("dmarc".to_string(), json!(v));
+        }
+        if let Some(v) = clean_spam {
+            receipt.insert("spam_score".to_string(), json!(v));
+        }
+        if let Some(v) = clean_kt_epoch {
+            receipt.insert("kt_epoch".to_string(), json!(v));
+        }
+        if let Some(v) = clean_kt_tree_size {
+            receipt.insert("kt_tree_size".to_string(), json!(v));
+        }
+        if let Some(v) = clean_sender_hash {
+            receipt.insert("sender_hash".to_string(), json!(v));
+        }
+        receipt.insert("signature".to_string(), json!(sig_b64));
+        JsonValue::Object(receipt)
     }
 
     pub fn sign_receive_receipt(&self, raw_sha256: &str, message_id: Option<&str>) -> JsonValue {
@@ -235,6 +434,13 @@ impl AttestationIdentity {
             );
         }
         canonical_fields.insert("swap_bytes".to_string(), live.swap_bytes.to_string());
+        if let Some(ref spki) = self.tls_spki_sha256 {
+            canonical_fields.insert(
+                "tls_key_enclave_generated".to_string(),
+                self.tls_key_enclave_generated.to_string(),
+            );
+            canonical_fields.insert("tls_spki_sha256".to_string(), spki.clone());
+        }
 
         let canonical = build_canonical_payload(&canonical_fields);
         let signing_key = SigningKey::from_bytes(&self.signing_seed);
@@ -270,6 +476,13 @@ impl AttestationIdentity {
             measurements.insert(
                 "sev_snp_report_data_version".into(),
                 json!(INBOUND_SEV_SNP_REPORT_DATA_VERSION),
+            );
+        }
+        if let Some(ref spki) = self.tls_spki_sha256 {
+            measurements.insert("tls_spki_sha256".into(), json!(spki));
+            measurements.insert(
+                "tls_key_enclave_generated".into(),
+                json!(self.tls_key_enclave_generated),
             );
         }
 
@@ -1147,5 +1360,101 @@ mod tests {
             runtime_invariants: dirty_inv,
         });
         assert_eq!(dirty_inv_payload["measurements"]["ram_only"], json!(false));
+    }
+
+    #[test]
+    fn seal_receipt_with_metadata_signs_verdicts_and_detects_tamper() {
+        let identity = AttestationIdentity::capture(
+            "mx.elektrine.com".to_string(),
+            "primary".to_string(),
+            Some("BG".to_string()),
+            false,
+        )
+        .expect("capture attestation identity");
+
+        let sealed_payload = json!({"blob": "c2VhbGVkLWJsb2I="});
+        let sender_hash = identity
+            .daily_sender_hash("Alice@Example.COM")
+            .expect("daily sender hash");
+        assert_eq!(sender_hash.len(), 64);
+        assert_eq!(
+            identity.daily_sender_hash("alice@example.com").as_deref(),
+            Some(sender_hash.as_str())
+        );
+        assert_ne!(
+            identity.daily_sender_hash("bob@example.com").as_deref(),
+            Some(sender_hash.as_str())
+        );
+        assert!(identity.daily_sender_hash("   ").is_none());
+
+        let meta = SealReceiptMetadata {
+            spf: Some("Pass".to_string()),
+            dkim: Some("pass".to_string()),
+            dmarc: Some("none".to_string()),
+            spam_score: Some(1.25),
+            kt_epoch: Some(3),
+            kt_tree_size: Some(18_536),
+            sender_hash: Some(sender_hash.clone()),
+        };
+        let receipt = identity
+            .sign_seal_receipt_with_metadata(&sealed_payload, 0, &meta)
+            .expect("sign rich receipt");
+
+        assert_eq!(receipt["spf"], "pass");
+        assert_eq!(receipt["dkim"], "pass");
+        assert_eq!(receipt["dmarc"], "none");
+        assert_eq!(receipt["spam_score"], "1.25");
+        assert_eq!(receipt["kt_epoch"], "3");
+        assert_eq!(receipt["kt_tree_size"], "18536");
+        assert_eq!(receipt["sender_hash"], sender_hash);
+
+        let pub_bytes = BASE64
+            .decode(receipt["public_key"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let sig_bytes = BASE64
+            .decode(receipt["signature"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let vk = VerifyingKey::from_bytes(&pub_bytes.try_into().unwrap()).unwrap();
+        let sig = Signature::from_bytes(&sig_bytes.try_into().unwrap());
+
+        let mut fields = BTreeMap::new();
+        for key in [
+            "boot_id",
+            "dkim",
+            "dmarc",
+            "hostname",
+            "kt_epoch",
+            "kt_tree_size",
+            "payload_sha256",
+            "public_key",
+            "role",
+            "sealed_at",
+            "sender_hash",
+            "spam_score",
+            "spf",
+        ] {
+            fields.insert(key.to_string(), receipt[key].as_str().unwrap().to_string());
+        }
+        let canonical = build_seal_receipt_canonical_payload(&fields);
+        assert!(vk.verify(canonical.as_bytes(), &sig).is_ok());
+
+        // Tampering with an attested verdict or KT epoch breaks verification.
+        let mut tampered_dkim = fields.clone();
+        tampered_dkim.insert("dkim".to_string(), "fail".to_string());
+        assert!(vk
+            .verify(
+                build_seal_receipt_canonical_payload(&tampered_dkim).as_bytes(),
+                &sig
+            )
+            .is_err());
+
+        let mut tampered_epoch = fields;
+        tampered_epoch.insert("kt_epoch".to_string(), "4".to_string());
+        assert!(vk
+            .verify(
+                build_seal_receipt_canonical_payload(&tampered_epoch).as_bytes(),
+                &sig
+            )
+            .is_err());
     }
 }

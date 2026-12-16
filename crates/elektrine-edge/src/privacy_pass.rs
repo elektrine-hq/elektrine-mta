@@ -1,4 +1,4 @@
-//! RFC 9576–9578 Privacy Pass Type `0x0002` (Publicly Verifiable Blind RSA-2048,
+//! RFC 9576-9578 Privacy Pass Type `0x0002` (Publicly Verifiable Blind RSA-2048,
 //! `RSABSSA-SHA384-PSS-Deterministic`, `Nk = 256`, `sLen = 48`) edge verifier
 //! with bounded in-RAM single-use replay protection.
 

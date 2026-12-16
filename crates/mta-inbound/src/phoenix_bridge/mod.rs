@@ -374,6 +374,21 @@ pub fn build_mx_tls_acceptor(
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
+pub fn build_mx_tls_acceptor_with_resolver(
+    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+) -> Result<TlsAcceptor, AirlockError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut server_cfg = RustlsServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| AirlockError::TlsConfig(e.to_string()))?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+
+    server_cfg.alpn_protocols = Vec::new();
+    server_cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListenerMode {
     InboundMx25,

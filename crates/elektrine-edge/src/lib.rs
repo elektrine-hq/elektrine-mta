@@ -4,6 +4,7 @@ pub mod attest;
 pub mod cache;
 pub mod config_sync;
 pub mod ech;
+pub mod enclave_tls;
 pub mod masque;
 pub mod privacy_pass;
 pub mod proxy;

@@ -3,19 +3,42 @@
 ARG RUST_IMAGE="rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c"
 ARG DEBIAN_IMAGE="debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc"
 ARG SOURCE_DATE_EPOCH=0
+ARG MTA_DEBIAN_SNAPSHOT="20261201T000000Z"
+ARG MTA_DEBIAN_SNAPSHOT_STRICT="1"
 
 FROM ${RUST_IMAGE} AS deps-stub
 ARG SOURCE_DATE_EPOCH=0
+ARG MTA_DEBIAN_SNAPSHOT="20261201T000000Z"
+ARG MTA_DEBIAN_SNAPSHOT_STRICT="1"
 WORKDIR /build
 
 ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
     CARGO_INCREMENTAL=0 \
     RUSTFLAGS="--remap-path-prefix=/build=/src --remap-path-prefix=/usr/local/cargo=/cargo"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    pkg-config \
- && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    if [ -n "${MTA_DEBIAN_SNAPSHOT}" ]; then \
+      echo "${MTA_DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "ERROR: invalid MTA_DEBIAN_SNAPSHOT" >&2; exit 1; }; \
+      rm -f /etc/apt/sources.list.d/debian.sources; \
+      printf 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/%s bookworm main\ndeb [check-valid-until=no] https://snapshot.debian.org/archive/debian/%s bookworm-updates main\ndeb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
+        "${MTA_DEBIAN_SNAPSHOT}" "${MTA_DEBIAN_SNAPSHOT}" "${MTA_DEBIAN_SNAPSHOT}" > /etc/apt/sources.list; \
+      if ! apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=3 update; then \
+        if [ "${MTA_DEBIAN_SNAPSHOT_STRICT}" = "0" ]; then \
+          echo "WARN: snapshot ${MTA_DEBIAN_SNAPSHOT} unreachable; falling back to live bookworm" >&2; \
+          printf 'deb http://deb.debian.org/debian bookworm main\ndeb http://deb.debian.org/debian bookworm-updates main\ndeb http://deb.debian.org/debian-security bookworm-security main\n' > /etc/apt/sources.list; \
+          apt-get update; \
+        else \
+          echo "ERROR: pinned Debian snapshot ${MTA_DEBIAN_SNAPSHOT} failed (set MTA_DEBIAN_SNAPSHOT_STRICT=0 to opt out)" >&2; \
+          exit 1; \
+        fi; \
+      fi; \
+    else \
+      apt-get update; \
+    fi; \
+    apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=3 install -y --no-install-recommends \
+      build-essential \
+      pkg-config; \
+    rm -rf /var/lib/apt/lists/*
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates/elektrine-core/Cargo.toml crates/elektrine-core/
@@ -92,10 +115,31 @@ RUN find crates -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
  && cargo test --locked --workspace
 
 FROM ${DEBIAN_IMAGE} AS runtime-base
+ARG MTA_DEBIAN_SNAPSHOT="20261201T000000Z"
+ARG MTA_DEBIAN_SNAPSHOT_STRICT="1"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
- && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    if [ -n "${MTA_DEBIAN_SNAPSHOT}" ]; then \
+      echo "${MTA_DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "ERROR: invalid MTA_DEBIAN_SNAPSHOT" >&2; exit 1; }; \
+      rm -f /etc/apt/sources.list.d/debian.sources; \
+      printf 'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/%s bookworm main\ndeb [check-valid-until=no] https://snapshot.debian.org/archive/debian/%s bookworm-updates main\ndeb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/%s bookworm-security main\n' \
+        "${MTA_DEBIAN_SNAPSHOT}" "${MTA_DEBIAN_SNAPSHOT}" "${MTA_DEBIAN_SNAPSHOT}" > /etc/apt/sources.list; \
+      if ! apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=3 update; then \
+        if [ "${MTA_DEBIAN_SNAPSHOT_STRICT}" = "0" ]; then \
+          echo "WARN: snapshot ${MTA_DEBIAN_SNAPSHOT} unreachable; falling back to live bookworm" >&2; \
+          printf 'deb http://deb.debian.org/debian bookworm main\ndeb http://deb.debian.org/debian bookworm-updates main\ndeb http://deb.debian.org/debian-security bookworm-security main\n' > /etc/apt/sources.list; \
+          apt-get update; \
+        else \
+          echo "ERROR: pinned Debian snapshot ${MTA_DEBIAN_SNAPSHOT} failed (set MTA_DEBIAN_SNAPSHOT_STRICT=0 to opt out)" >&2; \
+          exit 1; \
+        fi; \
+      fi; \
+    else \
+      apt-get update; \
+    fi; \
+    apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=3 install -y --no-install-recommends \
+      ca-certificates; \
+    rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -g 10001 -r elektrine \
  && useradd -u 10001 -r -g elektrine -s /usr/sbin/nologin -d /nonexistent -M elektrine \

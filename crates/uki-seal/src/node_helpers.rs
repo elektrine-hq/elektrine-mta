@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
 use data_encoding::{BASE64, HEXLOWER};
-use ed25519_dalek::Signer;
+use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use elektrine_core::ohttp::{x25519_diffie_hellman, x25519_public_key_from_secret};
 use elektrine_core::runtime_invariants::{FORBIDDEN_SHELL_PATHS, RuntimeInvariants};
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
@@ -19,8 +19,10 @@ use sha2::{Digest, Sha256, Sha512};
 use zeroize::Zeroizing;
 
 use crate::bootstrap::parse_ed25519_signing_key;
-use crate::http_client::http_request;
+use crate::http_client::{http_request, validate_control_plane_url, validate_loopback_url};
 use crate::sev_snp::fetch_attestation_report_from_dev;
+
+const CONTROL_PLANE_PUBKEY_PATH: &str = "/etc/elektrine/control-plane-pubkey.ed25519";
 
 const MANAGED_DAEMONS: &[&str] = &[
     "mta-inbound",
@@ -620,12 +622,109 @@ pub fn build_heartbeat_json_from_env() -> Result<String, String> {
         .map_err(|e| format!("failed to serialize heartbeat payload: {e}"))
 }
 
+fn parse_pinned_ed25519_pubkeys(raw: &str) -> Result<Vec<VerifyingKey>, String> {
+    let mut keys = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid 64-hex Ed25519 control-plane pubkey".to_string());
+        }
+        let decoded = HEXLOWER
+            .decode(trimmed.to_ascii_lowercase().as_bytes())
+            .map_err(|_| "failed decoding Ed25519 control-plane pubkey hex".to_string())?;
+        let arr: [u8; 32] = decoded
+            .try_into()
+            .map_err(|_| "invalid Ed25519 control-plane pubkey length".to_string())?;
+        let vk = VerifyingKey::from_bytes(&arr)
+            .map_err(|_| "invalid Ed25519 control-plane verifying key".to_string())?;
+        keys.push(vk);
+    }
+    if keys.is_empty() {
+        return Err("empty Ed25519 control-plane pubkey list".to_string());
+    }
+    Ok(keys)
+}
+
+fn load_bootstrap_control_plane_pubkeys(on_sealed_uki: bool) -> Result<Option<Vec<VerifyingKey>>, (u8, String)> {
+    if on_sealed_uki {
+        let raw = fs::read_to_string(CONTROL_PLANE_PUBKEY_PATH).map_err(|e| {
+            (
+                2u8,
+                format!("missing measured control-plane pubkey {CONTROL_PLANE_PUBKEY_PATH}: {e}"),
+            )
+        })?;
+        let keys = parse_pinned_ed25519_pubkeys(&raw)
+            .map_err(|e| (2u8, format!("invalid {CONTROL_PLANE_PUBKEY_PATH}: {e}")))?;
+        return Ok(Some(keys));
+    }
+    let env_hex = env_var("NODE_BOOT_CONTROL_PLANE_PUBKEY_HEX");
+    if !env_hex.trim().is_empty() {
+        let keys = parse_pinned_ed25519_pubkeys(&env_hex)
+            .map_err(|e| (2u8, format!("invalid NODE_BOOT_CONTROL_PLANE_PUBKEY_HEX: {e}")))?;
+        return Ok(Some(keys));
+    }
+    let env_file = env_var("NODE_BOOT_CONTROL_PLANE_PUBKEY_FILE");
+    if !env_file.trim().is_empty() {
+        let raw = fs::read_to_string(env_file.trim())
+            .map_err(|e| (2u8, format!("failed reading NODE_BOOT_CONTROL_PLANE_PUBKEY_FILE: {e}")))?;
+        let keys = parse_pinned_ed25519_pubkeys(&raw)
+            .map_err(|e| (2u8, format!("invalid NODE_BOOT_CONTROL_PLANE_PUBKEY_FILE: {e}")))?;
+        return Ok(Some(keys));
+    }
+    Ok(None)
+}
+
+pub struct NodeBootstrapSignedBox<'a> {
+    pub node_id: &'a str,
+    pub bootstrap_nonce: &'a str,
+    pub server_pub_b64: &'a str,
+    pub iv_b64: &'a str,
+    pub ciphertext: &'a [u8],
+    pub tag_b64: &'a str,
+}
+
+pub fn build_node_bootstrap_signature_payload(signed: &NodeBootstrapSignedBox<'_>) -> String {
+    let ct_hash = HEXLOWER.encode(&Sha256::digest(signed.ciphertext));
+    format!(
+        "elektrine-node-bootstrap-sig-v1\n{}\n{}\n{}\n{}\n{ct_hash}\n{}",
+        signed.node_id, signed.bootstrap_nonce, signed.server_pub_b64, signed.iv_b64, signed.tag_b64
+    )
+}
+
+pub fn verify_node_bootstrap_control_plane_signature(
+    pinned_keys: &[VerifyingKey],
+    signed: &NodeBootstrapSignedBox<'_>,
+    sig_b64: &str,
+) -> Result<(), String> {
+    let sig_raw = BASE64
+        .decode(sig_b64.trim().as_bytes())
+        .map_err(|_| "malformed control_plane_signature base64".to_string())?;
+    let sig_arr: [u8; 64] = sig_raw
+        .try_into()
+        .map_err(|_| "invalid control_plane_signature length".to_string())?;
+    let sig = Signature::from_bytes(&sig_arr);
+    let payload = build_node_bootstrap_signature_payload(signed);
+    if pinned_keys
+        .iter()
+        .any(|vk| vk.verify_strict(payload.as_bytes(), &sig).is_ok())
+    {
+        Ok(())
+    } else {
+        Err("attested bootstrap control_plane_signature verification failed".to_string())
+    }
+}
+
 /// Exit code `0` = success (prints `node_env`), `2` = permanent/4xx error, `1` = transient retryable error.
 pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
     let endpoint = env_var("NODE_BOOT_ENDPOINT");
     let node_id = env_var("NODE_BOOT_NODE_ID");
     let bootstrap_nonce = env_var("NODE_BOOT_NONCE");
     let on_sealed_uki = Path::new("/etc/elektrine-uki-native").exists();
+    validate_control_plane_url(&endpoint).map_err(|e| (2u8, e))?;
+    let pinned_cp_keys = load_bootstrap_control_plane_pubkeys(on_sealed_uki)?;
     let sev_dev = if on_sealed_uki {
         String::new()
     } else {
@@ -735,19 +834,42 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
         ));
     }
 
-    let b64_field = |k: &str| -> Result<Vec<u8>, (u8, String)> {
-        let s = box_obj
+    let str_field = |k: &str| -> Result<&str, (u8, String)> {
+        box_obj
             .get(k)
             .and_then(Value::as_str)
-            .ok_or_else(|| (2u8, format!("attested bootstrap missing box field {k}")))?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (2u8, format!("attested bootstrap missing box field {k}")))
+    };
+    let server_pub_b64 = str_field("server_x25519_public_key")?;
+    let iv_b64 = str_field("nonce")?;
+    let ct_b64 = str_field("ciphertext")?;
+    let tag_b64 = str_field("tag")?;
+
+    let decode_b64 = |k: &str, s: &str| -> Result<Vec<u8>, (u8, String)> {
         BASE64
-            .decode(s.trim().as_bytes())
+            .decode(s.as_bytes())
             .map_err(|_| (2u8, format!("attested bootstrap malformed box field {k}")))
     };
-    let server_pub_vec = b64_field("server_x25519_public_key")?;
-    let nonce_vec = b64_field("nonce")?;
-    let ciphertext = b64_field("ciphertext")?;
-    let tag = b64_field("tag")?;
+    let server_pub_vec = decode_b64("server_x25519_public_key", server_pub_b64)?;
+    let nonce_vec = decode_b64("nonce", iv_b64)?;
+    let ciphertext = decode_b64("ciphertext", ct_b64)?;
+    let tag = decode_b64("tag", tag_b64)?;
+
+    if let Some(ref keys) = pinned_cp_keys {
+        let sig_b64 = str_field("control_plane_signature")?;
+        let signed = NodeBootstrapSignedBox {
+            node_id: &node_id,
+            bootstrap_nonce: &bootstrap_nonce,
+            server_pub_b64,
+            iv_b64,
+            ciphertext: &ciphertext,
+            tag_b64,
+        };
+        verify_node_bootstrap_control_plane_signature(keys, &signed, sig_b64)
+            .map_err(|e| (2u8, e))?;
+    }
 
     let server_pub: [u8; 32] = server_pub_vec
         .try_into()
@@ -803,6 +925,7 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
 }
 
 pub fn fetch_kt_witness_pubkey(url: &str) -> Result<String, String> {
+    validate_loopback_url(url)?;
     let resp = http_request("GET", url, &[], &[], Duration::from_secs(3))?;
     if !(200..300).contains(&resp.status) {
         return Err(format!("HTTP {}", resp.status));
@@ -819,6 +942,7 @@ pub fn fetch_kt_witness_pubkey(url: &str) -> Result<String, String> {
 }
 
 pub fn fetch_monarch_r255_pubkey(url: &str, api_key: &str) -> Result<String, String> {
+    validate_loopback_url(url)?;
     let target = url
         .split_once("://")
         .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
@@ -904,6 +1028,7 @@ pub fn fetch_node_state_floor(
     bearer_token: &str,
     timeout_secs: u64,
 ) -> Result<NodeStateFloor, String> {
+    validate_control_plane_url(url)?;
     let headers = vec![
         ("Authorization".to_string(), format!("Bearer {bearer_token}")),
         ("Accept".to_string(), "application/json".to_string()),
@@ -927,6 +1052,7 @@ pub fn post_json_bearer(
     body: &[u8],
     timeout_secs: u64,
 ) -> Result<(), String> {
+    validate_control_plane_url(url)?;
     let headers = vec![
         ("Authorization".to_string(), format!("Bearer {bearer_token}")),
         ("Content-Type".to_string(), "application/json".to_string()),
@@ -1004,5 +1130,37 @@ mod tests {
         fs::write(tmp.join("101/status"), "Name:\telektrine-edge\nVmLck:\t     0 kB\n").unwrap();
         assert!(!detect_managed_daemons_mlockall(&tmp));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn node_bootstrap_control_plane_signature_verifies_and_rejects_tampering() {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
+        let vk = sk.verifying_key();
+        let other_vk = ed25519_dalek::SigningKey::from_bytes(&[0x99u8; 32]).verifying_key();
+
+        let signed = NodeBootstrapSignedBox {
+            node_id: "nod_test123",
+            bootstrap_nonce: "nonce_abc",
+            server_pub_b64: "c2VydmVyX3B1Yl9iNjQ=",
+            iv_b64: "aXZfYjY0",
+            ciphertext: b"ciphertext-bytes",
+            tag_b64: "dGFnX2I2NA==",
+        };
+        let payload = build_node_bootstrap_signature_payload(&signed);
+        let sig_b64 = BASE64.encode(&sk.sign(payload.as_bytes()).to_bytes());
+
+        assert!(verify_node_bootstrap_control_plane_signature(&[vk], &signed, &sig_b64).is_ok());
+
+        // Tampered ciphertext must fail.
+        let tampered = NodeBootstrapSignedBox {
+            ciphertext: b"tampered-bytes",
+            ..signed
+        };
+        assert!(verify_node_bootstrap_control_plane_signature(&[vk], &tampered, &sig_b64).is_err());
+
+        // Wrong pinned key must fail.
+        assert!(
+            verify_node_bootstrap_control_plane_signature(&[other_vk], &signed, &sig_b64).is_err()
+        );
     }
 }

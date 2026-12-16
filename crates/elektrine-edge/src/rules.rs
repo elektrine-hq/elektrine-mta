@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RuleMatch {
@@ -54,6 +55,7 @@ pub enum RuleOutcome {
         rewrites: HeaderRewrites,
         cache: Option<CacheRulePolicy>,
         force_atomine_gate: bool,
+        bypass_atomine_gate: bool,
         atomine_difficulty: Option<u8>,
     },
     Redirect {
@@ -101,12 +103,78 @@ const PROTECTED_REWRITE_HEADERS: &[&str] = &[
 
 type RateLimitKey = (u64, String, [u8; 16], u64);
 
+const RATE_LIMIT_SALT_ROTATE_SECS: u64 = 86_400;
+
+fn fresh_rate_limit_salt() -> [u8; 32] {
+    let mut salt = [0u8; 32];
+    if getrandom::fill(&mut salt).is_err() {
+        // Fallback entropy only if OS CSPRNG is unavailable in exotic test sandboxes.
+        let mut h = Sha256::new();
+        h.update(b"elektrine-edge-rl-fallback");
+        h.update(std::process::id().to_le_bytes());
+        salt.copy_from_slice(&h.finalize());
+    }
+    salt
+}
+
+#[derive(Debug)]
+struct DailySaltState {
+    epoch: u64,
+    salt: [u8; 32],
+}
+
+impl Default for DailySaltState {
+    fn default() -> Self {
+        Self {
+            epoch: u64::MAX,
+            salt: fresh_rate_limit_salt(),
+        }
+    }
+}
+
+impl Drop for DailySaltState {
+    fn drop(&mut self) {
+        self.salt.zeroize();
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct EdgeRateLimiter {
     buckets: Mutex<HashMap<RateLimitKey, u64>>,
+    daily_salt: Mutex<DailySaltState>,
 }
 
 impl EdgeRateLimiter {
+    fn current_salt(&self, now_secs: u64) -> [u8; 32] {
+        let day_epoch = now_secs / RATE_LIMIT_SALT_ROTATE_SECS;
+        if let Ok(mut state) = self.daily_salt.lock() {
+            if state.epoch != day_epoch {
+                state.salt.zeroize();
+                state.salt = fresh_rate_limit_salt();
+                state.epoch = day_epoch;
+                if let Ok(mut map) = self.buckets.lock() {
+                    map.clear();
+                }
+            }
+            state.salt
+        } else {
+            fresh_rate_limit_salt()
+        }
+    }
+
+    pub fn salted_source_tag(&self, source_key: &str, now_secs: u64) -> [u8; 16] {
+        let salt = self.current_salt(now_secs);
+        let mut hasher = Sha256::new();
+        hasher.update(b"elektrine-edge-rl-v1\0");
+        hasher.update(salt);
+        hasher.update(b"\0");
+        hasher.update(source_key.as_bytes());
+        let digest = hasher.finalize();
+        let mut source_tag = [0u8; 16];
+        source_tag.copy_from_slice(&digest[..16]);
+        source_tag
+    }
+
     pub fn check_and_increment(
         &self,
         rule_id: u64,
@@ -118,9 +186,7 @@ impl EdgeRateLimiter {
     ) -> bool {
         let win = window_secs.max(1);
         let bucket_idx = now_secs / win;
-        let digest = Sha256::digest(source_key.as_bytes());
-        let mut source_tag = [0u8; 16];
-        source_tag.copy_from_slice(&digest[..16]);
+        let source_tag = self.salted_source_tag(source_key, now_secs);
         let key = (rule_id, host.to_ascii_lowercase(), source_tag, bucket_idx);
 
         let Ok(mut map) = self.buckets.lock() else {
@@ -155,6 +221,7 @@ pub fn evaluate_rules(
     let mut rewrites = HeaderRewrites::default();
     let mut cache_policy: Option<CacheRulePolicy> = None;
     let mut force_atomine_gate = false;
+    let mut bypass_atomine_gate = false;
     let mut atomine_difficulty: Option<u8> = None;
 
     for rule in rules {
@@ -243,6 +310,7 @@ pub fn evaluate_rules(
             }
             "atomine_gate" => {
                 force_atomine_gate = true;
+                bypass_atomine_gate = false;
                 if let Some(d) = rule
                     .action
                     .get("difficulty")
@@ -251,6 +319,10 @@ pub fn evaluate_rules(
                 {
                     atomine_difficulty = Some(d.clamp(1, 26));
                 }
+            }
+            "bypass_atomine" | "bypass_challenge" => {
+                bypass_atomine_gate = true;
+                force_atomine_gate = false;
             }
             "rewrite_headers" => {
                 // Dynamic signed rules must never inject/override headers on platform domains.
@@ -290,6 +362,7 @@ pub fn evaluate_rules(
         rewrites,
         cache: cache_policy,
         force_atomine_gate,
+        bypass_atomine_gate,
         atomine_difficulty,
     }
 }
@@ -527,5 +600,20 @@ mod tests {
             evaluate_rules(&rules, &rl, "example.com", "GET", "/limited", "ua", 101),
             RuleOutcome::RateLimited { .. }
         ));
+    }
+
+    #[test]
+    fn rate_limiter_uses_ephemeral_daily_rotating_ram_salt() {
+        let rl_a = EdgeRateLimiter::default();
+        let rl_b = EdgeRateLimiter::default();
+
+        let tag_a_day1 = rl_a.salted_source_tag("203.0.113.42", 100);
+        let tag_a_day1_again = rl_a.salted_source_tag("203.0.113.42", 200);
+        let tag_b_day1 = rl_b.salted_source_tag("203.0.113.42", 100);
+        let tag_a_day2 = rl_a.salted_source_tag("203.0.113.42", 86_400 + 100);
+
+        assert_eq!(tag_a_day1, tag_a_day1_again);
+        assert_ne!(tag_a_day1, tag_b_day1);
+        assert_ne!(tag_a_day1, tag_a_day2);
     }
 }

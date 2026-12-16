@@ -1646,16 +1646,16 @@ impl SocialPdsRuntime {
                                     };
                                     self.record_notification(kind, actor, obj_id, content);
                                 }
-                                Some("Undo") => {
-                                    if activity["object"]["type"].as_str() == Some("Follow") {
-                                        let mut st = self.state.write().unwrap();
-                                        if resolved_target == self.identity.handle {
-                                            st.followers.remove(actor);
-                                        } else if let Some(member) = st.members.get_mut(&resolved_target) {
-                                            member.followers.remove(actor);
-                                        }
-                                        let _ = self.store.save_json("state.json", &*st, false);
+                                Some("Undo")
+                                    if activity["object"]["type"].as_str() == Some("Follow") =>
+                                {
+                                    let mut st = self.state.write().unwrap();
+                                    if resolved_target == self.identity.handle {
+                                        st.followers.remove(actor);
+                                    } else if let Some(member) = st.members.get_mut(&resolved_target) {
+                                        member.followers.remove(actor);
                                     }
+                                    let _ = self.store.save_json("state.json", &*st, false);
                                 }
                                 _ => {}
                             }
@@ -2441,7 +2441,7 @@ impl SocialPdsRuntime {
                         }
                         return HttpResponse::redirect(
                             302,
-                            &format!("https://elektrine.com/@{}", member.handle),
+                            format!("https://elektrine.com/@{}", member.handle),
                         );
                     }
                     return HttpResponse::json(

@@ -1,4 +1,6 @@
 use super::*;
+use chacha20poly1305::aead::Payload as AeadPayload;
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 #[cfg(test)]
 pub(crate) use monarch::http::write_raw_response_with_timeout;
 use monarch::http::{
@@ -6,6 +8,85 @@ use monarch::http::{
     read_http_head, write_json_response, write_raw_response,
 };
 use rsa::traits::PublicKeyParts;
+
+pub(crate) const DKIM_SEAL_MAGIC: &[u8; 8] = b"ELKDKM01";
+const DKIM_SEAL_AAD_PREFIX: &[u8] = b"elektrine-dkim-seal-v1:";
+
+pub(crate) fn resolve_dkim_seal_key_from_env() -> Option<Zeroizing<[u8; 32]>> {
+    let raw = std::env::var("ELEKTRINE_DKIM_SEAL_KEY_HEX")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("ELEKTRINE_STATE_SEAL_KEY_HEX")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })?;
+    let bytes = data_encoding::HEXLOWER_PERMISSIVE
+        .decode(raw.trim().as_bytes())
+        .ok()?;
+    let arr: [u8; 32] = bytes.try_into().ok()?;
+    Some(Zeroizing::new(arr))
+}
+
+pub(crate) fn seal_dkim_record(
+    seal_key: &[u8; 32],
+    domain: &str,
+    plaintext: &[u8],
+) -> io::Result<Vec<u8>> {
+    let mut nonce_bytes = [0u8; 24];
+    getrandom::fill(&mut nonce_bytes)
+        .map_err(|e| io::Error::other(format!("DKIM seal nonce RNG error: {e}")))?;
+
+    let mut aad = Vec::with_capacity(DKIM_SEAL_AAD_PREFIX.len() + domain.len());
+    aad.extend_from_slice(DKIM_SEAL_AAD_PREFIX);
+    aad.extend_from_slice(domain.as_bytes());
+
+    let cipher = XChaCha20Poly1305::new(seal_key.into());
+    let nonce = XNonce::from(nonce_bytes);
+    let ct = cipher
+        .encrypt(
+            &nonce,
+            AeadPayload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| io::Error::other("DKIM seal encryption failed"))?;
+
+    let mut out = Vec::with_capacity(DKIM_SEAL_MAGIC.len() + nonce_bytes.len() + ct.len());
+    out.extend_from_slice(DKIM_SEAL_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+pub(crate) fn unseal_dkim_record(
+    seal_key: &[u8; 32],
+    domain: &str,
+    blob: &[u8],
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    if blob.len() < DKIM_SEAL_MAGIC.len() + 24 + 16 || &blob[..8] != DKIM_SEAL_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid sealed DKIM envelope header",
+        ));
+    }
+    let nonce_arr: [u8; 24] = blob[8..32]
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid DKIM seal nonce"))?;
+    let ct = &blob[32..];
+
+    let mut aad = Vec::with_capacity(DKIM_SEAL_AAD_PREFIX.len() + domain.len());
+    aad.extend_from_slice(DKIM_SEAL_AAD_PREFIX);
+    aad.extend_from_slice(domain.as_bytes());
+
+    let cipher = XChaCha20Poly1305::new(seal_key.into());
+    let nonce = XNonce::from(nonce_arr);
+    let pt = cipher
+        .decrypt(&nonce, AeadPayload { msg: ct, aad: &aad })
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DKIM unseal auth failed"))?;
+    Ok(Zeroizing::new(pt))
+}
 
 pub(crate) async fn handle_http_connection(
     stream: TcpStream,
@@ -121,7 +202,9 @@ where
             ("POST", "/api/v1/send" | "/api/v1/send-sealed") if !srv.oracle_only => {
                 MAX_HTTP_API_BODY_BYTES
             }
-            ("PUT", p) if p.starts_with("/api/v1/dkim/domains/") => MAX_ORACLE_HTTP_BODY_BYTES,
+            ("PUT" | "POST", p) if p.starts_with("/api/v1/dkim/domains/") => {
+                MAX_ORACLE_HTTP_BODY_BYTES
+            }
             ("POST", p) if p.starts_with("/api/v1/blind/") || p.starts_with("/api/v1/oracle/") => {
                 MAX_ORACLE_HTTP_BODY_BYTES
             }
@@ -500,7 +583,88 @@ where
                     }
                     continue;
                 }
-                let encoded_dom = &p["/api/v1/dkim/domains/".len()..];
+                let rest = &p["/api/v1/dkim/domains/".len()..];
+                if m == "POST"
+                    && let Some(encoded_gen_dom) = rest.strip_suffix("/generate")
+                {
+                    let decoded_dom = percent_decode_str(encoded_gen_dom);
+                    #[derive(Deserialize, Default)]
+                    struct DkimGenerateReq {
+                        selector: Option<String>,
+                    }
+                    let req_res: Result<DkimGenerateReq, _> = if body.is_empty() {
+                        Ok(DkimGenerateReq::default())
+                    } else {
+                        serde_json::from_slice(&body)
+                    };
+                    zeroize_with_fence(&mut *body);
+                    match req_res {
+                        Ok(gen_req) => {
+                            match srv
+                                .generate_enclave_dkim_domain(
+                                    &decoded_dom,
+                                    gen_req.selector.as_deref(),
+                                )
+                                .await
+                            {
+                                Ok(dkim) => {
+                                    srv.metrics
+                                        .dkim_sync_ok_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    write_json_response(
+                                        &mut write_half,
+                                        200,
+                                        &json!({
+                                            "ok": true,
+                                            "domain": dkim.domain,
+                                            "selector": dkim.selector,
+                                            "host": format!("{}._domainkey.{}", dkim.selector, dkim.domain),
+                                            "public_key": dkim.public_key_pem,
+                                            "value": dkim.dns_txt_value,
+                                            "enclave_generated": true,
+                                            "sealed_at_rest": srv.has_dkim_seal_key(),
+                                        }),
+                                        keep_alive,
+                                    )
+                                    .await?;
+                                }
+                                Err(err) => {
+                                    srv.metrics
+                                        .dkim_sync_error_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    let (status_code, msg) = match err {
+                                        DkimDomainError::Forbidden(m) => (403, m),
+                                        DkimDomainError::Invalid(m) => (422, m),
+                                    };
+                                    write_json_response(
+                                        &mut write_half,
+                                        status_code,
+                                        &json!({"error": msg}),
+                                        keep_alive,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            srv.metrics
+                                .dkim_sync_error_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            write_json_response(
+                                &mut write_half,
+                                400,
+                                &json!({"error": format!("invalid DKIM generate JSON: {e}")}),
+                                keep_alive,
+                            )
+                            .await?;
+                        }
+                    }
+                    if !keep_alive {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                let encoded_dom = rest;
                 let decoded_dom = percent_decode_str(encoded_dom);
                 match m {
                     "GET" => match srv.get_dkim_domain(&decoded_dom).await {
@@ -720,6 +884,7 @@ pub(crate) fn persist_dkim_key_on_disk(
     domain: &str,
     selector: &str,
     private_key_pem: &str,
+    seal_key: Option<&[u8; 32]>,
 ) -> io::Result<()> {
     use std::io::Write;
 
@@ -738,8 +903,23 @@ pub(crate) fn persist_dkim_key_on_disk(
     let payload = Zeroizing::new(serde_json::to_vec(&*record).map_err(io::Error::other)?);
     drop(record);
 
-    let tmp_path = domain_dir.join("dkim.json.tmp");
-    let final_path = domain_dir.join("dkim.json");
+    let (disk_bytes, tmp_path, final_path, stale_plaintext_path) = if let Some(key) = seal_key {
+        let sealed = seal_dkim_record(key, domain, &payload)?;
+        (
+            Zeroizing::new(sealed),
+            domain_dir.join("dkim.enc.tmp"),
+            domain_dir.join("dkim.enc"),
+            Some(domain_dir.join("dkim.json")),
+        )
+    } else {
+        (
+            payload,
+            domain_dir.join("dkim.json.tmp"),
+            domain_dir.join("dkim.json"),
+            None,
+        )
+    };
+
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -753,11 +933,16 @@ pub(crate) fn persist_dkim_key_on_disk(
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(&payload)?;
+    file.write_all(&disk_bytes)?;
     file.sync_all()?;
     drop(file);
-    drop(payload);
+    drop(disk_bytes);
     fs::rename(&tmp_path, &final_path)?;
+    if let Some(plain_path) = stale_plaintext_path
+        && plain_path.is_file()
+    {
+        let _ = fs::remove_file(&plain_path);
+    }
     Ok(())
 }
 
@@ -765,6 +950,7 @@ pub(crate) fn load_dkim_directory(
     dir: &Path,
     primary_domain: &str,
     default_selector: &str,
+    seal_key: Option<&[u8; 32]>,
     out: &mut HashMap<String, Arc<LoadedDomainDkim>>,
 ) {
     if !dir.exists() {
@@ -799,6 +985,25 @@ pub(crate) fn load_dkim_directory(
             let Ok(domain) = sanitize_domain_name(file_name) else {
                 continue;
             };
+
+            let enc_path = path.join("dkim.enc");
+            if enc_path.is_file() {
+                if let Some(key) = seal_key
+                    && let Ok(raw_enc) = fs::read(&enc_path)
+                    && let Ok(raw_plain) = unseal_dkim_record(key, &domain, &raw_enc)
+                    && let Ok(mut parsed) = serde_json::from_slice::<PersistedDkimJson>(&raw_plain)
+                {
+                    if let Ok(loaded) = parse_loaded_dkim_key(
+                        &domain,
+                        &parsed.selector,
+                        parsed.private_key.as_bytes(),
+                    ) {
+                        out.insert(domain.clone(), Arc::new(loaded));
+                    }
+                    parsed.zeroize();
+                }
+                continue;
+            }
 
             let json_path = path.join("dkim.json");
             if json_path.is_file()
