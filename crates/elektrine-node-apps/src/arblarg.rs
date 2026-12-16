@@ -24,6 +24,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
+use crate::arblarg_web_ui::{ARBLARG_CHAT_CSP, ARBLARG_CHAT_CSS, ARBLARG_CHAT_JS, render_chat_html};
 use crate::http::{HttpRequest, HttpResponse, serve_with_ws};
 use crate::ssrf::safe_https_get;
 use crate::storage::{RetentionMode, SealedStoreConfig, encrypt_export_snapshot};
@@ -34,6 +35,11 @@ use crate::ws::{WsMessage, read_ws_frame, send_upgrade_response, write_ws_frame,
 const MAX_REPLAY_IDS: usize = 4096;
 const MAX_CLOCK_SKEW_SECS: i64 = 300;
 const MAX_EVENT_BODY_BYTES: usize = 4096;
+const MAX_LOCAL_MEMBERS: usize = 4096;
+const GUEST_MSG_WINDOW_SECS: u64 = 10;
+const GUEST_MSG_MAX_IN_WINDOW: usize = 8;
+const GUEST_REG_WINDOW_SECS: u64 = 60;
+const GUEST_REG_MAX_IN_WINDOW: usize = 20;
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 
@@ -50,6 +56,8 @@ pub struct ArblargChannel {
     pub id: String,
     pub name: String,
     pub topic: String,
+    #[serde(default)]
+    pub private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +103,15 @@ pub struct ArblargSignature {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArblargLocalMember {
+    pub handle: String,
+    pub token_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_b64: Option<String>,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArblargPersistedState {
     pub theme: ThemeConfig,
     pub server_id: String,
@@ -104,6 +121,14 @@ pub struct ArblargPersistedState {
     pub events: Vec<ArblargEventEnvelope>,
     pub next_seq: u64,
     pub peers: BTreeMap<String, PeerTrustRecord>,
+    #[serde(default)]
+    pub invite_only: bool,
+    #[serde(default)]
+    pub banned_users: BTreeSet<String>,
+    #[serde(default)]
+    pub moderators: BTreeSet<String>,
+    #[serde(default)]
+    pub local_members: BTreeMap<String, ArblargLocalMember>,
 }
 
 pub struct ArblargRuntime {
@@ -116,10 +141,12 @@ pub struct ArblargRuntime {
     pub max_ring_events: usize,
     pub retention_hours: u64,
     pub sev_snp_attested: bool,
+    pub started_at: u64,
     pub store: SealedStoreConfig,
     pub identity: ArblargIdentity,
     pub state: RwLock<ArblargPersistedState>,
     pub replay_cache: RwLock<HashMap<String, u64>>,
+    pub guest_rate_limits: RwLock<HashMap<String, VecDeque<u64>>>,
     pub live_tx: broadcast::Sender<String>,
 }
 
@@ -219,16 +246,22 @@ impl ArblargRuntime {
                         id: "general".to_string(),
                         name: "general".to_string(),
                         topic: "Federated Arblarg 1.0 lobby".to_string(),
+                        private: false,
                     },
                     ArblargChannel {
                         id: "ops".to_string(),
                         name: "ops".to_string(),
                         topic: "Node governance & moderation".to_string(),
+                        private: false,
                     },
                 ],
                 events: Vec::new(),
                 next_seq: 1,
                 peers: BTreeMap::new(),
+                invite_only: false,
+                banned_users: BTreeSet::new(),
+                moderators: BTreeSet::new(),
+                local_members: BTreeMap::new(),
             }
         });
 
@@ -248,10 +281,12 @@ impl ArblargRuntime {
             max_ring_events,
             retention_hours,
             sev_snp_attested,
+            started_at: unix_now(),
             store,
             identity,
             state: RwLock::new(persisted),
             replay_cache: RwLock::new(HashMap::new()),
+            guest_rate_limits: RwLock::new(HashMap::new()),
             live_tx,
         })
     }
@@ -275,6 +310,16 @@ impl ArblargRuntime {
         };
         tok.len() == self.admin_token.len()
             && bool::from(tok.as_bytes().ct_eq(self.admin_token.as_bytes()))
+    }
+
+    pub fn is_admin_authorized(&self, req: &HttpRequest) -> bool {
+        crate::http::verify_signed_admin_request_now(&self.admin_token, req) || self.is_admin(req)
+    }
+
+    pub fn is_actor_banned(&self, actor: &str) -> bool {
+        let normalized = actor.trim().trim_start_matches('@').to_ascii_lowercase();
+        let st = self.state.read().unwrap();
+        st.banned_users.contains(&normalized)
     }
 
     pub fn discovery_document(&self) -> serde_json::Value {
@@ -635,15 +680,26 @@ impl ArblargRuntime {
             return;
         }
 
-        // Send initial hello + recent history replay.
+        // Send initial hello + recent public-channel history replay.
         let hello = {
             let st = self.state.read().unwrap();
-            let recent: Vec<&ArblargEventEnvelope> = st.events.iter().rev().take(30).rev().collect();
+            let public_channels: Vec<&ArblargChannel> =
+                st.channels.iter().filter(|c| !c.private).collect();
+            let public_ids: BTreeSet<&str> =
+                public_channels.iter().map(|c| c.id.as_str()).collect();
+            let mut recent: Vec<&ArblargEventEnvelope> = st
+                .events
+                .iter()
+                .rev()
+                .filter(|e| public_ids.contains(e.stream_id.as_str()))
+                .take(30)
+                .collect();
+            recent.reverse();
             serde_json::json!({
                 "op": "hello",
                 "protocol": "arblarg/1.0",
                 "domain": self.domain,
-                "channels": st.channels,
+                "channels": public_channels,
                 "events": recent
             })
             .to_string()
@@ -669,17 +725,31 @@ impl ArblargRuntime {
                                     let _ = timeout(WS_IDLE_TIMEOUT, write_ws_text(&mut stream, "{\"op\":\"pong\"}")).await;
                                 } else if cmd["op"].as_str() == Some("send") {
                                     let tok = cmd["token"].as_str().unwrap_or("");
+                                    let guest_tok = cmd["guest_token"].as_str().unwrap_or("");
+                                    let room = cmd["room_id"].as_str().unwrap_or("general").to_string();
+                                    let body = cmd["body"].as_str().unwrap_or("").trim().to_string();
                                     if !self.admin_token.is_empty()
                                         && tok.len() == self.admin_token.len()
                                         && bool::from(tok.as_bytes().ct_eq(self.admin_token.as_bytes()))
                                     {
-                                        let room = cmd["room_id"].as_str().unwrap_or("general").to_string();
-                                        let body = cmd["body"].as_str().unwrap_or("").trim().to_string();
                                         let actor = cmd["actor"].as_str().map(String::from)
                                             .unwrap_or_else(|| format!("owner@{}", self.domain));
                                         if !body.is_empty() && body.len() <= MAX_EVENT_BODY_BYTES {
                                             let _ = self.append_event(room, self.domain.clone(), actor, "message.create".into(), body);
                                         }
+                                    } else if !guest_tok.is_empty()
+                                        && let Ok(handle) = self.authenticate_guest_token(guest_tok)
+                                        && self.is_public_channel(&room)
+                                        && self.check_guest_rate_limit(
+                                            &format!("msg:{handle}"),
+                                            GUEST_MSG_WINDOW_SECS,
+                                            GUEST_MSG_MAX_IN_WINDOW,
+                                        )
+                                        && !body.is_empty()
+                                        && body.len() <= MAX_EVENT_BODY_BYTES
+                                    {
+                                        let actor = format!("{handle}@{}", self.domain);
+                                        let _ = self.append_event(room, self.domain.clone(), actor, "message.create".into(), body);
                                     }
                                 }
                             }
@@ -689,6 +759,9 @@ impl ArblargRuntime {
                 live = rx.recv() => {
                     match live {
                         Ok(frame) => {
+                            if !self.frame_allowed_for_public_ws(&frame) {
+                                continue;
+                            }
                             if !matches!(timeout(WS_IDLE_TIMEOUT, write_ws_text(&mut stream, &frame)).await, Ok(Ok(()))) {
                                 break;
                             }
@@ -703,17 +776,25 @@ impl ArblargRuntime {
 
     pub async fn handle(&self, req: HttpRequest) -> HttpResponse {
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/health") => HttpResponse::json(
-                200,
-                &serde_json::json!({
-                    "ok": true,
-                    "role": "arblarg_node",
-                    "domain": self.domain,
-                    "retention": self.retention.as_str(),
-                    "voice_relay": self.voice_relay,
-                    "sev_snp_attested": self.sev_snp_attested
-                }),
-            ),
+            ("GET", "/health") | ("GET", "/_arblarg/health") => {
+                let st = self.state.read().unwrap();
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "role": "arblarg_node",
+                        "domain": self.domain,
+                        "retention": self.retention.as_str(),
+                        "voice_relay": self.voice_relay,
+                        "sev_snp_attested": self.sev_snp_attested,
+                        "channels_count": st.channels.len(),
+                        "events_count": st.events.len(),
+                        "invite_only": st.invite_only,
+                        "banned_count": st.banned_users.len(),
+                        "uptime_secs": unix_now().saturating_sub(self.started_at)
+                    }),
+                )
+            }
             ("GET", "/.well-known/_arblarg") | ("GET", "/.well-known/_arblarg/1.0") => {
                 HttpResponse::json(200, &self.discovery_document())
             }
@@ -741,6 +822,11 @@ impl ArblargRuntime {
             ),
             ("GET", "/_arblarg/servers") | ("GET", "/_arblarg/servers/public") => {
                 let st = self.state.read().unwrap();
+                let visible_channels: Vec<&ArblargChannel> = st
+                    .channels
+                    .iter()
+                    .filter(|c| !c.private)
+                    .collect();
                 HttpResponse::json(
                     200,
                     &serde_json::json!({
@@ -748,7 +834,8 @@ impl ArblargRuntime {
                         "servers": [{
                             "server_id": st.server_id,
                             "name": st.server_name,
-                            "channels": st.channels,
+                            "invite_only": st.invite_only,
+                            "channels": visible_channels,
                             "retention_mode": self.retention.as_str(),
                             "theme": st.theme
                         }]
@@ -818,6 +905,12 @@ impl ArblargRuntime {
                             &serde_json::json!({"ok": false, "error": "event_body_too_large"}),
                         );
                     }
+                    if self.is_actor_banned(&actor) {
+                        return HttpResponse::json(
+                            403,
+                            &serde_json::json!({"ok": false, "error": "actor_banned"}),
+                        );
+                    }
                     let ev = self.append_event(room_id, peer_domain, actor, event_type, body);
                     HttpResponse::json(
                         200,
@@ -879,6 +972,9 @@ impl ArblargRuntime {
                                 .or_else(|| item["body"].as_str())
                                 .unwrap_or("")
                                 .to_string();
+                            if self.is_actor_banned(&actor) {
+                                continue;
+                            }
                             let _ = self.append_event(
                                 room_id,
                                 peer_domain.clone(),
@@ -994,7 +1090,7 @@ impl ArblargRuntime {
                 HttpResponse::json(201, &serde_json::json!({"ok": true, "event": ev}))
             }
             ("POST", "/api/admin/export") | ("POST", "/_arblarg/api/admin/export") => {
-                if !self.is_admin(&req) {
+                if !self.is_admin_authorized(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
                 let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
@@ -1010,6 +1106,280 @@ impl ArblargRuntime {
                         HttpResponse::json(422, &serde_json::json!({"ok": false, "error": e}))
                     }
                 }
+            }
+            ("GET", "/api/admin/export") | ("GET", "/_arblarg/api/admin/export") => {
+                if !self.is_admin_authorized(&req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                let st = self.state.read().unwrap();
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "domain": self.domain,
+                        "server_id": st.server_id,
+                        "server_name": st.server_name,
+                        "invite_only": st.invite_only,
+                        "channels": st.channels,
+                        "events": st.events,
+                        "moderators": st.moderators,
+                        "banned_users": st.banned_users,
+                        "theme": st.theme
+                    }),
+                )
+            }
+            ("GET", "/api/admin/state") | ("GET", "/_arblarg/api/admin/state") => {
+                if !self.is_admin_authorized(&req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                let st = self.state.read().unwrap();
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "domain": self.domain,
+                        "server_id": st.server_id,
+                        "server_name": st.server_name,
+                        "invite_only": st.invite_only,
+                        "invite_code": st.invite_code,
+                        "channels": st.channels,
+                        "moderators": st.moderators,
+                        "banned_users": st.banned_users,
+                        "events_count": st.events.len(),
+                        "theme": st.theme
+                    }),
+                )
+            }
+            ("POST", "/api/admin/channels") | ("POST", "/_arblarg/api/admin/channels") => {
+                if !self.is_admin_authorized(&req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(_) => return HttpResponse::json(400, &serde_json::json!({"ok": false})),
+                };
+                let raw_name = parsed["name"]
+                    .as_str()
+                    .or_else(|| parsed["slug"].as_str())
+                    .unwrap_or("");
+                let slug = sanitize_channel_slug(raw_name);
+                if slug.is_empty() {
+                    return HttpResponse::json(
+                        422,
+                        &serde_json::json!({"ok": false, "error": "invalid_channel_name"}),
+                    );
+                }
+                let topic = parsed["topic"]
+                    .as_str()
+                    .or_else(|| parsed["description"].as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect::<String>();
+                let private = parsed["private"].as_bool().unwrap_or(false);
+                let mut st = self.state.write().unwrap();
+                if st.channels.len() >= 64 {
+                    return HttpResponse::json(
+                        422,
+                        &serde_json::json!({"ok": false, "error": "channel_limit_reached"}),
+                    );
+                }
+                if st.channels.iter().any(|c| c.id == slug) {
+                    return HttpResponse::json(
+                        409,
+                        &serde_json::json!({"ok": false, "error": "channel_exists"}),
+                    );
+                }
+                let ch = ArblargChannel {
+                    id: slug.clone(),
+                    name: slug,
+                    topic,
+                    private,
+                };
+                st.channels.push(ch.clone());
+                let _ = self.store.save_json("state.json", &*st, false);
+                HttpResponse::json(
+                    201,
+                    &serde_json::json!({"ok": true, "channel": ch, "channels": st.channels}),
+                )
+            }
+            ("PATCH", path)
+                if path.starts_with("/api/admin/channels/")
+                    || path.starts_with("/_arblarg/api/admin/channels/") =>
+            {
+                if !self.is_admin_authorized(&req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                let slug = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(_) => return HttpResponse::json(400, &serde_json::json!({"ok": false})),
+                };
+                let mut st = self.state.write().unwrap();
+                let Some(ch) = st.channels.iter_mut().find(|c| c.id == slug) else {
+                    return HttpResponse::json(
+                        404,
+                        &serde_json::json!({"ok": false, "error": "channel_not_found"}),
+                    );
+                };
+                if let Some(new_name) = parsed["name"].as_str() {
+                    let clean = sanitize_channel_slug(new_name);
+                    if !clean.is_empty() && slug != "general" {
+                        ch.name = clean;
+                    }
+                }
+                if let Some(topic) = parsed["topic"].as_str().or_else(|| parsed["description"].as_str()) {
+                    ch.topic = topic.trim().chars().take(200).collect();
+                }
+                if let Some(private) = parsed["private"].as_bool() {
+                    ch.private = private && slug != "general";
+                }
+                let updated = ch.clone();
+                let _ = self.store.save_json("state.json", &*st, false);
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({"ok": true, "channel": updated, "channels": st.channels}),
+                )
+            }
+            ("DELETE", path)
+                if path.starts_with("/api/admin/channels/")
+                    || path.starts_with("/_arblarg/api/admin/channels/") =>
+            {
+                if !self.is_admin_authorized(&req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                let slug = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if slug == "general" {
+                    return HttpResponse::json(
+                        422,
+                        &serde_json::json!({"ok": false, "error": "cannot_delete_general"}),
+                    );
+                }
+                let mut st = self.state.write().unwrap();
+                let before = st.channels.len();
+                st.channels.retain(|c| c.id != slug);
+                if st.channels.len() == before {
+                    return HttpResponse::json(
+                        404,
+                        &serde_json::json!({"ok": false, "error": "channel_not_found"}),
+                    );
+                }
+                let _ = self.store.save_json("state.json", &*st, false);
+                HttpResponse::json(200, &serde_json::json!({"ok": true, "channels": st.channels}))
+            }
+            ("POST", "/api/admin/moderation") | ("POST", "/_arblarg/api/admin/moderation") => {
+                if !self.is_admin_authorized(&req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(_) => return HttpResponse::json(400, &serde_json::json!({"ok": false})),
+                };
+                let action = parsed["action"].as_str().unwrap_or("");
+                let handle = parsed["handle"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches('@')
+                    .to_ascii_lowercase();
+                let mut st = self.state.write().unwrap();
+                match action {
+                    "ban" if !handle.is_empty() => {
+                        st.banned_users.insert(handle);
+                    }
+                    "unban" if !handle.is_empty() => {
+                        st.banned_users.remove(&handle);
+                    }
+                    "mod" if !handle.is_empty() => {
+                        st.moderators.insert(handle);
+                    }
+                    "unmod" if !handle.is_empty() => {
+                        st.moderators.remove(&handle);
+                    }
+                    "set_invite_only" => {
+                        st.invite_only = parsed["invite_only"].as_bool().unwrap_or(false);
+                        if parsed["rotate_invite"].as_bool().unwrap_or(false) {
+                            st.invite_code = uuid::Uuid::new_v4().to_string()[..12].to_string();
+                        }
+                    }
+                    _ => {
+                        return HttpResponse::json(
+                            422,
+                            &serde_json::json!({"ok": false, "error": "invalid_moderation_action"}),
+                        );
+                    }
+                }
+                let _ = self.store.save_json("state.json", &*st, false);
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "invite_only": st.invite_only,
+                        "invite_code": st.invite_code,
+                        "banned_users": st.banned_users,
+                        "moderators": st.moderators
+                    }),
+                )
+            }
+            ("PATCH", path)
+                if path.starts_with("/api/admin/messages/")
+                    || path.starts_with("/_arblarg/api/admin/messages/") =>
+            {
+                if !self.is_admin_authorized(&req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                let event_id = path.rsplit('/').next().unwrap_or("");
+                let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(_) => return HttpResponse::json(400, &serde_json::json!({"ok": false})),
+                };
+                let body = parsed["body"].as_str().unwrap_or("").trim().to_string();
+                if body.is_empty() || body.len() > MAX_EVENT_BODY_BYTES {
+                    return HttpResponse::json(422, &serde_json::json!({"ok": false}));
+                }
+                let mut st = self.state.write().unwrap();
+                let Some(ev) = st.events.iter_mut().find(|e| e.event_id == event_id) else {
+                    return HttpResponse::json(404, &serde_json::json!({"ok": false}));
+                };
+                ev.payload["body"] = serde_json::Value::String(body.clone());
+                ev.payload["edited_at"] = serde_json::Value::String(format_rfc3339(unix_now()));
+                let updated = ev.clone();
+                let _ = self.store.save_json("state.json", &*st, false);
+                let _ = self.live_tx.send(
+                    serde_json::json!({"op": "event", "event": &updated}).to_string(),
+                );
+                HttpResponse::json(200, &serde_json::json!({"ok": true, "event": updated}))
+            }
+            ("DELETE", path)
+                if path.starts_with("/api/admin/messages/")
+                    || path.starts_with("/_arblarg/api/admin/messages/") =>
+            {
+                if !self.is_admin_authorized(&req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                let event_id = path.rsplit('/').next().unwrap_or("");
+                let mut st = self.state.write().unwrap();
+                let before = st.events.len();
+                st.events.retain(|e| e.event_id != event_id);
+                if st.events.len() == before {
+                    return HttpResponse::json(404, &serde_json::json!({"ok": false}));
+                }
+                let _ = self.store.save_json("state.json", &*st, false);
+                let _ = self.live_tx.send(
+                    serde_json::json!({"op": "delete", "event_id": event_id}).to_string(),
+                );
+                HttpResponse::json(200, &serde_json::json!({"ok": true, "deleted": event_id}))
             }
             ("GET", path)
                 if path.starts_with("/_arblarg/servers/") && path.ends_with("/snapshot") =>
@@ -1027,14 +1397,357 @@ impl ArblargRuntime {
                     }),
                 )
             }
+            ("GET", "/_arblarg/chat.css") | ("GET", "/chat/chat.css") => {
+                HttpResponse::css(200, ARBLARG_CHAT_CSS.to_string())
+            }
+            ("GET", "/_arblarg/chat.js") | ("GET", "/chat/chat.js") => HttpResponse::text(
+                200,
+                "application/javascript; charset=utf-8",
+                ARBLARG_CHAT_JS.as_bytes(),
+            )
+            .with_header("Cache-Control", "public, max-age=60"),
+            ("GET", "/_arblarg/guest/info") | ("GET", "/chat/api/info") => {
+                self.handle_guest_info()
+            }
+            ("POST", "/_arblarg/guest/register") | ("POST", "/chat/api/register") => {
+                self.handle_guest_register(&req)
+            }
+            ("POST", "/_arblarg/guest/messages") | ("POST", "/chat/api/messages") => {
+                self.handle_guest_message(&req)
+            }
             ("GET", path) if path.starts_with("/invite/") => {
-                HttpResponse::redirect(302, format!("https://elektrine.com/chat?join={}", self.domain))
+                let code = path.trim_start_matches("/invite/").trim();
+                let prefill = if code.is_empty() { None } else { Some(code) };
+                let st = self.state.read().unwrap();
+                HttpResponse::html(
+                    200,
+                    render_chat_html(
+                        &self.domain,
+                        &st.theme,
+                        self.sev_snp_attested,
+                        st.invite_only,
+                        prefill,
+                    ),
+                    ARBLARG_CHAT_CSP,
+                )
             }
             ("GET", "/") | ("GET", "/chat") | ("GET", "/chat/") => {
-                HttpResponse::redirect(302, format!("https://elektrine.com/chat?join={}", self.domain))
+                let st = self.state.read().unwrap();
+                HttpResponse::html(
+                    200,
+                    render_chat_html(
+                        &self.domain,
+                        &st.theme,
+                        self.sev_snp_attested,
+                        st.invite_only,
+                        None,
+                    ),
+                    ARBLARG_CHAT_CSP,
+                )
             }
             _ => HttpResponse::json(404, &serde_json::json!({"ok": false, "error": "not_found"})),
         }
+    }
+
+    fn handle_guest_info(&self) -> HttpResponse {
+        let st = self.state.read().unwrap();
+        let public_channels: Vec<&ArblargChannel> =
+            st.channels.iter().filter(|c| !c.private).collect();
+        let public_ids: BTreeSet<&str> = public_channels.iter().map(|c| c.id.as_str()).collect();
+        let mut recent_events: Vec<&ArblargEventEnvelope> = st
+            .events
+            .iter()
+            .rev()
+            .filter(|e| public_ids.contains(e.stream_id.as_str()))
+            .take(50)
+            .collect();
+        recent_events.reverse();
+
+        HttpResponse::json(
+            200,
+            &serde_json::json!({
+                "ok": true,
+                "domain": self.domain,
+                "server_id": st.server_id,
+                "server_name": st.server_name,
+                "title": st.theme.title,
+                "tagline": st.theme.tagline,
+                "invite_only": st.invite_only,
+                "sev_snp_attested": self.sev_snp_attested,
+                "member_count": st.local_members.len(),
+                "channels": public_channels,
+                "events": recent_events,
+            }),
+        )
+    }
+
+    fn handle_guest_register(&self, req: &HttpRequest) -> HttpResponse {
+        if !self.check_guest_rate_limit(
+            "register:global",
+            GUEST_REG_WINDOW_SECS,
+            GUEST_REG_MAX_IN_WINDOW,
+        ) {
+            return HttpResponse::json(
+                429,
+                &serde_json::json!({"ok": false, "error": "rate_limited"}),
+            );
+        }
+
+        let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => {
+                return HttpResponse::json(
+                    400,
+                    &serde_json::json!({"ok": false, "error": "invalid_json"}),
+                );
+            }
+        };
+
+        let Some(handle) = parsed["handle"].as_str().and_then(sanitize_guest_handle) else {
+            return HttpResponse::json(
+                400,
+                &serde_json::json!({"ok": false, "error": "invalid_handle"}),
+            );
+        };
+
+        let public_key_b64 = match parsed["public_key_b64"].as_str() {
+            Some(pk) if !pk.trim().is_empty() => {
+                if decode_ed25519_pubkey(pk.trim()).is_err() {
+                    return HttpResponse::json(
+                        400,
+                        &serde_json::json!({"ok": false, "error": "invalid_public_key"}),
+                    );
+                }
+                Some(pk.trim().to_string())
+            }
+            _ => None,
+        };
+
+        let supplied_invite = parsed["invite_code"].as_str().unwrap_or("").trim();
+        let actor = format!("{handle}@{}", self.domain);
+
+        let mut st = self.state.write().unwrap();
+        if st.banned_users.contains(&handle) || st.banned_users.contains(&actor) {
+            return HttpResponse::json(403, &serde_json::json!({"ok": false, "error": "banned"}));
+        }
+
+        if st.invite_only {
+            let expected = st.invite_code.as_bytes();
+            let provided = supplied_invite.as_bytes();
+            if expected.is_empty()
+                || provided.len() != expected.len()
+                || !bool::from(provided.ct_eq(expected))
+            {
+                return HttpResponse::json(
+                    403,
+                    &serde_json::json!({"ok": false, "error": "invite_required"}),
+                );
+            }
+        }
+
+        if st.local_members.contains_key(&handle) {
+            return HttpResponse::json(
+                409,
+                &serde_json::json!({"ok": false, "error": "handle_taken"}),
+            );
+        }
+
+        if st.local_members.len() >= MAX_LOCAL_MEMBERS {
+            return HttpResponse::json(
+                503,
+                &serde_json::json!({"ok": false, "error": "member_limit_reached"}),
+            );
+        }
+
+        let mut raw_token = [0u8; 32];
+        if getrandom::fill(&mut raw_token).is_err() {
+            return HttpResponse::json(
+                500,
+                &serde_json::json!({"ok": false, "error": "rng_failed"}),
+            );
+        }
+        let token = BASE64URL_NOPAD.encode(&raw_token);
+        let token_hash = token_sha256_hex(&token);
+
+        st.local_members.insert(
+            handle.clone(),
+            ArblargLocalMember {
+                handle: handle.clone(),
+                token_hash,
+                public_key_b64,
+                created_at: unix_now(),
+            },
+        );
+        let _ = self.store.save_json("state.json", &*st, false);
+
+        HttpResponse::json(
+            201,
+            &serde_json::json!({
+                "ok": true,
+                "handle": handle,
+                "actor": actor,
+                "token": token,
+            }),
+        )
+    }
+
+    fn handle_guest_message(&self, req: &HttpRequest) -> HttpResponse {
+        let Some(token) = req.bearer_token() else {
+            return HttpResponse::json(
+                401,
+                &serde_json::json!({"ok": false, "error": "unauthorized"}),
+            );
+        };
+
+        let handle = match self.authenticate_guest_token(token) {
+            Ok(h) => h,
+            Err("banned") => {
+                return HttpResponse::json(
+                    403,
+                    &serde_json::json!({"ok": false, "error": "banned"}),
+                );
+            }
+            Err(_) => {
+                return HttpResponse::json(
+                    401,
+                    &serde_json::json!({"ok": false, "error": "unauthorized"}),
+                );
+            }
+        };
+
+        if !self.check_guest_rate_limit(
+            &format!("msg:{handle}"),
+            GUEST_MSG_WINDOW_SECS,
+            GUEST_MSG_MAX_IN_WINDOW,
+        ) {
+            return HttpResponse::json(
+                429,
+                &serde_json::json!({"ok": false, "error": "rate_limited"}),
+            );
+        }
+
+        let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => {
+                return HttpResponse::json(
+                    400,
+                    &serde_json::json!({"ok": false, "error": "invalid_json"}),
+                );
+            }
+        };
+
+        let room_id = parsed["room_id"]
+            .as_str()
+            .map(sanitize_channel_slug)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "general".to_string());
+        let body = parsed["body"].as_str().unwrap_or("").trim().to_string();
+
+        if body.is_empty() {
+            return HttpResponse::json(
+                400,
+                &serde_json::json!({"ok": false, "error": "empty_body"}),
+            );
+        }
+        if body.len() > MAX_EVENT_BODY_BYTES {
+            return HttpResponse::json(
+                413,
+                &serde_json::json!({"ok": false, "error": "event_body_too_large"}),
+            );
+        }
+
+        {
+            let st = self.state.read().unwrap();
+            match st.channels.iter().find(|c| c.id == room_id) {
+                None => {
+                    return HttpResponse::json(
+                        404,
+                        &serde_json::json!({"ok": false, "error": "channel_not_found"}),
+                    );
+                }
+                Some(ch) if ch.private => {
+                    return HttpResponse::json(
+                        403,
+                        &serde_json::json!({"ok": false, "error": "private_channel"}),
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+
+        let actor = format!("{handle}@{}", self.domain);
+        let ev = self.append_event(
+            room_id,
+            self.domain.clone(),
+            actor,
+            "message.create".to_string(),
+            body,
+        );
+        HttpResponse::json(201, &serde_json::json!({"ok": true, "event": ev}))
+    }
+
+    fn authenticate_guest_token(&self, token: &str) -> Result<String, &'static str> {
+        let provided_hash = token_sha256_hex(token);
+        let st = self.state.read().unwrap();
+        let matched = st.local_members.values().find(|m| {
+            m.token_hash.len() == provided_hash.len()
+                && bool::from(m.token_hash.as_bytes().ct_eq(provided_hash.as_bytes()))
+        });
+        match matched {
+            None => Err("unauthorized"),
+            Some(member) => {
+                let actor = format!("{}@{}", member.handle, self.domain);
+                if st.banned_users.contains(&member.handle) || st.banned_users.contains(&actor) {
+                    Err("banned")
+                } else {
+                    Ok(member.handle.clone())
+                }
+            }
+        }
+    }
+
+    fn is_public_channel(&self, channel_id: &str) -> bool {
+        let st = self.state.read().unwrap();
+        st.channels
+            .iter()
+            .any(|c| c.id == channel_id && !c.private)
+    }
+
+    fn frame_allowed_for_public_ws(&self, frame: &str) -> bool {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(frame) else {
+            return false;
+        };
+        if val["op"].as_str() == Some("event")
+            && let Some(room) = val["event"]["stream_id"].as_str()
+        {
+            return self.is_public_channel(room);
+        }
+        true
+    }
+
+    fn check_guest_rate_limit(&self, bucket: &str, window_secs: u64, max_hits: usize) -> bool {
+        let now = unix_now();
+        let mut limits = self.guest_rate_limits.write().unwrap();
+        if limits.len() > 2048 {
+            limits.retain(|_, q| {
+                q.back()
+                    .map(|&ts| now.saturating_sub(ts) <= window_secs)
+                    .unwrap_or(false)
+            });
+        }
+        let q = limits.entry(bucket.to_string()).or_default();
+        while let Some(&front) = q.front() {
+            if now.saturating_sub(front) >= window_secs {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= max_hits {
+            return false;
+        }
+        q.push_back(now);
+        true
     }
 }
 
@@ -1095,6 +1808,52 @@ async fn run_stun_listener(port: u16) {
             let _ = sock.send_to(&resp, peer).await;
         }
     }
+}
+
+pub fn sanitize_channel_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().trim_start_matches('#').chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+pub fn sanitize_guest_handle(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    if trimmed.len() < 2 || trimmed.len() > 24 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return None;
+    }
+    if matches!(
+        trimmed.as_str(),
+        "admin" | "owner" | "system" | "mod" | "moderator" | "root" | "elektrine" | "bot" | "staff" | "support"
+    ) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn token_sha256_hex(token: &str) -> String {
+    HEXLOWER.encode(&Sha256::digest(token.as_bytes()))
 }
 
 pub fn is_valid_rfc1035_hostname(domain: &str) -> bool {
@@ -1311,14 +2070,22 @@ mod tests {
                 body: Vec::new(),
             })
             .await;
-        assert_eq!(chat_resp.status, 302);
-        let loc = chat_resp
-            .extra_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("");
-        assert_eq!(loc, "https://elektrine.com/chat?join=chat.guild.test");
+        assert_eq!(chat_resp.status, 200);
+        let chat_html = String::from_utf8_lossy(&chat_resp.body);
+        assert!(chat_html.contains("https://elektrine.com/chat?join=chat.guild.test"));
+        assert!(chat_html.contains("/_arblarg/theme.css"));
+        assert!(chat_html.contains("/_arblarg/chat.js"));
+
+        let js_resp = rt
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/_arblarg/chat.js".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(js_resp.status, 200);
 
         let css_resp = rt
             .handle(HttpRequest {
@@ -1494,5 +2261,287 @@ mod tests {
             })
             .await;
         assert_eq!(resp.status, 429);
+    }
+
+    #[tokio::test]
+    async fn arblarg_admin_channels_moderation_message_edit_delete_and_export() {
+        let rt = test_runtime(RetentionMode::RamOnly);
+        let tok = rt.admin_token.clone();
+        let auth_hdr = || HashMap::from([("authorization".into(), format!("Bearer {tok}"))]);
+
+        // Create a channel
+        let create_resp = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/api/admin/channels".into(),
+                query: String::new(),
+                headers: auth_hdr(),
+                body: br#"{"name":"Release Notes","topic":"Shipped changes"}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(create_resp.status, 201);
+        let created_json: serde_json::Value = serde_json::from_slice(&create_resp.body).unwrap();
+        assert_eq!(created_json["channel"]["id"], "release-notes");
+
+        // Cannot delete #general
+        let del_gen = rt
+            .handle(HttpRequest {
+                method: "DELETE".into(),
+                path: "/_arblarg/api/admin/channels/general".into(),
+                query: String::new(),
+                headers: auth_hdr(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(del_gen.status, 422);
+
+        // Delete custom channel
+        let del_custom = rt
+            .handle(HttpRequest {
+                method: "DELETE".into(),
+                path: "/_arblarg/api/admin/channels/release-notes".into(),
+                query: String::new(),
+                headers: auth_hdr(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(del_custom.status, 200);
+
+        // Moderation: ban user & toggle invite_only
+        let ban_resp = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/api/admin/moderation".into(),
+                query: String::new(),
+                headers: auth_hdr(),
+                body: br#"{"action":"ban","handle":"@spammer@evil.example"}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(ban_resp.status, 200);
+        assert!(rt.is_actor_banned("spammer@evil.example"));
+
+        let invite_resp = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/api/admin/moderation".into(),
+                query: String::new(),
+                headers: auth_hdr(),
+                body: br#"{"action":"set_invite_only","invite_only":true}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(invite_resp.status, 200);
+
+        // Message edit & delete
+        let ev = rt.append_event(
+            "general".into(),
+            rt.domain.clone(),
+            "owner@chat.example.org".into(),
+            "message.create".into(),
+            "hello".into(),
+        );
+        let edit_resp = rt
+            .handle(HttpRequest {
+                method: "PATCH".into(),
+                path: format!("/_arblarg/api/admin/messages/{}", ev.event_id),
+                query: String::new(),
+                headers: auth_hdr(),
+                body: br#"{"body":"hello edited"}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(edit_resp.status, 200);
+        let edit_json: serde_json::Value = serde_json::from_slice(&edit_resp.body).unwrap();
+        assert_eq!(edit_json["event"]["payload"]["body"], "hello edited");
+
+        let del_msg = rt
+            .handle(HttpRequest {
+                method: "DELETE".into(),
+                path: format!("/_arblarg/api/admin/messages/{}", ev.event_id),
+                query: String::new(),
+                headers: auth_hdr(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(del_msg.status, 200);
+
+        // Health & export endpoints
+        let health = rt
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/_arblarg/health".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(health.status, 200);
+        let hj: serde_json::Value = serde_json::from_slice(&health.body).unwrap();
+        assert_eq!(hj["invite_only"], true);
+        assert_eq!(hj["banned_count"], 1);
+
+        let exp = rt
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/_arblarg/api/admin/export".into(),
+                query: String::new(),
+                headers: auth_hdr(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(exp.status, 200);
+    }
+
+    #[tokio::test]
+    async fn arblarg_guest_registration_posting_invite_only_ban_and_private_channel_guards() {
+        let rt = test_runtime(RetentionMode::RamOnly);
+
+        // Add a private channel that guests must not read or post into.
+        {
+            let mut st = rt.state.write().unwrap();
+            st.channels.push(ArblargChannel {
+                id: "secret-ops".into(),
+                name: "secret-ops".into(),
+                topic: "Private".into(),
+                private: true,
+            });
+        }
+        let _ = rt.append_event(
+            "secret-ops".into(),
+            "chat.guild.test".into(),
+            "owner@chat.guild.test".into(),
+            "message.create".into(),
+            "classified".into(),
+        );
+
+        // Reserved handle rejected.
+        let bad_reg = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/guest/register".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: br#"{"handle":"admin"}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(bad_reg.status, 400);
+
+        // Open registration succeeds.
+        let reg = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/guest/register".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: br#"{"handle":"Alice_1"}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(reg.status, 201);
+        let reg_json: serde_json::Value = serde_json::from_slice(&reg.body).unwrap();
+        assert_eq!(reg_json["handle"], "alice_1");
+        assert_eq!(reg_json["actor"], "alice_1@chat.guild.test");
+        let token = reg_json["token"].as_str().unwrap().to_string();
+
+        // Duplicate handle rejected.
+        let dup = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/guest/register".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: br#"{"handle":"alice_1"}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(dup.status, 409);
+
+        let mut guest_hdr = HashMap::new();
+        guest_hdr.insert("authorization".into(), format!("Bearer {token}"));
+
+        // Guest can post to #general.
+        let post = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/guest/messages".into(),
+                query: String::new(),
+                headers: guest_hdr.clone(),
+                body: br#"{"room_id":"general","body":"hello from outside elektrine"}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(post.status, 201);
+
+        // Guest cannot post to private channel.
+        let priv_post = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/guest/messages".into(),
+                query: String::new(),
+                headers: guest_hdr.clone(),
+                body: br#"{"room_id":"secret-ops","body":"sneaky"}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(priv_post.status, 403);
+
+        // Guest info hides private channel and its messages, includes guest's public message.
+        let info = rt
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/_arblarg/guest/info".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(info.status, 200);
+        let info_str = String::from_utf8_lossy(&info.body);
+        assert!(info_str.contains("hello from outside elektrine"));
+        assert!(!info_str.contains("secret-ops"));
+        assert!(!info_str.contains("classified"));
+
+        // Invite-only mode requires the node's invite_code.
+        let invite_code = {
+            let mut st = rt.state.write().unwrap();
+            st.invite_only = true;
+            st.invite_code.clone()
+        };
+        let no_inv = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/guest/register".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: br#"{"handle":"bob"}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(no_inv.status, 403);
+
+        let with_inv = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/guest/register".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "handle": "bob",
+                    "invite_code": invite_code
+                }))
+                .unwrap(),
+            })
+            .await;
+        assert_eq!(with_inv.status, 201);
+
+        // Banning blocks existing guest tokens immediately.
+        rt.state
+            .write()
+            .unwrap()
+            .banned_users
+            .insert("alice_1@chat.guild.test".into());
+        let banned_post = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/guest/messages".into(),
+                query: String::new(),
+                headers: guest_hdr,
+                body: br#"{"room_id":"general","body":"after ban"}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(banned_post.status, 403);
     }
 }

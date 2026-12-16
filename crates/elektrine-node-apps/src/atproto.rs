@@ -146,6 +146,7 @@ pub fn decode_base58btc(input: &str) -> Result<Vec<u8>, String> {
 #[derive(Debug, Clone)]
 pub enum Cbor {
     Null,
+    Bool(bool),
     Uint(u64),
     Bytes(Vec<u8>),
     Text(String),
@@ -165,6 +166,8 @@ impl Cbor {
     fn encode_into(&self, out: &mut Vec<u8>) {
         match self {
             Cbor::Null => out.push(0xf6),
+            Cbor::Bool(false) => out.push(0xf4),
+            Cbor::Bool(true) => out.push(0xf5),
             Cbor::Uint(n) => encode_head(out, 0, *n),
             Cbor::Bytes(b) => {
                 encode_head(out, 2, b.len() as u64);
@@ -227,6 +230,18 @@ pub fn cid_v1_dag_cbor(cbor_bytes: &[u8]) -> Vec<u8> {
     let mut cid = Vec::with_capacity(36);
     cid.push(0x01); // CIDv1
     cid.push(0x71); // dag-cbor
+    cid.push(0x12); // sha2-256
+    cid.push(0x20); // 32 bytes
+    cid.extend_from_slice(&hash);
+    cid
+}
+
+/// Computes a binary CIDv1 (`version=1, codec=raw (0x55), multihash=sha2-256 (0x12, 0x20)`).
+pub fn cid_v1_raw(raw_bytes: &[u8]) -> Vec<u8> {
+    let hash = Sha256::digest(raw_bytes);
+    let mut cid = Vec::with_capacity(36);
+    cid.push(0x01); // CIDv1
+    cid.push(0x55); // raw
     cid.push(0x12); // sha2-256
     cid.push(0x20); // 32 bytes
     cid.extend_from_slice(&hash);
@@ -328,6 +343,92 @@ pub fn export_repo_car(
     }
 
     Ok((cid_to_string(&commit_cid), car))
+}
+
+/// Encodes an ATProto `com.atproto.sync.subscribeRepos` `#commit` WebSocket
+/// binary frame (`[header_dag_cbor][body_dag_cbor]`) containing the signed
+/// CARv1 repo slice and operation list (`create`, `update`, or `delete`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_subscribe_repos_commit_frame(
+    seq: u64,
+    did: &str,
+    rev: &str,
+    since: Option<&str>,
+    action: &str,
+    rkey: &str,
+    record_cid: Option<&[u8]>,
+    p256_pkcs8_der: &[u8],
+    records: &[(String, String, String)],
+    time_rfc3339: &str,
+) -> Result<Vec<u8>, String> {
+    let (_commit_cid_str, car_bytes) = export_repo_car(did, rev, p256_pkcs8_der, records)?;
+    let commit_cid_bytes = first_car_block_cid(&car_bytes)
+        .ok_or_else(|| "failed to locate commit CID in CARv1".to_string())?;
+
+    let header = Cbor::Map(vec![
+        ("t".into(), Cbor::Text("#commit".into())),
+        ("op".into(), Cbor::Uint(1)),
+    ])
+    .encode();
+
+    let op_cid = match record_cid {
+        Some(bytes) => Cbor::Link(bytes.to_vec()),
+        None => Cbor::Null,
+    };
+
+    let op_entry = Cbor::Map(vec![
+        ("action".into(), Cbor::Text(action.into())),
+        ("path".into(), Cbor::Text(format!("app.bsky.feed.post/{rkey}"))),
+        ("cid".into(), op_cid),
+    ]);
+
+    let body = Cbor::Map(vec![
+        ("seq".into(), Cbor::Uint(seq)),
+        ("rebase".into(), Cbor::Bool(false)),
+        ("tooBig".into(), Cbor::Bool(false)),
+        ("repo".into(), Cbor::Text(did.into())),
+        ("commit".into(), Cbor::Link(commit_cid_bytes)),
+        ("rev".into(), Cbor::Text(rev.into())),
+        (
+            "since".into(),
+            match since {
+                Some(s) => Cbor::Text(s.into()),
+                None => Cbor::Null,
+            },
+        ),
+        ("blocks".into(), Cbor::Bytes(car_bytes)),
+        ("ops".into(), Cbor::Array(vec![op_entry])),
+        ("blobs".into(), Cbor::Array(Vec::new())),
+        ("time".into(), Cbor::Text(time_rfc3339.into())),
+    ])
+    .encode();
+
+    let mut frame = Vec::with_capacity(header.len() + body.len());
+    frame.extend_from_slice(&header);
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+fn read_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    for (i, &b) in buf.iter().enumerate().take(10) {
+        val |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some((val, i + 1));
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn first_car_block_cid(car: &[u8]) -> Option<Vec<u8>> {
+    let (hdr_len, hdr_off) = read_varint(car)?;
+    let block_start = hdr_off.checked_add(hdr_len as usize)?;
+    let rest = car.get(block_start..)?;
+    let (_blk_len, blk_off) = read_varint(rest)?;
+    let cid = rest.get(blk_off..blk_off + 36)?;
+    Some(cid.to_vec())
 }
 
 fn push_car_block(out: &mut Vec<u8>, cid: &[u8], data: &[u8]) {
