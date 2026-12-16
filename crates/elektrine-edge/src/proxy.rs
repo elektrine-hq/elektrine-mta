@@ -122,7 +122,19 @@ const ATOMINE_EXEMPT_PATHS: &[&str] = &[
     "/canary-key.asc",
     "/canary-key.mldsa65.pem",
     "/inbox",
+    "/relay",
     "/jmap",
+    "/dns-query",
+    "/calendars",
+    "/addressbooks",
+    "/principals/users",
+    "/mail/config-v1.1.xml",
+    "/autoconfig/v1.1/config-v1.1.xml",
+    "/autodiscover/autodiscover.xml",
+    "/mail.mobileconfig",
+    "/changelog.xml",
+    "/changelog.json",
+    "/finances.json",
     "/oauth/jwks",
     "/oauth/token",
     "/oauth/revoke",
@@ -146,6 +158,8 @@ const ATOMINE_EXEMPT_PREFIXES: &[&str] = &[
     "/wasm/",
     "/fonts/",
     "/images/",
+    "/models/",
+    "/openapi/",
     "/uploads/",
     "/nodeinfo/",
     "/elektrined/",
@@ -153,6 +167,18 @@ const ATOMINE_EXEMPT_PREFIXES: &[&str] = &[
     "/canary/archive/",
     "/dav/",
     "/jmap/",
+    "/dns-query/",
+    "/calendars/",
+    "/addressbooks/",
+    "/principals/users/",
+    "/soma-dav/",
+    "/drive-dav/",
+    "/users/",
+    "/relay/",
+    "/activities/",
+    "/contexts/",
+    "/tags/",
+    "/media_proxy/",
     "/xrpc/",
     "/health/",
 ];
@@ -1423,7 +1449,7 @@ async fn handle_ohttp_request(
                 && matches!(origin.origin_type.as_str(), "public" | "platform")
                 && state.atomine_gate_enabled
                 && (origin.atomine_gate || force_gate)
-                && !is_atomine_exempt(&inner.path, &inner.headers)
+                && !is_atomine_exempt_request(&inner.method, &inner.path, &inner.headers)
             {
                 let ua = first_header(&inner.headers, "user-agent").unwrap_or("");
                 match evaluate_atomine_gate(state, &inner.authority, ua, &inner.headers, now) {
@@ -1818,7 +1844,7 @@ async fn proxy_http_stream(
     if matches!(origin.origin_type.as_str(), "public" | "platform")
         && state.atomine_gate_enabled
         && (origin.atomine_gate || force_gate)
-        && !is_atomine_exempt(&head.path, &head.headers)
+        && !is_atomine_exempt_request(&head.method, &head.path, &head.headers)
     {
         match evaluate_atomine_gate(state, host, ua, &head.headers, now) {
             AtomineGateVerdict::Pass {
@@ -2767,12 +2793,38 @@ fn is_atomine_exempt(path_with_query: &str, _headers: &[(String, String)]) -> bo
     {
         return true;
     }
-    if bare.starts_with("/users/") && (bare.ends_with("/inbox") || bare.ends_with("/outbox")) {
+    if let Some(seg) = bare.strip_prefix('/')
+        && !seg.contains('/')
+        && seg.ends_with(".rss")
+        && seg.len() > 4
+    {
         return true;
     }
     if bare.ends_with("/info/refs")
         || bare.ends_with("/git-upload-pack")
         || bare.ends_with("/git-receive-pack")
+        || bare.contains("/info/lfs/")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_atomine_exempt_request(
+    method: &str,
+    path_with_query: &str,
+    headers: &[(String, String)],
+) -> bool {
+    if is_atomine_exempt(path_with_query, headers) {
+        return true;
+    }
+    let bare = path_with_query.split('?').next().unwrap_or("/");
+    // RFC 8058 one-click email unsubscribe (headless POST from mail providers);
+    // GET /unsubscribe/:token remains a browser confirmation page.
+    if method.eq_ignore_ascii_case("POST")
+        && let Some(token) = bare.strip_prefix("/unsubscribe/")
+        && !token.is_empty()
+        && !token.contains('/')
     {
         return true;
     }
@@ -3977,8 +4029,43 @@ mod tests {
         assert!(is_atomine_exempt("/health", &[]));
         assert!(is_atomine_exempt("/api/edge/attestations", &[]));
         assert!(is_atomine_exempt("/.well-known/webfinger?resource=acct:a@b", &[]));
+        assert!(is_atomine_exempt("/users/alice", &[]));
         assert!(is_atomine_exempt("/users/alice/inbox", &[]));
+        assert!(is_atomine_exempt("/users/alice/followers", &[]));
+        assert!(is_atomine_exempt("/relay", &[]));
+        assert!(is_atomine_exempt("/relay/inbox", &[]));
+        assert!(is_atomine_exempt("/activities/123", &[]));
+        assert!(is_atomine_exempt("/contexts/456", &[]));
+        assert!(is_atomine_exempt("/tags/elixir", &[]));
+        assert!(is_atomine_exempt("/media_proxy/sig/abc", &[]));
         assert!(is_atomine_exempt("/dav/calendars/", &[]));
+        assert!(is_atomine_exempt("/calendars", &[]));
+        assert!(is_atomine_exempt("/calendars/alice/default/", &[]));
+        assert!(!is_atomine_exempt("/calendar", &[]));
+        assert!(is_atomine_exempt("/addressbooks", &[]));
+        assert!(is_atomine_exempt("/addressbooks/alice/contacts/", &[]));
+        assert!(is_atomine_exempt("/principals/users/alice", &[]));
+        assert!(is_atomine_exempt("/soma-dav/alice/notes.txt", &[]));
+        assert!(is_atomine_exempt("/drive-dav/alice/notes.txt", &[]));
+        assert!(is_atomine_exempt("/mail/config-v1.1.xml", &[]));
+        assert!(is_atomine_exempt("/autoconfig/v1.1/config-v1.1.xml", &[]));
+        assert!(is_atomine_exempt("/autodiscover/autodiscover.xml", &[]));
+        assert!(is_atomine_exempt("/mail.mobileconfig", &[]));
+        assert!(is_atomine_exempt("/changelog.xml", &[]));
+        assert!(is_atomine_exempt("/changelog.json", &[]));
+        assert!(is_atomine_exempt("/finances.json", &[]));
+        assert!(is_atomine_exempt("/alice.rss", &[]));
+        assert!(!is_atomine_exempt("/.rss", &[]));
+        assert!(!is_atomine_exempt("/some/nested/feed.rss", &[]));
+        assert!(is_atomine_exempt_request("POST", "/unsubscribe/tok123", &[]));
+        assert!(!is_atomine_exempt_request("GET", "/unsubscribe/tok123", &[]));
+        assert!(!is_atomine_exempt_request("POST", "/unsubscribe/confirm/tok123", &[]));
+        assert!(is_atomine_exempt("/dns-query", &[]));
+        assert!(is_atomine_exempt(
+            "/dns-query/ea94158d7892795a34a03bfb5fa77746?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB",
+            &[]
+        ));
+        assert!(is_atomine_exempt("/dns-query/oblivious", &[]));
         assert!(is_atomine_exempt("/oauth/token", &[]));
         assert!(is_atomine_exempt("/assets/app.js", &[]));
         assert!(is_atomine_exempt("/wasm/elektrine_wasm.js", &[]));
@@ -3996,6 +4083,12 @@ mod tests {
             &[]
         ));
         assert!(is_atomine_exempt("/elektrine/elektrine.git/git-upload-pack", &[]));
+        assert!(is_atomine_exempt(
+            "/elektrine/elektrine.git/info/lfs/objects/batch",
+            &[]
+        ));
+        assert!(is_atomine_exempt("/openapi/v1.yaml", &[]));
+        assert!(is_atomine_exempt("/models/avatar.glb", &[]));
         // Header-based 1-header bypasses MUST NEVER exempt non-API routes.
         assert!(!is_atomine_exempt(
             "/some-page",
@@ -4026,7 +4119,7 @@ mod tests {
             &[("Accept".to_string(), "application/json".to_string())]
         ));
         assert!(!is_atomine_exempt(
-            "/users/alice",
+            "/alice",
             &[("Accept".to_string(), "application/activity+json".to_string())]
         ));
         assert!(!is_atomine_exempt("/app", &[]));

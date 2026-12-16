@@ -863,6 +863,64 @@ pub fn fetch_monarch_r255_pubkey(url: &str, api_key: &str) -> Result<String, Str
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeStateFloor {
+    pub min_seq: u64,
+    pub state_sha256: String,
+}
+
+pub fn parse_state_floor_response(body: &[u8]) -> Result<NodeStateFloor, String> {
+    let data: Value =
+        serde_json::from_slice(body).map_err(|e| format!("invalid state-floor JSON: {e}"))?;
+    if data.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err("state-floor response missing ok=true".to_string());
+    }
+    let min_seq = data
+        .get("min_seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "state-floor response missing integer min_seq".to_string())?;
+    let state_sha256 = match data.get("state_sha256") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => {
+            let norm = s.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                String::new()
+            } else if is_valid_hex64(&norm) {
+                norm
+            } else {
+                return Err("state-floor response contains invalid state_sha256".to_string());
+            }
+        }
+        Some(_) => return Err("state-floor response has non-string state_sha256".to_string()),
+    };
+    Ok(NodeStateFloor {
+        min_seq,
+        state_sha256,
+    })
+}
+
+pub fn fetch_node_state_floor(
+    url: &str,
+    bearer_token: &str,
+    timeout_secs: u64,
+) -> Result<NodeStateFloor, String> {
+    let headers = vec![
+        ("Authorization".to_string(), format!("Bearer {bearer_token}")),
+        ("Accept".to_string(), "application/json".to_string()),
+    ];
+    let resp = http_request(
+        "GET",
+        url,
+        &headers,
+        &[],
+        Duration::from_secs(timeout_secs.clamp(2, 30)),
+    )?;
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("state-floor HTTP {}", resp.status));
+    }
+    parse_state_floor_response(&resp.body)
+}
+
 pub fn post_json_bearer(
     url: &str,
     bearer_token: &str,
@@ -909,6 +967,24 @@ mod tests {
         let u = generate_uuid_v4().unwrap();
         assert_eq!(u.len(), 36);
         assert_eq!(&u[14..15], "4");
+    }
+
+    #[test]
+    fn parse_state_floor_response_validates_strictly() {
+        let ok = parse_state_floor_response(
+            br#"{"ok":true,"min_seq":12,"state_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.min_seq, 12);
+        assert_eq!(ok.state_sha256.len(), 64);
+
+        let zero = parse_state_floor_response(br#"{"ok":true,"min_seq":0,"state_sha256":null}"#).unwrap();
+        assert_eq!(zero.min_seq, 0);
+        assert!(zero.state_sha256.is_empty());
+
+        assert!(parse_state_floor_response(br#"{"ok":false,"min_seq":5}"#).is_err());
+        assert!(parse_state_floor_response(br#"{"ok":true,"min_seq":5,"state_sha256":"nothex"}"#).is_err());
+        assert!(parse_state_floor_response(br#"{"ok":true}"#).is_err());
     }
 
     #[test]

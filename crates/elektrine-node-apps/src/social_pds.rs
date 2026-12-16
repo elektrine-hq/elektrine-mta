@@ -291,7 +291,7 @@ impl SocialPdsRuntime {
                 theme: theme.sanitized(),
                 char_limit,
                 rel_me_links: Vec::new(),
-                blocked_domains: BTreeSet::new(),
+                blocked_domains: parse_env_blocked_domains("SOCIAL_PDS_BLOCKED_DOMAINS"),
                 followers: BTreeSet::new(),
                 posts: Vec::new(),
                 cached_actor_keys: HashMap::new(),
@@ -2316,6 +2316,37 @@ impl SocialPdsRuntime {
                     Err(_) => HttpResponse::json(400, &serde_json::json!({"ok": false})),
                 }
             }
+            ("POST", "/api/admin/config") => {
+                if !crate::http::verify_signed_admin_request_now(&self.admin_token, &req) {
+                    return HttpResponse::json(401, &serde_json::json!({"ok": false}));
+                }
+                let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(_) => return HttpResponse::json(400, &serde_json::json!({"ok": false})),
+                };
+                let mut st = self.state.write().unwrap();
+                if let Some(limit) = parsed.get("char_limit").and_then(|v| v.as_u64()) {
+                    st.char_limit = (limit as usize).clamp(280, 50_000);
+                }
+                if let Some(list) = parsed.get("blocked_domains").and_then(|v| v.as_array()) {
+                    st.blocked_domains = list
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                        .filter(|s| is_valid_domain_entry(s))
+                        .take(256)
+                        .collect();
+                }
+                let _ = self.store.save_json("state.json", &*st, false);
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "char_limit": st.char_limit,
+                        "blocked_domains": st.blocked_domains
+                    }),
+                )
+            }
             ("POST", "/api/admin/export") => {
                 if !self.is_admin(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
@@ -2390,6 +2421,9 @@ impl SocialPdsRuntime {
                 let st = self.state.read().unwrap();
                 HttpResponse::css(200, st.theme.render_css())
             }
+            ("GET", "/timeline") | ("GET", "/timeline/") => {
+                HttpResponse::redirect(302, "https://elektrine.com/timeline?filter=nodes")
+            }
             ("GET", p) if p == "/" || p == profile_path || p.starts_with("/@") => {
                 let accept = req.header("accept").unwrap_or("").to_ascii_lowercase();
                 let wants_ap = accept.contains("application/activity+json")
@@ -2424,6 +2458,26 @@ impl SocialPdsRuntime {
             _ => HttpResponse::json(404, &serde_json::json!({"ok": false, "error": "not_found"})),
         }
     }
+}
+
+fn is_valid_domain_entry(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.contains('.')
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+}
+
+fn parse_env_blocked_domains(key: &str) -> BTreeSet<String> {
+    std::env::var(key)
+        .unwrap_or_default()
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|s| is_valid_domain_entry(s))
+        .take(256)
+        .collect()
 }
 
 fn parse_http_signature_params(raw: &str) -> HashMap<String, String> {
@@ -2789,6 +2843,23 @@ mod tests {
             .find(|(k, _)| k.eq_ignore_ascii_case("location"))
             .map(|(_, v)| v.as_str());
         assert_eq!(loc, Some("https://elektrine.com/@alice"));
+
+        let timeline = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/timeline".into(),
+                query: String::new(),
+                headers: HashMap::from([("accept".into(), "text/html".into())]),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(timeline.status, 302);
+        let tl_loc = timeline
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(tl_loc, Some("https://elektrine.com/timeline?filter=nodes"));
 
         let fedi = pds
             .handle(HttpRequest {

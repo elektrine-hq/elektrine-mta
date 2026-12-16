@@ -18,7 +18,7 @@ use uki_seal::node_helpers::{
     build_attestation_json_from_env, build_heartbeat_json_from_env,
     compute_dedicated_node_report_data, compute_node_bootstrap_report_data,
     detect_managed_daemons_mlockall, detect_rlimit_core_zero, fetch_kt_witness_pubkey,
-    fetch_monarch_r255_pubkey, generate_uuid_v4, post_json_bearer,
+    fetch_monarch_r255_pubkey, fetch_node_state_floor, generate_uuid_v4, post_json_bearer,
     run_node_attested_bootstrap_from_env,
 };
 use uki_seal::raw_store::{
@@ -59,6 +59,7 @@ fn usage() -> &'static str {
   uki-seal node-attested-bootstrap
   uki-seal node-fetch-kt-pubkey <url>
   uki-seal node-fetch-monarch-pubkey <url> <api_key>
+  uki-seal node-fetch-state-floor <url> [bearer_token] [timeout_secs]
   uki-seal node-http-post <url> <bearer_token> [timeout_secs]
   uki-seal node-verify-env --input <path> [--require-digest]
   uki-seal stage-tree --src <dir> --dst <dir> [--only-file <name>] [--require-uid <uid>] [--max-depth <n>] [--max-file-bytes <n>] [--max-total-bytes <n>] [--max-files <n>]"
@@ -520,6 +521,42 @@ fn run() -> Result<(), (u8, String)> {
             if !pk.is_empty() {
                 println!("{pk}");
             }
+            Ok(())
+        }
+        "node-fetch-state-floor" => {
+            if rest.is_empty() {
+                return Err((
+                    1,
+                    "usage: uki-seal node-fetch-state-floor <url> [bearer_token] [timeout_secs] (or NODE_HTTP_BEARER_TOKEN env)".to_string(),
+                ));
+            }
+            let (bearer, timeout) = if let Ok(env_tok) = std::env::var("NODE_HTTP_BEARER_TOKEN")
+                && !env_tok.is_empty()
+                && rest.len() <= 2
+                && rest.get(1).is_none_or(|s| s.parse::<u64>().is_ok())
+            {
+                let t = rest
+                    .get(1)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(15);
+                (env_tok, t)
+            } else {
+                let tok = rest
+                    .get(1)
+                    .cloned()
+                    .or_else(|| std::env::var("NODE_HTTP_BEARER_TOKEN").ok())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        (1, "missing bearer_token or NODE_HTTP_BEARER_TOKEN".to_string())
+                    })?;
+                let t = rest
+                    .get(2)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(15);
+                (tok, t)
+            };
+            let floor = fetch_node_state_floor(&rest[0], &bearer, timeout).map_err(map_err)?;
+            println!("min_seq={} state_sha256={}", floor.min_seq, floor.state_sha256);
             Ok(())
         }
         "node-http-post" => {
