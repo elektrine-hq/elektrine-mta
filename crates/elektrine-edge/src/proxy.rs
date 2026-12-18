@@ -55,9 +55,66 @@ const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const RL_RULE_UNFURL: u64 = u64::MAX - 1;
 const RL_RULE_OHTTP: u64 = u64::MAX - 2;
 const RL_RULE_EXEMPT_DEFAULT: u64 = u64::MAX - 3;
+const RL_RULE_LINK_PREVIEW_BOT: u64 = u64::MAX - 4;
 const DEFAULT_UNFURL_RATE_LIMIT_PER_MIN: u64 = 30;
 const DEFAULT_OHTTP_RATE_LIMIT_PER_MIN: u64 = 120;
 const DEFAULT_EXEMPT_RATE_LIMIT_PER_MIN: u64 = 300;
+const DEFAULT_LINK_PREVIEW_RATE_LIMIT_PER_MIN: u64 = 30;
+const LINK_PREVIEW_CACHE_TTL_SECS: u64 = 300;
+const MAX_LINK_PREVIEW_HTML_BYTES: usize = 512 * 1024;
+const MAX_LINK_PREVIEW_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Recognized OpenGraph / social link-preview unfurler User-Agent tokens.
+/// Requests matching these on credential-less GET/HEAD receive a rate-limited,
+/// cached `<head>`-only OpenGraph response (or `image/*` preview asset) behind
+/// Atomine Gate without exposing full HTML bodies, scripts, APIs, or cookies.
+const LINK_PREVIEW_BOT_UA_TOKENS: &[&str] = &[
+    "discordbot",
+    "slackbot",
+    "slack-imgproxy",
+    "telegrambot",
+    "whatsapp",
+    "facebookexternalhit",
+    "facebot",
+    "twitterbot",
+    "bluesky",
+    "cardyb",
+    "mastodon/",
+    "pleroma",
+    "akkoma",
+    "misskey",
+    "sharkey",
+    "iceshrimp",
+    "gotosocial",
+    "lemmy",
+    "pixelfed",
+    "peertube",
+    "calckey",
+    "firefish",
+    "friendica",
+    "fedibird",
+    "synapse",
+    "matrix-media-repo",
+    "maubot",
+    "element/",
+    "linkedinbot",
+    "redditbot",
+    "applebot",
+    "embedly",
+    "iframely",
+    "skypeuripreview",
+    "viber",
+    "line-poker",
+    "kakaotalk-scrap",
+    "pinterestbot",
+    "snapchat",
+    "vkshare",
+    "quora link preview",
+    "mattermost",
+    "rocketchat",
+    "zulip",
+    "elektrine-linkpreview",
+];
 
 pub type SharedRuntimeIdentity = Arc<RwLock<Arc<EdgeRuntimeIdentity>>>;
 
@@ -1953,6 +2010,24 @@ async fn proxy_http_stream(
         )
         .await;
     }
+    if gate_active
+        && !gate_exempt
+        && !force_gate
+        && is_link_preview_bot_request(&head.method, &head.headers)
+    {
+        return handle_link_preview_bot_request(
+            client,
+            state,
+            &origin,
+            host,
+            head,
+            &rewrites,
+            &source_token,
+            per_visitor_source,
+            now,
+        )
+        .await;
+    }
     if gate_active && !gate_exempt {
         match evaluate_atomine_gate(state, host, ua, &head.headers, now) {
             AtomineGateVerdict::Pass {
@@ -3092,6 +3167,461 @@ fn is_static_or_edge_plumbing_path(path_with_query: &str) -> bool {
     EXEMPT_RATE_LIMIT_SKIP_PREFIXES
         .iter()
         .any(|p| bare.starts_with(p))
+}
+
+fn is_link_preview_bot_request(method: &str, headers: &[(String, String)]) -> bool {
+    if !(method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")) {
+        return false;
+    }
+    if headers.iter().any(|(k, _)| {
+        k.eq_ignore_ascii_case("cookie")
+            || k.eq_ignore_ascii_case("authorization")
+            || k.eq_ignore_ascii_case("sec-fetch-user")
+    }) {
+        return false;
+    }
+    let Some(ua) = first_header(headers, "user-agent") else {
+        return false;
+    };
+    let ua_lower = ua.to_ascii_lowercase();
+    LINK_PREVIEW_BOT_UA_TOKENS
+        .iter()
+        .any(|tok| ua_lower.contains(tok))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_link_preview_bot_request(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    origin: &OriginEntry,
+    host: &str,
+    head: &ParsedHttpHead,
+    rewrites: &HeaderRewrites,
+    source_token: &str,
+    per_visitor_source: bool,
+    now: u64,
+) -> Result<(), ()> {
+    if !state.rate_limiter.check_and_increment(
+        RL_RULE_LINK_PREVIEW_BOT,
+        host,
+        source_token,
+        now,
+        60,
+        DEFAULT_LINK_PREVIEW_RATE_LIMIT_PER_MIN,
+    ) {
+        return write_origin_error_response(
+            client,
+            state,
+            origin,
+            429,
+            b"Too Many Requests\n",
+            Some(60),
+        )
+        .await;
+    }
+
+    let bare_host = host
+        .split(':')
+        .next()
+        .unwrap_or(host)
+        .trim()
+        .to_ascii_lowercase();
+    let cache_key = format!("preview|{bare_host}|e{}|{}", origin.cache_epoch, head.path);
+    if state.cache_enabled
+        && let Some(hit) = state.cache.get(&cache_key)
+    {
+        return write_cached_response(client, state, &head.method, hit, rewrites, "HIT").await;
+    }
+
+    let forward_host = if origin.origin_type == "public" {
+        origin
+            .origin_host_header
+            .as_deref()
+            .filter(|h| !h.starts_with("*."))
+            .unwrap_or(host)
+    } else {
+        host
+    };
+    let edge_source_auth = if origin.send_edge_source_token && per_visitor_source {
+        state
+            .source_hasher
+            .sign_source_token(source_token)
+            .map(|sig| (source_token, sig))
+    } else {
+        None
+    };
+    let origin_auth_header = origin
+        .origin_auth_secret
+        .as_deref()
+        .map(|sec| sign_origin_auth_header(sec, "GET", forward_host, &head.path, now));
+
+    let mut clean_headers: Vec<(String, String)> = head
+        .headers
+        .iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("cookie")
+                && !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("accept-encoding")
+        })
+        .cloned()
+        .collect();
+    clean_headers.push(("accept-encoding".to_string(), "identity".to_string()));
+
+    let out_head = build_upstream_request_head(
+        "GET",
+        &head.path,
+        forward_host,
+        &clean_headers,
+        &rewrites.request,
+        origin.strip_client_ip,
+        origin.origin_type == "public",
+        false,
+        edge_source_auth
+            .as_ref()
+            .map(|(tok, sig)| (*tok, sig.as_str())),
+        origin_auth_header.as_deref(),
+    );
+
+    let mut upstream = match connect_origin_upstream(state, origin, host, 0).await {
+        Ok(s) => s,
+        Err(_) => {
+            if state.cache_enabled
+                && let Some(stale) = state.cache.get_stale(&cache_key)
+            {
+                return write_cached_response(client, state, &head.method, stale, rewrites, "STALE")
+                    .await;
+            }
+            return write_origin_error_response(client, state, origin, 502, b"Bad Gateway\n", None)
+                .await;
+        }
+    };
+
+    if upstream.write_all(out_head.as_bytes()).await.is_err() || upstream.flush().await.is_err() {
+        if state.cache_enabled
+            && let Some(stale) = state.cache.get_stale(&cache_key)
+        {
+            return write_cached_response(client, state, &head.method, stale, rewrites, "STALE")
+                .await;
+        }
+        return write_origin_error_response(client, state, origin, 502, b"Bad Gateway\n", None)
+            .await;
+    }
+
+    let mut upstream_head =
+        read_upstream_response_head(&mut upstream, MAX_HTTP_HEAD_BYTES, UPSTREAM_HEAD_TIMEOUT)
+            .await;
+
+    if origin.origin_type == "public" && !origin.backup_origin_urls.is_empty() {
+        let should_failover = match &upstream_head {
+            Err(_) => true,
+            Ok((st, _, _, _)) => matches!(*st, 502..=504),
+        };
+        if should_failover {
+            for backup_idx in 1..=origin.backup_origin_urls.len() {
+                if let Ok(mut backup_stream) =
+                    connect_origin_upstream(state, origin, host, backup_idx).await
+                    && backup_stream.write_all(out_head.as_bytes()).await.is_ok()
+                    && backup_stream.flush().await.is_ok()
+                {
+                    let backup_head = read_upstream_response_head(
+                        &mut backup_stream,
+                        MAX_HTTP_HEAD_BYTES,
+                        UPSTREAM_HEAD_TIMEOUT,
+                    )
+                    .await;
+                    if let Ok((st, _, _, _)) = &backup_head
+                        && !matches!(*st, 502..=504)
+                    {
+                        upstream = backup_stream;
+                        upstream_head = backup_head;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let Ok((status, _reason, resp_headers, resp_leftover)) = upstream_head else {
+        if state.cache_enabled
+            && let Some(stale) = state.cache.get_stale(&cache_key)
+        {
+            return write_cached_response(client, state, &head.method, stale, rewrites, "STALE")
+                .await;
+        }
+        return write_origin_error_response(client, state, origin, 502, b"Bad Gateway\n", None)
+            .await;
+    };
+
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        if let Some(loc) = first_header(&resp_headers, "location")
+            && !loc.is_empty()
+            && !loc.contains(['\r', '\n'])
+        {
+            let redir_headers = vec![
+                ("Location".to_string(), loc.to_string()),
+                ("Cache-Control".to_string(), "public, max-age=60".to_string()),
+                ("X-Elektrine-Link-Preview".to_string(), "redirect".to_string()),
+                ("Content-Length".to_string(), "0".to_string()),
+            ];
+            return write_proxied_head_and_body(
+                client,
+                state,
+                status,
+                default_reason(status),
+                &redir_headers,
+                &rewrites.response,
+                None,
+                &[],
+            )
+            .await;
+        }
+        return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
+    }
+
+    if status == 404 || status == 410 {
+        let msg = if status == 410 {
+            b"Gone\n".as_slice()
+        } else {
+            b"Not Found\n".as_slice()
+        };
+        state.metrics.record_response(status, msg.len());
+        return write_http_response(client, status, "text/plain", msg).await;
+    }
+
+    if status >= 500 {
+        if state.cache_enabled
+            && let Some(stale) = state.cache.get_stale(&cache_key)
+        {
+            return write_cached_response(client, state, &head.method, stale, rewrites, "STALE")
+                .await;
+        }
+        return write_origin_error_response(client, state, origin, 502, b"Bad Gateway\n", None)
+            .await;
+    }
+
+    if status != 200 {
+        state.metrics.record_response(403, 10);
+        return write_http_response(client, 403, "text/plain", b"Forbidden\n").await;
+    }
+
+    let raw_ct = first_header(&resp_headers, "content-type").unwrap_or("");
+    let bare_ct = raw_ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let content_encoding = first_header(&resp_headers, "content-encoding")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if bare_ct == "text/html" || bare_ct == "application/xhtml+xml" {
+        if !content_encoding.is_empty() && content_encoding != "identity" {
+            state.metrics.record_response(502, 12);
+            return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
+        }
+        let body = read_bounded_preview_body(
+            &mut upstream,
+            &resp_headers,
+            resp_leftover,
+            MAX_LINK_PREVIEW_HTML_BYTES,
+            true,
+            state.stream_idle_timeout,
+        )
+        .await?;
+        let html = String::from_utf8_lossy(&body);
+        let stub = unfurl::build_link_preview_head_html(&html);
+        let stub_bytes = stub.into_bytes();
+        let preview_headers = vec![
+            (
+                "Content-Type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            ),
+            (
+                "Cache-Control".to_string(),
+                format!("public, max-age={LINK_PREVIEW_CACHE_TTL_SECS}"),
+            ),
+            (
+                "X-Elektrine-Link-Preview".to_string(),
+                "head-only".to_string(),
+            ),
+            ("Content-Length".to_string(), stub_bytes.len().to_string()),
+        ];
+        if state.cache_enabled {
+            state.cache.put_with_stale(
+                cache_key,
+                200,
+                "OK".to_string(),
+                preview_headers.clone(),
+                stub_bytes.clone(),
+                LINK_PREVIEW_CACHE_TTL_SECS,
+                origin.stale_if_error_seconds,
+            );
+        }
+        let out_body = if head.method == "HEAD" {
+            &[][..]
+        } else {
+            &stub_bytes[..]
+        };
+        return write_proxied_head_and_body(
+            client,
+            state,
+            200,
+            "OK",
+            &preview_headers,
+            &rewrites.response,
+            state.cache_enabled.then_some("MISS"),
+            out_body,
+        )
+        .await;
+    }
+
+    if bare_ct.starts_with("image/") {
+        if !content_encoding.is_empty() && content_encoding != "identity" {
+            state.metrics.record_response(502, 12);
+            return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
+        }
+        let Ok(img_bytes) = read_bounded_preview_body(
+            &mut upstream,
+            &resp_headers,
+            resp_leftover,
+            MAX_LINK_PREVIEW_IMAGE_BYTES,
+            false,
+            state.stream_idle_timeout,
+        )
+        .await
+        else {
+            state.metrics.record_response(413, 18);
+            return write_http_response(client, 413, "text/plain", b"Payload Too Large\n").await;
+        };
+        let img_headers = vec![
+            ("Content-Type".to_string(), bare_ct),
+            (
+                "Cache-Control".to_string(),
+                format!("public, max-age={LINK_PREVIEW_CACHE_TTL_SECS}"),
+            ),
+            ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+            ("X-Elektrine-Link-Preview".to_string(), "image".to_string()),
+            ("Content-Length".to_string(), img_bytes.len().to_string()),
+        ];
+        if state.cache_enabled && img_bytes.len() <= MAX_CACHE_ENTRY_BYTES {
+            state.cache.put_with_stale(
+                cache_key,
+                200,
+                "OK".to_string(),
+                img_headers.clone(),
+                img_bytes.clone(),
+                LINK_PREVIEW_CACHE_TTL_SECS,
+                origin.stale_if_error_seconds,
+            );
+        }
+        let out_body = if head.method == "HEAD" {
+            &[][..]
+        } else {
+            &img_bytes[..]
+        };
+        return write_proxied_head_and_body(
+            client,
+            state,
+            200,
+            "OK",
+            &img_headers,
+            &rewrites.response,
+            state.cache_enabled.then_some("MISS"),
+            out_body,
+        )
+        .await;
+    }
+
+    // Reject non-HTML/non-image bodies (JSON APIs, JS, text, etc.) so preview
+    // UAs cannot be abused to scrape non-preview endpoints behind Atomine Gate.
+    state.metrics.record_response(403, 10);
+    write_http_response(client, 403, "text/plain", b"Forbidden\n").await
+}
+
+async fn read_bounded_preview_body(
+    upstream: &mut UpstreamStream,
+    resp_headers: &[(String, String)],
+    leftover: Vec<u8>,
+    max_bytes: usize,
+    allow_truncate: bool,
+    idle_timeout: Duration,
+) -> Result<Vec<u8>, ()> {
+    let is_chunked = resp_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
+    if is_chunked {
+        let max_raw = max_bytes.saturating_add(64 * 1024);
+        let mut raw = Vec::with_capacity(leftover.len().min(64 * 1024));
+        if leftover.len() > max_raw {
+            if !allow_truncate {
+                return Err(());
+            }
+            raw.extend_from_slice(&leftover[..max_raw]);
+        } else {
+            raw.extend_from_slice(&leftover);
+        }
+        let mut buf = [0u8; 8192];
+        while raw.len() < max_raw {
+            if raw.windows(5).any(|w| w == b"0\r\n\r\n") {
+                break;
+            }
+            let want = (max_raw - raw.len()).min(buf.len());
+            let n = timeout(idle_timeout, upstream.read(&mut buf[..want]))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        if !allow_truncate && !raw.windows(5).any(|w| w == b"0\r\n\r\n") {
+            return Err(());
+        }
+        let decoded = unfurl::decode_chunked_prefix(&raw, max_bytes.saturating_add(1));
+        if decoded.len() > max_bytes {
+            if !allow_truncate {
+                return Err(());
+            }
+            return Ok(decoded[..max_bytes].to_vec());
+        }
+        return Ok(decoded);
+    }
+
+    let content_len = first_header(resp_headers, "content-length")
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    if !allow_truncate && content_len.is_some_and(|cl| cl > max_bytes) {
+        return Err(());
+    }
+    let cap = content_len.map(|cl| cl.min(max_bytes)).unwrap_or(max_bytes);
+    let mut body = Vec::with_capacity(cap.min(64 * 1024));
+    let take = leftover.len().min(cap);
+    if !allow_truncate && leftover.len() > max_bytes {
+        return Err(());
+    }
+    body.extend_from_slice(&leftover[..take]);
+    let mut buf = [0u8; 8192];
+    while body.len() < cap {
+        let want = (cap - body.len()).min(buf.len());
+        let n = timeout(idle_timeout, upstream.read(&mut buf[..want]))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
+    if !allow_truncate && content_len.is_none() && body.len() == max_bytes {
+        let mut probe = [0u8; 1];
+        if let Ok(Ok(n)) = timeout(Duration::from_millis(50), upstream.read(&mut probe)).await
+            && n > 0
+        {
+            return Err(());
+        }
+    }
+    Ok(body)
 }
 
 fn is_atomine_exempt_for_origin(
@@ -6132,5 +6662,151 @@ mod tests {
             .unwrap();
         let rl_resp = parse_http_response(&read_raw_http_response(&mut c_rl).await).unwrap();
         assert_eq!(rl_resp.status, 429);
+    }
+
+    #[tokio::test]
+    async fn atomine_edge_gate_serves_head_only_link_previews_and_blocks_body_scraping() {
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let origin_hits_srv = origin_hits.clone();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = origin_listener.accept().await else {
+                    break;
+                };
+                origin_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 4096];
+                let n = s.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /post/hello ") {
+                    let html = concat!(
+                        "<!doctype html><html><head>",
+                        "<title>Hello Post</title>",
+                        "<meta property=\"og:title\" content=\"Hello Post\">",
+                        "<meta property=\"og:description\" content=\"Shared from Elektrine\">",
+                        "<meta property=\"og:image\" content=\"https://elektrine.test/og.png\">",
+                        "<meta name=\"csrf-token\" content=\"do-not-leak\">",
+                        "</head><body><main>FULL_BODY_SHOULD_NOT_LEAK</main></body></html>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: _sess=secret; HttpOnly\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /og.png ") {
+                    let png = b"\x89PNG\r\n\x1a\nFAKEPNG";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nSet-Cookie: _sess=secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(png).await;
+                } else if first_line.starts_with("GET /secret.json ") {
+                    let body = br#"{"secret":"never-leak"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                } else {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
+                        .await;
+                }
+            }
+        });
+
+        let mut table = OriginTable::default();
+        table.insert_for_test(OriginEntry {
+            host: "elektrine.test".to_string(),
+            origin_type: "platform".to_string(),
+            atomine_gate: true,
+            ..OriginEntry::default()
+        });
+        let state = EdgeProxyState::new(
+            Arc::new(EdgeRuntimeIdentity::generate("edge-preview-test", 1, None)),
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            Some(format!("http://{origin_addr}")),
+        )
+        .with_allow_private_origins_for_test(true)
+        .with_cache(true, 1024 * 1024);
+
+        let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = edge_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve(edge_listener, state).await;
+        });
+
+        // 1) Normal browser gets Atomine PoW challenge ("Security Check").
+        let mut c_browser = TcpStream::connect(edge_addr).await.unwrap();
+        c_browser
+            .write_all(b"GET /post/hello HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: Mozilla/5.0 Firefox/135.0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let browser_raw = String::from_utf8_lossy(&read_raw_http_response(&mut c_browser).await).into_owned();
+        assert!(browser_raw.contains("name=\"challenge\""), "browser must be challenged");
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+        // 2) Discordbot gets <head>-only OpenGraph HTML (no body, no csrf-token, no Set-Cookie).
+        let mut c_discord = TcpStream::connect(edge_addr).await.unwrap();
+        c_discord
+            .write_all(b"GET /post/hello HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let discord_raw = read_raw_http_response(&mut c_discord).await;
+        let discord_str = String::from_utf8_lossy(&discord_raw);
+        assert!(discord_str.starts_with("HTTP/1.1 200 OK"), "{discord_str}");
+        assert!(discord_str.contains("og:title\" content=\"Hello Post\""));
+        assert!(discord_str.contains("og:description\" content=\"Shared from Elektrine\""));
+        assert!(discord_str.contains("X-Elektrine-Link-Preview: head-only"));
+        assert!(!discord_str.contains("FULL_BODY_SHOULD_NOT_LEAK"));
+        assert!(!discord_str.contains("do-not-leak"));
+        assert!(!discord_str.to_ascii_lowercase().contains("set-cookie"));
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+        // 3) Second preview fetch (Mastodon) serves straight from edge RAM cache (origin hits unchanged).
+        let mut c_masto = TcpStream::connect(edge_addr).await.unwrap();
+        c_masto
+            .write_all(b"GET /post/hello HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: http.rb/5.2.0 (Mastodon/4.3.0; +https://mastodon.social/)\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let masto_str = String::from_utf8_lossy(&read_raw_http_response(&mut c_masto).await).into_owned();
+        assert!(masto_str.contains("X-Elektrine-Cache: HIT"), "{masto_str}");
+        assert!(masto_str.contains("og:title\" content=\"Hello Post\""));
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+        // 4) Preview bot fetching og:image gets raw PNG without Set-Cookie.
+        let mut c_img = TcpStream::connect(edge_addr).await.unwrap();
+        c_img
+            .write_all(b"GET /og.png HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: facebookexternalhit/1.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let img_resp = parse_http_response(&read_raw_http_response(&mut c_img).await).unwrap();
+        assert_eq!(img_resp.status, 200);
+        assert_eq!(img_resp.body, b"\x89PNG\r\n\x1a\nFAKEPNG");
+
+        // 5) Preview UA requesting JSON endpoint gets 403 without leaking JSON body.
+        let mut c_json = TcpStream::connect(edge_addr).await.unwrap();
+        c_json
+            .write_all(b"GET /secret.json HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: Discordbot/2.0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let json_resp = parse_http_response(&read_raw_http_response(&mut c_json).await).unwrap();
+        assert_eq!(json_resp.status, 403);
+        assert!(!String::from_utf8_lossy(&json_resp.body).contains("never-leak"));
+
+        // 6) Preview UA carrying a Cookie header is NOT exempt and gets challenged.
+        let mut c_cookie = TcpStream::connect(edge_addr).await.unwrap();
+        c_cookie
+            .write_all(b"GET /post/hello HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: Discordbot/2.0\r\nCookie: _sess=1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let cookie_str = String::from_utf8_lossy(&read_raw_http_response(&mut c_cookie).await).into_owned();
+        assert!(cookie_str.contains("name=\"challenge\""));
     }
 }

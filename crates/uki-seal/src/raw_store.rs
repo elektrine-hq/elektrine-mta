@@ -39,7 +39,8 @@ pub const SECRETS_SLOT_OFFSET: u64 = 1024 * 1024; // 1 MiB .. 9 MiB
 pub const KT_WITNESS_SLOT_OFFSET: u64 = SECRETS_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 9 MiB .. 17 MiB
 pub const CADDY_CACHE_SLOT_OFFSET: u64 = KT_WITNESS_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 17 MiB .. 25 MiB
 pub const NODE_APPS_STATE_SLOT_OFFSET: u64 = CADDY_CACHE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 25 MiB .. 33 MiB
-pub const MIN_DEVICE_BYTES: u64 = NODE_APPS_STATE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 33 MiB
+pub const MTA_STATE_SLOT_OFFSET: u64 = NODE_APPS_STATE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 33 MiB .. 41 MiB
+pub const MIN_DEVICE_BYTES: u64 = MTA_STATE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 41 MiB
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RawNodeMeta {
@@ -62,6 +63,7 @@ fn slot_offsets(domain: VaultDomain) -> (u64, u64) {
         VaultDomain::KtWitnessState => KT_WITNESS_SLOT_OFFSET,
         VaultDomain::CaddyCache => CADDY_CACHE_SLOT_OFFSET,
         VaultDomain::NodeAppsState => NODE_APPS_STATE_SLOT_OFFSET,
+        VaultDomain::MtaState => MTA_STATE_SLOT_OFFSET,
     };
     (base, base + SLOT_HALF_BYTES)
 }
@@ -146,6 +148,8 @@ pub fn init_raw_store(device: &Path, force: bool) -> Result<(), String> {
         CADDY_CACHE_SLOT_OFFSET + SLOT_HALF_BYTES,
         NODE_APPS_STATE_SLOT_OFFSET,
         NODE_APPS_STATE_SLOT_OFFSET + SLOT_HALF_BYTES,
+        MTA_STATE_SLOT_OFFSET,
+        MTA_STATE_SLOT_OFFSET + SLOT_HALF_BYTES,
     ] {
         f.seek(SeekFrom::Start(off))
             .map_err(|e| format!("seek slot header {off} failed: {e}"))?;
@@ -783,6 +787,31 @@ mod tests {
         let (app_cnt, app_seq) =
             seal_directory_to_raw_store(&app_src, &img, &hw, VaultDomain::NodeAppsState).unwrap();
         assert_eq!(app_cnt, 1);
+
+        // MtaState domain round-trips Bayes/enclave MX TLS + runtime DKIM in its own A/B slot.
+        let mta_src = root.join("mta_src");
+        fs::create_dir_all(mta_src.join("run/elektrine/mta-state")).unwrap();
+        fs::create_dir_all(mta_src.join("var/lib/elektrine/dkim")).unwrap();
+        fs::write(mta_src.join("run/elektrine/mta-state/bayes.enc"), b"sealed-bayes").unwrap();
+        fs::write(mta_src.join("run/elektrine/mta-state/mx-tls.enc"), b"sealed-mxtls").unwrap();
+        fs::write(mta_src.join("var/lib/elektrine/dkim/example.com.default.key"), b"dkim-key").unwrap();
+        let (mta_cnt, mta_seq) =
+            seal_directory_to_raw_store(&mta_src, &img, &hw, VaultDomain::MtaState).unwrap();
+        assert_eq!(mta_cnt, 3);
+        assert_eq!(mta_seq, 1);
+        let mta_out = root.join("mta_out");
+        let (unsealed_mta_cnt, unsealed_mta_seq) =
+            unseal_from_raw_store(&img, &mta_out, &hw, VaultDomain::MtaState).unwrap();
+        assert_eq!(unsealed_mta_cnt, 3);
+        assert_eq!(unsealed_mta_seq, 1);
+        assert_eq!(
+            fs::read(mta_out.join("run/elektrine/mta-state/bayes.enc")).unwrap(),
+            b"sealed-bayes"
+        );
+        assert_eq!(
+            fs::read(mta_out.join("var/lib/elektrine/dkim/example.com.default.key")).unwrap(),
+            b"dkim-key"
+        );
         assert_eq!(app_seq, 1);
         let app_out = root.join("app_out");
         let (_, app_read_seq) =

@@ -829,7 +829,7 @@ async fn read_bounded_chunked_body(
     Ok(decode_chunked_prefix(&raw, max_bytes))
 }
 
-fn decode_chunked_prefix(raw: &[u8], max_bytes: usize) -> Vec<u8> {
+pub(crate) fn decode_chunked_prefix(raw: &[u8], max_bytes: usize) -> Vec<u8> {
     let mut pos = 0usize;
     let mut out = Vec::with_capacity(raw.len().min(max_bytes));
     while pos < raw.len() && out.len() < max_bytes {
@@ -970,12 +970,16 @@ pub async fn unfurl_url(
 
             let meta = if is_html {
                 let html = String::from_utf8_lossy(&resp.body);
-                extract_html_metadata(
+                let extracted = extract_html_metadata(
                     &html,
                     &current,
                     req.strip_canary,
                     config.allow_private_targets_for_test,
-                )
+                );
+                if is_bot_challenge_html(&html, &extracted) {
+                    return Err(UnfurlError::UpstreamStatus(403));
+                }
+                extracted
             } else {
                 ExtractedMetadata::default()
             };
@@ -1068,6 +1072,264 @@ pub fn extract_html_metadata(
         description: desc_raw.and_then(|d| sanitize_extracted_text(d, 400)),
         site_name: site_raw.and_then(|s| sanitize_extracted_text(s, 100)),
         image_url,
+    }
+}
+
+/// Returns true when the fetched HTML looks like an automated anti-bot / PoW
+/// interstitial (Atomine Gate, Cloudflare, Anubis, DDoS-Guard) rather than real
+/// page content.
+pub fn is_bot_challenge_html(html: &str, meta: &ExtractedMetadata) -> bool {
+    let mut prefix_end = html.len().min(64 * 1024);
+    while prefix_end > 0 && !html.is_char_boundary(prefix_end) {
+        prefix_end -= 1;
+    }
+    let lower = html[..prefix_end].to_ascii_lowercase();
+
+    const MARKERS: &[&str] = &[
+        "data-gate-state=\"working\"",
+        "/__atomine_edge/verify",
+        "/__atomine_gate/verify",
+        "_cf_chl_opt",
+        "cf-browser-verification",
+        "/cdn-cgi/challenge-platform/",
+        "id=\"anubis_challenge\"",
+        "anubis_challenge",
+        "checking your browser before accessing",
+    ];
+    if MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+
+    if meta.description.is_none()
+        && meta.image_url.is_none()
+        && let Some(title) = meta.title.as_deref()
+    {
+        let t = title.trim().to_ascii_lowercase();
+        if matches!(
+            t.as_str(),
+            "security check"
+                | "just a moment..."
+                | "attention required! | cloudflare"
+                | "making sure you're not a bot!"
+                | "ddos-guard"
+        ) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Builds a minimal, sanitized `<head>`-only HTML document containing only safe
+/// link-preview tags (`<title>`, OpenGraph/Twitter/description `<meta>` tags,
+/// and canonical/icon/oEmbed `<link>` tags). Strips all scripts, styles, body
+/// content, and unrelated markup so link-preview pass-through never exposes
+/// full page content to scrapers.
+pub fn build_link_preview_head_html(html: &str) -> String {
+    let scrubbed = strip_non_metadata_blocks(html);
+    let mut out = String::with_capacity(1024);
+    out.push_str("<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n");
+
+    if let Some(title_raw) = extract_title_tag(&scrubbed)
+        && let Some(title) = sanitize_meta_value(title_raw, 200)
+    {
+        out.push_str("<title>");
+        push_html_escaped(&mut out, &title);
+        out.push_str("</title>\n");
+    }
+
+    let lower = scrubbed.to_ascii_lowercase();
+    let bytes = scrubbed.as_bytes();
+    let mut meta_count = 0usize;
+    let mut i = 0usize;
+    while meta_count < 64
+        && let Some(rel) = lower[i..].find("<meta")
+    {
+        let start = i + rel;
+        let after_name = start + 5;
+        if let Some(&next_b) = bytes.get(after_name)
+            && !matches!(next_b, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
+        {
+            i = after_name;
+            continue;
+        }
+        let Some(tag_end) = find_tag_end(&scrubbed, after_name) else {
+            break;
+        };
+        let attrs = parse_html_attributes(&scrubbed[after_name..tag_end]);
+        let (attr_name, key_raw) = if let Some(prop) = attrs.get("property") {
+            ("property", prop.trim().to_ascii_lowercase())
+        } else if let Some(name) = attrs.get("name") {
+            ("name", name.trim().to_ascii_lowercase())
+        } else {
+            i = tag_end + 1;
+            continue;
+        };
+
+        let allowed = match attr_name {
+            "property" => {
+                key_raw.starts_with("og:")
+                    || key_raw.starts_with("article:")
+                    || key_raw.starts_with("profile:")
+                    || key_raw.starts_with("music:")
+                    || key_raw.starts_with("video:")
+            }
+            "name" => {
+                key_raw.starts_with("twitter:")
+                    || matches!(
+                        key_raw.as_str(),
+                        "description"
+                            | "theme-color"
+                            | "author"
+                            | "application-name"
+                            | "fediverse:creator"
+                    )
+            }
+            _ => false,
+        };
+
+        if allowed
+            && is_safe_meta_key(&key_raw)
+            && let Some(raw_content) = attrs.get("content")
+            && let Some(content) = sanitize_meta_value(raw_content, 1024)
+        {
+            out.push_str("<meta ");
+            out.push_str(attr_name);
+            out.push_str("=\"");
+            push_html_escaped(&mut out, &key_raw);
+            out.push_str("\" content=\"");
+            push_html_escaped(&mut out, &content);
+            out.push_str("\">\n");
+            meta_count += 1;
+        }
+        i = tag_end + 1;
+    }
+
+    let mut link_count = 0usize;
+    let mut j = 0usize;
+    while link_count < 16
+        && let Some(rel) = lower[j..].find("<link")
+    {
+        let start = j + rel;
+        let after_name = start + 5;
+        if let Some(&next_b) = bytes.get(after_name)
+            && !matches!(next_b, b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
+        {
+            j = after_name;
+            continue;
+        }
+        let Some(tag_end) = find_tag_end(&scrubbed, after_name) else {
+            break;
+        };
+        let attrs = parse_html_attributes(&scrubbed[after_name..tag_end]);
+        let rel_val = attrs
+            .get("rel")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let type_val = attrs
+            .get("type")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let allowed_rel = matches!(
+            rel_val.as_str(),
+            "canonical" | "icon" | "shortcut icon" | "apple-touch-icon"
+        ) || (rel_val == "alternate"
+            && matches!(
+                type_val.as_str(),
+                "application/json+oembed" | "text/xml+oembed"
+            ));
+
+        if allowed_rel
+            && let Some(raw_href) = attrs.get("href")
+            && let Some(href) = sanitize_link_href(raw_href)
+        {
+            out.push_str("<link rel=\"");
+            push_html_escaped(&mut out, &rel_val);
+            out.push_str("\" href=\"");
+            push_html_escaped(&mut out, &href);
+            out.push('"');
+            if !type_val.is_empty() && is_safe_meta_key(&type_val) {
+                out.push_str(" type=\"");
+                push_html_escaped(&mut out, &type_val);
+                out.push('"');
+            }
+            if let Some(sizes) = attrs.get("sizes").and_then(|v| sanitize_meta_value(v, 32)) {
+                out.push_str(" sizes=\"");
+                push_html_escaped(&mut out, &sizes);
+                out.push('"');
+            }
+            if let Some(title) = attrs.get("title").and_then(|v| sanitize_extracted_text(v, 120)) {
+                out.push_str(" title=\"");
+                push_html_escaped(&mut out, &title);
+                out.push('"');
+            }
+            out.push_str(">\n");
+            link_count += 1;
+        }
+        j = tag_end + 1;
+    }
+
+    out.push_str("</head>\n<body></body>\n</html>\n");
+    out
+}
+
+fn is_safe_meta_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.' | b'/' | b'+'))
+}
+
+fn sanitize_meta_value(raw: &str, max_chars: usize) -> Option<String> {
+    let decoded = decode_html_entities(raw);
+    let mut out = String::with_capacity(decoded.len().min(max_chars));
+    let mut count = 0usize;
+    for ch in decoded.chars() {
+        if ch.is_control() {
+            if matches!(ch, '\n' | '\r' | '\t') && count < max_chars {
+                out.push(' ');
+                count += 1;
+            }
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    let trimmed = out.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn sanitize_link_href(raw: &str) -> Option<String> {
+    let val = sanitize_meta_value(raw, 2048)?;
+    let lower = val.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || (val.starts_with('/') && !val.starts_with("//"))
+    {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn push_html_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
     }
 }
 
@@ -1679,5 +1941,45 @@ mod tests {
         let capped = decode_chunked_prefix(b"ffffffffffffffff\r\nhello world", 5);
         assert_eq!(capped, b"hello");
         assert!(decode_chunked_prefix(b"+5\r\nhello\r\n0\r\n\r\n", 1024).is_empty());
+    }
+
+    #[test]
+    fn detects_bot_challenge_interstitials_and_builds_safe_head_only_preview_html() {
+        let base = parse_http_url("https://elektrine.com/post/1", false).unwrap();
+        let atomine_html = r#"<!doctype html><html data-gate-state="working"><head><title>Security Check</title></head><body><form action="/__atomine_edge/verify"></form></body></html>"#;
+        let atomine_meta = extract_html_metadata(atomine_html, &base, true, false);
+        assert!(is_bot_challenge_html(atomine_html, &atomine_meta));
+
+        let cf_html = r#"<!doctype html><html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt={};</script></body></html>"#;
+        let cf_meta = extract_html_metadata(cf_html, &base, true, false);
+        assert!(is_bot_challenge_html(cf_html, &cf_meta));
+
+        let page_html = r#"<!doctype html><html><head>
+            <title>Alice &amp; Bob &lt;Post&gt;</title>
+            <meta property="og:title" content="Alice's Post">
+            <meta property="og:description" content="Hello from Elektrine">
+            <meta property="og:image" content="https://elektrine.com/uploads/pic.webp">
+            <meta name="twitter:card" content="summary_large_image">
+            <meta name="csrf-token" content="secret-csrf-should-drop">
+            <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+            <link rel="stylesheet" href="/assets/app.css">
+            <link rel="canonical" href="javascript:alert(1)">
+            <script>alert("xss")</script>
+        </head><body><h1>Private body should never leak</h1></body></html>"#;
+        let page_meta = extract_html_metadata(page_html, &base, true, false);
+        assert!(!is_bot_challenge_html(page_html, &page_meta));
+
+        let head_only = build_link_preview_head_html(page_html);
+        assert!(head_only.contains("<title>Alice &amp; Bob &lt;Post&gt;</title>"));
+        assert!(head_only.contains("property=\"og:title\" content=\"Alice&#39;s Post\""));
+        assert!(head_only.contains("property=\"og:description\" content=\"Hello from Elektrine\""));
+        assert!(head_only.contains("property=\"og:image\" content=\"https://elektrine.com/uploads/pic.webp\""));
+        assert!(head_only.contains("name=\"twitter:card\" content=\"summary_large_image\""));
+        assert!(head_only.contains("<link rel=\"icon\" href=\"/favicon.svg\" type=\"image/svg+xml\">"));
+        assert!(!head_only.contains("secret-csrf-should-drop"));
+        assert!(!head_only.contains("Private body should never leak"));
+        assert!(!head_only.contains("javascript:alert(1)"));
+        assert!(!head_only.contains("alert(\"xss\")"));
+        assert!(!head_only.contains("app.css"));
     }
 }

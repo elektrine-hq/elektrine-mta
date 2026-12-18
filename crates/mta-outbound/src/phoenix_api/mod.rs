@@ -11,7 +11,7 @@ use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload},
 };
-use data_encoding::{BASE64, BASE64_MIME, HEXUPPER};
+use data_encoding::{BASE64, BASE64_MIME, HEXLOWER, HEXUPPER};
 use elektrine_core::{
     OUTBOUND_XWING_SEAL_KEY_ALG, OutboundEphemeralSealKey, OutboundSealedRecipientBytes,
     OutboundXWingSealedRecipientBytes, XWING_CIPHERTEXT_LEN, hkdf_sha256_derive_32,
@@ -178,11 +178,40 @@ impl Drop for EncryptedDeferredMime {
     }
 }
 
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub(crate) struct DeferredItemMeta {
+    #[serde(default)]
+    pub(crate) message_id: Option<String>,
+    #[serde(default)]
+    pub(crate) trace_id: Option<String>,
+    #[serde(default)]
+    pub(crate) require_dkim: bool,
+    #[serde(default)]
+    pub(crate) is_cover: bool,
+}
+
+impl Zeroize for DeferredItemMeta {
+    fn zeroize(&mut self) {
+        if let Some(ref mut id) = self.message_id {
+            zeroize_with_fence(id);
+        }
+        if let Some(ref mut trace) = self.trace_id {
+            zeroize_with_fence(trace);
+        }
+        self.message_id = None;
+        self.trace_id = None;
+        self.require_dkim = false;
+        self.is_cover = false;
+    }
+}
+
 #[derive(Serialize, Deserialize, Zeroize)]
 pub(crate) struct DeferredEnvelopePlain {
     pub(crate) mail_from: String,
     pub(crate) rcpt_to: String,
     pub(crate) sign_domain: String,
+    #[serde(default)]
+    pub(crate) meta: DeferredItemMeta,
 }
 
 /// Encrypted RAM deferral entry (HIGH-5 + MED-1 + MED-12).
@@ -224,6 +253,7 @@ pub(crate) struct PoppedDeferredItem {
     pub(crate) attempt: u8,
     pub(crate) needs_dkim_sign: bool,
     pub(crate) domain_tag: [u8; 16],
+    pub(crate) meta: DeferredItemMeta,
 }
 
 impl Zeroize for PoppedDeferredItem {
@@ -233,6 +263,7 @@ impl Zeroize for PoppedDeferredItem {
         zeroize_with_fence(&mut self.sign_domain);
         zeroize_with_fence(&mut *self.mime_bytes);
         zeroize_with_fence(&mut self.domain_tag);
+        self.meta.zeroize();
     }
 }
 
@@ -348,6 +379,7 @@ impl HttpRamDeferralRing {
         }))
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_with_shared_mime(
         &mut self,
@@ -359,6 +391,30 @@ impl HttpRamDeferralRing {
         delay: Duration,
         needs_dkim_sign: bool,
     ) -> Result<(), io::Error> {
+        self.push_with_shared_mime_meta(
+            mail_from,
+            rcpt_to,
+            sign_domain,
+            shared_mime,
+            attempt,
+            delay,
+            needs_dkim_sign,
+            DeferredItemMeta::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_with_shared_mime_meta(
+        &mut self,
+        mail_from: String,
+        rcpt_to: String,
+        sign_domain: String,
+        shared_mime: Arc<EncryptedDeferredMime>,
+        attempt: u8,
+        delay: Duration,
+        needs_dkim_sign: bool,
+        meta: DeferredItemMeta,
+    ) -> Result<(), io::Error> {
         if self.items.len() >= MAX_RAM_RING_CAPACITY {
             return Err(io::Error::other("RAM deferral ring at capacity"));
         }
@@ -367,6 +423,7 @@ impl HttpRamDeferralRing {
             mail_from,
             rcpt_to,
             sign_domain,
+            meta,
         };
         let mut env_json = Zeroizing::new(
             serde_json::to_vec(&env_plain)
@@ -424,7 +481,8 @@ impl HttpRamDeferralRing {
         Ok(())
     }
 
-    pub(crate) fn push(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_with_meta(
         &mut self,
         mail_from: String,
         rcpt_to: String,
@@ -432,10 +490,11 @@ impl HttpRamDeferralRing {
         mime: &[u8],
         attempt: u8,
         needs_dkim_sign: bool,
+        meta: DeferredItemMeta,
     ) -> Result<(), io::Error> {
         let delay = Self::delay_for_attempt(attempt);
         let shared_mime = self.encrypt_shared_mime(mime)?;
-        self.push_with_shared_mime(
+        self.push_with_shared_mime_meta(
             mail_from,
             rcpt_to,
             sign_domain,
@@ -443,6 +502,7 @@ impl HttpRamDeferralRing {
             attempt,
             delay,
             needs_dkim_sign,
+            meta,
         )
     }
 
@@ -533,6 +593,7 @@ impl HttpRamDeferralRing {
         let mail_from = std::mem::take(&mut env.mail_from);
         let rcpt_to = std::mem::take(&mut env.rcpt_to);
         let sign_domain = std::mem::take(&mut env.sign_domain);
+        let meta = std::mem::take(&mut env.meta);
         env.zeroize();
         let attempt = entry.attempt;
         let needs_dkim_sign = entry.needs_dkim_sign;
@@ -546,6 +607,7 @@ impl HttpRamDeferralRing {
             attempt,
             needs_dkim_sign,
             domain_tag,
+            meta,
         })
     }
 
@@ -572,9 +634,16 @@ pub use monarch::{
 pub(crate) use mta_sts::*;
 pub use mta_sts::{MtaStsMode, MtaStsPolicy, parse_mta_sts_policy_body, parse_mta_sts_txt_record};
 
+#[derive(Clone)]
+pub(crate) struct PhoenixWebhookConfig {
+    pub(crate) endpoint_url: String,
+    pub(crate) api_key: Zeroizing<String>,
+}
+
 pub struct PhoenixOutboundServer {
     pub mx_hostname: String,
     pub primary_domain: String,
+    dedicated_mode: bool,
     api_key_sha256: [u8; 32],
     hmac_verifier: HmacReplayVerifier,
     admin_api_key_sha256: Option<[u8; 32]>,
@@ -616,6 +685,7 @@ pub struct PhoenixOutboundServer {
     stealth_cover_last_enqueued: Mutex<Option<Instant>>,
     sealed_envelope_replay_cache:
         std::sync::Mutex<(std::collections::HashSet<String>, std::collections::VecDeque<String>)>,
+    phoenix_webhook: std::sync::RwLock<Option<PhoenixWebhookConfig>>,
 }
 
 #[derive(Debug, Clone)]
@@ -956,10 +1026,14 @@ impl PhoenixOutboundServer {
             &BASE64.encode(seal_key.xwing_public_key_bytes()),
             &BASE64.encode(seal_key.ed25519_public_key_bytes()),
         );
+        let mx_role = std::env::var("ELEKTRINE_MX_ROLE").ok();
+        let dedicated_mode = mx_role
+            .as_deref()
+            .is_some_and(|role| role.trim().eq_ignore_ascii_case("dedicated"));
         let attestation_identity =
             crate::attestation::OutboundAttestationIdentity::capture_with_seal_key(
                 cfg.mx_hostname.clone(),
-                std::env::var("ELEKTRINE_MX_ROLE").ok(),
+                mx_role,
                 Some(seal_key_sha256),
             )?;
 
@@ -1010,6 +1084,7 @@ impl PhoenixOutboundServer {
         let srv = Arc::new(Self {
             mx_hostname: cfg.mx_hostname,
             primary_domain: cfg.primary_domain.to_ascii_lowercase(),
+            dedicated_mode,
             api_key_sha256,
             hmac_verifier,
             admin_api_key_sha256,
@@ -1052,6 +1127,7 @@ impl PhoenixOutboundServer {
                 std::collections::HashSet::new(),
                 std::collections::VecDeque::new(),
             )),
+            phoenix_webhook: std::sync::RwLock::new(resolve_phoenix_webhook_from_env()),
         });
 
         Ok(srv)
@@ -1230,6 +1306,13 @@ impl PhoenixOutboundServer {
         Arc::new(inner)
     }
 
+    pub fn with_dedicated_mode(self: Arc<Self>, dedicated: bool) -> Arc<Self> {
+        let mut inner = Arc::try_unwrap(self)
+            .unwrap_or_else(|_| panic!("with_dedicated_mode requires unique Arc"));
+        inner.dedicated_mode = dedicated;
+        Arc::new(inner)
+    }
+
     /// Generates an RSA-2048 DKIM signing keypair strictly inside enclave RAM,
     /// seals it at rest under `dkim_seal_key` (if configured), loads it into
     /// memory, and returns only the loaded public metadata. The private key
@@ -1284,7 +1367,7 @@ impl PhoenixOutboundServer {
         // stay consistent while offloading blocking sync_all() disk I/O to
         // spawn_blocking outside dkim_keys.write().await.
         let _write_guard = self.dkim_write_mutex.lock().await;
-        if clean_domain.eq_ignore_ascii_case(&self.primary_domain) {
+        if !self.dedicated_mode && clean_domain.eq_ignore_ascii_case(&self.primary_domain) {
             let existing = {
                 let guard = self.dkim_keys.read().await;
                 guard.get(&clean_domain).cloned()
@@ -1340,7 +1423,7 @@ impl PhoenixOutboundServer {
 
     pub async fn delete_dkim_domain(&self, domain: &str) -> Result<bool, DkimDomainError> {
         let clean_domain = sanitize_domain_name(domain).map_err(DkimDomainError::Invalid)?;
-        if clean_domain.eq_ignore_ascii_case(&self.primary_domain) {
+        if !self.dedicated_mode && clean_domain.eq_ignore_ascii_case(&self.primary_domain) {
             return Err(DkimDomainError::Forbidden(
                 "cannot delete primary domain DKIM key".to_string(),
             ));
@@ -1494,7 +1577,7 @@ impl PhoenixOutboundServer {
         let mut ring = self.deferral_ring.lock().await;
         if let Ok(shared_mime) = ring.encrypt_shared_mime(&cover_mime)
             && ring
-                .push_with_shared_mime(
+                .push_with_shared_mime_meta(
                     self.stealth_cover.from_addr.clone(),
                     sink_addr.clone(),
                     sign_domain,
@@ -1502,6 +1585,10 @@ impl PhoenixOutboundServer {
                     0,
                     delay,
                     true,
+                    DeferredItemMeta {
+                        is_cover: true,
+                        ..Default::default()
+                    },
                 )
                 .is_ok()
         {
@@ -1567,7 +1654,11 @@ impl PhoenixOutboundServer {
                     // reflects post-hold delivery time rather than pre-hold submission.
                     let mut wire_mime = if item.needs_dkim_sign {
                         match srv
-                            .maybe_sign_dkim_in_ram(&item.sign_domain, &item.mime_bytes)
+                            .maybe_sign_dkim_in_ram_strict(
+                                &item.sign_domain,
+                                &item.mime_bytes,
+                                item.meta.require_dkim,
+                            )
                             .await
                         {
                             Ok(signed) => signed,
@@ -1575,13 +1666,17 @@ impl PhoenixOutboundServer {
                                 srv.metrics
                                     .deferral_dropped_total
                                     .fetch_add(1, Ordering::Relaxed);
-                                eprintln!(
-                                    "mta-outbound warning: {}",
-                                    format_sanitized_delivery_warning(
-                                        "dropping deferred message (post-hold DKIM sign failed)",
-                                        &DispatcherError::DkimSign(err_msg)
-                                    )
+                                let warning = format_sanitized_delivery_warning(
+                                    "dropping deferred message (post-hold DKIM sign failed)",
+                                    &DispatcherError::DkimSign(err_msg),
                                 );
+                                eprintln!("mta-outbound warning: {warning}");
+                                srv.report_deferred_provider_event(
+                                    "bounced",
+                                    &item,
+                                    Some("550 post-hold DKIM signing failed"),
+                                )
+                                .await;
                                 zeroize_with_fence(&mut *item.mime_bytes);
                                 return;
                             }
@@ -1600,7 +1695,10 @@ impl PhoenixOutboundServer {
                         )
                         .await
                     {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            srv.report_deferred_provider_event("delivered", &item, None)
+                                .await;
+                        }
                         Err(DispatcherError::RemoteTempDeferral4xx(reason))
                             if item.attempt < MAX_RAM_DEFERRAL_RETRIES =>
                         {
@@ -1608,14 +1706,16 @@ impl PhoenixOutboundServer {
                             let mail_from = std::mem::take(&mut item.mail_from);
                             let rcpt_to = std::mem::take(&mut item.rcpt_to);
                             let sign_domain = std::mem::take(&mut item.sign_domain);
+                            let meta = item.meta.clone();
                             if ring
-                                .push(
-                                    mail_from,
-                                    rcpt_to,
-                                    sign_domain,
+                                .push_with_meta(
+                                    mail_from.clone(),
+                                    rcpt_to.clone(),
+                                    sign_domain.clone(),
                                     &wire_mime,
                                     item.attempt + 1,
                                     false,
+                                    meta,
                                 )
                                 .is_ok()
                             {
@@ -1631,6 +1731,9 @@ impl PhoenixOutboundServer {
                                     )
                                 );
                             } else {
+                                item.mail_from = mail_from;
+                                item.rcpt_to = rcpt_to;
+                                item.sign_domain = sign_domain;
                                 srv.metrics
                                     .deferral_dropped_total
                                     .fetch_add(1, Ordering::Relaxed);
@@ -1642,12 +1745,19 @@ impl PhoenixOutboundServer {
                                         &DispatcherError::RemoteTempDeferral4xx(String::new())
                                     )
                                 );
+                                srv.report_deferred_provider_event(
+                                    "bounced",
+                                    &item,
+                                    Some("451 deferred retry ring full"),
+                                )
+                                .await;
                             }
                         }
                         Err(err) => {
                             srv.metrics
                                 .deferral_dropped_total
                                 .fetch_add(1, Ordering::Relaxed);
+                            let reason = format_sanitized_provider_bounce_reason(&err);
                             eprintln!(
                                 "mta-outbound warning: {}",
                                 format_sanitized_delivery_warning(
@@ -1658,6 +1768,8 @@ impl PhoenixOutboundServer {
                                     &err
                                 )
                             );
+                            srv.report_deferred_provider_event("bounced", &item, Some(&reason))
+                                .await;
                         }
                     }
                     zeroize_with_fence(&mut *wire_mime);
@@ -1969,16 +2081,51 @@ impl PhoenixOutboundServer {
                 .map_err(|e| (400, e))?
         };
 
+        let require_dkim = req.require_dkim;
+        let delivery_trace_id = req
+            .headers
+            .as_ref()
+            .and_then(|hdrs| {
+                hdrs.iter().find_map(|(k, v)| {
+                    if k.eq_ignore_ascii_case("x-elektrine-delivery-trace") {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .or_else(|| extract_header_value(&mime_bytes, "x-elektrine-delivery-trace"));
+        let deferred_meta = DeferredItemMeta {
+            message_id: Some(message_id.clone()),
+            trace_id: delivery_trace_id,
+            require_dkim,
+            is_cover: false,
+        };
+
         // MED-1: When min_delay_ms > 0 or Stealth Send is enabled, defer DKIM signing
         // until release from the RAM hold ring so `DKIM-Signature: t=` reflects post-hold
         // batch release time rather than leaking the exact pre-hold click second.
         let mut scan_and_send_mime = if defer_in_ram {
+            if require_dkim && !self.has_dkim_key_for_domain(&sign_domain).await {
+                zeroize_with_fence(&mut *mime_bytes);
+                return Err((503, format!("DKIM signing key not loaded for {sign_domain}")));
+            }
             std::mem::replace(&mut mime_bytes, Zeroizing::new(Vec::new()))
         } else {
             let signed = self
-                .maybe_sign_dkim_in_ram(&sign_domain, &mime_bytes)
+                .maybe_sign_dkim_in_ram_strict(&sign_domain, &mime_bytes, require_dkim)
                 .await
-                .map_err(|e| (500, e))?;
+                .map_err(|e| {
+                    let status = if e.contains("DKIM signing key not loaded") {
+                        503
+                    } else {
+                        500
+                    };
+                    (status, e)
+                })?;
             zeroize_with_fence(&mut *mime_bytes);
             signed
         };
@@ -2009,7 +2156,7 @@ impl PhoenixOutboundServer {
                                 last_err = Some(format!("invalid recipient address: {rcpt}"));
                                 continue;
                             }
-                            match ring.push_with_shared_mime(
+                            match ring.push_with_shared_mime_meta(
                                 envelope_from.clone(),
                                 rcpt.clone(),
                                 sign_domain.clone(),
@@ -2017,6 +2164,7 @@ impl PhoenixOutboundServer {
                                 0,
                                 hold_delay,
                                 true,
+                                deferred_meta.clone(),
                             ) {
                                 Ok(()) => queued += 1,
                                 Err(e) => last_err = Some(e.to_string()),
@@ -2097,7 +2245,7 @@ impl PhoenixOutboundServer {
                 match shared_res {
                     Ok(shared) => {
                         for rcpt in rcpts {
-                            match ring.push_with_shared_mime(
+                            match ring.push_with_shared_mime_meta(
                                 envelope_from.clone(),
                                 rcpt,
                                 sign_domain.clone(),
@@ -2105,6 +2253,7 @@ impl PhoenixOutboundServer {
                                 0,
                                 Duration::from_secs(1),
                                 false,
+                                deferred_meta.clone(),
                             ) {
                                 Ok(()) => {
                                     deferred_now += 1;
@@ -2162,7 +2311,7 @@ impl PhoenixOutboundServer {
                         };
                         let delay = HttpRamDeferralRing::delay_for_attempt(1);
                         let push_res = shared_res.and_then(|shared| {
-                            ring.push_with_shared_mime(
+                            ring.push_with_shared_mime_meta(
                                 envelope_from.clone(),
                                 rcpt,
                                 sign_domain.clone(),
@@ -2170,6 +2319,7 @@ impl PhoenixOutboundServer {
                                 1,
                                 delay,
                                 false,
+                                deferred_meta.clone(),
                             )
                         });
                         match push_res {
@@ -2234,10 +2384,27 @@ impl PhoenixOutboundServer {
         })
     }
 
+    pub(crate) async fn has_dkim_key_for_domain(&self, sender_domain: &str) -> bool {
+        let domain_key = sender_domain.to_ascii_lowercase();
+        let guard = self.dkim_keys.read().await;
+        guard.contains_key(&domain_key)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn maybe_sign_dkim_in_ram(
         &self,
         sender_domain: &str,
         unsigned_mime: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        self.maybe_sign_dkim_in_ram_strict(sender_domain, unsigned_mime, false)
+            .await
+    }
+
+    pub(crate) async fn maybe_sign_dkim_in_ram_strict(
+        &self,
+        sender_domain: &str,
+        unsigned_mime: &[u8],
+        require_dkim: bool,
     ) -> Result<Zeroizing<Vec<u8>>, String> {
         let stripped_mime = strip_dkim_signatures_for_domain_in_ram(unsigned_mime, sender_domain);
         let domain_key = sender_domain.to_ascii_lowercase();
@@ -2252,6 +2419,9 @@ impl PhoenixOutboundServer {
             };
 
             let Some(dkim) = dkim_key else {
+                if require_dkim {
+                    return Err(format!("DKIM signing key not loaded for {domain_key}"));
+                }
                 return Ok(owned_mime);
             };
 
@@ -3149,6 +3319,272 @@ pub(crate) async fn probe_mx_negative_ad_bit(
         return resp.metadata.authentic_data;
     }
     false
+}
+
+fn resolve_phoenix_webhook_from_env() -> Option<PhoenixWebhookConfig> {
+    let base_url = std::env::var("PHOENIX_BASE_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("MTA_WEBHOOK_URL")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(|u| {
+                    if let Some((prefix, _)) = u.split_once("/api/mta/") {
+                        prefix.trim_end_matches('/').to_string()
+                    } else {
+                        u.trim_end_matches('/').to_string()
+                    }
+                })
+        })?;
+    let api_key = ["PHOENIX_API_KEY", "MTA_INBOUND_API_KEY", "MTA_API_KEY"]
+        .into_iter()
+        .find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })?;
+    let endpoint_url = if base_url.ends_with("/api/mta/provider-event") {
+        base_url
+    } else {
+        format!("{base_url}/api/mta/provider-event")
+    };
+    Some(PhoenixWebhookConfig {
+        endpoint_url,
+        api_key: Zeroizing::new(api_key),
+    })
+}
+
+fn format_sanitized_provider_bounce_reason(err: &DispatcherError) -> String {
+    match err {
+        DispatcherError::RemoteHardBounce5xx(_) => {
+            "550 remote MTA rejected message permanently".into()
+        }
+        DispatcherError::RemoteTempDeferral4xx(_) => {
+            "451 remote MTA temporary deferral retries exhausted".into()
+        }
+        DispatcherError::MissingDkimDomain(_) | DispatcherError::DkimSign(_) => {
+            "550 DKIM signing failed".into()
+        }
+        DispatcherError::DnsResolution(_) => "451 recipient DNS resolution failed".into(),
+        DispatcherError::DaneTls(_) => "451 remote MTA TLS/DANE handshake failed".into(),
+        DispatcherError::Io(_) => "451 remote MTA connection failed".into(),
+        DispatcherError::Crypto(_) => "550 outbound cryptographic error".into(),
+    }
+}
+
+fn parse_webhook_endpoint_url(raw: &str) -> Option<(bool, String, u16, String)> {
+    let trimmed = raw.trim();
+    let (use_tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/api/mta/provider-event"),
+    };
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let h = &authority[1..close];
+        let p = authority[close + 1..]
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(if use_tls { 443 } else { 80 });
+        (h.to_string(), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str.parse::<u16>().ok()?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), if use_tls { 443 } else { 80 })
+    };
+    if host.is_empty() || host.contains('\r') || host.contains('\n') {
+        return None;
+    }
+    Some((use_tls, host, port, path.to_string()))
+}
+
+fn build_signed_provider_event_http_request(
+    host: &str,
+    port: u16,
+    use_tls: bool,
+    path: &str,
+    api_key: &str,
+    body_bytes: &[u8],
+) -> Result<Vec<u8>, io::Error> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut nonce_raw = [0u8; 16];
+    getrandom::fill(&mut nonce_raw)
+        .map_err(|_| io::Error::other("CSPRNG failure generating webhook nonce"))?;
+    let nonce_hex = HEXLOWER.encode(&nonce_raw);
+    let prefix = format!("POST\n{path}\n{ts}\n{nonce_hex}\n");
+    let mut signing_input = Vec::with_capacity(prefix.len() + body_bytes.len());
+    signing_input.extend_from_slice(prefix.as_bytes());
+    signing_input.extend_from_slice(body_bytes);
+    let sig = hmac_sha256_bytes(api_key.trim().as_bytes(), &signing_input);
+    let sig_hex = HEXLOWER.encode(&sig);
+
+    let host_header = if (use_tls && port == 443) || (!use_tls && port == 80) {
+        host.to_string()
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let head = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Authorization: Bearer {}\r\n\
+         X-Elektrine-Timestamp: {ts}\r\n\
+         X-Elektrine-Nonce: {nonce_hex}\r\n\
+         X-Elektrine-Signature: {sig_hex}\r\n\
+         Connection: close\r\n\r\n",
+        body_bytes.len(),
+        api_key.trim()
+    );
+    let mut wire = Vec::with_capacity(head.len() + body_bytes.len());
+    wire.extend_from_slice(head.as_bytes());
+    wire.extend_from_slice(body_bytes);
+    Ok(wire)
+}
+
+async fn post_signed_phoenix_provider_event(
+    cfg: &PhoenixWebhookConfig,
+    payload: &JsonValue,
+) -> Result<u16, String> {
+    let (use_tls, host, port, path) = parse_webhook_endpoint_url(&cfg.endpoint_url)
+        .ok_or_else(|| "invalid Phoenix webhook URL".to_string())?;
+    let body_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let wire = build_signed_provider_event_http_request(
+        &host,
+        port,
+        use_tls,
+        &path,
+        &cfg.api_key,
+        &body_bytes,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let timeout = Duration::from_secs(8);
+    let tcp = tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port)))
+        .await
+        .map_err(|_| "Phoenix webhook connect timeout".to_string())?
+        .map_err(|e| format!("Phoenix webhook connect failed: {e}"))?;
+
+    let mut resp_buf = vec![0u8; 1024];
+    let n = if use_tls {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg = RustlsClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let server_name = ServerName::try_from(host.clone())
+            .map_err(|_| "invalid TLS server name for Phoenix webhook".to_string())?;
+        let mut tls = tokio::time::timeout(timeout, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| "Phoenix webhook TLS timeout".to_string())?
+            .map_err(|e| format!("Phoenix webhook TLS failed: {e}"))?;
+        tokio::time::timeout(timeout, tls.write_all(&wire))
+            .await
+            .map_err(|_| "Phoenix webhook write timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        let _ = tls.flush().await;
+        tokio::time::timeout(timeout, tls.read(&mut resp_buf))
+            .await
+            .map_err(|_| "Phoenix webhook read timeout".to_string())?
+            .map_err(|e| e.to_string())?
+    } else {
+        let mut tcp = tcp;
+        tokio::time::timeout(timeout, tcp.write_all(&wire))
+            .await
+            .map_err(|_| "Phoenix webhook write timeout".to_string())?
+            .map_err(|e| e.to_string())?;
+        let _ = tcp.flush().await;
+        tokio::time::timeout(timeout, tcp.read(&mut resp_buf))
+            .await
+            .map_err(|_| "Phoenix webhook read timeout".to_string())?
+            .map_err(|e| e.to_string())?
+    };
+
+    let head_line = String::from_utf8_lossy(&resp_buf[..n]);
+    let status = head_line
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok(status)
+}
+
+impl PhoenixOutboundServer {
+    #[cfg(test)]
+    pub(crate) fn set_phoenix_webhook_for_test(&self, endpoint_url: String, api_key: String) {
+        let mut guard = self
+            .phoenix_webhook
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(PhoenixWebhookConfig {
+            endpoint_url,
+            api_key: Zeroizing::new(api_key),
+        });
+    }
+
+    pub(crate) async fn report_deferred_provider_event(
+        &self,
+        event: &str,
+        item: &PoppedDeferredItem,
+        reason: Option<&str>,
+    ) {
+        if item.meta.is_cover || item.rcpt_to.trim().is_empty() {
+            return;
+        }
+        if item.meta.message_id.is_none() && item.meta.trace_id.is_none() {
+            return;
+        }
+        let webhook_cfg = {
+            let guard = self
+                .phoenix_webhook
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(cfg) = webhook_cfg else {
+            return;
+        };
+
+        let mut payload = JsonMap::new();
+        payload.insert("event".into(), json!(event));
+        payload.insert("recipient".into(), json!(item.rcpt_to));
+        if !item.sign_domain.trim().is_empty() {
+            payload.insert("sender_domain".into(), json!(item.sign_domain));
+        }
+        if let Some(ref mid) = item.meta.message_id {
+            payload.insert("message_id".into(), json!(mid));
+        }
+        if let Some(ref tid) = item.meta.trace_id {
+            payload.insert("trace_id".into(), json!(tid));
+        }
+        if let Some(r) = reason {
+            payload.insert("reason".into(), json!(r));
+        }
+
+        if let Err(err) = post_signed_phoenix_provider_event(&cfg, &JsonValue::Object(payload)).await
+        {
+            eprintln!("mta-outbound warning: provider-event webhook failed: {err}");
+        }
+    }
 }
 
 #[cfg(test)]

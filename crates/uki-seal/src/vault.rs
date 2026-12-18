@@ -41,6 +41,7 @@ const DOMAIN_TAG_SECRETS: u8 = 1;
 const DOMAIN_TAG_CADDY_CACHE: u8 = 2;
 const DOMAIN_TAG_KT_WITNESS_STATE: u8 = 3;
 const DOMAIN_TAG_NODE_APPS_STATE: u8 = 4;
+const DOMAIN_TAG_MTA_STATE: u8 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultDomain {
@@ -48,6 +49,7 @@ pub enum VaultDomain {
     CaddyCache,
     KtWitnessState,
     NodeAppsState,
+    MtaState,
 }
 
 impl VaultDomain {
@@ -57,8 +59,9 @@ impl VaultDomain {
             "caddy-cache" | "caddy" => Ok(Self::CaddyCache),
             "kt-witness-state" | "kt-witness" => Ok(Self::KtWitnessState),
             "node-apps-state" | "node-apps" => Ok(Self::NodeAppsState),
+            "mta-state" | "mta" => Ok(Self::MtaState),
             other => Err(format!(
-                "unsupported vault domain '{other}' (expected secrets, caddy-cache, kt-witness-state, or node-apps-state)"
+                "unsupported vault domain '{other}' (expected secrets, caddy-cache, kt-witness-state, node-apps-state, or mta-state)"
             )),
         }
     }
@@ -69,6 +72,7 @@ impl VaultDomain {
             Self::CaddyCache => "caddy-cache",
             Self::KtWitnessState => "kt-witness-state",
             Self::NodeAppsState => "node-apps-state",
+            Self::MtaState => "mta-state",
         }
     }
 
@@ -78,6 +82,7 @@ impl VaultDomain {
             Self::CaddyCache => DOMAIN_TAG_CADDY_CACHE,
             Self::KtWitnessState => DOMAIN_TAG_KT_WITNESS_STATE,
             Self::NodeAppsState => DOMAIN_TAG_NODE_APPS_STATE,
+            Self::MtaState => DOMAIN_TAG_MTA_STATE,
         }
     }
 
@@ -87,6 +92,7 @@ impl VaultDomain {
             Self::CaddyCache => b"elektrine-uki-seal-v2:domain:caddy-cache\0",
             Self::KtWitnessState => b"elektrine-uki-seal-v2:domain:kt-witness-state\0",
             Self::NodeAppsState => b"elektrine-uki-seal-v2:domain:node-apps-state\0",
+            Self::MtaState => b"elektrine-uki-seal-v2:domain:mta-state\0",
         }
     }
 
@@ -103,6 +109,10 @@ impl VaultDomain {
             Self::CaddyCache => rel.starts_with("run/caddy/"),
             Self::KtWitnessState => rel.starts_with("var/lib/kt-witness/"),
             Self::NodeAppsState => rel.starts_with("var/lib/elektrine-node-apps/"),
+            Self::MtaState => {
+                rel.starts_with("run/elektrine/mta-state/")
+                    || rel.starts_with("var/lib/elektrine/dkim/")
+            }
         }
     }
 }
@@ -150,6 +160,7 @@ pub const SUBTREE_ALLOWLIST: &[&str] = &[
     "var/lib/kt-witness/",
     "var/lib/elektrine-node-apps/",
     "run/caddy/",
+    "run/elektrine/mta-state/",
 ];
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]

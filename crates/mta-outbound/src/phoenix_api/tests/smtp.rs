@@ -2391,3 +2391,147 @@ async fn builtin_mta_filter_rejects_outbound_executable() {
     assert_eq!(err.0, 422);
     assert!(err.1.contains("spam filter"));
 }
+
+#[tokio::test]
+async fn require_dkim_fails_closed_when_domain_key_is_missing() {
+    let cfg = base_test_outbound_cfg("require-dkim-key");
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+
+    // Immediate send with require_dkim=true fails with 503 instead of sending unsigned
+    let err = srv
+        .handle_send_payload_outcome(Zeroizing::new(
+            json!({
+                "from": "alice@missing-dkim.example",
+                "to": ["bob@example.net"],
+                "subject": "Enclave DKIM required",
+                "text_body": "Must not send unsigned",
+                "require_dkim": true
+            })
+            .to_string()
+            .into_bytes(),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, 503);
+    assert!(err.1.contains("DKIM signing key not loaded"));
+
+    // Stealth deferred send with require_dkim=true also fails closed before queuing
+    let stealth_err = srv
+        .handle_send_payload_outcome(Zeroizing::new(
+            json!({
+                "from": "alice@missing-dkim.example",
+                "to": ["bob@example.net"],
+                "subject": "Stealth enclave DKIM",
+                "text_body": "Must not queue without key",
+                "stealth_send": true,
+                "require_dkim": true
+            })
+            .to_string()
+            .into_bytes(),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(stealth_err.0, 503);
+}
+
+#[tokio::test]
+async fn deferred_drop_posts_hmac_signed_provider_event_and_skips_cover_traffic() {
+    let webhook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let webhook_addr = webhook_listener.local_addr().unwrap();
+    let webhook_secret = "phoenix-webhook-secret-test";
+
+    let captured = tokio::spawn(async move {
+        let (mut sock, _) = webhook_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+            .await;
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    });
+
+    let cfg = base_test_outbound_cfg("outbound-api-key");
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+    srv.set_phoenix_webhook_for_test(
+        format!("http://{webhook_addr}/api/mta/provider-event"),
+        webhook_secret.to_string(),
+    );
+
+    {
+        let mut ring = srv.deferral_ring.lock().await;
+        let cover_mime = ring
+            .encrypt_shared_mime(b"Subject: Cover\r\n\r\ncover\r\n")
+            .unwrap();
+        ring.push_with_shared_mime_meta(
+            "cover@elektrine.com".to_string(),
+            "sink@missing-dkim.example".to_string(),
+            "missing-dkim.example".to_string(),
+            cover_mime,
+            0,
+            Duration::ZERO,
+            true,
+            DeferredItemMeta {
+                message_id: Some("<cover@elektrine.com>".to_string()),
+                trace_id: Some("trace-cover".to_string()),
+                require_dkim: true,
+                is_cover: true,
+            },
+        )
+        .unwrap();
+
+        let real_mime = ring
+            .encrypt_shared_mime(b"Subject: Real\r\n\r\nhello\r\n")
+            .unwrap();
+        ring.push_with_shared_mime_meta(
+            "alice@custom.example".to_string(),
+            "bob@external.org".to_string(),
+            "custom.example".to_string(),
+            real_mime,
+            0,
+            Duration::ZERO,
+            true,
+            DeferredItemMeta {
+                message_id: Some("<real-123@custom.example>".to_string()),
+                trace_id: Some("trace-real-123".to_string()),
+                require_dkim: true,
+                is_cover: false,
+            },
+        )
+        .unwrap();
+    }
+
+    srv.drain_due_deferrals().await;
+
+    let raw_req = tokio::time::timeout(Duration::from_secs(5), captured)
+        .await
+        .expect("webhook must arrive")
+        .unwrap();
+    let (headers_part, body_part) = raw_req.split_once("\r\n\r\n").unwrap();
+    assert!(headers_part.starts_with("POST /api/mta/provider-event HTTP/1.1\r\n"));
+    assert!(headers_part.contains(&format!("Authorization: Bearer {webhook_secret}")));
+
+    let ts = headers_part
+        .lines()
+        .find_map(|l| l.strip_prefix("X-Elektrine-Timestamp: "))
+        .expect("timestamp header");
+    let nonce = headers_part
+        .lines()
+        .find_map(|l| l.strip_prefix("X-Elektrine-Nonce: "))
+        .expect("nonce header");
+    let sig = headers_part
+        .lines()
+        .find_map(|l| l.strip_prefix("X-Elektrine-Signature: "))
+        .expect("signature header");
+
+    let mut signing_input = format!("POST\n/api/mta/provider-event\n{ts}\n{nonce}\n").into_bytes();
+    signing_input.extend_from_slice(body_part.as_bytes());
+    let expected_sig = HEXLOWER.encode(&hmac_sha256_bytes(webhook_secret.as_bytes(), &signing_input));
+    assert_eq!(sig, expected_sig);
+
+    let payload: JsonValue = serde_json::from_str(body_part).unwrap();
+    assert_eq!(payload["event"], "bounced");
+    assert_eq!(payload["recipient"], "bob@external.org");
+    assert_eq!(payload["sender_domain"], "custom.example");
+    assert_eq!(payload["message_id"], "<real-123@custom.example>");
+    assert_eq!(payload["trace_id"], "trace-real-123");
+}

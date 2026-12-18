@@ -63,6 +63,8 @@ pub(crate) struct SendApiRequest {
     #[serde(default)]
     pub(crate) stealth_window_ms: Option<u64>,
     #[serde(default)]
+    pub(crate) require_dkim: bool,
+    #[serde(default)]
     pub(crate) attachments: Vec<SendApiAttachment>,
 }
 

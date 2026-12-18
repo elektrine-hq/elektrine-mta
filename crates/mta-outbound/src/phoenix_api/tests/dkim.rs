@@ -829,3 +829,82 @@ async fn enclave_generate_dkim_endpoint_seals_at_rest_reloads_and_omits_private_
 
     let _ = fs::remove_dir_all(&tmp_dkim);
 }
+
+#[tokio::test]
+async fn dedicated_mode_allows_enclave_rotation_and_delete_of_primary_domain_dkim() {
+    let tmp_dkim = std::env::temp_dir().join(format!(
+        "elektrine-dkim-dedicated-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dkim);
+
+    let mut cfg = base_test_outbound_cfg("dedicated-dkim-key");
+    cfg.primary_domain = "owner.example".into();
+    cfg.dkim_dir = Some(tmp_dkim.clone());
+    let srv = PhoenixOutboundServer::new(cfg)
+        .unwrap()
+        .with_dedicated_mode(true);
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let srv_clone = Arc::clone(&srv);
+    tokio::spawn(async move {
+        let _ = srv_clone.serve_http(http_listener).await;
+    });
+
+    // Seed an initial synced DKIM key for the dedicated node's custom domain.
+    let rsa_pem_1 = generate_test_rsa_pem();
+    let put_1 = json!({"selector": "default", "private_key": rsa_pem_1}).to_string();
+    let (code, _) = raw_http_call(
+        http_addr,
+        "PUT",
+        "/api/v1/dkim/domains/owner.example",
+        Some("dedicated-dkim-key"),
+        Some(&put_1),
+    )
+    .await;
+    assert_eq!(code, 200);
+
+    // Enclave rotation on the dedicated node's primary domain must succeed.
+    let gen_body = json!({"selector": "tee42"}).to_string();
+    let (code, body) = raw_http_call(
+        http_addr,
+        "POST",
+        "/api/v1/dkim/domains/owner.example/generate",
+        Some("dedicated-dkim-key"),
+        Some(&gen_body),
+    )
+    .await;
+    assert_eq!(code, 200, "unexpected generate response: {body}");
+    let parsed: JsonValue = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(parsed["domain"], json!("owner.example"));
+    assert_eq!(parsed["selector"], json!("tee42"));
+    assert_eq!(parsed["enclave_generated"], json!(true));
+    assert!(parsed.get("private_key").is_none());
+
+    // Subsequent PUT rotation and DELETE must also work on dedicated nodes.
+    let rsa_pem_2 = generate_test_rsa_pem();
+    let put_2 = json!({"selector": "rot2", "private_key": rsa_pem_2}).to_string();
+    let (code, _) = raw_http_call(
+        http_addr,
+        "PUT",
+        "/api/v1/dkim/domains/owner.example",
+        Some("dedicated-dkim-key"),
+        Some(&put_2),
+    )
+    .await;
+    assert_eq!(code, 200);
+
+    let (code, _) = raw_http_call(
+        http_addr,
+        "DELETE",
+        "/api/v1/dkim/domains/owner.example",
+        Some("dedicated-dkim-key"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+
+    let _ = fs::remove_dir_all(&tmp_dkim);
+}

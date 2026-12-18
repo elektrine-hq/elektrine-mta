@@ -40,8 +40,8 @@ fn usage() -> &'static str {
   uki-seal check-hardware
   uki-seal raw-probe --device <dev>
   uki-seal raw-init --device <dev> [--force]
-  uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>] [--seq-file <path>] [--wrap-key-env <env_file>]
-  uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state>] [--min-seq <u64>] [--seq-file <path>] [--wrap-key-env <env_file>]
+  uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>] [--seq-file <path>] [--wrap-key-env <env_file>]
+  uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>] [--min-seq <u64>] [--seq-file <path>] [--wrap-key-env <env_file>]
   uki-seal raw-meta-get --device <dev> [--out-network-dir <dir>]
   uki-seal raw-meta-set --device <dev> [--node-id <id>] [--network-dir <dir>]
   uki-seal bootstrap-listen --node-id <id> --bootstrap-pubkey <path> --out-vault <vault_path> --dest-dir <dir> [--listen [::]:8449] [--timeout-secs 300]
