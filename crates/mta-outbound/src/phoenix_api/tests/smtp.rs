@@ -2508,6 +2508,7 @@ async fn deferred_drop_posts_hmac_signed_provider_event_and_skips_cover_traffic(
         .unwrap();
     let (headers_part, body_part) = raw_req.split_once("\r\n\r\n").unwrap();
     assert!(headers_part.starts_with("POST /api/mta/provider-event HTTP/1.1\r\n"));
+    assert!(headers_part.contains(&format!("X-API-Key: {webhook_secret}")));
     assert!(headers_part.contains(&format!("Authorization: Bearer {webhook_secret}")));
 
     let ts = headers_part

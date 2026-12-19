@@ -3440,18 +3440,19 @@ fn build_signed_provider_event_http_request(
         format!("{host}:{port}")
     };
 
+    let trimmed_key = api_key.trim();
     let head = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
-         Authorization: Bearer {}\r\n\
+         X-API-Key: {trimmed_key}\r\n\
+         Authorization: Bearer {trimmed_key}\r\n\
          X-Elektrine-Timestamp: {ts}\r\n\
          X-Elektrine-Nonce: {nonce_hex}\r\n\
          X-Elektrine-Signature: {sig_hex}\r\n\
          Connection: close\r\n\r\n",
-        body_bytes.len(),
-        api_key.trim()
+        body_bytes.len()
     );
     let mut wire = Vec::with_capacity(head.len() + body_bytes.len());
     wire.extend_from_slice(head.as_bytes());
@@ -3580,9 +3581,16 @@ impl PhoenixOutboundServer {
             payload.insert("reason".into(), json!(r));
         }
 
-        if let Err(err) = post_signed_phoenix_provider_event(&cfg, &JsonValue::Object(payload)).await
-        {
-            eprintln!("mta-outbound warning: provider-event webhook failed: {err}");
+        match post_signed_phoenix_provider_event(&cfg, &JsonValue::Object(payload)).await {
+            Ok(status) if (200..300).contains(&status) => {}
+            Ok(status) => {
+                eprintln!(
+                    "mta-outbound warning: provider-event webhook returned HTTP {status}"
+                );
+            }
+            Err(err) => {
+                eprintln!("mta-outbound warning: provider-event webhook failed: {err}");
+            }
         }
     }
 }
