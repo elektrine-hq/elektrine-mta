@@ -435,21 +435,21 @@ impl AtomineEdgeGate {
     font-family: 'Geist';
     font-weight: 100 900;
     font-style: normal;
-    font-display: swap;
+    font-display: block;
     src: url('{asset_base}/__atomine_gate/fonts/Geist-latin.woff2') format('woff2');
   }}
   @font-face {{
     font-family: 'Geist Mono';
     font-weight: 100 900;
     font-style: normal;
-    font-display: swap;
+    font-display: block;
     src: url('{asset_base}/__atomine_gate/fonts/GeistMono-latin.woff2') format('woff2');
   }}
   @font-face {{
     font-family: 'Geist Pixel';
     font-weight: 400;
     font-style: normal;
-    font-display: swap;
+    font-display: block;
     src: url('{asset_base}/__atomine_gate/fonts/GeistPixel-latin.woff2') format('woff2');
   }}
   html[data-theme="dark"] {{
@@ -481,17 +481,20 @@ impl AtomineEdgeGate {
     --art-filter: none;
   }}
   * {{ box-sizing: border-box; }}
+  html {{ overflow-x: hidden; }}
   body {{
-    min-height: 100dvh;
+    min-height: 100vh;
+    min-height: 100svh;
     margin: 0;
     background: var(--color-base-100);
     color: var(--color-base-content);
     font-family: 'Geist', ui-sans-serif, system-ui, -apple-system, sans-serif;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     place-items: center;
     padding: 1.5rem 1.25rem;
   }}
-  .wrap {{ width: min(27rem, 100%); }}
+  .wrap {{ width: 100%; max-width: 27rem; }}
   main {{
     position: relative;
     overflow: hidden;
@@ -579,12 +582,15 @@ impl AtomineEdgeGate {
     align-items: center;
     justify-content: space-between;
     gap: .75rem;
+    height: 1.75rem;
     margin-bottom: .5rem;
   }}
   .brand {{
     display: inline-flex;
     align-items: center;
     gap: .45rem;
+    flex: 0 0 auto;
+    white-space: nowrap;
     color: color-mix(in srgb, var(--color-base-content) 65%, transparent);
   }}
   .brand svg {{ width: 1.05rem; height: auto; display: block; }}
@@ -592,9 +598,10 @@ impl AtomineEdgeGate {
   h1 {{
     margin: 0;
     font-family: 'Geist Pixel', 'Geist Mono', ui-monospace, monospace;
-    font-size: 1.5rem;
+    font-size: clamp(1.25rem, 6.2vw, 1.5rem);
     font-weight: 400;
     line-height: 1.15;
+    white-space: nowrap;
   }}
   .lead, noscript p, label {{
     margin: .45rem 0 0;
@@ -602,15 +609,18 @@ impl AtomineEdgeGate {
     font-size: .875rem;
     line-height: 1.55;
   }}
+  .lead {{ min-height: 2.75rem; }}
   label {{ display: block; }}
   form {{ margin-top: 1.1rem; }}
   .status-line {{
     display: flex;
     align-items: center;
     gap: .75rem;
-    padding: .7rem .875rem;
+    height: 2.75rem;
+    padding: 0 .875rem;
     border: 1px solid var(--color-base-300);
     background: var(--color-base-100);
+    overflow: hidden;
   }}
   .blocks {{ display: inline-flex; gap: 3px; flex-shrink: 0; }}
   .blocks i {{
@@ -637,10 +647,15 @@ impl AtomineEdgeGate {
   }}
   .status {{
     margin: 0;
+    min-width: 0;
+    flex: 1 1 auto;
     font-family: 'Geist Mono', ui-monospace, monospace;
     font-size: .8125rem;
     font-variant-numeric: tabular-nums;
     line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     color: color-mix(in srgb, var(--color-base-content) 82%, transparent);
   }}
   form[data-state="error"] .status {{ color: var(--color-error); }}

@@ -2113,7 +2113,7 @@ pub fn canonical_json(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Object(map) => {
             let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            entries.sort_by_key(|(a, _)| *a);
             let mut out = String::from("{");
             for (idx, (k, v)) in entries.into_iter().enumerate() {
                 if idx > 0 {

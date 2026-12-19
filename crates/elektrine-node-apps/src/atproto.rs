@@ -340,12 +340,15 @@ pub fn encode_bsky_post_record(text: &str, created_at: &str) -> (Vec<u8>, Vec<u8
     (cid, bytes)
 }
 
+/// A content-addressed CAR block: `(cid_bytes, block_bytes)`.
+pub type CarBlock = (Vec<u8>, Vec<u8>);
+
 /// Builds a spec-compliant ATProto Merkle Search Tree (fanout=4, SHA-256 2-bit
 /// leading-zero heights, uniform leaf depth, and per-node prefix compression)
 /// and returns `(mst_root_cid, mst_blocks, record_blocks)`.
 pub fn build_mst_tree(
     records: &[(String, String, String)], // (rkey, text, created_at_rfc3339)
-) -> (Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<(Vec<u8>, Vec<u8>)>) {
+) -> (Vec<u8>, Vec<CarBlock>, Vec<CarBlock>) {
     let mut sorted_records: Vec<(String, Vec<u8>, Vec<u8>)> = records
         .iter()
         .map(|(rkey, text, created_at)| {

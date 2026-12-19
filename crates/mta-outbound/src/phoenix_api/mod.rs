@@ -3380,10 +3380,8 @@ fn parse_webhook_endpoint_url(raw: &str) -> Option<(bool, String, u16, String)> 
     let trimmed = raw.trim();
     let (use_tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
     } else {
-        return None;
+        (false, trimmed.strip_prefix("http://")?)
     };
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
