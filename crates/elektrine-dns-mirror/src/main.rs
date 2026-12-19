@@ -242,7 +242,7 @@ impl ZoneTable {
         let qname = LowerName::from(query.name().clone());
         let qtype = query.query_type();
 
-        let Some((_zone_apex, zone)) = self.find_zone(&qname) else {
+        let Some((zone_apex, zone)) = self.find_zone(&qname) else {
             response.metadata.response_code = ResponseCode::Refused;
             return response;
         };
@@ -281,16 +281,43 @@ impl ZoneTable {
                             &LowerName::from(soa.name.clone()),
                             RecordType::SOA,
                             true,
+                            None,
                         );
-                        for nsec in zone.nsec_records.iter().take(2) {
-                            response.authorities.push(nsec.clone());
+                        let mut emitted_nsec_owners: Vec<LowerName> = Vec::new();
+                        if let Some(q_nsec) = find_covering_nsec(&qname, &zone.nsec_records) {
+                            let owner = LowerName::from(q_nsec.name.clone());
+                            emitted_nsec_owners.push(owner.clone());
+                            response.authorities.push(q_nsec.clone());
                             add_covering_rrsigs(
                                 &mut response,
                                 &zone,
-                                &LowerName::from(nsec.name.clone()),
+                                &owner,
                                 RecordType::NSEC,
                                 true,
+                                None,
                             );
+                        }
+                        if !is_ent {
+                            let ce = find_closest_encloser(&qname, &zone_apex, &zone);
+                            if let Ok(wild_name) = Name::from_ascii(format!("*.{ce}")) {
+                                let wild_lower = LowerName::from(wild_name);
+                                if let Some(w_nsec) =
+                                    find_covering_nsec(&wild_lower, &zone.nsec_records)
+                                {
+                                    let owner = LowerName::from(w_nsec.name.clone());
+                                    if !emitted_nsec_owners.contains(&owner) {
+                                        response.authorities.push(w_nsec.clone());
+                                        add_covering_rrsigs(
+                                            &mut response,
+                                            &zone,
+                                            &owner,
+                                            RecordType::NSEC,
+                                            true,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -339,6 +366,7 @@ impl ZoneTable {
                                 &LowerName::from(soa.name.clone()),
                                 RecordType::SOA,
                                 true,
+                                None,
                             );
                             for rr in owner_rrs
                                 .iter()
@@ -351,6 +379,7 @@ impl ZoneTable {
                                     &LowerName::from(rr.name.clone()),
                                     RecordType::NSEC,
                                     true,
+                                    None,
                                 );
                             }
                         }
@@ -361,12 +390,35 @@ impl ZoneTable {
                         response.add_answer(ans);
                     }
                     if want_dnssec {
+                        let is_wildcard_synth = exact_rrs.is_none() && wildcard_rrs.is_some();
                         let sig_owner = owner_rrs
                             .first()
                             .map(|r| LowerName::from(r.name.clone()))
                             .unwrap_or_else(|| qname.clone());
+                        let rewrite_name = is_wildcard_synth.then_some(&target_name);
                         for rt in answered_types {
-                            add_covering_rrsigs(&mut response, &zone, &sig_owner, rt, false);
+                            add_covering_rrsigs(
+                                &mut response,
+                                &zone,
+                                &sig_owner,
+                                rt,
+                                false,
+                                rewrite_name,
+                            );
+                        }
+                        if is_wildcard_synth
+                            && let Some(q_nsec) = find_covering_nsec(&qname, &zone.nsec_records)
+                        {
+                            let nsec_owner = LowerName::from(q_nsec.name.clone());
+                            response.authorities.push(q_nsec.clone());
+                            add_covering_rrsigs(
+                                &mut response,
+                                &zone,
+                                &nsec_owner,
+                                RecordType::NSEC,
+                                true,
+                                None,
+                            );
                         }
                     }
                 }
@@ -391,12 +443,90 @@ fn find_wildcard<'a>(qname: &LowerName, zone: &'a ZoneData) -> Option<&'a Vec<Re
     None
 }
 
+/// RFC 4034 Section 6.1 canonical DNS name ordering: compare labels from
+/// rightmost (TLD) to leftmost (leaf), ASCII-lowercasing bytes; shorter name
+/// sorts before longer descendant (`example.com.` < `a.example.com.`).
+fn canonical_dns_cmp(a: &Name, b: &Name) -> std::cmp::Ordering {
+    let la: Vec<&[u8]> = a.iter().collect();
+    let lb: Vec<&[u8]> = b.iter().collect();
+    let mut ia = la.len();
+    let mut ib = lb.len();
+    while ia > 0 && ib > 0 {
+        ia -= 1;
+        ib -= 1;
+        let ba = la[ia];
+        let bb = lb[ib];
+        for (&ca, &cb) in ba.iter().zip(bb.iter()) {
+            let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        let len_ord = ba.len().cmp(&bb.len());
+        if len_ord != std::cmp::Ordering::Equal {
+            return len_ord;
+        }
+    }
+    la.len().cmp(&lb.len())
+}
+
+/// Finds the NSEC record whose `(owner, next_domain_name)` interval strictly covers
+/// `target` in RFC 4034 Section 6.1 canonical DNS order (handling zone wrap-around).
+fn find_covering_nsec<'a>(target: &LowerName, nsecs: &'a [Record]) -> Option<&'a Record> {
+    let target_name = Name::from(target.clone());
+    for rr in nsecs {
+        let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = &rr.data else {
+            continue;
+        };
+        let owner = &rr.name;
+        let next = nsec.next_domain_name();
+        let owner_vs_next = canonical_dns_cmp(owner, next);
+        let owner_vs_target = canonical_dns_cmp(owner, &target_name);
+        let target_vs_next = canonical_dns_cmp(&target_name, next);
+
+        let covers = match owner_vs_next {
+            std::cmp::Ordering::Less => {
+                owner_vs_target == std::cmp::Ordering::Less
+                    && target_vs_next == std::cmp::Ordering::Less
+            }
+            // Wrap-around (last NSEC in zone points back to apex, or single-owner zone):
+            // covers any name strictly after `owner` or strictly before `next`.
+            std::cmp::Ordering::Greater => {
+                owner_vs_target == std::cmp::Ordering::Less
+                    || target_vs_next == std::cmp::Ordering::Less
+            }
+            std::cmp::Ordering::Equal => owner_vs_target != std::cmp::Ordering::Equal,
+        };
+        if covers {
+            return Some(rr);
+        }
+    }
+    None
+}
+
+/// Finds the longest existing ancestor (exact owner or ENT) of `qname` within `zone_apex`.
+fn find_closest_encloser(qname: &LowerName, zone_apex: &LowerName, zone: &ZoneData) -> Name {
+    let mut cand = Name::from(qname.clone());
+    let apex_name = Name::from(zone_apex.clone());
+    while cand != apex_name && !cand.is_root() {
+        cand = cand.base_name();
+        let lower = LowerName::from(cand.clone());
+        if zone.by_owner.contains_key(&lower)
+            || zone.by_owner.keys().any(|k| lower.zone_of(k) && k != &lower)
+        {
+            return cand;
+        }
+    }
+    apex_name
+}
+
 fn add_covering_rrsigs(
     response: &mut Message,
     zone: &ZoneData,
     owner: &LowerName,
     covered: RecordType,
     in_authority: bool,
+    rewrite_owner: Option<&Name>,
 ) {
     let Some(rrs) = zone.by_owner.get(owner) else {
         return;
@@ -406,10 +536,14 @@ fn add_covering_rrsigs(
             && let RData::DNSSEC(DNSSECRData::RRSIG(sig)) = &rr.data
             && sig.input().type_covered == covered
         {
+            let mut out = rr.clone();
+            if let Some(new_name) = rewrite_owner {
+                out.name = new_name.clone();
+            }
             if in_authority {
-                response.authorities.push(rr.clone());
+                response.authorities.push(out);
             } else {
-                response.add_answer(rr.clone());
+                response.add_answer(out);
             }
         }
     }
@@ -1276,5 +1410,127 @@ mod tests {
         assert!(rrl.allow(ip2, 100)); // same /24 prefix
         assert!(!rrl.allow(ip1, 100)); // 3rd in same second blocked
         assert!(rrl.allow(ip1, 101)); // next second allowed
+    }
+
+    #[test]
+    fn dnssec_selects_exact_covering_nsec_and_rewrites_wildcard_rrsig_owner() {
+        use hickory_resolver::proto::dnssec::rdata::{NSEC, RRSIG, SigInput};
+        use hickory_resolver::proto::dnssec::{Algorithm, rdata::DNSSECRData};
+        use hickory_resolver::proto::rr::rdata::A;
+        use std::net::Ipv4Addr;
+
+        let apex = Name::from_ascii("example.test.").unwrap();
+        let a_name = Name::from_ascii("a.example.test.").unwrap();
+        let wild_name = Name::from_ascii("*.w.example.test.").unwrap();
+        let m_name = Name::from_ascii("m.example.test.").unwrap();
+        let z_name = Name::from_ascii("z.example.test.").unwrap();
+
+        let make_nsec = |owner: &Name, next: &Name, types: Vec<RecordType>| {
+            Record::from_rdata(
+                owner.clone(),
+                300,
+                RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(next.clone(), types))),
+            )
+        };
+        let make_sig = |owner: &Name, covered: RecordType, labels: u8| {
+            let input = SigInput {
+                type_covered: covered,
+                algorithm: Algorithm::ECDSAP256SHA256,
+                num_labels: labels,
+                original_ttl: 300,
+                sig_expiration: 2_000_000_000u32.into(),
+                sig_inception: 1_700_000_000u32.into(),
+                key_tag: 12345,
+                signer_name: apex.clone(),
+            };
+            Record::from_rdata(
+                owner.clone(),
+                300,
+                RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, vec![1u8; 64]))),
+            )
+        };
+
+        let mut axfr = Message::response(1, OpCode::Query);
+        let soa = Record::from_rdata(
+            apex.clone(),
+            300,
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns1.example.test.").unwrap(),
+                Name::from_ascii("hostmaster.example.test.").unwrap(),
+                1,
+                3600,
+                600,
+                1_209_600,
+                300,
+            )),
+        );
+        axfr.add_answer(soa.clone());
+        axfr.add_answer(make_nsec(&apex, &a_name, vec![RecordType::SOA, RecordType::NSEC]));
+        axfr.add_answer(make_sig(&apex, RecordType::NSEC, 2));
+        axfr.add_answer(Record::from_rdata(a_name.clone(), 300, RData::A(A(Ipv4Addr::new(198, 51, 100, 1)))));
+        axfr.add_answer(make_nsec(&a_name, &m_name, vec![RecordType::A, RecordType::NSEC]));
+        axfr.add_answer(make_sig(&a_name, RecordType::NSEC, 3));
+        axfr.add_answer(Record::from_rdata(m_name.clone(), 300, RData::A(A(Ipv4Addr::new(198, 51, 100, 2)))));
+        axfr.add_answer(make_nsec(&m_name, &wild_name, vec![RecordType::A, RecordType::NSEC]));
+        axfr.add_answer(make_sig(&m_name, RecordType::NSEC, 3));
+        axfr.add_answer(Record::from_rdata(wild_name.clone(), 300, RData::A(A(Ipv4Addr::new(198, 51, 100, 9)))));
+        axfr.add_answer(make_sig(&wild_name, RecordType::A, 3));
+        axfr.add_answer(make_nsec(&wild_name, &z_name, vec![RecordType::A, RecordType::NSEC]));
+        axfr.add_answer(make_sig(&wild_name, RecordType::NSEC, 3));
+        axfr.add_answer(Record::from_rdata(z_name.clone(), 300, RData::A(A(Ipv4Addr::new(198, 51, 100, 3)))));
+        axfr.add_answer(make_nsec(&z_name, &apex, vec![RecordType::A, RecordType::NSEC]));
+        axfr.add_answer(make_sig(&z_name, RecordType::NSEC, 3));
+        axfr.add_answer(soa);
+
+        let snap = SnapshotPayload {
+            version: "dns-mirror-snapshot-v1".to_string(),
+            etag: "etag-dnssec".to_string(),
+            exp: "2027-01-01T00:00:00Z".to_string(),
+            zones: vec![SnapshotZone {
+                domain: "example.test".to_string(),
+                axfr_messages_b64: vec![BASE64.encode(&axfr.to_bytes().unwrap())],
+            }],
+        };
+        let table = ZoneTable::from_snapshot(&snap).unwrap();
+
+        // 1. NXDOMAIN for `zz.example.test.` must select the wrap-around NSEC `z.example.test. -> example.test.`
+        // plus wildcard-denial NSEC `example.test. -> a.example.test.` covering `*.example.test.`.
+        let mut nx_q = Message::new(10, MessageType::Query, OpCode::Query);
+        let mut edns = Edns::new();
+        edns.flags_mut().dnssec_ok = true;
+        nx_q.set_edns(edns.clone());
+        nx_q.add_query(Query::query(Name::from_ascii("zz.example.test.").unwrap(), RecordType::A));
+        let nx_resp = table.answer_query(&nx_q);
+        assert_eq!(nx_resp.metadata.response_code, ResponseCode::NXDomain);
+        let nsec_owners: Vec<String> = nx_resp
+            .authorities
+            .iter()
+            .filter(|r| r.record_type() == RecordType::NSEC)
+            .map(|r| r.name.to_ascii())
+            .collect();
+        assert!(nsec_owners.contains(&"z.example.test.".to_string()), "{nsec_owners:?}");
+        assert!(nsec_owners.contains(&"example.test.".to_string()), "{nsec_owners:?}");
+
+        // 2. Wildcard synthesis for `sub.w.example.test.` must rewrite RRSIG owner to `sub.w.example.test.`
+        // AND include covering NSEC (`*.w.example.test. -> z.example.test.`) in authorities.
+        let mut w_q = Message::new(11, MessageType::Query, OpCode::Query);
+        w_q.set_edns(edns);
+        w_q.add_query(Query::query(Name::from_ascii("sub.w.example.test.").unwrap(), RecordType::A));
+        let w_resp = table.answer_query(&w_q);
+        assert_eq!(w_resp.metadata.response_code, ResponseCode::NoError);
+        let rrsig_ans: Vec<&Record> = w_resp
+            .answers
+            .iter()
+            .filter(|r| r.record_type() == RecordType::RRSIG)
+            .collect();
+        assert_eq!(rrsig_ans.len(), 1);
+        assert_eq!(rrsig_ans[0].name.to_ascii(), "sub.w.example.test.");
+        let w_nsecs: Vec<String> = w_resp
+            .authorities
+            .iter()
+            .filter(|r| r.record_type() == RecordType::NSEC)
+            .map(|r| r.name.to_ascii())
+            .collect();
+        assert_eq!(w_nsecs, vec!["*.w.example.test.".to_string()]);
     }
 }

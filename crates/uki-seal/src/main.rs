@@ -32,13 +32,14 @@ use uki_seal::stage_tree::{StageTreeConfig, stage_tree};
 use uki_seal::vault::{
     BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT, BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP, VaultDomain,
     derive_wrapped_hardware_sealing_key, harden_process_memory,
-    load_caddy_wrap_secret_from_env_file, load_optional_caddy_wrap_secret_from_env_file,
+    load_optional_wrap_secret_from_env_file, load_wrap_secret_from_env_file,
 };
 
 fn usage() -> &'static str {
     "Usage:
   uki-seal check-hardware
   uki-seal raw-probe --device <dev>
+  uki-seal raw-binding --device <dev> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>]
   uki-seal raw-init --device <dev> [--force]
   uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>] [--seq-file <path>] [--wrap-key-env <env_file>]
   uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>] [--min-seq <u64>] [--seq-file <path>] [--wrap-key-env <env_file>]
@@ -138,6 +139,21 @@ fn run() -> Result<(), (u8, String)> {
             println!("raw_vault=ELKRAW01 device={}", device.display());
             Ok(())
         }
+        "raw-binding" => {
+            let device = take_flag(rest, "--device").map_err(map_err)?;
+            let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
+                Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
+                None => VaultDomain::Secrets,
+            };
+            let mode = peek_raw_store_binding_mode(&device, domain).map_err(map_err)?;
+            let label = match mode {
+                BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT => "vcek-policy-measurement",
+                BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP => "vcek-policy-tcb-wrap",
+                other => return Err((1, format!("unsupported vault binding mode {other}"))),
+            };
+            println!("domain={} binding={label}", domain.as_str());
+            Ok(())
+        }
         "raw-init" => {
             let device = take_flag(rest, "--device").map_err(map_err)?;
             let force = rest.iter().any(|a| a == "--force");
@@ -159,13 +175,13 @@ fn run() -> Result<(), (u8, String)> {
                     return Err((
                         1,
                         format!(
-                            "--wrap-key-env is disallowed for domain '{}' (only caddy-cache supports upgrade-wrap binding)",
+                            "--wrap-key-env is disallowed for domain '{}' (only caddy-cache and node-apps-state support upgrade-wrap binding)",
                             domain.as_str()
                         ),
                     ));
                 }
                 if let Some(wrap_secret) =
-                    load_optional_caddy_wrap_secret_from_env_file(env_path).map_err(map_err)?
+                    load_optional_wrap_secret_from_env_file(env_path, domain).map_err(map_err)?
                 {
                     let mut chip_hw = derive_hardware_upgrade_wrap_key().map_err(map_err)?;
                     let wrapped = derive_wrapped_hardware_sealing_key(&chip_hw, &wrap_secret);
@@ -177,7 +193,7 @@ fn run() -> Result<(), (u8, String)> {
                         "vcek-policy-tcb-wrap",
                     )
                 } else {
-                    // No dedicated EDGE_CADDY_CACHE_WRAP_KEY configured: stay strictly bound
+                    // No dedicated wrap key configured: stay strictly bound
                     // to GUEST_FIELD_MEASUREMENT rather than falling back to control-plane tokens.
                     (
                         derive_hardware_sealing_key().map_err(map_err)?,
@@ -250,7 +266,7 @@ fn run() -> Result<(), (u8, String)> {
                         )
                     })?;
                     let wrap_secret =
-                        load_caddy_wrap_secret_from_env_file(env_path).map_err(map_err)?;
+                        load_wrap_secret_from_env_file(env_path, domain).map_err(map_err)?;
                     let mut chip_hw = derive_hardware_upgrade_wrap_key().map_err(map_err)?;
                     let wrapped = derive_wrapped_hardware_sealing_key(&chip_hw, &wrap_secret);
                     chip_hw.zeroize();

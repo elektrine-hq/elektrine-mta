@@ -152,12 +152,13 @@ fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
 
 /// Validates and resolves `host:port`, failing closed on private/special IPs,
 /// dangerous ports, internal hostnames, or any IP in `blocked_ips` (e.g. edge pool IPs).
-/// Returns the first validated `SocketAddr` so callers pin the dialed IP and prevent DNS rebinding.
-pub async fn resolve_safe_public_addr(
+/// Returns all validated `SocketAddr`s (IPv4 preferred first, deduplicated) so callers can
+/// fall back across dual-stack records while still pinning dialed IPs against DNS rebinding.
+pub async fn resolve_safe_public_addrs(
     host: &str,
     port: u16,
     blocked_ips: &[IpAddr],
-) -> Result<SocketAddr, SsrfError> {
+) -> Result<Vec<SocketAddr>, SsrfError> {
     if is_dangerous_port(port) {
         return Err(SsrfError::DangerousPort);
     }
@@ -171,7 +172,7 @@ pub async fn resolve_safe_public_addr(
         if is_forbidden_ip(ip) || blocked_ips.contains(&ip) {
             return Err(SsrfError::ForbiddenIp);
         }
-        return Ok(SocketAddr::new(ip, port));
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((norm.as_str(), port))
@@ -189,7 +190,29 @@ pub async fn resolve_safe_public_addr(
         }
     }
 
-    Ok(addrs[0])
+    let mut ordered = Vec::with_capacity(addrs.len());
+    for addr in addrs.iter().copied().filter(|a| a.is_ipv4()) {
+        if !ordered.contains(&addr) {
+            ordered.push(addr);
+        }
+    }
+    for addr in addrs.iter().copied().filter(|a| a.is_ipv6()) {
+        if !ordered.contains(&addr) {
+            ordered.push(addr);
+        }
+    }
+    Ok(ordered)
+}
+
+/// Validates and resolves `host:port`, returning the first validated `SocketAddr`.
+pub async fn resolve_safe_public_addr(
+    host: &str,
+    port: u16,
+    blocked_ips: &[IpAddr],
+) -> Result<SocketAddr, SsrfError> {
+    resolve_safe_public_addrs(host, port, blocked_ips)
+        .await
+        .map(|addrs| addrs[0])
 }
 
 #[cfg(test)]

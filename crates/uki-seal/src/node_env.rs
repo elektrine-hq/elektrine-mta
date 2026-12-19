@@ -10,12 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use data_encoding::HEXLOWER;
+use data_encoding::{BASE64, BASE64URL, BASE64URL_NOPAD, HEXLOWER};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-const MAX_NODE_ENV_BYTES: u64 = 64 * 1024;
+const MAX_NODE_ENV_BYTES: u64 = 384 * 1024;
 const MAX_THEME_JSON_BYTES: usize = 8 * 1024;
+const MAX_THEME_B64_BYTES: usize = 256 * 1024;
+const MAX_THEME_DECODED_BYTES: usize = 192 * 1024;
 
 const ALLOWED_ROLES: &[&str] = &[
     "ap_relay",
@@ -300,7 +302,9 @@ fn is_known_key(key: &str) -> bool {
             | "KT_WITNESS_PEER_PUBKEYS"
             | "KT_WITNESS_REQUIRE_PEER_FLOOR"
             | "NODE_APP_RETENTION"
+            | "NODE_APPS_STATE_WRAP_KEY"
             | "NODE_THEME_JSON"
+            | "NODE_THEME_B64"
             | "ARBLARG_DOMAIN"
             | "ARBLARG_RETENTION_HOURS"
             | "ARBLARG_PERSISTENT_IDENTITY"
@@ -394,6 +398,27 @@ pub fn verify_node_env_str(content: &str, require_digest: bool) -> Result<Verifi
                         .map_err(|e| format!("invalid NODE_THEME_JSON: {e}"))?;
                     if !parsed.is_object() {
                         return Err("NODE_THEME_JSON must be a JSON object".to_string());
+                    }
+                }
+            }
+            "NODE_THEME_B64" => {
+                if !val.is_empty() {
+                    if val.len() > MAX_THEME_B64_BYTES {
+                        return Err("NODE_THEME_B64 exceeds 256 KiB limit".to_string());
+                    }
+                    if !val.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+                    }) {
+                        return Err("invalid base64 alphabet in NODE_THEME_B64".to_string());
+                    }
+                    let decoded = decode_theme_b64(val)?;
+                    if decoded.len() > MAX_THEME_DECODED_BYTES {
+                        return Err("decoded NODE_THEME_B64 exceeds 192 KiB limit".to_string());
+                    }
+                    let parsed: serde_json::Value = serde_json::from_slice(&decoded)
+                        .map_err(|e| format!("invalid JSON inside NODE_THEME_B64: {e}"))?;
+                    if !parsed.is_object() {
+                        return Err("decoded NODE_THEME_B64 must be a JSON object".to_string());
                     }
                 }
             }
@@ -603,6 +628,14 @@ pub fn verify_node_env_str(content: &str, require_digest: bool) -> Result<Verifi
     })
 }
 
+fn decode_theme_b64(raw: &str) -> Result<Vec<u8>, String> {
+    BASE64URL_NOPAD
+        .decode(raw.as_bytes())
+        .or_else(|_| BASE64URL.decode(raw.as_bytes()))
+        .or_else(|_| BASE64.decode(raw.as_bytes()))
+        .map_err(|e| format!("invalid base64 in NODE_THEME_B64: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,6 +664,37 @@ mod tests {
         assert_eq!(parsed.public_id, "nod_abcdef123456");
         assert_eq!(parsed.roles_csv, "arblarg_node,social_pds");
         assert!(!parsed.rspamd_enabled);
+
+        // Large theme with data URLs, custom CSS, and shell metacharacters passes via NODE_THEME_B64.
+        let rich_theme = format!(
+            "{{\"title\":\"R&D > Studio\",\"custom_css\":\"body > main {{ color: #fff; }}\",\"logo_data_url\":\"data:image/png;base64,{}\"}}",
+            "A".repeat(16_384)
+        );
+        let b64 = BASE64URL_NOPAD.encode(rich_theme.as_bytes());
+        let env_b64 = format!(
+            "{}NODE_APPS_STATE_WRAP_KEY=wrap_secret_0123456789abcdef\nNODE_THEME_B64={b64}\n",
+            valid_env("arblarg_node,social_pds", false)
+                .lines()
+                .filter(|l| !l.starts_with("NODE_THEME_JSON="))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n"
+        );
+        assert!(verify_node_env_str(&env_b64, true).is_ok());
+
+        // Non-object JSON or bad alphabet in NODE_THEME_B64 is rejected.
+        let bad_b64_arr = BASE64URL_NOPAD.encode(b"[1,2,3]");
+        let env_bad_arr = format!(
+            "{}NODE_THEME_B64={bad_b64_arr}\n",
+            valid_env("social_pds", false)
+        );
+        assert!(verify_node_env_str(&env_bad_arr, true).is_err());
+
+        let env_bad_chars = format!(
+            "{}NODE_THEME_B64=abc;reboot\n",
+            valid_env("social_pds", false)
+        );
+        assert!(verify_node_env_str(&env_bad_chars, true).is_err());
     }
 
     #[test]

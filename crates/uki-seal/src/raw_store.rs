@@ -31,16 +31,18 @@ pub const SUPERBLOCK_LEN: usize = 4096;
 pub const META_OFFSET: u64 = 4096;
 pub const META_MAX_BYTES: usize = 65536 - 64;
 
-pub const SLOT_HALF_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB per half-slot (8 MiB A/B per domain)
+pub const SLOT_HALF_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB legacy half-slot (8 MiB A/B per domain)
+pub const LARGE_SLOT_HALF_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB half-slot (32 MiB A/B per domain, matches MAX_VAULT_BYTES)
 pub const SLOT_HEADER_BYTES: usize = 64;
 pub const SLOT_MAX_PAYLOAD_BYTES: usize = (SLOT_HALF_BYTES as usize) - SLOT_HEADER_BYTES;
 
-pub const SECRETS_SLOT_OFFSET: u64 = 1024 * 1024; // 1 MiB .. 9 MiB
+pub const SECRETS_SLOT_OFFSET: u64 = 1024 * 1024; // 1 MiB .. 9 MiB (legacy)
 pub const KT_WITNESS_SLOT_OFFSET: u64 = SECRETS_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 9 MiB .. 17 MiB
 pub const CADDY_CACHE_SLOT_OFFSET: u64 = KT_WITNESS_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 17 MiB .. 25 MiB
 pub const NODE_APPS_STATE_SLOT_OFFSET: u64 = CADDY_CACHE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 25 MiB .. 33 MiB
 pub const MTA_STATE_SLOT_OFFSET: u64 = NODE_APPS_STATE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 33 MiB .. 41 MiB
 pub const MIN_DEVICE_BYTES: u64 = MTA_STATE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 41 MiB
+pub const LARGE_MIN_DEVICE_BYTES: u64 = SECRETS_SLOT_OFFSET + 10 * LARGE_SLOT_HALF_BYTES; // 161 MiB
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RawNodeMeta {
@@ -57,28 +59,33 @@ pub struct RawNetworkUnit {
     pub content: String,
 }
 
-fn slot_offsets(domain: VaultDomain) -> (u64, u64) {
-    let base = match domain {
-        VaultDomain::Secrets => SECRETS_SLOT_OFFSET,
-        VaultDomain::KtWitnessState => KT_WITNESS_SLOT_OFFSET,
-        VaultDomain::CaddyCache => CADDY_CACHE_SLOT_OFFSET,
-        VaultDomain::NodeAppsState => NODE_APPS_STATE_SLOT_OFFSET,
-        VaultDomain::MtaState => MTA_STATE_SLOT_OFFSET,
+fn slot_offsets_for_stride(domain: VaultDomain, stride: u64) -> (u64, u64) {
+    let idx: u64 = match domain {
+        VaultDomain::Secrets => 0,
+        VaultDomain::KtWitnessState => 1,
+        VaultDomain::CaddyCache => 2,
+        VaultDomain::NodeAppsState => 3,
+        VaultDomain::MtaState => 4,
     };
-    (base, base + SLOT_HALF_BYTES)
+    let base = SECRETS_SLOT_OFFSET + idx * 2 * stride;
+    (base, base + stride)
 }
 
-fn build_superblock() -> [u8; SUPERBLOCK_LEN] {
+fn slot_max_payload_for_stride(stride: u64) -> usize {
+    (stride as usize).saturating_sub(SLOT_HEADER_BYTES)
+}
+
+fn build_superblock_with_stride(stride: u64) -> [u8; SUPERBLOCK_LEN] {
     let mut sb = [0u8; SUPERBLOCK_LEN];
     sb[0..8].copy_from_slice(RAW_SUPER_MAGIC);
     sb[8] = RAW_SUPER_VERSION;
-    sb[12..16].copy_from_slice(&(SLOT_HALF_BYTES as u32).to_le_bytes());
+    sb[12..16].copy_from_slice(&(stride as u32).to_le_bytes());
     let digest = blake3::hash(&sb[0..32]);
     sb[32..64].copy_from_slice(digest.as_bytes());
     sb
 }
 
-fn verify_superblock(sb: &[u8; SUPERBLOCK_LEN]) -> Result<(), String> {
+fn verify_superblock(sb: &[u8; SUPERBLOCK_LEN]) -> Result<u64, String> {
     if &sb[0..8] != RAW_SUPER_MAGIC {
         return Err("device does not carry ELKRAW01 raw vault superblock".to_string());
     }
@@ -86,25 +93,29 @@ fn verify_superblock(sb: &[u8; SUPERBLOCK_LEN]) -> Result<(), String> {
         return Err(format!("unsupported ELKRAW01 version {}", sb[8]));
     }
     let stride = u32::from_le_bytes([sb[12], sb[13], sb[14], sb[15]]) as u64;
-    if stride != SLOT_HALF_BYTES {
+    if stride != SLOT_HALF_BYTES && stride != LARGE_SLOT_HALF_BYTES {
         return Err(format!(
-            "unexpected ELKRAW01 slot stride {stride} (expected {SLOT_HALF_BYTES})"
+            "unexpected ELKRAW01 slot stride {stride} (expected {SLOT_HALF_BYTES} or {LARGE_SLOT_HALF_BYTES})"
         ));
     }
     let expected = blake3::hash(&sb[0..32]);
     if !bool::from(sb[32..64].ct_eq(expected.as_bytes())) {
         return Err("ELKRAW01 superblock integrity check failed".to_string());
     }
-    Ok(())
+    Ok(stride)
 }
 
-pub fn probe_raw_store(device: &Path) -> Result<(), String> {
+pub fn probe_raw_store_stride(device: &Path) -> Result<u64, String> {
     let mut f = File::open(device)
         .map_err(|e| format!("failed to open raw vault device {}: {e}", device.display()))?;
     let mut sb = [0u8; SUPERBLOCK_LEN];
     f.read_exact(&mut sb)
         .map_err(|e| format!("failed to read superblock from {}: {e}", device.display()))?;
     verify_superblock(&sb)
+}
+
+pub fn probe_raw_store(device: &Path) -> Result<(), String> {
+    probe_raw_store_stride(device).map(|_| ())
 }
 
 pub fn init_raw_store(device: &Path, force: bool) -> Result<(), String> {
@@ -129,7 +140,12 @@ pub fn init_raw_store(device: &Path, force: bool) -> Result<(), String> {
         ));
     }
 
-    let sb = build_superblock();
+    let stride = if len >= LARGE_MIN_DEVICE_BYTES {
+        LARGE_SLOT_HALF_BYTES
+    } else {
+        SLOT_HALF_BYTES
+    };
+    let sb = build_superblock_with_stride(stride);
     f.seek(SeekFrom::Start(0))
         .map_err(|e| format!("seek superblock failed: {e}"))?;
     f.write_all(&sb)
@@ -138,19 +154,19 @@ pub fn init_raw_store(device: &Path, force: bool) -> Result<(), String> {
     // Clear the first 64 bytes of meta and each A/B half-slot header so stale
     // pre-existing garbage cannot look like valid frames.
     let zero_hdr = [0u8; SLOT_HEADER_BYTES];
-    for &off in &[
-        META_OFFSET,
-        SECRETS_SLOT_OFFSET,
-        SECRETS_SLOT_OFFSET + SLOT_HALF_BYTES,
-        KT_WITNESS_SLOT_OFFSET,
-        KT_WITNESS_SLOT_OFFSET + SLOT_HALF_BYTES,
-        CADDY_CACHE_SLOT_OFFSET,
-        CADDY_CACHE_SLOT_OFFSET + SLOT_HALF_BYTES,
-        NODE_APPS_STATE_SLOT_OFFSET,
-        NODE_APPS_STATE_SLOT_OFFSET + SLOT_HALF_BYTES,
-        MTA_STATE_SLOT_OFFSET,
-        MTA_STATE_SLOT_OFFSET + SLOT_HALF_BYTES,
+    let mut header_offsets = vec![META_OFFSET];
+    for domain in [
+        VaultDomain::Secrets,
+        VaultDomain::KtWitnessState,
+        VaultDomain::CaddyCache,
+        VaultDomain::NodeAppsState,
+        VaultDomain::MtaState,
     ] {
+        let (off_a, off_b) = slot_offsets_for_stride(domain, stride);
+        header_offsets.push(off_a);
+        header_offsets.push(off_b);
+    }
+    for off in header_offsets {
         f.seek(SeekFrom::Start(off))
             .map_err(|e| format!("seek slot header {off} failed: {e}"))?;
         f.write_all(&zero_hdr)
@@ -165,7 +181,9 @@ fn read_half_frame(
     f: &mut File,
     offset: u64,
     expected_domain: VaultDomain,
+    stride: u64,
 ) -> Result<(u64, Vec<u8>), String> {
+    let max_payload = slot_max_payload_for_stride(stride);
     f.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("seek {offset} failed: {e}"))?;
     let mut hdr = [0u8; SLOT_HEADER_BYTES];
@@ -186,7 +204,7 @@ fn read_half_frame(
         return Err(format!("invalid slot sequence number {seq}"));
     }
     let payload_len = u32::from_le_bytes(hdr[24..28].try_into().unwrap()) as usize;
-    if payload_len == 0 || payload_len > SLOT_MAX_PAYLOAD_BYTES {
+    if payload_len == 0 || payload_len > max_payload {
         return Err(format!("invalid slot payload length {payload_len}"));
     }
     let mut payload = vec![0u8; payload_len];
@@ -209,10 +227,12 @@ fn write_half_frame(
     domain: VaultDomain,
     seq: u64,
     payload: &[u8],
+    stride: u64,
 ) -> Result<(), String> {
-    if payload.is_empty() || payload.len() > SLOT_MAX_PAYLOAD_BYTES {
+    let max_payload = slot_max_payload_for_stride(stride);
+    if payload.is_empty() || payload.len() > max_payload {
         return Err(format!(
-            "raw slot payload ({} bytes) out of range (1..={SLOT_MAX_PAYLOAD_BYTES})",
+            "raw slot payload ({} bytes) out of range (1..={max_payload})",
             payload.len()
         ));
     }
@@ -247,10 +267,11 @@ fn write_half_frame(
 fn next_slot_target_and_seq(
     f: &mut File,
     domain: VaultDomain,
+    stride: u64,
 ) -> Result<(u64, u64), String> {
-    let (off_a, off_b) = slot_offsets(domain);
-    let seq_a = read_half_frame(f, off_a, domain).ok().map(|(s, _)| s);
-    let seq_b = read_half_frame(f, off_b, domain).ok().map(|(s, _)| s);
+    let (off_a, off_b) = slot_offsets_for_stride(domain, stride);
+    let seq_a = read_half_frame(f, off_a, domain, stride).ok().map(|(s, _)| s);
+    let seq_b = read_half_frame(f, off_b, domain, stride).ok().map(|(s, _)| s);
 
     let (target_off, next_seq) = match (seq_a, seq_b) {
         (None, None) => (off_a, 1u64),
@@ -282,10 +303,11 @@ fn next_slot_target_and_seq_authenticated(
     domain: VaultDomain,
     hw: &HardwareSealingKey,
     binding_mode: u8,
+    stride: u64,
 ) -> Result<(u64, u64, Option<u64>), String> {
-    let (off_a, off_b) = slot_offsets(domain);
+    let (off_a, off_b) = slot_offsets_for_stride(domain, stride);
     let auth_seq = |file: &mut File, off: u64| -> Option<u64> {
-        let (seq, bytes) = read_half_frame(file, off, domain).ok()?;
+        let (seq, bytes) = read_half_frame(file, off, domain, stride).ok()?;
         decrypt_payload_with_key_domain_seq_and_binding(
             &bytes,
             hw,
@@ -348,15 +370,15 @@ pub fn write_raw_vault_bytes(
     domain: VaultDomain,
     vault_bytes: &[u8],
 ) -> Result<u64, String> {
-    probe_raw_store(device)?;
+    let stride = probe_raw_store_stride(device)?;
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
         .open(device)
         .map_err(|e| format!("failed opening {} rw: {e}", device.display()))?;
 
-    let (target_off, next_seq) = next_slot_target_and_seq(&mut f, domain)?;
-    write_half_frame(&mut f, target_off, domain, next_seq, vault_bytes)?;
+    let (target_off, next_seq) = next_slot_target_and_seq(&mut f, domain, stride)?;
+    write_half_frame(&mut f, target_off, domain, next_seq, vault_bytes, stride)?;
     Ok(next_seq)
 }
 
@@ -365,16 +387,16 @@ pub fn read_raw_vault_candidates(
     device: &Path,
     domain: VaultDomain,
 ) -> Result<Vec<(u64, Vec<u8>)>, String> {
-    probe_raw_store(device)?;
-    let (off_a, off_b) = slot_offsets(domain);
+    let stride = probe_raw_store_stride(device)?;
+    let (off_a, off_b) = slot_offsets_for_stride(domain, stride);
     let mut f = File::open(device)
         .map_err(|e| format!("failed opening {} ro: {e}", device.display()))?;
 
     let mut candidates = Vec::new();
-    if let Ok(frame_a) = read_half_frame(&mut f, off_a, domain) {
+    if let Ok(frame_a) = read_half_frame(&mut f, off_a, domain, stride) {
         candidates.push(frame_a);
     }
-    if let Ok(frame_b) = read_half_frame(&mut f, off_b, domain) {
+    if let Ok(frame_b) = read_half_frame(&mut f, off_b, domain, stride) {
         candidates.push(frame_b);
     }
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -410,7 +432,7 @@ pub fn seal_directory_to_raw_store_with_binding(
     domain: VaultDomain,
     binding_mode: u8,
 ) -> Result<(usize, u64), String> {
-    probe_raw_store(device)?;
+    let stride = probe_raw_store_stride(device)?;
     let payload = collect_allowlisted_files(src_dir)?;
     let count = payload.files.len();
 
@@ -420,7 +442,7 @@ pub fn seal_directory_to_raw_store_with_binding(
         .open(device)
         .map_err(|e| format!("failed opening {} rw: {e}", device.display()))?;
     let (target_off, seq, clear_other_off) =
-        next_slot_target_and_seq_authenticated(&mut f, domain, hw, binding_mode)?;
+        next_slot_target_and_seq_authenticated(&mut f, domain, hw, binding_mode, stride)?;
 
     // Bind `seq` directly into the SEV-SNP hardware-keyed ELKUKI01 AEAD AAD and
     // authenticated payload so a hostile hypervisor cannot bypass `--min-seq` by
@@ -433,7 +455,7 @@ pub fn seal_directory_to_raw_store_with_binding(
         Some(seq),
         binding_mode,
     )?;
-    write_half_frame(&mut f, target_off, domain, seq, &sealed_bytes)?;
+    write_half_frame(&mut f, target_off, domain, seq, &sealed_bytes, stride)?;
     if let Some(stale_off) = clear_other_off {
         zero_half_slot_header(&mut f, stale_off)?;
     }
@@ -736,7 +758,7 @@ mod tests {
 
         // Corrupt Half B (seq=2); reader must cleanly fall back to Half A (seq=1).
         let mut f = OpenOptions::new().read(true).write(true).open(&img).unwrap();
-        let (_, off_b) = slot_offsets(VaultDomain::Secrets);
+        let (_, off_b) = slot_offsets_for_stride(VaultDomain::Secrets, SLOT_HALF_BYTES);
         f.seek(SeekFrom::Start(off_b + SLOT_HEADER_BYTES as u64 + 8))
             .unwrap();
         f.write_all(&[0xFF, 0xFF, 0xFF, 0xFF]).unwrap();
@@ -897,14 +919,21 @@ mod tests {
         assert_eq!(t1_candidates[0].0, 1);
         let forged_img = root.join("raw-vault-forged-seq.img");
         fs::copy(&snap_t1, &forged_img).unwrap();
-        let (off_a, off_b) = slot_offsets(VaultDomain::NodeAppsState);
+        let (off_a, off_b) = slot_offsets_for_stride(VaultDomain::NodeAppsState, SLOT_HALF_BYTES);
         {
             let mut f = OpenOptions::new().read(true).write(true).open(&forged_img).unwrap();
             // Zero Half A and write T1's ciphertext into Half B with forged seq=2.
             f.seek(SeekFrom::Start(off_a)).unwrap();
             f.write_all(&[0u8; SLOT_HEADER_BYTES]).unwrap();
-            write_half_frame(&mut f, off_b, VaultDomain::NodeAppsState, 2, &t1_candidates[0].1)
-                .unwrap();
+            write_half_frame(
+                &mut f,
+                off_b,
+                VaultDomain::NodeAppsState,
+                2,
+                &t1_candidates[0].1,
+                SLOT_HALF_BYTES,
+            )
+            .unwrap();
         }
         let out_forged = root.join("out_forged");
         let forged_err = unseal_from_raw_store_with_min_seq(
@@ -1099,9 +1128,17 @@ mod tests {
         assert_eq!(seq1, 1);
 
         // Hostile hypervisor plants a forged unkeyed frame with seq = u64::MAX - 1 in half B.
-        let (_, off_b) = slot_offsets(VaultDomain::Secrets);
+        let (_, off_b) = slot_offsets_for_stride(VaultDomain::Secrets, SLOT_HALF_BYTES);
         let mut f = OpenOptions::new().read(true).write(true).open(&img).unwrap();
-        write_half_frame(&mut f, off_b, VaultDomain::Secrets, u64::MAX - 1, b"FORGED").unwrap();
+        write_half_frame(
+            &mut f,
+            off_b,
+            VaultDomain::Secrets,
+            u64::MAX - 1,
+            b"FORGED",
+            SLOT_HALF_BYTES,
+        )
+        .unwrap();
         drop(f);
 
         // Next raw-seal must ignore the unauthenticated half B, overwrite half B with seq=2,
@@ -1165,5 +1202,65 @@ mod tests {
         assert_eq!(s_new2, 2);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn large_nvme_backing_uses_16mib_slots_for_multi_megabyte_node_apps_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "uki-raw-large-stride-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("disk.raw");
+        let f = File::create(&img).unwrap();
+        f.set_len(LARGE_MIN_DEVICE_BYTES + 1024 * 1024).unwrap();
+        drop(f);
+
+        init_raw_store(&img, false).unwrap();
+        assert_eq!(probe_raw_store_stride(&img).unwrap(), LARGE_SLOT_HALF_BYTES);
+
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("var/lib/elektrine-node-apps/social-pds")).unwrap();
+        // 3.5 MiB raw file base64-encodes to ~4.7 MiB, exceeding legacy 4 MiB slots but fitting 16 MiB slots.
+        let big = vec![0x5au8; 3_500_000];
+        fs::write(src.join("var/lib/elektrine-node-apps/social-pds/state.json"), &big).unwrap();
+
+        let hw = HardwareSealingKey {
+            key: zeroize::Zeroizing::new([0x77u8; 32]),
+            measurement: [0x88u8; 48],
+        };
+        let (count, seq) = seal_directory_to_raw_store_with_binding(
+            &src,
+            &img,
+            &hw,
+            VaultDomain::NodeAppsState,
+            crate::vault::BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+        )
+        .unwrap();
+        assert_eq!((count, seq), (1, 1));
+
+        let dest = dir.join("dest");
+        let (ucount, useq) = unseal_from_raw_store_with_min_seq_and_binding(
+            &img,
+            &dest,
+            &hw,
+            VaultDomain::NodeAppsState,
+            Some(1),
+            crate::vault::BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+        )
+        .unwrap();
+        assert_eq!((ucount, useq), (1, 1));
+        assert_eq!(
+            fs::read(dest.join("var/lib/elektrine-node-apps/social-pds/state.json"))
+                .unwrap()
+                .len(),
+            big.len()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

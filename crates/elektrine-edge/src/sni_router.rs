@@ -306,11 +306,17 @@ async fn connect_blind_l4_origin(
                 .ok()
                 .and_then(|r| r.ok())
         } else {
-            match ssrf::resolve_safe_public_addr(&host, port, &blocked).await {
-                Ok(addr) => timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect(addr))
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok()),
+            match ssrf::resolve_safe_public_addrs(&host, port, &blocked).await {
+                Ok(addrs) => {
+                    let mut stream = None;
+                    for addr in addrs {
+                        if let Ok(Ok(s)) = timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect(addr)).await {
+                            stream = Some(s);
+                            break;
+                        }
+                    }
+                    stream
+                }
                 Err(_) => None,
             }
         };

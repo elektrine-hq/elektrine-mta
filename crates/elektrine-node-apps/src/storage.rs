@@ -101,6 +101,78 @@ impl SealedStoreConfig {
         fs::rename(&tmp, &path).map_err(|e| format!("commit state file failed: {e}"))?;
         Ok(())
     }
+
+    /// Persists an uploaded PDS blob under `<state_root>/blobs/<cid>.bin` and updates
+    /// `blobs_index.json` when `retention == SealedNvme` (capped to keep ELKRAW01
+    /// sealing within `stage-tree` limits).
+    pub fn save_blob(
+        &self,
+        cid: &str,
+        mime: &str,
+        bytes: &[u8],
+        max_persisted_total_bytes: usize,
+    ) -> Result<(), String> {
+        if self.retention == RetentionMode::RamOnly {
+            return Ok(());
+        }
+        if cid.is_empty()
+            || cid.len() > 128
+            || !cid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err("invalid blob cid".to_string());
+        }
+        let mut index: std::collections::BTreeMap<String, String> = self
+            .load_json("blobs_index.json")
+            .unwrap_or_default();
+        let blobs_dir = self.state_root.join("blobs");
+        fs::create_dir_all(&blobs_dir).map_err(|e| format!("create blobs dir failed: {e}"))?;
+
+        let existing_total: usize = index
+            .keys()
+            .filter(|k| k.as_str() != cid)
+            .filter_map(|k| fs::metadata(blobs_dir.join(format!("{k}.bin"))).ok())
+            .map(|m| m.len() as usize)
+            .sum();
+        if existing_total.saturating_add(bytes.len()) > max_persisted_total_bytes {
+            return Err("persisted blob storage quota exceeded".to_string());
+        }
+
+        let target = blobs_dir.join(format!("{cid}.bin"));
+        let tmp = blobs_dir.join(format!("{cid}.bin.tmp"));
+        fs::write(&tmp, bytes).map_err(|e| format!("write temp blob failed: {e}"))?;
+        fs::rename(&tmp, &target).map_err(|e| format!("commit blob file failed: {e}"))?;
+        index.insert(cid.to_string(), mime.to_string());
+        self.save_json("blobs_index.json", &index, false)
+    }
+
+    /// Loads persisted PDS blobs back into RAM on startup when `retention == SealedNvme`.
+    pub fn load_blobs(&self) -> std::collections::HashMap<String, (String, Vec<u8>)> {
+        let mut out = std::collections::HashMap::new();
+        if self.retention == RetentionMode::RamOnly {
+            return out;
+        }
+        let Some(index) =
+            self.load_json::<std::collections::BTreeMap<String, String>>("blobs_index.json")
+        else {
+            return out;
+        };
+        let blobs_dir = self.state_root.join("blobs");
+        for (cid, mime) in index {
+            if cid.is_empty()
+                || !cid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(blobs_dir.join(format!("{cid}.bin"))) {
+                out.insert(cid, (mime, bytes));
+            }
+        }
+        out
+    }
 }
 
 /// Encrypts a JSON snapshot for client-keyed Soma backup export using

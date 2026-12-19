@@ -27,15 +27,19 @@ use tokio::sync::broadcast;
 use tokio::time::timeout;
 
 use crate::atproto::{
-    cid_to_string, cid_v1_raw, decode_base58btc, encode_bsky_post_record,
-    encode_subscribe_repos_commit_frame, export_repo_car, generate_p256_keypair,
+    build_mst_tree, cid_to_string, cid_v1_raw, decode_base58btc, encode_bsky_post_record,
+    encode_car_v1, encode_subscribe_repos_commit_frame_from_car, generate_p256_keypair,
+    generate_tid, sign_atproto_commit,
 };
 use crate::http::{HttpRequest, HttpResponse, serve_with_ws};
 use crate::ssrf::{parse_https_url, safe_https_get_same_host, safe_https_post};
 use crate::storage::{RetentionMode, SealedStoreConfig, encrypt_export_snapshot};
 use crate::theme::{ThemeConfig, escape_html};
 use crate::timefmt::{format_http_date, format_rfc3339, parse_http_date, unix_now};
-use crate::ws::{WsMessage, read_ws_frame, send_upgrade_response, write_ws_frame};
+use crate::ws::{
+    WsMessage, WsReader, send_upgrade_response, write_ws_binary_to, write_ws_close_to,
+    write_ws_ping_to, write_ws_pong_to,
+};
 
 const MAX_REPLAY_KEYS: usize = 4096;
 const MAX_CLOCK_SKEW_SECS: i64 = 300;
@@ -43,7 +47,7 @@ const MAX_NOTIFICATIONS: usize = 200;
 const MAX_FIREHOSE_RING: usize = 256;
 const MAX_BLOB_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOTAL_BLOB_BYTES: usize = 16 * 1024 * 1024;
-const WS_FIREHOSE_IDLE: Duration = Duration::from_secs(120);
+const MAX_PERSISTED_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostAttachment {
@@ -132,6 +136,14 @@ pub enum CachedActorKey {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedRepoHead {
+    pub rev: String,
+    pub commit_cid: String,
+    pub commit_cid_b64: String,
+    pub commit_cbor_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SocialPersistedState {
     pub theme: ThemeConfig,
     pub char_limit: usize,
@@ -140,6 +152,8 @@ pub struct SocialPersistedState {
     pub followers: BTreeSet<String>,
     pub posts: Vec<SocialPost>,
     pub cached_actor_keys: HashMap<String, CachedActorKey>,
+    #[serde(default)]
+    pub cached_actor_inboxes: HashMap<String, (String, Option<String>)>,
     #[serde(default)]
     pub following: BTreeSet<String>,
     #[serde(default)]
@@ -152,6 +166,8 @@ pub struct SocialPersistedState {
     pub firehose_seq: u64,
     #[serde(default)]
     pub last_rev: Option<String>,
+    #[serde(default)]
+    pub repo_heads: BTreeMap<String, CachedRepoHead>,
     #[serde(default)]
     pub members: BTreeMap<String, MemberAccount>,
 }
@@ -207,9 +223,7 @@ impl SocialPdsRuntime {
                 "1" | "true"
             );
         let store = SealedStoreConfig::from_env("social-pds");
-        let env_theme = std::env::var("NODE_THEME_JSON")
-            .ok()
-            .and_then(|raw| ThemeConfig::from_json_str(&raw).ok());
+        let env_theme = ThemeConfig::from_env();
 
         Self::new(
             domain,
@@ -235,14 +249,14 @@ impl SocialPdsRuntime {
         env_theme: Option<ThemeConfig>,
     ) -> Result<Self, String> {
         let retention = store.retention;
-        let identity = if let Some(mut saved) = store.load_json::<SocialIdentity>("identity.json") {
+        let identity = if retention == RetentionMode::SealedNvme
+            && let Some(mut saved) = store.load_json::<SocialIdentity>("identity.json")
+        {
             if saved.p256_private_pkcs8_b64.is_empty() || saved.p256_public_multibase.is_empty() {
                 let (p256_pkcs8, p256_multibase) = generate_p256_keypair()?;
                 saved.p256_private_pkcs8_b64 = BASE64.encode(&p256_pkcs8);
                 saved.p256_public_multibase = p256_multibase;
-                if retention == RetentionMode::SealedNvme {
-                    let _ = store.save_json("identity.json", &saved, true);
-                }
+                let _ = store.save_json("identity.json", &saved, true);
             }
             saved
         } else {
@@ -275,7 +289,7 @@ impl SocialPdsRuntime {
             id
         };
 
-        let mut persisted = if retention == RetentionMode::SealedNvme {
+        let persisted = if retention == RetentionMode::SealedNvme {
             store.load_json::<SocialPersistedState>("state.json")
         } else {
             None
@@ -295,19 +309,23 @@ impl SocialPdsRuntime {
                 followers: BTreeSet::new(),
                 posts: Vec::new(),
                 cached_actor_keys: HashMap::new(),
+                cached_actor_inboxes: HashMap::new(),
                 following: BTreeSet::new(),
                 avatar_url: None,
                 banner_url: None,
                 notifications: Vec::new(),
                 firehose_seq: 0,
                 last_rev: None,
+                repo_heads: BTreeMap::new(),
                 members: BTreeMap::new(),
             }
         });
 
-        if let Some(t) = env_theme {
-            persisted.theme = t.sanitized();
-        }
+        let persisted_blobs = if retention == RetentionMode::SealedNvme {
+            store.load_blobs()
+        } else {
+            HashMap::new()
+        };
 
         let atproto_relay_url = std::env::var("ATPROTO_RELAY_URL")
             .ok()
@@ -336,7 +354,7 @@ impl SocialPdsRuntime {
             identity,
             state: RwLock::new(persisted),
             replay_cache: RwLock::new(HashMap::new()),
-            blobs: RwLock::new(HashMap::new()),
+            blobs: RwLock::new(persisted_blobs),
             firehose_ring: RwLock::new(VecDeque::new()),
             firehose_tx,
         })
@@ -385,7 +403,22 @@ impl SocialPdsRuntime {
     }
 
     pub fn is_admin_authorized(&self, req: &HttpRequest) -> bool {
-        crate::http::verify_signed_admin_request_now(&self.admin_token, req) || self.is_admin(req)
+        crate::http::verify_signed_admin_request_now(&self.admin_token, req)
+    }
+
+    /// Authorizes external client-protocol endpoints (`/api/v1/statuses`,
+    /// `/xrpc/com.atproto.repo.*`): if ANY `X-Elektrine-*` HMAC header is present,
+    /// strictly requires HMAC + freshness + replay verification (never downgrading to
+    /// bare Bearer on failed signature/replay); otherwise permits standard Bearer auth.
+    pub fn is_client_or_signed_admin(&self, req: &HttpRequest) -> bool {
+        if req.header("x-elektrine-signature").is_some()
+            || req.header("x-elektrine-timestamp").is_some()
+            || req.header("x-elektrine-nonce").is_some()
+        {
+            crate::http::verify_signed_admin_request_now(&self.admin_token, req)
+        } else {
+            self.is_admin(req)
+        }
     }
 
     pub fn create_post(
@@ -445,7 +478,7 @@ impl SocialPdsRuntime {
         let created_at = format_rfc3339(now);
         let (cid_bytes, _) = encode_bsky_post_record(trimmed, &created_at);
         let cid = cid_to_string(&cid_bytes);
-        let rkey = format!("{now:x}-{}", &uuid::Uuid::new_v4().to_string()[..6]);
+        let rkey = generate_tid();
         let post = SocialPost {
             id: format!("https://{}/posts/{}", self.domain, uuid::Uuid::new_v4()),
             rkey: rkey.clone(),
@@ -560,6 +593,117 @@ impl SocialPdsRuntime {
             .unwrap_or(&self.identity.handle)
     }
 
+    /// Resolves `(username, did, handle_fqdn, p256_pkcs8_b64)` for either the
+    /// root owner or a registered member matching `repo_or_did` (DID, handle,
+    /// `<handle>.<handle_domain>`, or empty -> root owner).
+    fn resolve_repo_target(
+        &self,
+        st: &SocialPersistedState,
+        repo_or_did: &str,
+    ) -> Option<(String, String, String, String)> {
+        let q = repo_or_did.trim();
+        if q.is_empty()
+            || q == self.identity.did
+            || q.eq_ignore_ascii_case(&self.handle_domain)
+            || q.eq_ignore_ascii_case(&self.domain)
+            || q.eq_ignore_ascii_case(&self.identity.handle)
+        {
+            return Some((
+                self.identity.handle.clone(),
+                self.identity.did.clone(),
+                self.handle_domain.clone(),
+                self.identity.p256_private_pkcs8_b64.clone(),
+            ));
+        }
+        st.members
+            .values()
+            .find(|m| {
+                m.did == q
+                    || m.handle.eq_ignore_ascii_case(q)
+                    || format!("{}.{}", m.handle, self.handle_domain).eq_ignore_ascii_case(q)
+            })
+            .map(|m| {
+                (
+                    m.handle.clone(),
+                    m.did.clone(),
+                    format!("{}.{}", m.handle, self.handle_domain),
+                    m.p256_private_pkcs8_b64.clone(),
+                )
+            })
+    }
+
+    fn collect_repo_records(
+        &self,
+        st: &SocialPersistedState,
+        username: &str,
+    ) -> Vec<(String, String, String)> {
+        st.posts
+            .iter()
+            .filter(|p| p.visibility == "public" && self.post_author_username(p) == username)
+            .map(|p| (p.rkey.clone(), p.content.clone(), p.created_at.clone()))
+            .collect()
+    }
+
+    /// Returns the deterministic cached `CachedRepoHead` for `(username, did)` (creating
+    /// and persisting an initial signed commit once if none exists yet) so `listRepos`,
+    /// `getRepo`, `getRepoStatus`, `getLatestCommit`, and `subscribeRepos` always agree.
+    fn ensure_repo_head(
+        &self,
+        username: &str,
+        did: &str,
+        p256_b64: &str,
+    ) -> Result<CachedRepoHead, String> {
+        {
+            let st = self.state.read().unwrap();
+            if let Some(head) = st.repo_heads.get(did) {
+                return Ok(head.clone());
+            }
+        }
+        let p256_pkcs8 = BASE64
+            .decode(p256_b64.as_bytes())
+            .map_err(|_| "corrupt P-256 signing key".to_string())?;
+        let mut st = self.state.write().unwrap();
+        if let Some(head) = st.repo_heads.get(did) {
+            return Ok(head.clone());
+        }
+        let recs = self.collect_repo_records(&st, username);
+        let (mst_root_cid, _mst_blocks, _rec_blocks) = build_mst_tree(&recs);
+        let rev = generate_tid();
+        let (commit_cid_bytes, signed_commit) =
+            sign_atproto_commit(did, &rev, &mst_root_cid, &p256_pkcs8)?;
+        let head = CachedRepoHead {
+            rev,
+            commit_cid: cid_to_string(&commit_cid_bytes),
+            commit_cid_b64: BASE64.encode(&commit_cid_bytes),
+            commit_cbor_b64: BASE64.encode(&signed_commit),
+        };
+        st.repo_heads.insert(did.to_string(), head.clone());
+        let _ = self.store.save_json("state.json", &*st, false);
+        Ok(head)
+    }
+
+    fn export_cached_repo_car(
+        &self,
+        username: &str,
+        did: &str,
+        p256_b64: &str,
+    ) -> Result<(CachedRepoHead, Vec<u8>), String> {
+        let head = self.ensure_repo_head(username, did, p256_b64)?;
+        let commit_cid_bytes = BASE64
+            .decode(head.commit_cid_b64.as_bytes())
+            .map_err(|_| "corrupt commit cid".to_string())?;
+        let signed_commit = BASE64
+            .decode(head.commit_cbor_b64.as_bytes())
+            .map_err(|_| "corrupt commit cbor".to_string())?;
+        let recs = {
+            let st = self.state.read().unwrap();
+            self.collect_repo_records(&st, username)
+        };
+        let (_mst_root, mst_blocks, record_blocks) = build_mst_tree(&recs);
+        let car = encode_car_v1(&commit_cid_bytes, &signed_commit, &mst_blocks, &record_blocks);
+        Ok((head, car))
+    }
+
     fn emit_firehose_commit_for(
         &self,
         username: &str,
@@ -580,23 +724,36 @@ impl SocialPdsRuntime {
         let Ok(p256_pkcs8) = BASE64.decode(p256_b64.as_bytes()) else {
             return;
         };
-        let (seq, rev, since, recs) = {
+        let (seq, rev, since, commit_cid_bytes, car_bytes) = {
             let mut st = self.state.write().unwrap();
             st.firehose_seq = st.firehose_seq.saturating_add(1);
             let seq = st.firehose_seq;
-            let rev = format!("{:x}-{:x}", unix_now(), seq);
-            let since = st.last_rev.replace(rev.clone());
-            let recs: Vec<(String, String, String)> = st
-                .posts
-                .iter()
-                .filter(|p| p.visibility == "public" && self.post_author_username(p) == username)
-                .map(|p| (p.rkey.clone(), p.content.clone(), p.created_at.clone()))
-                .collect();
+            let rev = generate_tid();
+            let since = st.repo_heads.get(&did).map(|h| h.rev.clone());
+            let recs = self.collect_repo_records(&st, username);
+            let (mst_root_cid, mst_blocks, record_blocks) = build_mst_tree(&recs);
+            let Ok((commit_cid_bytes, signed_commit)) =
+                sign_atproto_commit(&did, &rev, &mst_root_cid, &p256_pkcs8)
+            else {
+                return;
+            };
+            let car_bytes =
+                encode_car_v1(&commit_cid_bytes, &signed_commit, &mst_blocks, &record_blocks);
+            let head = CachedRepoHead {
+                rev: rev.clone(),
+                commit_cid: cid_to_string(&commit_cid_bytes),
+                commit_cid_b64: BASE64.encode(&commit_cid_bytes),
+                commit_cbor_b64: BASE64.encode(&signed_commit),
+            };
+            st.repo_heads.insert(did.clone(), head);
+            if did == self.identity.did {
+                st.last_rev = Some(rev.clone());
+            }
             let _ = self.store.save_json("state.json", &*st, false);
-            (seq, rev, since, recs)
+            (seq, rev, since, commit_cid_bytes, car_bytes)
         };
 
-        if let Ok(frame) = encode_subscribe_repos_commit_frame(
+        let frame = encode_subscribe_repos_commit_frame_from_car(
             seq,
             &did,
             &rev,
@@ -604,19 +761,18 @@ impl SocialPdsRuntime {
             action,
             rkey,
             record_cid,
-            &p256_pkcs8,
-            &recs,
+            &commit_cid_bytes,
+            car_bytes,
             time_rfc3339,
-        ) {
-            {
-                let mut ring = self.firehose_ring.write().unwrap();
-                ring.push_back((seq, frame.clone()));
-                while ring.len() > MAX_FIREHOSE_RING {
-                    ring.pop_front();
-                }
+        );
+        {
+            let mut ring = self.firehose_ring.write().unwrap();
+            ring.push_back((seq, frame.clone()));
+            while ring.len() > MAX_FIREHOSE_RING {
+                ring.pop_front();
             }
-            let _ = self.firehose_tx.send((seq, frame));
         }
+        let _ = self.firehose_tx.send((seq, frame));
     }
 
     pub fn update_post(
@@ -695,6 +851,10 @@ impl SocialPdsRuntime {
             return;
         }
 
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = WsReader::new(read_half);
+        let write_timeout = Duration::from_secs(15);
+
         // Subscribe before replaying ring so no commits are missed between replay and live stream.
         let mut rx = self.firehose_tx.subscribe();
         let mut last_sent: u64 = 0;
@@ -708,28 +868,46 @@ impl SocialPdsRuntime {
                     .collect()
             };
             for (seq, frame) in backlog {
-                if timeout(WS_FIREHOSE_IDLE, write_ws_frame(&mut stream, 0x2, &frame))
-                    .await
-                    .is_err()
-                {
+                if !matches!(
+                    timeout(write_timeout, write_ws_binary_to(&mut write_half, &frame)).await,
+                    Ok(Ok(()))
+                ) {
                     return;
                 }
                 last_sent = seq;
             }
         }
 
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_interval.tick().await;
+        let mut awaiting_pong = false;
+
         loop {
             tokio::select! {
-                incoming = timeout(WS_FIREHOSE_IDLE, read_ws_frame(&mut stream)) => {
+                incoming = reader.read_message() => {
                     match incoming {
-                        Ok(Ok(WsMessage::Ping(p))) => {
-                            if timeout(WS_FIREHOSE_IDLE, write_ws_frame(&mut stream, 0xA, &p)).await.is_err() {
+                        Ok(WsMessage::Ping(p)) => {
+                            awaiting_pong = false;
+                            if !matches!(timeout(write_timeout, write_ws_pong_to(&mut write_half, &p)).await, Ok(Ok(()))) {
                                 break;
                             }
                         }
-                        Ok(Ok(WsMessage::Close)) | Ok(Err(_)) | Err(_) => break,
-                        Ok(Ok(WsMessage::Text(_))) => {}
+                        Ok(WsMessage::Pong(_)) | Ok(WsMessage::Text(_)) | Ok(WsMessage::Binary(_)) => {
+                            awaiting_pong = false;
+                        }
+                        Ok(WsMessage::Close) | Err(_) => break,
                     }
+                }
+                _ = ping_interval.tick() => {
+                    if awaiting_pong {
+                        let _ = timeout(write_timeout, write_ws_close_to(&mut write_half)).await;
+                        break;
+                    }
+                    if !matches!(timeout(write_timeout, write_ws_ping_to(&mut write_half, b"keepalive")).await, Ok(Ok(()))) {
+                        break;
+                    }
+                    awaiting_pong = true;
                 }
                 evt = rx.recv() => {
                     match evt {
@@ -737,7 +915,7 @@ impl SocialPdsRuntime {
                             if seq <= last_sent {
                                 continue;
                             }
-                            if !matches!(timeout(WS_FIREHOSE_IDLE, write_ws_frame(&mut stream, 0x2, &frame)).await, Ok(Ok(()))) {
+                            if !matches!(timeout(write_timeout, write_ws_binary_to(&mut write_half, &frame)).await, Ok(Ok(()))) {
                                 break;
                             }
                             last_sent = seq;
@@ -839,30 +1017,129 @@ impl SocialPdsRuntime {
         Self::spawn_activity_fanout_as(rt, owner, activity);
     }
 
+    pub fn build_note_object_with_context(&self, post: &SocialPost) -> serde_json::Value {
+        let mut note = self.build_note_object(post);
+        if let Some(obj) = note.as_object_mut() {
+            obj.insert(
+                "@context".to_string(),
+                serde_json::Value::String("https://www.w3.org/ns/activitystreams".to_string()),
+            );
+        }
+        note
+    }
+
+    pub async fn resolve_remote_actor_inbox(
+        &self,
+        actor_uri: &str,
+        prefer_shared: bool,
+    ) -> Option<String> {
+        let trimmed = actor_uri.trim_end_matches('/');
+        if !trimmed.starts_with("https://") {
+            return None;
+        }
+        let cached = self
+            .state
+            .read()
+            .unwrap()
+            .cached_actor_inboxes
+            .get(trimmed)
+            .cloned();
+        if let Some((inbox, shared)) = cached {
+            return Some(if prefer_shared {
+                shared.unwrap_or(inbox)
+            } else {
+                inbox
+            });
+        }
+
+        let fallback = format!("{trimmed}/inbox");
+        let Ok(resp) = safe_https_get_same_host(
+            trimmed,
+            "application/activity+json, application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"",
+            256 * 1024,
+        )
+        .await
+        else {
+            return Some(fallback);
+        };
+        if resp.status != 200 {
+            return Some(fallback);
+        }
+        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&resp.body) else {
+            return Some(fallback);
+        };
+        let inbox = doc["inbox"]
+            .as_str()
+            .filter(|u| parse_https_url(u).is_ok())
+            .map(String::from)
+            .unwrap_or(fallback);
+        let shared = doc["endpoints"]["sharedInbox"]
+            .as_str()
+            .filter(|u| parse_https_url(u).is_ok())
+            .map(String::from);
+        {
+            let mut st = self.state.write().unwrap();
+            if st.cached_actor_inboxes.len() < 4096
+                || st.cached_actor_inboxes.contains_key(trimmed)
+            {
+                st.cached_actor_inboxes
+                    .insert(trimmed.to_string(), (inbox.clone(), shared.clone()));
+            }
+        }
+        Some(if prefer_shared {
+            shared.unwrap_or(inbox)
+        } else {
+            inbox
+        })
+    }
+
     pub fn spawn_activity_fanout_as(
         rt: Arc<Self>,
         author_username: String,
         activity: serde_json::Value,
     ) {
         tokio::spawn(async move {
-            let followers: Vec<String> = {
+            let (followers, blocked) = {
                 let st = rt.state.read().unwrap();
-                if author_username == rt.identity.handle {
+                let list: Vec<String> = if author_username == rt.identity.handle {
                     st.followers.iter().cloned().collect()
                 } else {
                     st.members
                         .get(&author_username)
                         .map(|m| m.followers.iter().cloned().collect())
                         .unwrap_or_default()
-                }
+                };
+                (list, st.blocked_domains.clone())
             };
             let body = serde_json::to_vec(&activity).unwrap_or_default();
+            let mut delivered_inboxes: BTreeSet<String> = BTreeSet::new();
             for follower_actor in followers {
-                let inbox = format!("{}/inbox", follower_actor.trim_end_matches('/'));
+                if let Some(actor_host) = extract_host_from_https(&follower_actor)
+                    && blocked.contains(&actor_host)
+                {
+                    continue;
+                }
+                let Some(inbox) = rt.resolve_remote_actor_inbox(&follower_actor, true).await else {
+                    continue;
+                };
+                if let Some(inbox_host) = extract_host_from_https(&inbox)
+                    && blocked.contains(&inbox_host)
+                {
+                    continue;
+                }
+                if !delivered_inboxes.insert(inbox.clone()) {
+                    continue;
+                }
                 if let Ok(headers) =
                     rt.sign_outbound_activity_headers_as(&author_username, &inbox, &body)
                 {
-                    let _ = safe_https_post(&inbox, "application/activity+json", &headers, &body).await;
+                    let _ = safe_https_post(
+                        &inbox,
+                        "application/activity+json; charset=utf-8",
+                        &headers,
+                        &body,
+                    )
+                    .await;
                 }
             }
         });
@@ -1109,9 +1386,8 @@ impl SocialPdsRuntime {
             return Err("Host header does not match node domain".to_string());
         }
 
-        // 1. Raw-body SHA-256 digest verification.
-        let expected_digest = format!("SHA-256={}", BASE64.encode(&Sha256::digest(&req.body)));
-        if !bool::from(digest_hdr.as_bytes().ct_eq(expected_digest.as_bytes())) {
+        // 1. Raw-body SHA-256 digest verification (case-insensitive algorithm, multi-digest aware).
+        if !verify_sha256_digest_header(digest_hdr, &req.body) {
             return Err("raw body Digest mismatch".to_string());
         }
 
@@ -1266,13 +1542,20 @@ impl SocialPdsRuntime {
         follower_actor: String,
         follow_activity: serde_json::Value,
     ) {
-        let trimmed = follower_actor.trim_end_matches('/');
+        let trimmed = follower_actor.trim_end_matches('/').to_string();
         if !trimmed.starts_with("https://") {
             return;
         }
-        let inbox = format!("{trimmed}/inbox");
         tokio::spawn(async move {
             let blocked = rt.state.read().unwrap().blocked_domains.clone();
+            if let Some(host) = extract_host_from_https(&trimmed)
+                && blocked.contains(&host)
+            {
+                return;
+            }
+            let Some(inbox) = rt.resolve_remote_actor_inbox(&trimmed, false).await else {
+                return;
+            };
             if let Some(host) = extract_host_from_https(&inbox)
                 && blocked.contains(&host)
             {
@@ -1301,7 +1584,7 @@ impl SocialPdsRuntime {
             let activity = rt.build_create_activity(&post);
             let body = serde_json::to_vec(&activity).unwrap_or_default();
 
-            let (inboxes, blocked) = {
+            let (followers, blocked) = {
                 let st = rt.state.read().unwrap();
                 let follower_set: Vec<String> = if author == rt.identity.handle {
                     st.followers.iter().cloned().collect()
@@ -1311,24 +1594,25 @@ impl SocialPdsRuntime {
                         .map(|m| m.followers.iter().cloned().collect())
                         .unwrap_or_default()
                 };
-                let targets: Vec<String> = follower_set
-                    .into_iter()
-                    .filter_map(|actor| {
-                        let trimmed = actor.trim_end_matches('/');
-                        if trimmed.starts_with("https://") {
-                            Some(format!("{trimmed}/inbox"))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                (targets, st.blocked_domains.clone())
+                (follower_set, st.blocked_domains.clone())
             };
 
-            for inbox in inboxes {
+            let mut delivered_inboxes: BTreeSet<String> = BTreeSet::new();
+            for follower_actor in followers {
+                if let Some(host) = extract_host_from_https(&follower_actor)
+                    && blocked.contains(&host)
+                {
+                    continue;
+                }
+                let Some(inbox) = rt.resolve_remote_actor_inbox(&follower_actor, true).await else {
+                    continue;
+                };
                 if let Some(host) = extract_host_from_https(&inbox)
                     && blocked.contains(&host)
                 {
+                    continue;
+                }
+                if !delivered_inboxes.insert(inbox.clone()) {
                     continue;
                 }
                 if let Ok(headers) = rt.sign_outbound_activity_headers_as(&author, &inbox, &body) {
@@ -1553,6 +1837,49 @@ impl SocialPdsRuntime {
                     _ => HttpResponse::json(404, &serde_json::json!({"ok": false, "error": "not_found"})),
                 }
             }
+            ("GET", p) if p.starts_with("/posts/") => {
+                let (post_path, is_activity) = match p.strip_suffix("/activity") {
+                    Some(base) => (base, true),
+                    None => (p, false),
+                };
+                let full_id = format!("https://{}{post_path}", self.domain);
+                let slug = post_path.trim_start_matches("/posts/").trim_end_matches('/');
+                let st = self.state.read().unwrap();
+                let Some(post) = st.posts.iter().find(|post| {
+                    post.visibility == "public"
+                        && (post.id == full_id
+                            || post.rkey == slug
+                            || post.id.ends_with(&format!("/posts/{slug}")))
+                }) else {
+                    return HttpResponse::json(404, &serde_json::json!({"ok": false, "error": "not_found"}));
+                };
+                if is_activity {
+                    return HttpResponse::activity_json(200, &self.build_create_activity(post));
+                }
+                let accept = req.header("accept").unwrap_or("");
+                let wants_ap = accept.contains("application/activity+json")
+                    || accept.contains("application/ld+json");
+                let wants_html = accept.contains("text/html") && !wants_ap;
+                if wants_html {
+                    let mut resp = HttpResponse::text(302, "text/plain; charset=utf-8", b"Found");
+                    resp.extra_headers
+                        .push(("Location".to_string(), "/timeline".to_string()));
+                    resp
+                } else {
+                    HttpResponse::activity_json(200, &self.build_note_object_with_context(post))
+                }
+            }
+            ("GET", p) if p.starts_with("/activities/") => {
+                let slug = p.trim_start_matches("/activities/").trim_end_matches('/');
+                let st = self.state.read().unwrap();
+                let Some(post) = st.posts.iter().find(|post| {
+                    post.visibility == "public"
+                        && (post.rkey == slug || post.id.ends_with(&format!("/posts/{slug}")))
+                }) else {
+                    return HttpResponse::json(404, &serde_json::json!({"ok": false, "error": "not_found"}));
+                };
+                HttpResponse::activity_json(200, &self.build_create_activity(post))
+            }
             ("POST", p) if p == inbox_path || p == "/inbox" || (p.starts_with("/users/") && p.ends_with("/inbox")) => {
                 let target_handle = if p == "/inbox" {
                     self.identity.handle.clone()
@@ -1571,11 +1898,13 @@ impl SocialPdsRuntime {
                 };
                 match self.verify_inbound_activity(&req).await {
                     Ok(activity) => {
-                        // For shared /inbox, infer target handle from activity["object"] if it targets a member.
+                        // For shared /inbox, infer target handle from activity["object"] (or
+                        // nested activity["object"]["object"] for Undo Follow) if it targets a member.
                         let resolved_target = if p == "/inbox" {
                             let prefix = format!("https://{}/users/", self.domain);
                             activity["object"]
                                 .as_str()
+                                .or_else(|| activity["object"]["object"].as_str())
                                 .and_then(|o| o.strip_prefix(&prefix))
                                 .map(|s| s.trim_end_matches('/').to_string())
                                 .filter(|h| {
@@ -1730,29 +2059,133 @@ impl SocialPdsRuntime {
                 }
                 HttpResponse::json(400, &serde_json::json!({"error": "InvalidRequest"}))
             }
-            ("GET", "/xrpc/com.atproto.repo.listRecords") => {
+            ("GET", "/xrpc/com.atproto.repo.describeRepo") => {
                 let repo_param = req.query_param("repo").unwrap_or_default();
                 let st = self.state.read().unwrap();
-                let (target_user, target_did) = if repo_param.is_empty()
-                    || repo_param == self.identity.did
-                    || repo_param == self.handle_domain
-                    || repo_param == self.domain
-                {
-                    (self.identity.handle.clone(), self.identity.did.clone())
-                } else if let Some(m) = st.members.values().find(|m| {
-                    m.did == repo_param
-                        || m.handle == repo_param
-                        || format!("{}.{}", m.handle, self.handle_domain) == repo_param
-                }) {
-                    (m.handle.clone(), m.did.clone())
-                } else {
+                let Some((target_user, target_did, target_handle_fqdn, _)) =
+                    self.resolve_repo_target(&st, &repo_param)
+                else {
                     return HttpResponse::json(400, &serde_json::json!({"error": "RepoNotFound"}));
                 };
-                let records: Vec<serde_json::Value> = st
+                let did_doc = if target_user == self.identity.handle {
+                    serde_json::json!({
+                        "@context": [
+                            "https://www.w3.org/ns/did/v1",
+                            "https://w3id.org/security/multikey/v1"
+                        ],
+                        "id": self.identity.did,
+                        "alsoKnownAs": [format!("at://{}", self.handle_domain)],
+                        "verificationMethod": [{
+                            "id": format!("{}#atproto", self.identity.did),
+                            "type": "Multikey",
+                            "controller": self.identity.did,
+                            "publicKeyMultibase": self.identity.p256_public_multibase
+                        }],
+                        "service": [{
+                            "id": "#atproto_pds",
+                            "type": "AtprotoPersonalDataServer",
+                            "serviceEndpoint": format!("https://{}", self.domain)
+                        }]
+                    })
+                } else {
+                    self.build_member_did_document(st.members.get(&target_user).unwrap())
+                };
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "handle": target_handle_fqdn,
+                        "did": target_did,
+                        "didDoc": did_doc,
+                        "collections": ["app.bsky.feed.post"],
+                        "handleIsCorrect": true
+                    }),
+                )
+            }
+            ("GET", "/xrpc/com.atproto.repo.getRecord") => {
+                let repo_param = req.query_param("repo").unwrap_or_default();
+                let collection = req.query_param("collection").unwrap_or_default();
+                let rkey = req.query_param("rkey").unwrap_or_default();
+                if (!collection.is_empty() && collection != "app.bsky.feed.post") || rkey.is_empty() {
+                    return HttpResponse::json(400, &serde_json::json!({"error": "RecordNotFound"}));
+                }
+                let st = self.state.read().unwrap();
+                let Some((target_user, target_did, _, _)) =
+                    self.resolve_repo_target(&st, &repo_param)
+                else {
+                    return HttpResponse::json(400, &serde_json::json!({"error": "RepoNotFound"}));
+                };
+                let Some(p) = st.posts.iter().find(|p| {
+                    p.visibility == "public"
+                        && self.post_author_username(p) == target_user
+                        && p.rkey == rkey
+                }) else {
+                    return HttpResponse::json(400, &serde_json::json!({"error": "RecordNotFound"}));
+                };
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "uri": format!("at://{target_did}/app.bsky.feed.post/{}", p.rkey),
+                        "cid": p.cid,
+                        "value": {
+                            "$type": "app.bsky.feed.post",
+                            "text": p.content,
+                            "createdAt": p.created_at
+                        }
+                    }),
+                )
+            }
+            ("GET", "/xrpc/com.atproto.repo.listRecords") => {
+                let repo_param = req.query_param("repo").unwrap_or_default();
+                let collection = req.query_param("collection").unwrap_or_default();
+                let limit = req
+                    .query_param("limit")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(50)
+                    .clamp(1, 100);
+                let cursor = req.query_param("cursor").unwrap_or_default();
+                let reverse = matches!(
+                    req.query_param("reverse")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "true" | "1"
+                );
+                let st = self.state.read().unwrap();
+                let Some((target_user, target_did, _, _)) =
+                    self.resolve_repo_target(&st, &repo_param)
+                else {
+                    return HttpResponse::json(400, &serde_json::json!({"error": "RepoNotFound"}));
+                };
+                if !collection.is_empty() && collection != "app.bsky.feed.post" {
+                    return HttpResponse::json(200, &serde_json::json!({"records": []}));
+                }
+                let mut matching: Vec<&SocialPost> = st
                     .posts
                     .iter()
-                    .rev()
                     .filter(|p| p.visibility == "public" && self.post_author_username(p) == target_user)
+                    .collect();
+                if !reverse {
+                    matching.reverse();
+                }
+                let start_idx = if cursor.is_empty() {
+                    0
+                } else {
+                    matching
+                        .iter()
+                        .position(|p| p.rkey == cursor)
+                        .map(|idx| idx + 1)
+                        .unwrap_or(matching.len())
+                };
+                let slice: Vec<&SocialPost> = matching.into_iter().skip(start_idx).collect();
+                let has_more = slice.len() > limit;
+                let page: Vec<&SocialPost> = slice.into_iter().take(limit).collect();
+                let next_cursor = if has_more {
+                    page.last().map(|p| p.rkey.clone())
+                } else {
+                    None
+                };
+                let records: Vec<serde_json::Value> = page
+                    .into_iter()
                     .map(|p| {
                         serde_json::json!({
                             "uri": format!("at://{target_did}/app.bsky.feed.post/{}", p.rkey),
@@ -1765,47 +2198,71 @@ impl SocialPdsRuntime {
                         })
                     })
                     .collect();
-                HttpResponse::json(200, &serde_json::json!({"records": records}))
+                let mut body = serde_json::json!({"records": records});
+                if let Some(c) = next_cursor {
+                    body["cursor"] = serde_json::Value::String(c);
+                }
+                HttpResponse::json(200, &body)
+            }
+            ("GET", "/xrpc/com.atproto.sync.getRepoStatus") => {
+                let did_param = req.query_param("did").unwrap_or_default();
+                let target = {
+                    let st = self.state.read().unwrap();
+                    self.resolve_repo_target(&st, &did_param)
+                };
+                let Some((target_user, target_did, _, p256_b64)) = target else {
+                    return HttpResponse::json(400, &serde_json::json!({"error": "RepoNotFound"}));
+                };
+                let Ok(head) = self.ensure_repo_head(&target_user, &target_did, &p256_b64) else {
+                    return HttpResponse::json(500, &serde_json::json!({"error": "InternalError"}));
+                };
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "did": target_did,
+                        "active": true,
+                        "rev": head.rev
+                    }),
+                )
+            }
+            ("GET", "/xrpc/com.atproto.sync.getLatestCommit") => {
+                let did_param = req.query_param("did").unwrap_or_default();
+                let target = {
+                    let st = self.state.read().unwrap();
+                    self.resolve_repo_target(&st, &did_param)
+                };
+                let Some((target_user, target_did, _, p256_b64)) = target else {
+                    return HttpResponse::json(400, &serde_json::json!({"error": "RepoNotFound"}));
+                };
+                let Ok(head) = self.ensure_repo_head(&target_user, &target_did, &p256_b64) else {
+                    return HttpResponse::json(500, &serde_json::json!({"error": "InternalError"}));
+                };
+                HttpResponse::json(
+                    200,
+                    &serde_json::json!({
+                        "cid": head.commit_cid,
+                        "rev": head.rev
+                    }),
+                )
             }
             ("GET", "/xrpc/com.atproto.sync.getRepo") => {
                 let did_param = req.query_param("did").unwrap_or_default();
-                let st = self.state.read().unwrap();
-                let (target_user, target_did, p256_b64) = if did_param.is_empty()
-                    || did_param == self.identity.did
-                {
-                    (
-                        self.identity.handle.clone(),
-                        self.identity.did.clone(),
-                        self.identity.p256_private_pkcs8_b64.clone(),
-                    )
-                } else if let Some(m) = st.members.values().find(|m| m.did == did_param) {
-                    (
-                        m.handle.clone(),
-                        m.did.clone(),
-                        m.p256_private_pkcs8_b64.clone(),
-                    )
-                } else {
+                let target = {
+                    let st = self.state.read().unwrap();
+                    self.resolve_repo_target(&st, &did_param)
+                };
+                let Some((target_user, target_did, _, p256_b64)) = target else {
                     return HttpResponse::json(404, &serde_json::json!({"error": "RepoNotFound"}));
                 };
-                let Ok(p256_pkcs8) = BASE64.decode(p256_b64.as_bytes()) else {
-                    return HttpResponse::json(500, &serde_json::json!({"error": "InternalError"}));
-                };
-                let recs: Vec<(String, String, String)> = st
-                    .posts
-                    .iter()
-                    .filter(|p| p.visibility == "public" && self.post_author_username(p) == target_user)
-                    .map(|p| (p.rkey.clone(), p.content.clone(), p.created_at.clone()))
-                    .collect();
-                let rev = format!("{:x}", unix_now());
-                let Ok((_commit_cid, car_bytes)) =
-                    export_repo_car(&target_did, &rev, &p256_pkcs8, &recs)
+                let Ok((_head, car_bytes)) =
+                    self.export_cached_repo_car(&target_user, &target_did, &p256_b64)
                 else {
                     return HttpResponse::json(500, &serde_json::json!({"error": "InternalError"}));
                 };
                 HttpResponse::text(200, "application/vnd.ipld.car", car_bytes)
             }
             ("POST", "/xrpc/com.atproto.repo.createRecord") => {
-                if !self.is_admin(&req) {
+                if !self.is_client_or_signed_admin(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"error": "AuthMissing"}));
                 }
                 let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
@@ -1817,55 +2274,87 @@ impl SocialPdsRuntime {
                         );
                     }
                 };
+                if let Some(col) = parsed["collection"].as_str()
+                    && !col.is_empty()
+                    && col != "app.bsky.feed.post"
+                {
+                    return HttpResponse::json(
+                        400,
+                        &serde_json::json!({"error": "UnsupportedCollection"}),
+                    );
+                }
+                let repo_param = parsed["repo"].as_str().unwrap_or("");
+                let target = {
+                    let st = self.state.read().unwrap();
+                    self.resolve_repo_target(&st, repo_param)
+                };
+                let Some((target_user, target_did, _, p256_b64)) = target else {
+                    return HttpResponse::json(400, &serde_json::json!({"error": "RepoNotFound"}));
+                };
                 let text = parsed["record"]["text"].as_str().unwrap_or("").to_string();
-                match self.create_post(text, None, None, "public".to_string()) {
+                match self.create_post_as(
+                    Some(&target_user),
+                    text,
+                    None,
+                    None,
+                    "public".to_string(),
+                    None,
+                    Vec::new(),
+                ) {
                     Ok(post) => {
                         let cid = post.cid.clone();
                         let rkey = post.rkey.clone();
+                        let commit_info = self
+                            .ensure_repo_head(&target_user, &target_did, &p256_b64)
+                            .ok();
                         Self::spawn_outbound_fanout(Arc::clone(self), post);
-                        HttpResponse::json(
-                            200,
-                            &serde_json::json!({
-                                "uri": format!("at://{}/app.bsky.feed.post/{rkey}", self.identity.did),
-                                "cid": cid
-                            }),
-                        )
+                        let mut resp_json = serde_json::json!({
+                            "uri": format!("at://{target_did}/app.bsky.feed.post/{rkey}"),
+                            "cid": cid
+                        });
+                        if let Some(head) = commit_info {
+                            resp_json["commit"] = serde_json::json!({
+                                "cid": head.commit_cid,
+                                "rev": head.rev
+                            });
+                        }
+                        HttpResponse::json(200, &resp_json)
                     }
                     Err(e) => HttpResponse::json(400, &serde_json::json!({"error": e})),
                 }
             }
             ("GET", "/xrpc/com.atproto.sync.listRepos") => {
-                let st = self.state.read().unwrap();
-                let owner_head = st
-                    .posts
-                    .iter()
-                    .rev()
-                    .find(|p| self.post_author_username(p) == self.identity.handle)
-                    .map(|p| p.cid.clone())
-                    .unwrap_or_default();
-                let mut repos = vec![serde_json::json!({
-                    "did": self.identity.did,
-                    "head": owner_head,
-                    "active": true
-                })];
-                for m in st.members.values() {
-                    let head = st
-                        .posts
-                        .iter()
-                        .rev()
-                        .find(|p| self.post_author_username(p) == m.handle)
-                        .map(|p| p.cid.clone())
-                        .unwrap_or_default();
-                    repos.push(serde_json::json!({
-                        "did": m.did,
-                        "head": head,
-                        "active": true
-                    }));
+                let targets: Vec<(String, String, String)> = {
+                    let st = self.state.read().unwrap();
+                    let mut list = vec![(
+                        self.identity.handle.clone(),
+                        self.identity.did.clone(),
+                        self.identity.p256_private_pkcs8_b64.clone(),
+                    )];
+                    for m in st.members.values() {
+                        list.push((
+                            m.handle.clone(),
+                            m.did.clone(),
+                            m.p256_private_pkcs8_b64.clone(),
+                        ));
+                    }
+                    list
+                };
+                let mut repos = Vec::with_capacity(targets.len());
+                for (u, did, p256_b64) in targets {
+                    if let Ok(head) = self.ensure_repo_head(&u, &did, &p256_b64) {
+                        repos.push(serde_json::json!({
+                            "did": did,
+                            "head": head.commit_cid,
+                            "rev": head.rev,
+                            "active": true
+                        }));
+                    }
                 }
                 HttpResponse::json(200, &serde_json::json!({ "repos": repos }))
             }
             ("POST", "/xrpc/com.atproto.repo.uploadBlob") => {
-                if !self.is_admin_authorized(&req) {
+                if !self.is_client_or_signed_admin(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"error": "AuthMissing"}));
                 }
                 if req.body.is_empty() || req.body.len() > MAX_BLOB_BYTES {
@@ -1893,6 +2382,10 @@ impl SocialPdsRuntime {
                     );
                 }
                 blobs.insert(cid.clone(), (mime.clone(), req.body.clone()));
+                drop(blobs);
+                if self.retention == RetentionMode::SealedNvme {
+                    let _ = self.store.save_blob(&cid, &mime, &req.body, MAX_PERSISTED_BLOB_BYTES);
+                }
                 HttpResponse::json(
                     200,
                     &serde_json::json!({
@@ -1980,7 +2473,12 @@ impl SocialPdsRuntime {
                 HttpResponse::json(200, &serde_json::Value::Array(items))
             }
             ("POST", "/api/v1/statuses") | ("POST", "/api/admin/posts") => {
-                if !self.is_admin_authorized(&req) {
+                let authorized = if req.path == "/api/admin/posts" {
+                    self.is_admin_authorized(&req)
+                } else {
+                    self.is_client_or_signed_admin(&req)
+                };
+                if !authorized {
                     return HttpResponse::json(401, &serde_json::json!({"error": "unauthorized"}));
                 }
                 let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
@@ -2348,7 +2846,7 @@ impl SocialPdsRuntime {
                 )
             }
             ("POST", "/api/admin/export") => {
-                if !self.is_admin(&req) {
+                if !self.is_admin_authorized(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
                 let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
@@ -2478,6 +2976,23 @@ fn parse_env_blocked_domains(key: &str) -> BTreeSet<String> {
         .filter(|s| is_valid_domain_entry(s))
         .take(256)
         .collect()
+}
+
+fn verify_sha256_digest_header(digest_hdr: &str, body: &[u8]) -> bool {
+    let expected = BASE64.encode(&Sha256::digest(body));
+    let mut matched_sha256 = false;
+    for part in digest_hdr.split(',') {
+        let Some((algo, val)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if algo.trim().eq_ignore_ascii_case("sha-256") {
+            if !bool::from(val.trim().as_bytes().ct_eq(expected.as_bytes())) {
+                return false;
+            }
+            matched_sha256 = true;
+        }
+    }
+    matched_sha256
 }
 
 fn parse_http_signature_params(raw: &str) -> HashMap<String, String> {
@@ -3007,11 +3522,36 @@ mod tests {
         assert_eq!(pds.handle(sat_req).await.status, 429);
     }
 
+    fn signed_admin_hdr(tok: &str, method: &str, path: &str, body: &[u8]) -> HashMap<String, String> {
+        let ts = unix_now() as i64;
+        let nonce = format!("n-{}", uuid::Uuid::new_v4());
+        let sig = crate::http::compute_admin_hmac_hex(tok, method, path, ts, Some(&nonce), body)
+            .unwrap();
+        HashMap::from([
+            ("authorization".into(), format!("Bearer {tok}")),
+            ("x-elektrine-timestamp".into(), ts.to_string()),
+            ("x-elektrine-nonce".into(), nonce),
+            ("x-elektrine-signature".into(), sig),
+        ])
+    }
+
     #[tokio::test]
     async fn social_pds_edit_delete_attachments_blobs_avatar_and_firehose() {
         let pds = test_pds();
         let tok = pds.admin_token.clone();
         let auth_hdr = || HashMap::from([("authorization".into(), format!("Bearer {tok}"))]);
+
+        // Bare Bearer without HMAC signature must be rejected on /api/admin/* endpoints.
+        let unsigned_resp = pds
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/api/admin/posts".into(),
+                query: String::new(),
+                headers: auth_hdr(),
+                body: br#"{"content":"unsigned"}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(unsigned_resp.status, 401);
 
         // Upload & fetch blob
         let mut blob_hdr = auth_hdr();
@@ -3043,13 +3583,14 @@ mod tests {
         assert_eq!(get_blob.body, b"\x89PNG\r\n\x1a\ntestblob");
 
         // Create post with attachment + in_reply_to
+        let create_body = br#"{"content":"Hello media!","in_reply_to":"https://remote.example/posts/1","attachments":[{"url":"https://elektrine.com/uploads/a.jpg","media_type":"image/jpeg","alt":"Test photo"}]}"#.to_vec();
         let create_resp = pds
             .handle(HttpRequest {
                 method: "POST".into(),
                 path: "/api/admin/posts".into(),
                 query: String::new(),
-                headers: auth_hdr(),
-                body: br#"{"content":"Hello media!","in_reply_to":"https://remote.example/posts/1","attachments":[{"url":"https://elektrine.com/uploads/a.jpg","media_type":"image/jpeg","alt":"Test photo"}]}"#.to_vec(),
+                headers: signed_admin_hdr(&tok, "POST", "/api/admin/posts", &create_body),
+                body: create_body,
             })
             .await;
         assert_eq!(create_resp.status, 200);
@@ -3061,13 +3602,15 @@ mod tests {
         assert_eq!(pds.firehose_ring.read().unwrap().len(), 1);
 
         // Edit post
+        let edit_path = format!("/api/admin/posts/{}", created.rkey);
+        let edit_body = br#"{"content":"Hello edited!"}"#.to_vec();
         let edit_resp = pds
             .handle(HttpRequest {
                 method: "PATCH".into(),
-                path: format!("/api/admin/posts/{}", created.rkey),
+                path: edit_path.clone(),
                 query: String::new(),
-                headers: auth_hdr(),
-                body: br#"{"content":"Hello edited!"}"#.to_vec(),
+                headers: signed_admin_hdr(&tok, "PATCH", &edit_path, &edit_body),
+                body: edit_body,
             })
             .await;
         assert_eq!(edit_resp.status, 200);
@@ -3077,12 +3620,13 @@ mod tests {
         assert_eq!(pds.firehose_ring.read().unwrap().len(), 2);
 
         // Delete post
+        let del_path = format!("/api/admin/posts/{}", created.rkey);
         let del_resp = pds
             .handle(HttpRequest {
                 method: "DELETE".into(),
-                path: format!("/api/admin/posts/{}", created.rkey),
+                path: del_path.clone(),
                 query: String::new(),
-                headers: auth_hdr(),
+                headers: signed_admin_hdr(&tok, "DELETE", &del_path, &[]),
                 body: Vec::new(),
             })
             .await;
@@ -3137,7 +3681,7 @@ mod tests {
                 method: "GET".into(),
                 path: "/api/admin/export".into(),
                 query: String::new(),
-                headers: auth_hdr(),
+                headers: signed_admin_hdr(&tok, "GET", "/api/admin/export", &[]),
                 body: Vec::new(),
             })
             .await;
@@ -3147,7 +3691,7 @@ mod tests {
                 method: "GET".into(),
                 path: "/api/admin/notifications".into(),
                 query: String::new(),
-                headers: auth_hdr(),
+                headers: signed_admin_hdr(&tok, "GET", "/api/admin/notifications", &[]),
                 body: Vec::new(),
             })
             .await;
@@ -3161,13 +3705,14 @@ mod tests {
         let auth_hdr = || HashMap::from([("authorization".into(), format!("Bearer {tok}"))]);
 
         // Add member "bob"
+        let add_body = br#"{"handle":"bob","display_name":"Bob Builder","bio":"Testing multi-user PDS","avatar_url":"https://elektrine.com/uploads/bob.png"}"#.to_vec();
         let add_resp = pds
             .handle(HttpRequest {
                 method: "POST".into(),
                 path: "/api/admin/members".into(),
                 query: String::new(),
-                headers: auth_hdr(),
-                body: br#"{"handle":"bob","display_name":"Bob Builder","bio":"Testing multi-user PDS","avatar_url":"https://elektrine.com/uploads/bob.png"}"#.to_vec(),
+                headers: signed_admin_hdr(&tok, "POST", "/api/admin/members", &add_body),
+                body: add_body,
             })
             .await;
         assert_eq!(add_resp.status, 200);
@@ -3183,7 +3728,7 @@ mod tests {
                 method: "GET".into(),
                 path: "/api/admin/members".into(),
                 query: String::new(),
-                headers: auth_hdr(),
+                headers: signed_admin_hdr(&tok, "GET", "/api/admin/members", &[]),
                 body: Vec::new(),
             })
             .await;
@@ -3354,7 +3899,7 @@ mod tests {
                 method: "DELETE".into(),
                 path: "/api/admin/members/bob".into(),
                 query: String::new(),
-                headers: auth_hdr(),
+                headers: signed_admin_hdr(&tok, "DELETE", "/api/admin/members/bob", &[]),
                 body: Vec::new(),
             })
             .await;
@@ -3382,5 +3927,418 @@ mod tests {
             })
             .await;
         assert_eq!(bob_post_after.status, 422);
+    }
+
+    #[tokio::test]
+    async fn atproto_pds_sync_and_repo_endpoints_share_deterministic_commit_cid_and_tids() {
+        let pds = test_pds();
+        let tok = pds.admin_token.clone();
+        let auth_hdr = || HashMap::from([("authorization".into(), format!("Bearer {tok}"))]);
+
+        // Create two posts via com.atproto.repo.createRecord
+        let create1 = pds
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/xrpc/com.atproto.repo.createRecord".into(),
+                query: String::new(),
+                headers: auth_hdr(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "repo": pds.identity.did,
+                    "collection": "app.bsky.feed.post",
+                    "record": { "text": "First ATProto post" }
+                }))
+                .unwrap(),
+            })
+            .await;
+        assert_eq!(create1.status, 200);
+        let c1_json: serde_json::Value = serde_json::from_slice(&create1.body).unwrap();
+        let uri1 = c1_json["uri"].as_str().unwrap().to_string();
+        let rkey1 = uri1.rsplit('/').next().unwrap().to_string();
+        assert!(crate::atproto::is_valid_tid(&rkey1));
+        assert!(c1_json["commit"]["cid"].as_str().unwrap().starts_with("bafyrei"));
+        assert!(crate::atproto::is_valid_tid(c1_json["commit"]["rev"].as_str().unwrap()));
+
+        // Wrong collection rejected
+        let bad_col = pds
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/xrpc/com.atproto.repo.createRecord".into(),
+                query: String::new(),
+                headers: auth_hdr(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "repo": pds.identity.did,
+                    "collection": "app.bsky.feed.like",
+                    "record": { "text": "Wrong collection" }
+                }))
+                .unwrap(),
+            })
+            .await;
+        assert_eq!(bad_col.status, 400);
+
+        let create2 = pds
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/xrpc/com.atproto.repo.createRecord".into(),
+                query: String::new(),
+                headers: auth_hdr(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "repo": pds.identity.did,
+                    "collection": "app.bsky.feed.post",
+                    "record": { "text": "Second ATProto post" }
+                }))
+                .unwrap(),
+            })
+            .await;
+        assert_eq!(create2.status, 200);
+        let c2_json: serde_json::Value = serde_json::from_slice(&create2.body).unwrap();
+        let rkey2 = c2_json["uri"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+        assert!(rkey2 > rkey1, "TIDs must be strictly monotonic");
+        let latest_cid = c2_json["commit"]["cid"].as_str().unwrap().to_string();
+        let latest_rev = c2_json["commit"]["rev"].as_str().unwrap().to_string();
+
+        // describeRepo
+        let desc = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/xrpc/com.atproto.repo.describeRepo".into(),
+                query: format!("repo={}", pds.identity.did),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(desc.status, 200);
+        let desc_json: serde_json::Value = serde_json::from_slice(&desc.body).unwrap();
+        assert_eq!(desc_json["did"], pds.identity.did);
+        assert_eq!(desc_json["handleIsCorrect"], true);
+
+        // getRecord
+        let rec = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/xrpc/com.atproto.repo.getRecord".into(),
+                query: format!(
+                    "repo={}&collection=app.bsky.feed.post&rkey={rkey1}",
+                    pds.identity.did
+                ),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(rec.status, 200);
+        let rec_json: serde_json::Value = serde_json::from_slice(&rec.body).unwrap();
+        assert_eq!(rec_json["value"]["text"], "First ATProto post");
+
+        // listRecords pagination & reverse
+        let page1 = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/xrpc/com.atproto.repo.listRecords".into(),
+                query: format!(
+                    "repo={}&collection=app.bsky.feed.post&limit=1",
+                    pds.identity.did
+                ),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(page1.status, 200);
+        let p1_json: serde_json::Value = serde_json::from_slice(&page1.body).unwrap();
+        assert_eq!(p1_json["records"].as_array().unwrap().len(), 1);
+        assert_eq!(p1_json["records"][0]["value"]["text"], "Second ATProto post");
+        let cursor = p1_json["cursor"].as_str().unwrap();
+
+        let page2 = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/xrpc/com.atproto.repo.listRecords".into(),
+                query: format!(
+                    "repo={}&collection=app.bsky.feed.post&limit=1&cursor={cursor}",
+                    pds.identity.did
+                ),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(page2.status, 200);
+        let p2_json: serde_json::Value = serde_json::from_slice(&page2.body).unwrap();
+        assert_eq!(p2_json["records"].as_array().unwrap().len(), 1);
+        assert_eq!(p2_json["records"][0]["value"]["text"], "First ATProto post");
+
+        // getRepoStatus, getLatestCommit, and listRepos all agree on exact commit CID & rev
+        let status_resp = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/xrpc/com.atproto.sync.getRepoStatus".into(),
+                query: format!("did={}", pds.identity.did),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(status_resp.status, 200);
+        let status_json: serde_json::Value = serde_json::from_slice(&status_resp.body).unwrap();
+        assert_eq!(status_json["active"], true);
+        assert_eq!(status_json["rev"], latest_rev);
+
+        let latest_resp = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/xrpc/com.atproto.sync.getLatestCommit".into(),
+                query: format!("did={}", pds.identity.did),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(latest_resp.status, 200);
+        let latest_json: serde_json::Value = serde_json::from_slice(&latest_resp.body).unwrap();
+        assert_eq!(latest_json["cid"], latest_cid);
+        assert_eq!(latest_json["rev"], latest_rev);
+
+        let repos_resp = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/xrpc/com.atproto.sync.listRepos".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(repos_resp.status, 200);
+        let repos_json: serde_json::Value = serde_json::from_slice(&repos_resp.body).unwrap();
+        assert_eq!(repos_json["repos"][0]["head"], latest_cid);
+        assert_eq!(repos_json["repos"][0]["rev"], latest_rev);
+    }
+
+    #[tokio::test]
+    async fn activitypub_post_activity_routes_multi_digest_and_shared_inbox_undo_follow() {
+        let pds = test_pds();
+        let tok = pds.admin_token.clone();
+        let post = pds
+            .create_post("Dereferenceable AP note".into(), None, None, "public".into())
+            .unwrap();
+        let post_path = post.id.strip_prefix("https://social.alice.org").unwrap();
+
+        // GET /posts/:id with ActivityPub Accept returns Note JSON
+        let note_resp = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: post_path.into(),
+                query: String::new(),
+                headers: HashMap::from([("accept".into(), "application/activity+json".into())]),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(note_resp.status, 200);
+        let note_json: serde_json::Value = serde_json::from_slice(&note_resp.body).unwrap();
+        assert_eq!(note_json["type"], "Note");
+        assert_eq!(note_json["id"], post.id);
+
+        // GET /posts/:id/activity and /activities/:id return Create activity
+        let act_resp = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: format!("{post_path}/activity"),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(act_resp.status, 200);
+        let act_json: serde_json::Value = serde_json::from_slice(&act_resp.body).unwrap();
+        assert_eq!(act_json["type"], "Create");
+
+        let uuid_part = post_path.rsplit('/').next().unwrap();
+        let act2_resp = pds
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: format!("/activities/{uuid_part}"),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(act2_resp.status, 200);
+
+        // Add member "bob", have remote actor Follow and then Undo Follow via shared /inbox
+        // using lowercase multi-algorithm Digest header (sha-256=..., sha-512=...).
+        let add_body = br#"{"handle":"bob","display_name":"Bob"}"#.to_vec();
+        assert_eq!(
+            pds.handle(HttpRequest {
+                method: "POST".into(),
+                path: "/api/admin/members".into(),
+                query: String::new(),
+                headers: signed_admin_hdr(&tok, "POST", "/api/admin/members", &add_body),
+                body: add_body,
+            })
+            .await
+            .status,
+            200
+        );
+
+        let (remote_sk, remote_pem) = generate_rsa_2048_spki_keypair().unwrap();
+        let key_id = "https://remote.example/users/carol#main-key";
+        pds.state
+            .write()
+            .unwrap()
+            .cached_actor_keys
+            .insert(key_id.to_string(), CachedActorKey::RsaPem(remote_pem));
+
+        let sign_inbox = |body: &[u8]| {
+            let digest = format!(
+                "sha-256={}, sha-512=AAAA",
+                BASE64.encode(&Sha256::digest(body))
+            );
+            let date = format_http_date(unix_now());
+            let host = "social.alice.org";
+            let signing_str = format!(
+                "(request-target): post /inbox\nhost: {host}\ndate: {date}\ndigest: {digest}"
+            );
+            let signer = RsaSigningKey::<Sha256>::new(remote_sk.clone());
+            let sig = BASE64.encode(&signer.sign(signing_str.as_bytes()).to_bytes());
+            HashMap::from([
+                ("host".into(), host.into()),
+                ("date".into(), date),
+                ("digest".into(), digest),
+                (
+                    "signature".into(),
+                    format!(
+                        "keyId=\"{key_id}\",algorithm=\"rsa-sha256\",headers=\"(request-target) host date digest\",signature=\"{sig}\""
+                    ),
+                ),
+            ])
+        };
+
+        let follow_body = br#"{"type":"Follow","actor":"https://remote.example/users/carol","object":"https://social.alice.org/users/bob"}"#.to_vec();
+        let follow_resp = pds
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/inbox".into(),
+                query: String::new(),
+                headers: sign_inbox(&follow_body),
+                body: follow_body,
+            })
+            .await;
+        assert_eq!(follow_resp.status, 202);
+        assert!(
+            pds.state
+                .read()
+                .unwrap()
+                .members
+                .get("bob")
+                .unwrap()
+                .followers
+                .contains("https://remote.example/users/carol")
+        );
+
+        let undo_body = br#"{"type":"Undo","actor":"https://remote.example/users/carol","object":{"type":"Follow","actor":"https://remote.example/users/carol","object":"https://social.alice.org/users/bob"}}"#.to_vec();
+        let undo_resp = pds
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/inbox".into(),
+                query: String::new(),
+                headers: sign_inbox(&undo_body),
+                body: undo_body,
+            })
+            .await;
+        assert_eq!(undo_resp.status, 202);
+        assert!(
+            !pds.state
+                .read()
+                .unwrap()
+                .members
+                .get("bob")
+                .unwrap()
+                .followers
+                .contains("https://remote.example/users/carol")
+        );
+    }
+
+    #[tokio::test]
+    async fn social_pds_persists_live_theme_and_blobs_across_sealed_nvme_restart() {
+        let dir = std::env::temp_dir().join(format!("pds-persist-{}", uuid::Uuid::new_v4()));
+        let env_theme = ThemeConfig::from_json_slice(br#"{"preset":"noir","title":"Boot Social"}"#).unwrap();
+        let tok = "pds-admin-token".to_string();
+        let uploaded_cid: String;
+
+        {
+            let store = SealedStoreConfig {
+                retention: RetentionMode::SealedNvme,
+                state_root: dir.clone(),
+            };
+            let pds = Arc::new(
+                SocialPdsRuntime::new(
+                    "social.alice.org".into(),
+                    "alice.org".into(),
+                    "alice".into(),
+                    tok.clone(),
+                    5000,
+                    true,
+                    store,
+                    Some(env_theme.clone()),
+                )
+                .unwrap(),
+            );
+            assert_eq!(pds.state.read().unwrap().theme.title, "Boot Social");
+
+            let theme_body = br#"{"preset":"paper","title":"Live Social Title"}"#.to_vec();
+            let tr = pds
+                .handle(HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/admin/theme".into(),
+                    query: String::new(),
+                    headers: signed_admin_hdr(&tok, "POST", "/api/admin/theme", &theme_body),
+                    body: theme_body,
+                })
+                .await;
+            assert_eq!(tr.status, 200);
+
+            let blob_resp = pds
+                .handle(HttpRequest {
+                    method: "POST".into(),
+                    path: "/xrpc/com.atproto.repo.uploadBlob".into(),
+                    query: String::new(),
+                    headers: HashMap::from([
+                        ("authorization".into(), format!("Bearer {tok}")),
+                        ("content-type".into(), "image/png".into()),
+                    ]),
+                    body: b"\x89PNG\r\n\x1a\npersist-blob".to_vec(),
+                })
+                .await;
+            assert_eq!(blob_resp.status, 200);
+            let bj: serde_json::Value = serde_json::from_slice(&blob_resp.body).unwrap();
+            uploaded_cid = bj["blob"]["ref"]["$link"].as_str().unwrap().to_string();
+        }
+
+        // Restart with same SealedNvme root and boot env_theme
+        let store2 = SealedStoreConfig {
+            retention: RetentionMode::SealedNvme,
+            state_root: dir.clone(),
+        };
+        let pds2 = Arc::new(
+            SocialPdsRuntime::new(
+                "social.alice.org".into(),
+                "alice.org".into(),
+                "alice".into(),
+                tok,
+                5000,
+                true,
+                store2,
+                Some(env_theme),
+            )
+            .unwrap(),
+        );
+        assert_eq!(pds2.state.read().unwrap().theme.title, "Live Social Title");
+
+        let get_blob = pds2
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/xrpc/com.atproto.sync.getBlob".into(),
+                query: format!("cid={uploaded_cid}"),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(get_blob.status, 200);
+        assert_eq!(get_blob.body, b"\x89PNG\r\n\x1a\npersist-blob");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

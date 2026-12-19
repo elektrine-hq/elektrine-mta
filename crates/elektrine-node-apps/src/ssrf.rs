@@ -29,6 +29,21 @@ pub struct ParsedUrl {
     pub path_and_query: String,
 }
 
+impl ParsedUrl {
+    pub fn host_header(&self) -> String {
+        let host_part = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == 443 {
+            host_part
+        } else {
+            format!("{host_part}:{}", self.port)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FetchedResponse {
     pub status: u16,
@@ -46,9 +61,14 @@ pub fn parse_https_url(raw: &str) -> Result<ParsedUrl, String> {
     let rest = trimmed
         .strip_prefix("https://")
         .ok_or_else(|| "only https:// URLs are permitted".to_string())?;
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
-        None => (rest, "/".to_string()),
+    // Strip any #fragment before splitting authority from path/query.
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_and_query) = match without_frag.find(['/', '?']) {
+        Some(idx) if without_frag.as_bytes()[idx] == b'?' => {
+            (&without_frag[..idx], format!("/{}", &without_frag[idx..]))
+        }
+        Some(idx) => (&without_frag[..idx], without_frag[idx..].to_string()),
+        None => (without_frag, "/".to_string()),
     };
     if authority.is_empty() || authority.contains('@') {
         return Err("userinfo or empty authority not allowed".to_string());
@@ -110,7 +130,8 @@ pub fn is_public_unicast_ip(ip: IpAddr) -> bool {
 
 fn is_public_unicast_v4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
-    if v4.is_unspecified()
+    if o[0] == 0
+        || v4.is_unspecified()
         || v4.is_loopback()
         || v4.is_private()
         || v4.is_link_local()
@@ -177,7 +198,41 @@ pub async fn resolve_and_validate_host(host: &str) -> Result<Vec<IpAddr>, String
     if allowed.is_empty() {
         return Err("no public IP addresses resolved".to_string());
     }
-    Ok(allowed)
+    // Prefer IPv4 before IPv6 while retaining every validated address for fallback,
+    // deduplicating repeated addresses returned by lookup_host.
+    let mut ordered = Vec::with_capacity(allowed.len());
+    for ip in allowed.iter().copied().filter(|ip| ip.is_ipv4()) {
+        if !ordered.contains(&ip) {
+            ordered.push(ip);
+        }
+    }
+    for ip in allowed.iter().copied().filter(|ip| ip.is_ipv6()) {
+        if !ordered.contains(&ip) {
+            ordered.push(ip);
+        }
+    }
+    Ok(ordered)
+}
+
+async fn connect_any_public(ips: &[IpAddr], port: u16) -> Result<TcpStream, String> {
+    let per_attempt = if ips.len() > 1 {
+        Duration::from_secs(5)
+    } else {
+        DEFAULT_FETCH_TIMEOUT
+    };
+    let mut last_err = "no public IP addresses resolved".to_string();
+    for &ip in ips {
+        let sock = SocketAddr::new(ip, port);
+        match timeout(per_attempt, TcpStream::connect(sock)).await {
+            Ok(Ok(tcp)) => {
+                let _ = tcp.set_nodelay(true);
+                return Ok(tcp);
+            }
+            Ok(Err(e)) => last_err = format!("TCP connect to {sock} failed: {e}"),
+            Err(_) => last_err = format!("TCP connect to {sock} timed out"),
+        }
+    }
+    Err(last_err)
 }
 
 pub async fn safe_https_get(
@@ -212,12 +267,7 @@ async fn safe_https_get_inner(
             return Err("cross-host redirect disallowed".to_string());
         }
         let ips = resolve_and_validate_host(&parsed.host).await?;
-        let sock = SocketAddr::new(ips[0], parsed.port);
-
-        let tcp = timeout(DEFAULT_FETCH_TIMEOUT, TcpStream::connect(sock))
-            .await
-            .map_err(|_| "TCP connect timed out".to_string())?
-            .map_err(|e| format!("TCP connect failed: {e}"))?;
+        let tcp = connect_any_public(&ips, parsed.port).await?;
 
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -233,78 +283,58 @@ async fn safe_https_get_inner(
             .map_err(|_| "TLS handshake timed out".to_string())?
             .map_err(|e| format!("TLS handshake failed: {e}"))?;
 
+        let host_hdr = parsed.host_header();
         let req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Elektrine-AP-Relay/1.0\r\nAccept: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-            parsed.path_and_query, parsed.host, accept
+            parsed.path_and_query, host_hdr, accept
         );
         timeout(DEFAULT_FETCH_TIMEOUT, tls.write_all(req.as_bytes()))
             .await
             .map_err(|_| "write timed out".to_string())?
             .map_err(|e| format!("write failed: {e}"))?;
 
-        let mut raw = Vec::new();
-        let mut chunk = [0u8; 8192];
-        let hard_cap = max_bytes + 32 * 1024;
-        loop {
-            let n = timeout(DEFAULT_FETCH_TIMEOUT, tls.read(&mut chunk))
-                .await
-                .map_err(|_| "read timed out".to_string())?
-                .map_err(|e| format!("read failed: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            raw.extend_from_slice(&chunk[..n]);
-            if raw.len() > hard_cap {
-                return Err("upstream response exceeded maximum allowed bytes".to_string());
-            }
-        }
-
-        let header_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "malformed upstream HTTP response".to_string())?
-            + 4;
-
-        let mut resp_headers = [httparse::EMPTY_HEADER; 64];
-        let mut resp = httparse::Response::new(&mut resp_headers);
-        match resp.parse(&raw[..header_end]) {
-            Ok(httparse::Status::Complete(_)) => {}
-            _ => return Err("failed parsing upstream HTTP response".to_string()),
-        }
-
-        let status = resp.code.unwrap_or(502);
-        let mut headers = HashMap::new();
-        for h in resp.headers.iter() {
-            headers.insert(
-                h.name.to_ascii_lowercase(),
-                String::from_utf8_lossy(h.value).trim().to_string(),
-            );
-        }
+        let (status, headers, raw_body, saw_unexpected_eof) =
+            read_http1_response(&mut tls, max_bytes).await?;
 
         if matches!(status, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = headers.get("location")
         {
             current_url = if loc.starts_with("https://") {
                 loc.clone()
+            } else if loc.starts_with("//") {
+                format!("https:{loc}")
             } else if loc.starts_with('/') {
-                format!("https://{}{}", parsed.host, loc)
+                format!("https://{}{}", parsed.host_header(), loc)
             } else {
                 return Err("disallowed redirect target".to_string());
             };
             continue;
         }
 
-        let body = if headers
+        let is_chunked = headers
             .get("transfer-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-        {
-            decode_chunked(&raw[header_end..], max_bytes)?
-        } else {
-            let slice = &raw[header_end..];
-            if slice.len() > max_bytes {
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let expected_len = parse_content_length(&headers)?;
+        let body = if is_chunked {
+            decode_chunked(&raw_body, max_bytes)?
+        } else if let Some(cl) = expected_len {
+            if raw_body.len() < cl {
+                return Err(format!(
+                    "truncated upstream response body (expected {cl} bytes, got {})",
+                    raw_body.len()
+                ));
+            }
+            if cl > max_bytes {
                 return Err("upstream response body exceeded maximum bytes".to_string());
             }
-            slice.to_vec()
+            raw_body[..cl].to_vec()
+        } else if saw_unexpected_eof && !matches!(status, 204 | 304) && raw_body.is_empty() {
+            return Err("truncated TLS response without Content-Length".to_string());
+        } else {
+            if raw_body.len() > max_bytes {
+                return Err("upstream response body exceeded maximum bytes".to_string());
+            }
+            raw_body
         };
 
         let content_type = headers
@@ -332,12 +362,7 @@ pub async fn safe_https_post(
 ) -> Result<u16, String> {
     let parsed = parse_https_url(url)?;
     let ips = resolve_and_validate_host(&parsed.host).await?;
-    let sock = SocketAddr::new(ips[0], parsed.port);
-
-    let tcp = timeout(DEFAULT_FETCH_TIMEOUT, TcpStream::connect(sock))
-        .await
-        .map_err(|_| "TCP connect timed out".to_string())?
-        .map_err(|e| format!("TCP connect failed: {e}"))?;
+    let tcp = connect_any_public(&ips, parsed.port).await?;
 
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -353,10 +378,11 @@ pub async fn safe_https_post(
         .map_err(|_| "TLS handshake timed out".to_string())?
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
 
+    let host_hdr = parsed.host_header();
     let mut req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Elektrine-Social-PDS/1.0\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         parsed.path_and_query,
-        parsed.host,
+        host_hdr,
         content_type,
         body.len()
     );
@@ -376,15 +402,142 @@ pub async fn safe_https_post(
         .map_err(|_| "write body timed out".to_string())?
         .map_err(|e| format!("write body failed: {e}"))?;
 
+    let mut raw = Vec::with_capacity(1024);
     let mut buf = [0u8; 4096];
-    let n = timeout(DEFAULT_FETCH_TIMEOUT, tls.read(&mut buf))
-        .await
-        .map_err(|_| "read status timed out".to_string())?
-        .map_err(|e| format!("read status failed: {e}"))?;
-    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let header_end = loop {
+        match timeout(DEFAULT_FETCH_TIMEOUT, tls.read(&mut buf)).await {
+            Ok(Ok(0)) => break raw.len(),
+            Ok(Ok(n)) => {
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if raw.len() > 32 * 1024 {
+                    return Err("upstream response headers exceeded 32 KiB".to_string());
+                }
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
+                break raw.len();
+            }
+            Ok(Err(e)) => return Err(format!("read status failed: {e}")),
+            Err(_) => return Err("read status timed out".to_string()),
+        }
+    };
+    let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut resp = httparse::Response::new(&mut headers);
-    let _ = resp.parse(&buf[..n]);
-    Ok(resp.code.unwrap_or(502))
+    let _ = resp.parse(&raw[..header_end]);
+    resp.code
+        .ok_or_else(|| "malformed upstream HTTP response".to_string())
+}
+
+fn parse_content_length(headers: &HashMap<String, String>) -> Result<Option<usize>, String> {
+    let Some(raw) = headers.get("content-length") else {
+        return Ok(None);
+    };
+    let mut parsed_val = None;
+    for part in raw.split(',') {
+        let n = part
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "invalid upstream Content-Length".to_string())?;
+        if let Some(prev) = parsed_val
+            && prev != n
+        {
+            return Err("conflicting upstream Content-Length headers".to_string());
+        }
+        parsed_val = Some(n);
+    }
+    Ok(parsed_val)
+}
+
+async fn read_http1_response<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+    max_bytes: usize,
+) -> Result<(u16, HashMap<String, String>, Vec<u8>, bool), String> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let hard_cap = max_bytes + 32 * 1024;
+    let mut saw_unexpected_eof = false;
+
+    let header_end = loop {
+        match timeout(DEFAULT_FETCH_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => return Err("malformed upstream HTTP response (EOF in headers)".to_string()),
+            Ok(Ok(n)) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if raw.len() > 32 * 1024 {
+                    return Err("upstream response headers exceeded 32 KiB".to_string());
+                }
+            }
+            Ok(Err(e)) => return Err(format!("read headers failed: {e}")),
+            Err(_) => return Err("read headers timed out".to_string()),
+        }
+    };
+
+    let mut resp_headers = [httparse::EMPTY_HEADER; 64];
+    let mut resp = httparse::Response::new(&mut resp_headers);
+    match resp.parse(&raw[..header_end]) {
+        Ok(httparse::Status::Complete(_)) => {}
+        _ => return Err("failed parsing upstream HTTP response".to_string()),
+    }
+    let status = resp.code.unwrap_or(502);
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for h in resp.headers.iter() {
+        let key = h.name.to_ascii_lowercase();
+        let val = String::from_utf8_lossy(h.value).trim().to_string();
+        headers
+            .entry(key)
+            .and_modify(|existing| {
+                existing.push_str(", ");
+                existing.push_str(&val);
+            })
+            .or_insert(val);
+    }
+
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let expected_len = parse_content_length(&headers)?;
+    if let Some(cl) = expected_len
+        && cl > max_bytes
+    {
+        return Err("upstream response body exceeded maximum bytes".to_string());
+    }
+
+    let mut body = raw.split_off(header_end);
+    if matches!(status, 204 | 304) || matches!(status, 301 | 302 | 303 | 307 | 308) && headers.contains_key("location") {
+        return Ok((status, headers, body, false));
+    }
+
+    loop {
+        if let Some(cl) = expected_len
+            && body.len() >= cl
+        {
+            break;
+        }
+        if is_chunked && decode_chunked(&body, max_bytes).is_ok() {
+            break;
+        }
+        match timeout(DEFAULT_FETCH_TIMEOUT, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                body.extend_from_slice(&chunk[..n]);
+                if body.len() > hard_cap {
+                    return Err("upstream response exceeded maximum allowed bytes".to_string());
+                }
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                saw_unexpected_eof = true;
+                break;
+            }
+            Ok(Err(e)) => return Err(format!("read failed: {e}")),
+            Err(_) => return Err("read timed out".to_string()),
+        }
+    }
+
+    Ok((status, headers, body, saw_unexpected_eof))
 }
 
 fn decode_chunked(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -431,6 +584,8 @@ mod tests {
 
     #[test]
     fn blocks_private_and_loopback_ips() {
+        assert!(!is_public_unicast_ip("0.0.0.0".parse().unwrap()));
+        assert!(!is_public_unicast_ip("0.1.2.3".parse().unwrap()));
         assert!(!is_public_unicast_ip("127.0.0.1".parse().unwrap()));
         assert!(!is_public_unicast_ip("10.0.0.1".parse().unwrap()));
         assert!(!is_public_unicast_ip("172.16.5.1".parse().unwrap()));
@@ -463,5 +618,16 @@ mod tests {
         assert!(parse_https_url("https://localhost./actor").is_err());
         assert!(parse_https_url("https://example.com/path with space").is_err());
         assert!(decode_chunked(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n", 1024).is_err());
+
+        // Strips #fragment, splits ?query without /, formats non-443 Host header.
+        let with_q = parse_https_url("https://pds.example.org:8443?foo=bar#frag").unwrap();
+        assert_eq!(with_q.host, "pds.example.org");
+        assert_eq!(with_q.port, 8443);
+        assert_eq!(with_q.path_and_query, "/?foo=bar");
+        assert_eq!(with_q.host_header(), "pds.example.org:8443");
+
+        let with_frag = parse_https_url("https://pds.example.org/users/alice#main-key").unwrap();
+        assert_eq!(with_frag.path_and_query, "/users/alice");
+        assert_eq!(with_frag.host_header(), "pds.example.org");
     }
 }

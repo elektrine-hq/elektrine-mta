@@ -2,6 +2,10 @@
 //! (`zDna...`), low-S ECDSA commit signing, and CARv1 repository export
 //! (`application/vnd.ipld.car`) for `social_pds`.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use data_encoding::BASE32_NOPAD;
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
@@ -9,6 +13,77 @@ use sha2::{Digest, Sha256};
 
 const BASE58_ALPHABET: &[u8; 58] =
     b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const TID_ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
+static LAST_TID_VAL: AtomicU64 = AtomicU64::new(0);
+
+/// Generates a strictly monotonic, spec-compliant 13-character ATProto TID
+/// (`[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}`):
+/// bit 63 = 0, bits 62..10 = Unix microseconds (53 bits), bits 9..0 = 10-bit clock ID.
+pub fn generate_tid() -> String {
+    let now_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+        & ((1u64 << 53) - 1);
+    let mut rnd = [0u8; 2];
+    let _ = getrandom::fill(&mut rnd);
+    let clock_id = (u16::from_be_bytes(rnd) as u64) & 0x3ff;
+    let candidate = (now_us << 10) | clock_id;
+    let val = loop {
+        let prev = LAST_TID_VAL.load(Ordering::Relaxed);
+        let next = if candidate > prev {
+            candidate
+        } else {
+            prev.saturating_add(1) & ((1u64 << 63) - 1)
+        };
+        if LAST_TID_VAL
+            .compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            break next;
+        }
+    };
+    encode_tid_u64(val)
+}
+
+fn encode_tid_u64(val: u64) -> String {
+    let masked = val & ((1u64 << 63) - 1);
+    let mut out = String::with_capacity(13);
+    for i in (0..13).rev() {
+        let idx = ((masked >> (i * 5)) & 0x1f) as usize;
+        out.push(TID_ALPHABET[idx] as char);
+    }
+    out
+}
+
+pub fn is_valid_tid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 13 {
+        return false;
+    }
+    // Top bit of 64-bit TID must be 0, so first base32-sortable char is in 2..=j (first 16 chars).
+    if !TID_ALPHABET[..16].contains(&bytes[0]) {
+        return false;
+    }
+    bytes.iter().all(|b| TID_ALPHABET.contains(b))
+}
+
+/// Computes the ATProto Merkle Search Tree (MST) key layer/height:
+/// the count of leading zero 2-bit pairs in `SHA-256(key)` (fanout = 4).
+pub fn mst_key_height(key: &[u8]) -> usize {
+    let hash = Sha256::digest(key);
+    let mut zeros = 0usize;
+    for byte in hash {
+        for shift in [6, 4, 2, 0] {
+            if ((byte >> shift) & 0x03) == 0 {
+                zeros += 1;
+            } else {
+                return zeros;
+            }
+        }
+    }
+    zeros
+}
 
 /// NIST P-256 curve order `n` (big-endian).
 const P256_ORDER: [u8; 32] = [
@@ -265,50 +340,143 @@ pub fn encode_bsky_post_record(text: &str, created_at: &str) -> (Vec<u8>, Vec<u8
     (cid, bytes)
 }
 
-/// Exports a signed ATProto v3 CARv1 repository (`application/vnd.ipld.car`)
-/// containing the CARv1 header, P-256 low-S signed commit block, MST root node,
-/// and all `app.bsky.feed.post` DAG-CBOR record blocks.
-pub fn export_repo_car(
-    did: &str,
-    rev: &str,
-    p256_pkcs8_der: &[u8],
+/// Builds a spec-compliant ATProto Merkle Search Tree (fanout=4, SHA-256 2-bit
+/// leading-zero heights, uniform leaf depth, and per-node prefix compression)
+/// and returns `(mst_root_cid, mst_blocks, record_blocks)`.
+pub fn build_mst_tree(
     records: &[(String, String, String)], // (rkey, text, created_at_rfc3339)
-) -> Result<(String, Vec<u8>), String> {
-    let mut record_blocks: Vec<(String, Vec<u8>, Vec<u8>)> = records
+) -> (Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>, Vec<(Vec<u8>, Vec<u8>)>) {
+    let mut sorted_records: Vec<(String, Vec<u8>, Vec<u8>)> = records
         .iter()
         .map(|(rkey, text, created_at)| {
             let (cid, bytes) = encode_bsky_post_record(text, created_at);
             (format!("app.bsky.feed.post/{rkey}"), cid, bytes)
         })
         .collect();
-    record_blocks.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted_records.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    sorted_records.dedup_by(|a, b| a.0 == b.0);
 
-    // Build flat MST root node with prefix-compressed entries per ATProto MST spec.
-    let mut mst_entries = Vec::with_capacity(record_blocks.len());
+    let mut mst_blocks: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut seen_cids: HashSet<Vec<u8>> = HashSet::new();
+
+    let mst_root_cid = if sorted_records.is_empty() {
+        let empty_mst = Cbor::Map(vec![
+            ("l".into(), Cbor::Null),
+            ("e".into(), Cbor::Array(Vec::new())),
+        ])
+        .encode();
+        let cid = cid_v1_dag_cbor(&empty_mst);
+        mst_blocks.push((cid.clone(), empty_mst));
+        cid
+    } else {
+        let entries: Vec<(String, Vec<u8>, usize)> = sorted_records
+            .iter()
+            .map(|(k, cid, _)| (k.clone(), cid.clone(), mst_key_height(k.as_bytes())))
+            .collect();
+        let max_layer = entries.iter().map(|(_, _, h)| *h).max().unwrap_or(0);
+        build_mst_layer(&entries, max_layer, &mut mst_blocks, &mut seen_cids)
+            .expect("non-empty MST layer always yields a root CID")
+    };
+
+    let mut record_blocks = Vec::with_capacity(sorted_records.len());
+    for (_, cid, bytes) in sorted_records {
+        if seen_cids.insert(cid.clone()) {
+            record_blocks.push((cid, bytes));
+        }
+    }
+    (mst_root_cid, mst_blocks, record_blocks)
+}
+
+fn build_mst_layer(
+    entries: &[(String, Vec<u8>, usize)],
+    layer: usize,
+    blocks: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    seen_cids: &mut HashSet<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if entries.is_empty() {
+        return None;
+    }
+    let split_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (_, _, h))| (*h == layer).then_some(idx))
+        .collect();
+
+    let left_slice = if split_indices.is_empty() {
+        entries
+    } else {
+        &entries[..split_indices[0]]
+    };
+    let left_cid = if layer == 0 || left_slice.is_empty() {
+        None
+    } else {
+        build_mst_layer(left_slice, layer - 1, blocks, seen_cids)
+    };
+
+    let mut node_entries = Vec::with_capacity(split_indices.len());
     let mut prev_key = String::new();
-    for (full_key, cid, _) in &record_blocks {
+    for (pos, &entry_idx) in split_indices.iter().enumerate() {
+        let (full_key, val_cid, _) = &entries[entry_idx];
+        let right_start = entry_idx + 1;
+        let right_end = if pos + 1 < split_indices.len() {
+            split_indices[pos + 1]
+        } else {
+            entries.len()
+        };
+        let right_slice = &entries[right_start..right_end];
+        let right_cid = if layer == 0 || right_slice.is_empty() {
+            None
+        } else {
+            build_mst_layer(right_slice, layer - 1, blocks, seen_cids)
+        };
+
         let prefix_len = common_prefix_len(prev_key.as_bytes(), full_key.as_bytes());
         let suffix = full_key.as_bytes()[prefix_len..].to_vec();
-        mst_entries.push(Cbor::Map(vec![
+        node_entries.push(Cbor::Map(vec![
             ("p".into(), Cbor::Uint(prefix_len as u64)),
             ("k".into(), Cbor::Bytes(suffix)),
-            ("v".into(), Cbor::Link(cid.clone())),
-            ("t".into(), Cbor::Null),
+            ("v".into(), Cbor::Link(val_cid.clone())),
+            (
+                "t".into(),
+                match right_cid {
+                    Some(c) => Cbor::Link(c),
+                    None => Cbor::Null,
+                },
+            ),
         ]));
         prev_key = full_key.clone();
     }
-    let mst_bytes = Cbor::Map(vec![
-        ("l".into(), Cbor::Null),
-        ("e".into(), Cbor::Array(mst_entries)),
+
+    let node_bytes = Cbor::Map(vec![
+        (
+            "l".into(),
+            match left_cid {
+                Some(c) => Cbor::Link(c),
+                None => Cbor::Null,
+            },
+        ),
+        ("e".into(), Cbor::Array(node_entries)),
     ])
     .encode();
-    let mst_cid = cid_v1_dag_cbor(&mst_bytes);
+    let node_cid = cid_v1_dag_cbor(&node_bytes);
+    if seen_cids.insert(node_cid.clone()) {
+        blocks.push((node_cid.clone(), node_bytes));
+    }
+    Some(node_cid)
+}
 
-    // Unsigned ATProto v3 commit -> sign DAG-CBOR bytes with P-256 (low-S) -> attach `sig`.
+/// Signs an ATProto v3 commit over `(did, rev, mst_root_cid)` with P-256 low-S
+/// ECDSA and returns `(commit_cid_bytes, signed_commit_cbor)`.
+pub fn sign_atproto_commit(
+    did: &str,
+    rev: &str,
+    mst_root_cid: &[u8],
+    p256_pkcs8_der: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
     let unsigned_commit = Cbor::Map(vec![
         ("did".into(), Cbor::Text(did.into())),
         ("version".into(), Cbor::Uint(3)),
-        ("data".into(), Cbor::Link(mst_cid.clone())),
+        ("data".into(), Cbor::Link(mst_root_cid.to_vec())),
         ("rev".into(), Cbor::Text(rev.into())),
         ("prev".into(), Cbor::Null),
     ])
@@ -317,18 +485,26 @@ pub fn export_repo_car(
     let signed_commit = Cbor::Map(vec![
         ("did".into(), Cbor::Text(did.into())),
         ("version".into(), Cbor::Uint(3)),
-        ("data".into(), Cbor::Link(mst_cid.clone())),
+        ("data".into(), Cbor::Link(mst_root_cid.to_vec())),
         ("rev".into(), Cbor::Text(rev.into())),
         ("prev".into(), Cbor::Null),
         ("sig".into(), Cbor::Bytes(sig)),
     ])
     .encode();
     let commit_cid = cid_v1_dag_cbor(&signed_commit);
+    Ok((commit_cid, signed_commit))
+}
 
-    // CARv1 binary stream: [header_varint][header_cbor] then [block_varint][cid][block_bytes]...
+/// Encodes a CARv1 archive from an already-signed commit block + MST + record blocks.
+pub fn encode_car_v1(
+    commit_cid: &[u8],
+    signed_commit: &[u8],
+    mst_blocks: &[(Vec<u8>, Vec<u8>)],
+    record_blocks: &[(Vec<u8>, Vec<u8>)],
+) -> Vec<u8> {
     let header_cbor = Cbor::Map(vec![
         ("version".into(), Cbor::Uint(1)),
-        ("roots".into(), Cbor::Array(vec![Cbor::Link(commit_cid.clone())])),
+        ("roots".into(), Cbor::Array(vec![Cbor::Link(commit_cid.to_vec())])),
     ])
     .encode();
 
@@ -336,20 +512,38 @@ pub fn export_repo_car(
     push_varint(&mut car, header_cbor.len() as u64);
     car.extend_from_slice(&header_cbor);
 
-    push_car_block(&mut car, &commit_cid, &signed_commit);
-    push_car_block(&mut car, &mst_cid, &mst_bytes);
-    for (_, cid, bytes) in &record_blocks {
+    push_car_block(&mut car, commit_cid, signed_commit);
+    // Emit MST root first (last pushed in post-order) followed by inner MST nodes & records.
+    for (cid, bytes) in mst_blocks.iter().rev() {
         push_car_block(&mut car, cid, bytes);
     }
+    for (cid, bytes) in record_blocks {
+        push_car_block(&mut car, cid, bytes);
+    }
+    car
+}
 
+/// Exports a signed ATProto v3 CARv1 repository (`application/vnd.ipld.car`)
+/// containing the CARv1 header, P-256 low-S signed commit block, spec-compliant
+/// MST nodes, and all `app.bsky.feed.post` DAG-CBOR record blocks.
+pub fn export_repo_car(
+    did: &str,
+    rev: &str,
+    p256_pkcs8_der: &[u8],
+    records: &[(String, String, String)], // (rkey, text, created_at_rfc3339)
+) -> Result<(String, Vec<u8>), String> {
+    let (mst_root_cid, mst_blocks, record_blocks) = build_mst_tree(records);
+    let (commit_cid, signed_commit) =
+        sign_atproto_commit(did, rev, &mst_root_cid, p256_pkcs8_der)?;
+    let car = encode_car_v1(&commit_cid, &signed_commit, &mst_blocks, &record_blocks);
     Ok((cid_to_string(&commit_cid), car))
 }
 
 /// Encodes an ATProto `com.atproto.sync.subscribeRepos` `#commit` WebSocket
-/// binary frame (`[header_dag_cbor][body_dag_cbor]`) containing the signed
-/// CARv1 repo slice and operation list (`create`, `update`, or `delete`).
+/// binary frame (`[header_dag_cbor][body_dag_cbor]`) using a pre-built CARv1 slice
+/// and commit CID so the emitted commit matches `getRepo`/`listRepos`/`getLatestCommit`.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_subscribe_repos_commit_frame(
+pub fn encode_subscribe_repos_commit_frame_from_car(
     seq: u64,
     did: &str,
     rev: &str,
@@ -357,14 +551,10 @@ pub fn encode_subscribe_repos_commit_frame(
     action: &str,
     rkey: &str,
     record_cid: Option<&[u8]>,
-    p256_pkcs8_der: &[u8],
-    records: &[(String, String, String)],
+    commit_cid_bytes: &[u8],
+    car_bytes: Vec<u8>,
     time_rfc3339: &str,
-) -> Result<Vec<u8>, String> {
-    let (_commit_cid_str, car_bytes) = export_repo_car(did, rev, p256_pkcs8_der, records)?;
-    let commit_cid_bytes = first_car_block_cid(&car_bytes)
-        .ok_or_else(|| "failed to locate commit CID in CARv1".to_string())?;
-
+) -> Vec<u8> {
     let header = Cbor::Map(vec![
         ("t".into(), Cbor::Text("#commit".into())),
         ("op".into(), Cbor::Uint(1)),
@@ -387,7 +577,7 @@ pub fn encode_subscribe_repos_commit_frame(
         ("rebase".into(), Cbor::Bool(false)),
         ("tooBig".into(), Cbor::Bool(false)),
         ("repo".into(), Cbor::Text(did.into())),
-        ("commit".into(), Cbor::Link(commit_cid_bytes)),
+        ("commit".into(), Cbor::Link(commit_cid_bytes.to_vec())),
         ("rev".into(), Cbor::Text(rev.into())),
         (
             "since".into(),
@@ -406,7 +596,40 @@ pub fn encode_subscribe_repos_commit_frame(
     let mut frame = Vec::with_capacity(header.len() + body.len());
     frame.extend_from_slice(&header);
     frame.extend_from_slice(&body);
-    Ok(frame)
+    frame
+}
+
+/// Encodes an ATProto `com.atproto.sync.subscribeRepos` `#commit` WebSocket
+/// binary frame (`[header_dag_cbor][body_dag_cbor]`) containing the signed
+/// CARv1 repo slice and operation list (`create`, `update`, or `delete`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_subscribe_repos_commit_frame(
+    seq: u64,
+    did: &str,
+    rev: &str,
+    since: Option<&str>,
+    action: &str,
+    rkey: &str,
+    record_cid: Option<&[u8]>,
+    p256_pkcs8_der: &[u8],
+    records: &[(String, String, String)],
+    time_rfc3339: &str,
+) -> Result<Vec<u8>, String> {
+    let (_commit_cid_str, car_bytes) = export_repo_car(did, rev, p256_pkcs8_der, records)?;
+    let commit_cid_bytes = first_car_block_cid(&car_bytes)
+        .ok_or_else(|| "failed to locate commit CID in CARv1".to_string())?;
+    Ok(encode_subscribe_repos_commit_frame_from_car(
+        seq,
+        did,
+        rev,
+        since,
+        action,
+        rkey,
+        record_cid,
+        &commit_cid_bytes,
+        car_bytes,
+        time_rfc3339,
+    ))
 }
 
 fn read_varint(buf: &[u8]) -> Option<(u64, usize)> {
@@ -495,12 +718,46 @@ mod tests {
 
         let (commit_cid_str, car) = export_repo_car(
             "did:web:alice.org",
-            "3lct2a",
+            &generate_tid(),
             &pkcs8,
             &[("rkey1".into(), "Hello ATProto".into(), "2026-12-13T20:30:00Z".into())],
         )
         .unwrap();
         assert!(commit_cid_str.starts_with("bafyrei"));
         assert!(car.len() > 100);
+    }
+
+    #[test]
+    fn tid_generation_is_spec_compliant_and_monotonic_and_mst_builds_multi_layer_tree() {
+        let t1 = generate_tid();
+        let t2 = generate_tid();
+        assert!(is_valid_tid(&t1), "invalid tid: {t1}");
+        assert!(is_valid_tid(&t2), "invalid tid: {t2}");
+        assert!(t2 > t1, "TIDs must be strictly monotonic: {t1} vs {t2}");
+        assert!(!is_valid_tid("3lct2a")); // too short
+        assert!(!is_valid_tid("zzzzzzzzzzzzz")); // top bit set
+
+        // Official ATProto MST height test vectors (fanout=4, leading zero 2-bit pairs of SHA-256).
+        assert_eq!(mst_key_height(b"2653ae71"), 0);
+        assert_eq!(mst_key_height(b"blue"), 1);
+        assert_eq!(mst_key_height(b"app.bsky.feed.post/454397e440ec"), 4);
+
+        // Multi-layer tree with 30 records splits into multiple MST blocks (not a flat 1-node list).
+        let recs: Vec<(String, String, String)> = (0..30)
+            .map(|i| {
+                (
+                    generate_tid(),
+                    format!("post {i}"),
+                    "2026-12-13T20:30:00Z".to_string(),
+                )
+            })
+            .collect();
+        let (_root, mst_blocks, rec_blocks) = build_mst_tree(&recs);
+        assert_eq!(rec_blocks.len(), 30);
+        assert!(
+            mst_blocks.len() > 1,
+            "expected multi-level MST with >1 node blocks for 30 records, got {}",
+            mst_blocks.len()
+        );
     }
 }

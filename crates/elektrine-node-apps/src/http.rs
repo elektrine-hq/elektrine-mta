@@ -329,25 +329,42 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u16> {
         headers.insert(key, val);
     }
 
-    let content_length = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    if content_length > MAX_BODY_BYTES {
-        return Err(413);
-    }
-
-    let mut body = buf[header_end..].to_vec();
-    while body.len() < content_length {
-        let remaining = content_length - body.len();
-        let chunk = remaining.min(tmp.len());
-        let n = stream.read(&mut tmp[..chunk]).await.map_err(|_| 400u16)?;
-        if n == 0 {
-            return Err(400);
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let content_length = match headers.get("content-length") {
+        Some(raw) => {
+            if is_chunked {
+                // Reject ambiguous Transfer-Encoding + Content-Length (RFC 9112 smuggling defense).
+                return Err(400);
+            }
+            let parsed_len = raw.trim().parse::<usize>().map_err(|_| 400u16)?;
+            if parsed_len > MAX_BODY_BYTES {
+                return Err(413);
+            }
+            Some(parsed_len)
         }
-        body.extend_from_slice(&tmp[..n]);
-    }
-    body.truncate(content_length);
+        None => None,
+    };
+
+    let body = if is_chunked {
+        read_chunked_request_body(stream, &buf[header_end..], MAX_BODY_BYTES).await?
+    } else if let Some(expected_len) = content_length {
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < expected_len {
+            let remaining = expected_len - body.len();
+            let chunk = remaining.min(tmp.len());
+            let n = stream.read(&mut tmp[..chunk]).await.map_err(|_| 400u16)?;
+            if n == 0 {
+                return Err(400);
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(expected_len);
+        body
+    } else {
+        Vec::new()
+    };
 
     Ok(HttpRequest {
         method,
@@ -356,6 +373,99 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u16> {
         headers,
         body,
     })
+}
+
+async fn read_chunked_request_body<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+    initial: &[u8],
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, u16> {
+    let mut raw = initial.to_vec();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut tmp = [0u8; 4096];
+    let max_wire_bytes = max_body_bytes.saturating_add(64 * 1024);
+
+    loop {
+        // Ensure we have a chunk-size line ending in CRLF.
+        let line_end = loop {
+            if let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
+                break pos + rel;
+            }
+            if raw.len().saturating_sub(pos) > 4096 {
+                return Err(400);
+            }
+            let n = stream.read(&mut tmp).await.map_err(|_| 400u16)?;
+            if n == 0 {
+                return Err(400);
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if raw.len() > max_wire_bytes {
+                return Err(413);
+            }
+        };
+
+        let size_line = std::str::from_utf8(&raw[pos..line_end]).map_err(|_| 400u16)?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(400);
+        }
+        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| 400u16)?;
+        pos = line_end + 2;
+
+        if chunk_len == 0 {
+            // Drain optional trailer section ending with CRLF (or immediate CRLF if no trailers).
+            loop {
+                if raw.len() >= pos + 2 && &raw[pos..pos + 2] == b"\r\n" {
+                    return Ok(out);
+                }
+                if let Some(rel) = raw[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let _ = rel;
+                    return Ok(out);
+                }
+                if raw.len().saturating_sub(pos) > MAX_HEADER_BYTES {
+                    return Err(400);
+                }
+                let n = stream.read(&mut tmp).await.map_err(|_| 400u16)?;
+                if n == 0 {
+                    // Some proxies close cleanly right after "0\r\n\r\n"; if bytes were missing, reject.
+                    return Err(400);
+                }
+                raw.extend_from_slice(&tmp[..n]);
+            }
+        }
+
+        if chunk_len > max_body_bytes || out.len().saturating_add(chunk_len) > max_body_bytes {
+            return Err(413);
+        }
+
+        let needed_end = pos
+            .checked_add(chunk_len)
+            .and_then(|v| v.checked_add(2))
+            .ok_or(400u16)?;
+        while raw.len() < needed_end {
+            let n = stream.read(&mut tmp).await.map_err(|_| 400u16)?;
+            if n == 0 {
+                return Err(400);
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if raw.len() > max_wire_bytes {
+                return Err(413);
+            }
+        }
+
+        if &raw[pos + chunk_len..needed_end] != b"\r\n" {
+            return Err(400);
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos = needed_end;
+
+        // Compact consumed prefix so large multi-chunk bodies don't grow `raw` unboundedly.
+        if pos > 16 * 1024 {
+            raw.drain(..pos);
+            pos = 0;
+        }
+    }
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -616,5 +726,39 @@ mod tests {
 
         // Wrong token rejected.
         assert!(!verify_signed_admin_request("wrong_tok", &ok_req, now));
+    }
+
+    #[tokio::test]
+    async fn read_chunked_request_body_decodes_valid_and_rejects_oversize_or_malformed() {
+        let wire = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut cursor = std::io::Cursor::new(&wire[5..]);
+        let decoded = read_chunked_request_body(&mut cursor, &wire[..5], 1024)
+            .await
+            .unwrap();
+        assert_eq!(decoded, b"hello world");
+
+        // Trailers are cleanly consumed.
+        let with_trailer = b"4\r\ntest\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let mut empty = std::io::Cursor::new(&[][..]);
+        let decoded2 = read_chunked_request_body(&mut empty, with_trailer, 1024)
+            .await
+            .unwrap();
+        assert_eq!(decoded2, b"test");
+
+        // Oversize chunk returns 413.
+        let big = b"100\r\nabc";
+        let mut empty2 = std::io::Cursor::new(&[][..]);
+        assert_eq!(
+            read_chunked_request_body(&mut empty2, big, 16).await,
+            Err(413)
+        );
+
+        // Malformed hex size returns 400.
+        let bad = b"zzzz\r\nabc\r\n0\r\n\r\n";
+        let mut empty3 = std::io::Cursor::new(&[][..]);
+        assert_eq!(
+            read_chunked_request_body(&mut empty3, bad, 1024).await,
+            Err(400)
+        );
     }
 }

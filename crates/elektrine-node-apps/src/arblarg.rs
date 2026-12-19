@@ -26,11 +26,14 @@ use tokio::time::timeout;
 
 use crate::arblarg_web_ui::{ARBLARG_CHAT_CSS, ARBLARG_CHAT_JS};
 use crate::http::{HttpRequest, HttpResponse, serve_with_ws};
-use crate::ssrf::safe_https_get;
+use crate::ssrf::safe_https_get_same_host;
 use crate::storage::{RetentionMode, SealedStoreConfig, encrypt_export_snapshot};
 use crate::theme::ThemeConfig;
 use crate::timefmt::{format_rfc3339, unix_now};
-use crate::ws::{WsMessage, read_ws_frame, send_upgrade_response, write_ws_frame, write_ws_text};
+use crate::ws::{
+    WsMessage, WsReader, send_upgrade_response, write_ws_close_to, write_ws_ping_to,
+    write_ws_pong_to, write_ws_text_to,
+};
 
 const MAX_REPLAY_IDS: usize = 4096;
 const MAX_CLOCK_SKEW_SECS: i64 = 300;
@@ -40,7 +43,6 @@ const GUEST_MSG_WINDOW_SECS: u64 = 10;
 const GUEST_MSG_MAX_IN_WINDOW: usize = 8;
 const GUEST_REG_WINDOW_SECS: u64 = 60;
 const GUEST_REG_MAX_IN_WINDOW: usize = 20;
-const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,9 +192,7 @@ impl ArblargRuntime {
         let sev_snp_attested = std::path::Path::new("/dev/sev-guest").exists()
             || env_bool("NODE_SEV_SNP_ATTESTED", false);
 
-        let env_theme = std::env::var("NODE_THEME_JSON")
-            .ok()
-            .and_then(|raw| ThemeConfig::from_json_str(&raw).ok());
+        let env_theme = ThemeConfig::from_env();
 
         Self::new(
             domain,
@@ -283,10 +283,6 @@ impl ArblargRuntime {
             persisted.retention_hours = retention_hours.clamp(1, 8760);
         }
 
-        if let Some(t) = env_theme {
-            persisted.theme = t.sanitized();
-        }
-
         let (live_tx, _) = broadcast::channel(256);
 
         Ok(Self {
@@ -331,7 +327,7 @@ impl ArblargRuntime {
     }
 
     pub fn is_admin_authorized(&self, req: &HttpRequest) -> bool {
-        crate::http::verify_signed_admin_request_now(&self.admin_token, req) || self.is_admin(req)
+        crate::http::verify_signed_admin_request_now(&self.admin_token, req)
     }
 
     pub fn is_actor_banned(&self, actor: &str) -> bool {
@@ -409,9 +405,7 @@ impl ArblargRuntime {
                 "stream_events": format!("{base}/_arblarg/streams/events"),
                 "session_websocket": format!("wss://{}/_arblarg/session", self.domain),
                 "public_servers": format!("{base}/_arblarg/servers"),
-                "snapshot_template": format!("{base}/_arblarg/servers/{{server_id}}/snapshot"),
-                "schema_template": format!("{base}/_arblarg/schemas/{{name}}"),
-                "schemas": format!("{base}/_arblarg/schemas")
+                "snapshot_template": format!("{base}/_arblarg/servers/{{server_id}}/snapshot")
             },
             "features": {
                 "retention_mode": self.retention.as_str(),
@@ -439,8 +433,8 @@ impl ArblargRuntime {
             .signing_key()
             .ok()
             .map(|sk| {
-                let canonical = serde_json::to_vec(&unsigned).unwrap_or_default();
-                BASE64URL_NOPAD.encode(&sk.sign(&canonical).to_bytes())
+                let canonical = canonical_json(&unsigned);
+                BASE64URL_NOPAD.encode(&sk.sign(canonical.as_bytes()).to_bytes())
             })
             .unwrap_or_default();
         unsigned["signature"] = serde_json::json!({
@@ -506,7 +500,9 @@ impl ArblargRuntime {
     }
 
     /// Resolves a peer's Ed25519 verifying key from local trust store or live
-    /// SSRF-guarded `/.well-known/_arblarg/1.0` discovery. Returns `(vk, discovered_keys)`
+    /// SSRF-guarded same-host `/.well-known/_arblarg/1.0` discovery (including
+    /// re-fetching on unknown `key_id` for existing non-quarantined peers so
+    /// overlapping key rotations work per Section 4.5). Returns `(vk, discovered_keys)`
     /// so newly discovered keys are persisted only after request signature verification succeeds.
     pub async fn resolve_peer_key(
         &self,
@@ -520,31 +516,19 @@ impl ArblargRuntime {
             if let Some(pk_b64) = rec.keys.get(key_id) {
                 return Ok((decode_ed25519_pubkey(pk_b64)?, None));
             }
-            return Err("key_id not found in pinned peer keys".to_string());
+            // Unknown key_id for a known trusted/rotated peer: fall through to
+            // re-fetch discovery so overlapping key rotations succeed while
+            // zero-overlap replacements are quarantined by apply_peer_discovery_keys.
         }
 
         let url = format!("https://{domain}/.well-known/_arblarg/1.0");
-        let resp = safe_https_get(&url, "application/json", 128 * 1024).await?;
+        let resp = safe_https_get_same_host(&url, "application/json", 128 * 1024).await?;
         if resp.status != 200 {
             return Err(format!("peer discovery HTTP {}", resp.status));
         }
         let doc: serde_json::Value =
             serde_json::from_slice(&resp.body).map_err(|_| "invalid peer discovery JSON".to_string())?;
-        if let Some(doc_domain) = doc["domain"].as_str()
-            && !doc_domain.trim().eq_ignore_ascii_case(domain)
-        {
-            return Err("peer discovery domain mismatch".to_string());
-        }
-        let mut keys = BTreeMap::new();
-        if let Some(arr) = doc["identity"]["keys"].as_array() {
-            for k in arr {
-                if let (Some(kid), Some(pk)) = (k["key_id"].as_str(), k["public_key"].as_str())
-                    && decode_ed25519_pubkey(pk).is_ok()
-                {
-                    keys.insert(kid.to_string(), pk.to_string());
-                }
-            }
-        }
+        let keys = parse_and_verify_peer_discovery(&doc, domain)?;
         let pk_b64 = keys
             .get(key_id)
             .ok_or_else(|| "key_id not present in peer discovery".to_string())?;
@@ -584,8 +568,15 @@ impl ArblargRuntime {
             return Err("stale request timestamp".to_string());
         }
 
-        let expected_digest = format!("sha-256={}", HEXLOWER.encode(&Sha256::digest(&req.body)));
-        if !bool::from(digest_hdr.as_bytes().ct_eq(expected_digest.as_bytes())) {
+        let raw_sha256 = Sha256::digest(&req.body);
+        let expected_b64url = BASE64URL_NOPAD.encode(&raw_sha256);
+        let expected_legacy_hex = format!("sha-256={}", HEXLOWER.encode(&raw_sha256));
+        let digest_trimmed = digest_hdr.trim();
+        let digest_ok = (digest_trimmed.len() == expected_b64url.len()
+            && bool::from(digest_trimmed.as_bytes().ct_eq(expected_b64url.as_bytes())))
+            || (digest_trimmed.len() == expected_legacy_hex.len()
+                && bool::from(digest_trimmed.as_bytes().ct_eq(expected_legacy_hex.as_bytes())));
+        if !digest_ok {
             return Err("content digest mismatch".to_string());
         }
 
@@ -612,7 +603,7 @@ impl ArblargRuntime {
             &req.path,
             &req.query,
             ts_raw,
-            digest_hdr,
+            digest_trimmed,
             request_id,
         );
         vk.verify_strict(canonical.as_bytes(), &sig)
@@ -667,14 +658,21 @@ impl ArblargRuntime {
             "actor": actor,
             "body": body
         });
-        let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        let payload_sha256 = HEXLOWER.encode(&Sha256::digest(&payload_bytes));
         let sig_val = self
             .signing_key()
             .ok()
             .map(|sk| {
-                let sign_input = format!(
-                    "arblarg/1.0\n{event_id}\n{origin_domain}\n{stream_id}\n{sequence}\n{event_type}\n{sent_at}\n{payload_sha256}"
+                let sign_input = canonical_event_signature_payload(
+                    "arblarg",
+                    "1.0",
+                    &event_type,
+                    &event_id,
+                    &origin_domain,
+                    &stream_id,
+                    sequence,
+                    &sent_at,
+                    &event_id,
+                    &payload,
                 );
                 BASE64URL_NOPAD.encode(&sk.sign(sign_input.as_bytes()).to_bytes())
             })
@@ -759,25 +757,44 @@ impl ArblargRuntime {
             })
             .to_string()
         };
-        if write_ws_text(&mut stream, &hello).await.is_err() {
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = WsReader::new(read_half);
+        if timeout(Duration::from_secs(15), write_ws_text_to(&mut write_half, &hello))
+            .await
+            .is_err()
+        {
             return;
         }
 
         let mut rx = self.live_tx.subscribe();
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_interval.tick().await;
+        let mut awaiting_pong = false;
+        let write_timeout = Duration::from_secs(15);
+
         loop {
             tokio::select! {
-                msg = timeout(WS_IDLE_TIMEOUT, read_ws_frame(&mut stream)) => {
+                msg = reader.read_message() => {
                     match msg {
-                        Ok(Ok(WsMessage::Ping(p))) => {
-                            if timeout(WS_IDLE_TIMEOUT, write_ws_frame(&mut stream, 0xA, &p)).await.is_err() {
+                        Ok(WsMessage::Ping(p)) => {
+                            awaiting_pong = false;
+                            if !matches!(timeout(write_timeout, write_ws_pong_to(&mut write_half, &p)).await, Ok(Ok(()))) {
                                 break;
                             }
                         }
-                        Ok(Ok(WsMessage::Close)) | Ok(Err(_)) | Err(_) => break,
-                        Ok(Ok(WsMessage::Text(txt))) => {
+                        Ok(WsMessage::Pong(_)) => {
+                            awaiting_pong = false;
+                        }
+                        Ok(WsMessage::Binary(_)) => {
+                            awaiting_pong = false;
+                        }
+                        Ok(WsMessage::Close) | Err(_) => break,
+                        Ok(WsMessage::Text(txt)) => {
+                            awaiting_pong = false;
                             if let Ok(cmd) = serde_json::from_str::<serde_json::Value>(&txt) {
                                 if cmd["op"].as_str() == Some("ping") {
-                                    let _ = timeout(WS_IDLE_TIMEOUT, write_ws_text(&mut stream, "{\"op\":\"pong\"}")).await;
+                                    let _ = timeout(write_timeout, write_ws_text_to(&mut write_half, "{\"op\":\"pong\"}")).await;
                                 } else if cmd["op"].as_str() == Some("send") {
                                     let tok = cmd["token"].as_str().unwrap_or("");
                                     let guest_tok = cmd["guest_token"].as_str().unwrap_or("");
@@ -811,13 +828,23 @@ impl ArblargRuntime {
                         }
                     }
                 }
+                _ = ping_interval.tick() => {
+                    if awaiting_pong {
+                        let _ = timeout(write_timeout, write_ws_close_to(&mut write_half)).await;
+                        break;
+                    }
+                    if !matches!(timeout(write_timeout, write_ws_ping_to(&mut write_half, b"keepalive")).await, Ok(Ok(()))) {
+                        break;
+                    }
+                    awaiting_pong = true;
+                }
                 live = rx.recv() => {
                     match live {
                         Ok(frame) => {
                             if !self.frame_allowed_for_public_ws(&frame) {
                                 continue;
                             }
-                            if !matches!(timeout(WS_IDLE_TIMEOUT, write_ws_text(&mut stream, &frame)).await, Ok(Ok(()))) {
+                            if !matches!(timeout(write_timeout, write_ws_text_to(&mut write_half, &frame)).await, Ok(Ok(()))) {
                                 break;
                             }
                         }
@@ -897,7 +924,7 @@ impl ArblargRuntime {
                     }),
                 )
             }
-            ("GET", "/_arblarg/streams/events") => {
+            ("GET", "/_arblarg/streams/events") | ("GET", "/_arblarg/sync") => {
                 let since = req
                     .query_param("since")
                     .and_then(|v| v.parse::<u64>().ok())
@@ -1133,7 +1160,7 @@ impl ArblargRuntime {
                 )
             }
             ("POST", "/api/admin/peers") | ("POST", "/_arblarg/api/admin/peers") => {
-                if !self.is_admin(&req) {
+                if !self.is_admin_authorized(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
                 let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
@@ -1162,7 +1189,7 @@ impl ArblargRuntime {
                 }
             }
             ("POST", "/api/admin/messages") | ("POST", "/_arblarg/api/admin/messages") => {
-                if !self.is_admin(&req) {
+                if !self.is_admin_authorized(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
                 let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
@@ -1488,6 +1515,23 @@ impl ArblargRuntime {
                 };
                 ev.payload["body"] = serde_json::Value::String(body.clone());
                 ev.payload["edited_at"] = serde_json::Value::String(format_rfc3339(unix_now()));
+                if let Ok(sk) = self.signing_key() {
+                    let sign_input = canonical_event_signature_payload(
+                        &ev.protocol_id,
+                        &ev.protocol_version,
+                        &ev.event_type,
+                        &ev.event_id,
+                        &ev.origin_domain,
+                        &ev.stream_id,
+                        ev.sequence,
+                        &ev.sent_at,
+                        &ev.idempotency_key,
+                        &ev.payload,
+                    );
+                    ev.signature.key_id = self.identity.key_id.clone();
+                    ev.signature.value =
+                        BASE64URL_NOPAD.encode(&sk.sign(sign_input.as_bytes()).to_bytes());
+                }
                 let updated = ev.clone();
                 let _ = self.store.save_json("state.json", &*st, false);
                 let _ = self.live_tx.send(
@@ -1929,9 +1973,55 @@ pub fn build_stun_binding_response(req: &[u8], peer: SocketAddr) -> Option<Vec<u
     Some(resp)
 }
 
+fn bind_dual_stack_udp(port: u16) -> Result<std::net::UdpSocket, std::io::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+        // Create an IPv6 UDP socket with IPV6_V6ONLY=0 so a single listener handles
+        // both IPv6 and IPv4-mapped STUN clients on dual-stack nodes.
+        let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+        if fd >= 0 {
+            let v6only: libc::c_int = 0;
+            let _ = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    &v6only as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            addr.sin6_port = port.to_be();
+            addr.sin6_addr = libc::in6_addr { s6_addr: [0u8; 16] };
+            let rc = unsafe {
+                libc::bind(
+                    fd,
+                    &addr as *const libc::sockaddr_in6 as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            };
+            if rc == 0 {
+                let sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+                sock.set_nonblocking(true)?;
+                return Ok(sock);
+            }
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+    let sock = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], port)))?;
+    sock.set_nonblocking(true)?;
+    Ok(sock)
+}
+
 async fn run_stun_listener(port: u16) {
-    let bind_addr: SocketAddr = ([0, 0, 0, 0], port).into();
-    let Ok(sock) = UdpSocket::bind(bind_addr).await else {
+    let Ok(std_sock) = bind_dual_stack_udp(port) else {
+        return;
+    };
+    let Ok(sock) = UdpSocket::from_std(std_sock) else {
         return;
     };
     let mut buf = [0u8; 1500];
@@ -2017,6 +2107,123 @@ pub fn is_valid_rfc1035_hostname(domain: &str) -> bool {
     true
 }
 
+/// Produces deterministic sorted-key compact JSON matching
+/// `Elektrine.Messaging.ArblargSDK.Crypto.canonical_json_payload/1`.
+pub fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            let mut out = String::from("{");
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
+                out.push(':');
+                out.push_str(&canonical_json(v));
+            }
+            out.push('}');
+            out
+        }
+        serde_json::Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_event_signature_payload(
+    protocol_id: &str,
+    protocol_version: &str,
+    event_type: &str,
+    event_id: &str,
+    origin_domain: &str,
+    stream_id: &str,
+    sequence: u64,
+    sent_at: &str,
+    idempotency_key: &str,
+    payload: &serde_json::Value,
+) -> String {
+    format!(
+        "{protocol_id}\n{protocol_version}\n{event_type}\n{event_id}\n{origin_domain}\n{stream_id}\n{sequence}\n{sent_at}\n{idempotency_key}\n{}",
+        canonical_json(payload)
+    )
+}
+
+/// Computes the canonical Arblarg 1.0 body digest (raw base64url-nopad SHA-256)
+/// matching `Elektrine.Messaging.ArblargSDK.Crypto.body_digest/1`.
+pub fn arblarg_body_digest(body: &[u8]) -> String {
+    BASE64URL_NOPAD.encode(&Sha256::digest(body))
+}
+
+/// Validates a peer's `/.well-known/_arblarg/1.0` discovery document:
+/// requires a matching `domain`, parses `identity.keys` (reading `id` or `key_id`),
+/// and verifies `signature` against the advertised signing key when present.
+pub fn parse_and_verify_peer_discovery(
+    doc: &serde_json::Value,
+    expected_domain: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let Some(doc_domain) = doc["domain"].as_str().map(str::trim) else {
+        return Err("peer discovery missing required domain".to_string());
+    };
+    if !doc_domain.eq_ignore_ascii_case(expected_domain.trim()) {
+        return Err("peer discovery domain mismatch".to_string());
+    }
+    let mut keys = BTreeMap::new();
+    if let Some(arr) = doc["identity"]["keys"].as_array() {
+        for k in arr {
+            let kid = k["id"].as_str().or_else(|| k["key_id"].as_str());
+            let pk = k["public_key"].as_str();
+            if let (Some(kid), Some(pk)) = (kid, pk)
+                && !kid.trim().is_empty()
+                && decode_ed25519_pubkey(pk).is_ok()
+            {
+                keys.insert(kid.trim().to_string(), pk.trim().to_string());
+            }
+        }
+    }
+    if keys.is_empty() {
+        return Err("peer discovery returned zero valid keys".to_string());
+    }
+    if let Some(sig_obj) = doc.get("signature").and_then(|v| v.as_object()) {
+        let sig_kid = sig_obj
+            .get("key_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "peer discovery signature missing key_id".to_string())?;
+        let sig_val = sig_obj
+            .get("value")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "peer discovery signature missing value".to_string())?;
+        let pk_b64 = keys
+            .get(sig_kid)
+            .ok_or_else(|| "peer discovery signature key_id not in identity.keys".to_string())?;
+        let vk = decode_ed25519_pubkey(pk_b64)?;
+        let sig_bytes = BASE64URL_NOPAD
+            .decode(sig_val.trim().as_bytes())
+            .map_err(|_| "invalid peer discovery signature base64url".to_string())?;
+        let sig =
+            Signature::from_slice(&sig_bytes).map_err(|_| "invalid peer discovery signature".to_string())?;
+        let mut unsigned = doc.clone();
+        if let Some(obj) = unsigned.as_object_mut() {
+            obj.remove("signature");
+        }
+        let canonical = canonical_json(&unsigned);
+        vk.verify_strict(canonical.as_bytes(), &sig)
+            .map_err(|_| "peer discovery signature verification failed".to_string())?;
+    }
+    Ok(keys)
+}
+
 pub fn canonical_request_string(
     domain: &str,
     method: &str,
@@ -2026,9 +2233,33 @@ pub fn canonical_request_string(
     content_digest: &str,
     request_id: &str,
 ) -> String {
+    let norm_path = {
+        let p = path.trim();
+        if p.is_empty() {
+            "/".to_string()
+        } else if p.starts_with('/') {
+            p.to_string()
+        } else {
+            format!("/{p}")
+        }
+    };
+    let norm_digest = {
+        let d = content_digest.trim();
+        if d.is_empty() {
+            arblarg_body_digest(b"")
+        } else {
+            d.to_string()
+        }
+    };
     format!(
-        "{domain}\n{}\n{path}\n{query}\n{timestamp}\n{content_digest}\n{request_id}",
-        method.to_ascii_uppercase()
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        domain.trim().to_ascii_lowercase(),
+        method.trim().to_ascii_lowercase(),
+        norm_path,
+        query.trim(),
+        timestamp.trim(),
+        norm_digest,
+        request_id.trim(),
     )
 }
 
@@ -2402,7 +2633,7 @@ mod tests {
             .await;
         assert_eq!(bad_dom.unwrap_err(), "invalid x-arblarg-domain");
 
-        // M15: append_event signature binds SHA-256(canonical_payload).
+        // M15: append_event signature binds canonical 10-line ArblargSDK envelope + sorted JSON payload.
         let ev = rt.append_event(
             "general".into(),
             "chat.guild.test".into(),
@@ -2410,16 +2641,17 @@ mod tests {
             "message.create".into(),
             "signed payload".into(),
         );
-        let payload_sha = HEXLOWER.encode(&Sha256::digest(serde_json::to_vec(&ev.payload).unwrap()));
-        let expected_input = format!(
-            "arblarg/1.0\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            ev.event_id,
-            ev.origin_domain,
-            ev.stream_id,
+        let expected_input = canonical_event_signature_payload(
+            &ev.protocol_id,
+            &ev.protocol_version,
+            &ev.event_type,
+            &ev.event_id,
+            &ev.origin_domain,
+            &ev.stream_id,
             ev.sequence,
-            ev.event_type,
-            ev.sent_at,
-            payload_sha
+            &ev.sent_at,
+            &ev.idempotency_key,
+            &ev.payload,
         );
         let vk = rt.signing_key().unwrap().verifying_key();
         let sig_bytes = BASE64URL_NOPAD.decode(ev.signature.value.as_bytes()).unwrap();
@@ -2465,20 +2697,45 @@ mod tests {
         assert_eq!(resp.status, 429);
     }
 
+    fn signed_admin_hdr(tok: &str, method: &str, path: &str, body: &[u8]) -> HashMap<String, String> {
+        let ts = unix_now() as i64;
+        let nonce = format!("n-{}", uuid::Uuid::new_v4());
+        let sig = crate::http::compute_admin_hmac_hex(tok, method, path, ts, Some(&nonce), body)
+            .unwrap();
+        HashMap::from([
+            ("authorization".into(), format!("Bearer {tok}")),
+            ("x-elektrine-timestamp".into(), ts.to_string()),
+            ("x-elektrine-nonce".into(), nonce),
+            ("x-elektrine-signature".into(), sig),
+        ])
+    }
+
     #[tokio::test]
     async fn arblarg_admin_channels_moderation_message_edit_delete_and_export() {
         let rt = test_runtime(RetentionMode::RamOnly);
         let tok = rt.admin_token.clone();
-        let auth_hdr = || HashMap::from([("authorization".into(), format!("Bearer {tok}"))]);
+
+        // Bare Bearer without HMAC signature must be rejected on /api/admin/* endpoints.
+        let unsigned_resp = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/api/admin/channels".into(),
+                query: String::new(),
+                headers: HashMap::from([("authorization".into(), format!("Bearer {tok}"))]),
+                body: br#"{"name":"Unsigned"}"#.to_vec(),
+            })
+            .await;
+        assert_eq!(unsigned_resp.status, 401);
 
         // Create a channel
+        let create_body = br#"{"name":"Release Notes","topic":"Shipped changes"}"#.to_vec();
         let create_resp = rt
             .handle(HttpRequest {
                 method: "POST".into(),
                 path: "/_arblarg/api/admin/channels".into(),
                 query: String::new(),
-                headers: auth_hdr(),
-                body: br#"{"name":"Release Notes","topic":"Shipped changes"}"#.to_vec(),
+                headers: signed_admin_hdr(&tok, "POST", "/_arblarg/api/admin/channels", &create_body),
+                body: create_body,
             })
             .await;
         assert_eq!(create_resp.status, 201);
@@ -2491,7 +2748,7 @@ mod tests {
                 method: "DELETE".into(),
                 path: "/_arblarg/api/admin/channels/general".into(),
                 query: String::new(),
-                headers: auth_hdr(),
+                headers: signed_admin_hdr(&tok, "DELETE", "/_arblarg/api/admin/channels/general", &[]),
                 body: Vec::new(),
             })
             .await;
@@ -2503,32 +2760,44 @@ mod tests {
                 method: "DELETE".into(),
                 path: "/_arblarg/api/admin/channels/release-notes".into(),
                 query: String::new(),
-                headers: auth_hdr(),
+                headers: signed_admin_hdr(
+                    &tok,
+                    "DELETE",
+                    "/_arblarg/api/admin/channels/release-notes",
+                    &[],
+                ),
                 body: Vec::new(),
             })
             .await;
         assert_eq!(del_custom.status, 200);
 
         // Moderation: ban user & toggle invite_only
+        let ban_body = br#"{"action":"ban","handle":"@spammer@evil.example"}"#.to_vec();
         let ban_resp = rt
             .handle(HttpRequest {
                 method: "POST".into(),
                 path: "/_arblarg/api/admin/moderation".into(),
                 query: String::new(),
-                headers: auth_hdr(),
-                body: br#"{"action":"ban","handle":"@spammer@evil.example"}"#.to_vec(),
+                headers: signed_admin_hdr(&tok, "POST", "/_arblarg/api/admin/moderation", &ban_body),
+                body: ban_body,
             })
             .await;
         assert_eq!(ban_resp.status, 200);
         assert!(rt.is_actor_banned("spammer@evil.example"));
 
+        let invite_body = br#"{"action":"set_invite_only","invite_only":true}"#.to_vec();
         let invite_resp = rt
             .handle(HttpRequest {
                 method: "POST".into(),
                 path: "/_arblarg/api/admin/moderation".into(),
                 query: String::new(),
-                headers: auth_hdr(),
-                body: br#"{"action":"set_invite_only","invite_only":true}"#.to_vec(),
+                headers: signed_admin_hdr(
+                    &tok,
+                    "POST",
+                    "/_arblarg/api/admin/moderation",
+                    &invite_body,
+                ),
+                body: invite_body,
             })
             .await;
         assert_eq!(invite_resp.status, 200);
@@ -2541,25 +2810,28 @@ mod tests {
             "message.create".into(),
             "hello".into(),
         );
+        let edit_path = format!("/_arblarg/api/admin/messages/{}", ev.event_id);
+        let edit_body = br#"{"body":"hello edited"}"#.to_vec();
         let edit_resp = rt
             .handle(HttpRequest {
                 method: "PATCH".into(),
-                path: format!("/_arblarg/api/admin/messages/{}", ev.event_id),
+                path: edit_path.clone(),
                 query: String::new(),
-                headers: auth_hdr(),
-                body: br#"{"body":"hello edited"}"#.to_vec(),
+                headers: signed_admin_hdr(&tok, "PATCH", &edit_path, &edit_body),
+                body: edit_body,
             })
             .await;
         assert_eq!(edit_resp.status, 200);
         let edit_json: serde_json::Value = serde_json::from_slice(&edit_resp.body).unwrap();
         assert_eq!(edit_json["event"]["payload"]["body"], "hello edited");
 
+        let del_path = format!("/_arblarg/api/admin/messages/{}", ev.event_id);
         let del_msg = rt
             .handle(HttpRequest {
                 method: "DELETE".into(),
-                path: format!("/_arblarg/api/admin/messages/{}", ev.event_id),
+                path: del_path.clone(),
                 query: String::new(),
-                headers: auth_hdr(),
+                headers: signed_admin_hdr(&tok, "DELETE", &del_path, &[]),
                 body: Vec::new(),
             })
             .await;
@@ -2585,7 +2857,7 @@ mod tests {
                 method: "GET".into(),
                 path: "/_arblarg/api/admin/export".into(),
                 query: String::new(),
-                headers: auth_hdr(),
+                headers: signed_admin_hdr(&tok, "GET", "/_arblarg/api/admin/export", &[]),
                 body: Vec::new(),
             })
             .await;
@@ -2787,17 +3059,20 @@ mod tests {
         keys.insert("k1".into(), pk);
         rt.apply_peer_discovery_keys("peer.example", keys).unwrap();
 
-        let mut admin_hdr = HashMap::new();
-        admin_hdr.insert("authorization".into(), "Bearer adm-secret-12345".into());
-
         // Create private channel with no initial allowed actors.
+        let create_ch_body = br#"{"name":"secret-ops","topic":"Private","private":true}"#.to_vec();
         let created = rt
             .handle(HttpRequest {
                 method: "POST".into(),
                 path: "/_arblarg/api/admin/channels".into(),
                 query: String::new(),
-                headers: admin_hdr.clone(),
-                body: br#"{"name":"secret-ops","topic":"Private","private":true}"#.to_vec(),
+                headers: signed_admin_hdr(
+                    "adm-secret-12345",
+                    "POST",
+                    "/_arblarg/api/admin/channels",
+                    &create_ch_body,
+                ),
+                body: create_ch_body,
             })
             .await;
         assert_eq!(created.status, 201);
@@ -2876,13 +3151,19 @@ mod tests {
         assert_eq!(batch_json["applied"], 0);
 
         // 5. Invite alice@peer.example via admin PATCH -> allowed, bob still blocked.
+        let allow_body = br#"{"add_actor":"@alice@peer.example"}"#.to_vec();
         let allow_res = rt
             .handle(HttpRequest {
                 method: "PATCH".into(),
                 path: "/_arblarg/api/admin/channels/secret-ops".into(),
                 query: String::new(),
-                headers: admin_hdr.clone(),
-                body: br#"{"add_actor":"@alice@peer.example"}"#.to_vec(),
+                headers: signed_admin_hdr(
+                    "adm-secret-12345",
+                    "PATCH",
+                    "/_arblarg/api/admin/channels/secret-ops",
+                    &allow_body,
+                ),
+                body: allow_body,
             })
             .await;
         assert_eq!(allow_res.status, 200);
@@ -2912,13 +3193,19 @@ mod tests {
         assert_eq!(bob_denied.status, 403);
 
         // 6. Revoking alice blocks her again immediately.
+        let revoke_body = br#"{"remove_actor":"alice@peer.example"}"#.to_vec();
         let revoke_res = rt
             .handle(HttpRequest {
                 method: "PATCH".into(),
                 path: "/_arblarg/api/admin/channels/secret-ops".into(),
                 query: String::new(),
-                headers: admin_hdr,
-                body: br#"{"remove_actor":"alice@peer.example"}"#.to_vec(),
+                headers: signed_admin_hdr(
+                    "adm-secret-12345",
+                    "PATCH",
+                    "/_arblarg/api/admin/channels/secret-ops",
+                    &revoke_body,
+                ),
+                body: revoke_body,
             })
             .await;
         assert_eq!(revoke_res.status, 200);
@@ -2933,5 +3220,167 @@ mod tests {
             })
             .await;
         assert_eq!(after_revoke.status, 403);
+    }
+
+    #[tokio::test]
+    async fn arblarg_sdk_wire_parity_discovery_sync_and_edit_resign() {
+        let rt = test_runtime(RetentionMode::RamOnly);
+        let tok = rt.admin_token.clone();
+
+        // 1. Discovery document has valid signature, id/key_id, sync endpoint, and no unimplemented schemas.
+        let disc = rt.discovery_document();
+        assert!(disc["endpoints"].get("sync").is_some());
+        assert!(disc["endpoints"].get("schemas").is_none());
+        assert!(disc["endpoints"].get("schema_template").is_none());
+        let parsed_keys = parse_and_verify_peer_discovery(&disc, "chat.guild.test").unwrap();
+        assert_eq!(parsed_keys.len(), 1);
+
+        // Tampered discovery document signature is rejected.
+        let mut tampered = disc.clone();
+        tampered["features"]["voice_relay"] = serde_json::json!(false);
+        assert!(parse_and_verify_peer_discovery(&tampered, "chat.guild.test").is_err());
+
+        // 2. Canonical ArblargSDK raw base64url-nopad content digest & lowercase method accepted.
+        let sk = SigningKey::from_bytes(&[42u8; 32]);
+        let pk = BASE64URL_NOPAD.encode(sk.verifying_key().as_bytes());
+        let mut keys = BTreeMap::new();
+        keys.insert("sdk-k1".into(), pk);
+        rt.apply_peer_discovery_keys("sdk.example", keys).unwrap();
+
+        let body = br#"{"stream_id":"general","payload":{"actor":"alice@sdk.example","body":"from sdk"}}"#;
+        let ts = unix_now().to_string();
+        let req_id = "sdk-req-1";
+        let raw_digest = BASE64URL_NOPAD.encode(&Sha256::digest(body));
+        let canonical = format!(
+            "sdk.example\npost\n/_arblarg/events\n\n{ts}\n{raw_digest}\n{req_id}"
+        );
+        let sig_b64 = BASE64URL_NOPAD.encode(&sk.sign(canonical.as_bytes()).to_bytes());
+        let mut h = HashMap::new();
+        h.insert("x-arblarg-domain".into(), "sdk.example".into());
+        h.insert("x-arblarg-key-id".into(), "sdk-k1".into());
+        h.insert("x-arblarg-timestamp".into(), ts);
+        h.insert("x-arblarg-content-digest".into(), raw_digest);
+        h.insert("x-arblarg-request-id".into(), req_id.into());
+        h.insert("x-arblarg-signature".into(), sig_b64);
+
+        let accepted = rt
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/events".into(),
+                query: String::new(),
+                headers: h,
+                body: body.to_vec(),
+            })
+            .await;
+        assert_eq!(accepted.status, 200);
+        let accepted_json: serde_json::Value = serde_json::from_slice(&accepted.body).unwrap();
+        let event_id = accepted_json["event"]["event_id"].as_str().unwrap().to_string();
+
+        // 3. GET /_arblarg/sync serves public event log alias.
+        let sync_resp = rt
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/_arblarg/sync".into(),
+                query: "since=0&limit=50".into(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(sync_resp.status, 200);
+        let sync_json: serde_json::Value = serde_json::from_slice(&sync_resp.body).unwrap();
+        assert_eq!(sync_json["events"].as_array().unwrap().len(), 1);
+
+        // 4. PATCH /_arblarg/api/admin/messages/:id re-signs the event envelope.
+        let edit_path = format!("/_arblarg/api/admin/messages/{event_id}");
+        let edit_body = br#"{"body":"edited via admin"}"#.to_vec();
+        let edit_resp = rt
+            .handle(HttpRequest {
+                method: "PATCH".into(),
+                path: edit_path.clone(),
+                query: String::new(),
+                headers: signed_admin_hdr(&tok, "PATCH", &edit_path, &edit_body),
+                body: edit_body,
+            })
+            .await;
+        assert_eq!(edit_resp.status, 200);
+        let st = rt.state.read().unwrap();
+        let edited = st.events.iter().find(|e| e.event_id == event_id).unwrap();
+        assert_eq!(edited.payload["body"], "edited via admin");
+        let resign_input = canonical_event_signature_payload(
+            &edited.protocol_id,
+            &edited.protocol_version,
+            &edited.event_type,
+            &edited.event_id,
+            &edited.origin_domain,
+            &edited.stream_id,
+            edited.sequence,
+            &edited.sent_at,
+            &edited.idempotency_key,
+            &edited.payload,
+        );
+        let vk = rt.signing_key().unwrap().verifying_key();
+        let sig_bytes = BASE64URL_NOPAD.decode(edited.signature.value.as_bytes()).unwrap();
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        assert!(vk.verify_strict(resign_input.as_bytes(), &sig).is_ok());
+    }
+
+    #[tokio::test]
+    async fn arblarg_persists_live_theme_across_sealed_nvme_restart() {
+        let dir = std::env::temp_dir().join(format!("arblarg-persist-{}", uuid::Uuid::new_v4()));
+        let env_theme = ThemeConfig::from_json_slice(br#"{"preset":"noir","title":"Boot Title"}"#).unwrap();
+
+        {
+            let store = SealedStoreConfig {
+                retention: RetentionMode::SealedNvme,
+                state_root: dir.clone(),
+            };
+            let rt = ArblargRuntime::new(
+                "chat.guild.test".into(),
+                "adm-secret-12345".into(),
+                store,
+                true,
+                false,
+                3478,
+                100,
+                24,
+                true,
+                Some(env_theme.clone()),
+            )
+            .unwrap();
+            assert_eq!(rt.state.read().unwrap().theme.title, "Boot Title");
+
+            let body = br#"{"preset":"paper","title":"Live Updated Title"}"#.to_vec();
+            let resp = rt
+                .handle(HttpRequest {
+                    method: "POST".into(),
+                    path: "/_arblarg/api/admin/theme".into(),
+                    query: String::new(),
+                    headers: signed_admin_hdr("adm-secret-12345", "POST", "/_arblarg/api/admin/theme", &body),
+                    body,
+                })
+                .await;
+            assert_eq!(resp.status, 200);
+        }
+
+        // Restart with the original boot env_theme: persisted live theme must win.
+        let store2 = SealedStoreConfig {
+            retention: RetentionMode::SealedNvme,
+            state_root: dir.clone(),
+        };
+        let rt2 = ArblargRuntime::new(
+            "chat.guild.test".into(),
+            "adm-secret-12345".into(),
+            store2,
+            true,
+            false,
+            3478,
+            100,
+            24,
+            true,
+            Some(env_theme),
+        )
+        .unwrap();
+        assert_eq!(rt2.state.read().unwrap().theme.title, "Live Updated Title");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

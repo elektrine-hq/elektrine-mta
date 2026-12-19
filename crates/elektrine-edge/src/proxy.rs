@@ -2753,13 +2753,17 @@ async fn connect_public_upstream(
             .ok()
             .map(|g| g.blocked_edge_ips().to_vec())
             .unwrap_or_default();
-        let addr: SocketAddr = ssrf::resolve_safe_public_addr(target_host, port, &blocked)
+        let addrs: Vec<SocketAddr> = ssrf::resolve_safe_public_addrs(target_host, port, &blocked)
             .await
             .map_err(|_| EdgeProxyError)?;
-        timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|_| EdgeProxyError)?
-            .map_err(|_| EdgeProxyError)?
+        let mut connected = None;
+        for addr in addrs {
+            if let Ok(Ok(stream)) = timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+                connected = Some(stream);
+                break;
+            }
+        }
+        connected.ok_or(EdgeProxyError)?
     };
     let _ = tcp.set_nodelay(true);
 

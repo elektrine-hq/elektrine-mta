@@ -634,18 +634,22 @@ impl AsyncWrite for FetchStream {
     }
 }
 
-async fn resolve_target_addr(
+async fn resolve_target_addrs(
     parsed: &ParsedUrl,
     blocked_ips: &[IpAddr],
     allow_private: bool,
-) -> Result<SocketAddr, UnfurlError> {
+) -> Result<Vec<SocketAddr>, UnfurlError> {
     if allow_private {
-        let mut addrs = tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
             .await
-            .map_err(|_| UnfurlError::ResolutionFailed)?;
-        addrs.next().ok_or(UnfurlError::ResolutionFailed)
+            .map_err(|_| UnfurlError::ResolutionFailed)?
+            .collect();
+        if addrs.is_empty() {
+            return Err(UnfurlError::ResolutionFailed);
+        }
+        Ok(addrs)
     } else {
-        ssrf::resolve_safe_public_addr(&parsed.host, parsed.port, blocked_ips)
+        ssrf::resolve_safe_public_addrs(&parsed.host, parsed.port, blocked_ips)
             .await
             .map_err(|err| match err {
                 SsrfError::ForbiddenHost => UnfurlError::ForbiddenHost,
@@ -658,12 +662,17 @@ async fn resolve_target_addr(
 
 async fn connect_target(
     parsed: &ParsedUrl,
-    addr: SocketAddr,
+    addrs: &[SocketAddr],
     tls_connector: &TlsConnector,
 ) -> Result<FetchStream, UnfurlError> {
-    let tcp = TcpStream::connect(addr)
-        .await
-        .map_err(|_| UnfurlError::UpstreamFailed("connect failed"))?;
+    let mut tcp_opt = None;
+    for &addr in addrs {
+        if let Ok(stream) = TcpStream::connect(addr).await {
+            tcp_opt = Some(stream);
+            break;
+        }
+    }
+    let tcp = tcp_opt.ok_or(UnfurlError::UpstreamFailed("connect failed"))?;
     let _ = tcp.set_nodelay(true);
 
     if parsed.scheme == "https" {
@@ -691,8 +700,8 @@ async fn fetch_single_hop(
     blocked_ips: &[IpAddr],
     config: &UnfurlConfig,
 ) -> Result<SingleFetchResponse, UnfurlError> {
-    let addr = resolve_target_addr(parsed, blocked_ips, config.allow_private_targets_for_test).await?;
-    let mut stream = connect_target(parsed, addr, tls_connector).await?;
+    let addrs = resolve_target_addrs(parsed, blocked_ips, config.allow_private_targets_for_test).await?;
+    let mut stream = connect_target(parsed, &addrs, tls_connector).await?;
 
     let req = build_uniform_get_request(parsed);
     stream

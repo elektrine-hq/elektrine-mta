@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use data_encoding::{BASE64, BASE64URL, BASE64URL_NOPAD};
 use serde::{Deserialize, Serialize};
 
 pub const STRICT_HTML_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
@@ -173,6 +174,26 @@ impl ThemeConfig {
 
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
         Self::from_json_slice(raw.as_bytes())
+    }
+
+    /// Loads theme configuration from `NODE_THEME_B64` (preferred, immune to shell
+    /// metacharacters and arbitrary CSS/data-URL size) falling back to `NODE_THEME_JSON`.
+    pub fn from_env() -> Option<Self> {
+        if let Ok(b64) = std::env::var("NODE_THEME_B64") {
+            let trimmed = b64.trim();
+            if !trimmed.is_empty() {
+                let decoded = BASE64URL_NOPAD
+                    .decode(trimmed.as_bytes())
+                    .or_else(|_| BASE64URL.decode(trimmed.as_bytes()))
+                    .or_else(|_| BASE64.decode(trimmed.as_bytes()))
+                    .ok()?;
+                return Self::from_json_slice(&decoded).ok();
+            }
+        }
+        std::env::var("NODE_THEME_JSON")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|raw| Self::from_json_str(&raw).ok())
     }
 
     /// Sanitizes all user-supplied theme tokens so no external tracking URLs,

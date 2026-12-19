@@ -33,6 +33,9 @@ const MANAGED_DAEMONS: &[&str] = &[
     "monarch",
     "elektrine-dns-mirror",
     "elektrine-dns-m",
+    "elektrine-node-apps",
+    "elektrine-node-",
+    "elektrined",
 ];
 
 fn is_managed_daemon(name: &str) -> bool {
@@ -1129,6 +1132,12 @@ mod tests {
 
         fs::write(tmp.join("101/status"), "Name:\telektrine-edge\nVmLck:\t     0 kB\n").unwrap();
         assert!(!detect_managed_daemons_mlockall(&tmp));
+
+        // Standalone node-apps (Linux 15-char TASK_COMM_LEN truncation) and elektrined must be tracked.
+        fs::write(tmp.join("101/status"), "Name:\telektrine-node-\nVmLck:\t  8192 kB\n").unwrap();
+        assert!(detect_managed_daemons_mlockall(&tmp));
+        fs::write(tmp.join("101/status"), "Name:\telektrined\nVmLck:\t  8192 kB\n").unwrap();
+        assert!(detect_managed_daemons_mlockall(&tmp));
         let _ = fs::remove_dir_all(&tmp);
     }
 

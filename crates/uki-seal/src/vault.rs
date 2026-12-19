@@ -20,12 +20,13 @@ pub const VAULT_VERSION: u8 = 1;
 pub const BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT: u8 = 1;
 /// Binding mode 2: `VCEK(GUEST_POLICY | TCB_VERSION)` (non-debug, TCB-floored,
 /// chip-bound, omitting `MEASUREMENT`) mixed via keyed BLAKE3 with a per-host
-/// wrap secret loaded from the `MEASUREMENT`-sealed `secrets` vault. Permitted
-/// strictly for non-secret caches (`caddy-cache`) so ACME certificates survive
-/// UKI upgrades without letting an unbootstrapped image decrypt the cache.
+/// wrap secret loaded from the attested `secrets` / `node.env` file. Permitted
+/// strictly for upgrade-surviving state (`caddy-cache` and `node-apps-state`) so
+/// ACME certificates and sealed NVMe app state survive UKI upgrades without
+/// letting an unbootstrapped image decrypt the vault.
 pub const BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP: u8 = 2;
 pub const MIN_WRAP_SECRET_BYTES: usize = 16;
-const MAX_WRAP_ENV_FILE_BYTES: u64 = 256 * 1024;
+const MAX_WRAP_ENV_FILE_BYTES: u64 = 512 * 1024;
 const UPGRADE_WRAP_KDF_CONTEXT: &[u8] = b"elektrine-uki-seal-v2:upgrade-wrap-key\0";
 /// Header flag byte (`header[11]`) indicating that the `ELKRAW01` monotonic
 /// slot sequence number is cryptographically bound into both the AEAD AAD
@@ -97,7 +98,15 @@ impl VaultDomain {
     }
 
     pub fn allows_upgrade_wrap_binding(self) -> bool {
-        matches!(self, Self::CaddyCache)
+        matches!(self, Self::CaddyCache | Self::NodeAppsState)
+    }
+
+    pub fn wrap_key_env_var(self) -> Option<&'static str> {
+        match self {
+            Self::CaddyCache => Some("EDGE_CADDY_CACHE_WRAP_KEY"),
+            Self::NodeAppsState => Some("NODE_APPS_STATE_WRAP_KEY"),
+            Self::Secrets | Self::KtWitnessState | Self::MtaState => None,
+        }
     }
 
     pub fn allows_path(self, rel: &str) -> bool {
@@ -265,14 +274,21 @@ pub fn derive_wrapped_hardware_sealing_key(
     })
 }
 
-/// Loads the dedicated per-host `caddy-cache` wrap secret (`EDGE_CADDY_CACHE_WRAP_KEY`)
-/// directly from a sealed runtime env file without passing secret material through argv
-/// or shell variables. Never falls back to control-plane-shared bearer tokens
-/// (`EDGE_SITE_TOKEN` or `NODE_API_KEY`) so a compromised control plane + tampered VM on
-/// the same chip cannot unseal Caddy's ACME TLS private keys.
-pub fn load_optional_caddy_wrap_secret_from_env_file(
+/// Loads the domain-specific per-host upgrade-wrap secret directly from a
+/// sealed runtime env file (`EDGE_CADDY_CACHE_WRAP_KEY` for `caddy-cache`,
+/// `NODE_APPS_STATE_WRAP_KEY` for `node-apps-state`) without passing secret
+/// material through argv or shell variables. Never falls back to control-plane
+/// bearer tokens (`EDGE_SITE_TOKEN` or `NODE_API_KEY`).
+pub fn load_optional_wrap_secret_from_env_file(
     path: &Path,
+    domain: VaultDomain,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    let Some(env_key) = domain.wrap_key_env_var() else {
+        return Err(format!(
+            "upgrade-wrap binding is disallowed for domain '{}'",
+            domain.as_str()
+        ));
+    };
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("failed to stat wrap-key env {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -314,7 +330,7 @@ pub fn load_optional_caddy_wrap_secret_from_env_file(
         let Some((k, v)) = trimmed.split_once('=') else {
             continue;
         };
-        if k.trim() != "EDGE_CADDY_CACHE_WRAP_KEY" {
+        if k.trim() != env_key {
             continue;
         }
         let mut val = v.trim();
@@ -326,7 +342,7 @@ pub fn load_optional_caddy_wrap_secret_from_env_file(
         }
         if val.len() < MIN_WRAP_SECRET_BYTES {
             return Err(format!(
-                "EDGE_CADDY_CACHE_WRAP_KEY in {} is shorter than {MIN_WRAP_SECRET_BYTES} bytes",
+                "{env_key} in {} is shorter than {MIN_WRAP_SECRET_BYTES} bytes",
                 path.display()
             ));
         }
@@ -336,14 +352,36 @@ pub fn load_optional_caddy_wrap_secret_from_env_file(
     Ok(dedicated)
 }
 
-/// Requires a dedicated `EDGE_CADDY_CACHE_WRAP_KEY` in `path`.
-pub fn load_caddy_wrap_secret_from_env_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
-    load_optional_caddy_wrap_secret_from_env_file(path)?.ok_or_else(|| {
+/// Requires the domain-specific per-host upgrade-wrap secret in `path`.
+pub fn load_wrap_secret_from_env_file(
+    path: &Path,
+    domain: VaultDomain,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let env_key = domain.wrap_key_env_var().ok_or_else(|| {
         format!(
-            "no valid dedicated EDGE_CADDY_CACHE_WRAP_KEY (>= {MIN_WRAP_SECRET_BYTES} bytes) found in {}",
+            "upgrade-wrap binding is disallowed for domain '{}'",
+            domain.as_str()
+        )
+    })?;
+    load_optional_wrap_secret_from_env_file(path, domain)?.ok_or_else(|| {
+        format!(
+            "no valid dedicated {env_key} (>= {MIN_WRAP_SECRET_BYTES} bytes) found in {}",
             path.display()
         )
     })
+}
+
+/// Loads the dedicated per-host `caddy-cache` wrap secret (`EDGE_CADDY_CACHE_WRAP_KEY`)
+/// directly from a sealed runtime env file.
+pub fn load_optional_caddy_wrap_secret_from_env_file(
+    path: &Path,
+) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    load_optional_wrap_secret_from_env_file(path, VaultDomain::CaddyCache)
+}
+
+/// Requires a dedicated `EDGE_CADDY_CACHE_WRAP_KEY` in `path`.
+pub fn load_caddy_wrap_secret_from_env_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    load_wrap_secret_from_env_file(path, VaultDomain::CaddyCache)
 }
 
 /// Validates the `ELKUKI01` magic/version header and returns the binding mode byte (`header[9]`).
@@ -1520,7 +1558,47 @@ mod tests {
             .is_err()
         );
 
-        // Non-CaddyCache domains MUST refuse upgrade-wrap binding on encrypt and decrypt.
+        // NodeAppsState ALSO supports upgrade-wrap so sealed_nvme node state survives UKI upgrades.
+        let node_apps_payload = VaultPayload {
+            version: VAULT_VERSION,
+            files: vec![VaultFile {
+                path: "var/lib/elektrine-node-apps/social-pds/state.json".to_string(),
+                mode: 0o600,
+                data_b64: BASE64.encode(b"{\"posts\":[]}"),
+            }],
+            raw_seq: None,
+        };
+        let apps_blob = encrypt_payload_with_key_domain_seq_and_binding(
+            &node_apps_payload,
+            &wrapped_old,
+            VaultDomain::NodeAppsState,
+            Some(9),
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+        )
+        .unwrap();
+        let apps_unsealed = decrypt_payload_with_key_domain_seq_and_binding(
+            &apps_blob,
+            &wrapped_new,
+            VaultDomain::NodeAppsState,
+            Some(9),
+            true,
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+        )
+        .unwrap();
+        assert_eq!(apps_unsealed.files.len(), 1);
+        assert!(
+            decrypt_payload_with_key_domain_seq_and_binding(
+                &apps_blob,
+                &wrapped_new,
+                VaultDomain::CaddyCache,
+                Some(9),
+                true,
+                BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+            )
+            .is_err()
+        );
+
+        // Secrets, KtWitnessState, and MtaState MUST refuse upgrade-wrap binding on encrypt and decrypt.
         let secret_payload = VaultPayload {
             version: VAULT_VERSION,
             files: vec![VaultFile {
