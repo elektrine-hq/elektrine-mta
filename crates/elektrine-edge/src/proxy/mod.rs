@@ -1,0 +1,2228 @@
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use elektrine_core::ohttp::{
+    decapsulate_request, decode_bhttp_request, encode_bhttp_response,
+    encapsulate_response_deterministic, pad_to_bucket, BhttpResponse, OHTTP_RESPONSE_NONCE_LEN,
+};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+use zeroize::Zeroizing;
+
+use crate::atomine::{
+    cookie_scope, embedded_asset, parse_form_urlencoded, safe_return_to, AtomineEdgeGate,
+    ATOMINE_CLEARANCE_TTL_SECS, ATOMINE_COOKIE_NAME, ATOMINE_VERIFY_PATH,
+};
+use crate::attest::EdgeRuntimeIdentity;
+use crate::cache::{EdgeResponseCache, DEFAULT_CACHE_MAX_BYTES, MAX_CACHE_ENTRY_BYTES};
+use crate::config_sync::{EdgeMetrics, OriginEntry, SharedOriginTable};
+use crate::masque::{bridge_capsule_udp_stream, parse_masque_udp_path, MasqueConfig};
+use crate::attested_rln::{AttestedRlnVerifier, EdgeRlnOutcome};
+use crate::privacy_pass::{build_www_authenticate_header, PrivacyPassVerifier};
+use crate::rules::{
+    evaluate_rules, EdgeRateLimiter, EdgeRuleEntry, HeaderRewrites, RuleOutcome,
+};
+use crate::source_token::{
+    ConnSourceMap, EdgeSourceHasher, EDGE_LOCAL_PORT_HEADER, EDGE_SOURCE_AUTH_HEADER,
+    EDGE_SOURCE_HEADER,
+};
+use crate::ssrf;
+use crate::unfurl::{self, UnfurlConfig, UnfurlRequest, MAX_UNFURL_REQ_BYTES};
+
+const MAX_HTTP_HEAD_BYTES: usize = 32 * 1024;
+const MAX_CLIENT_HTTP_HEAD_BYTES: usize = 224 * 1024;
+const MAX_OHTTP_BODY_BYTES: usize = 512 * 1024;
+const MAX_FORM_BODY_BYTES: usize = 8 * 1024;
+const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_UPSTREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const CLIENT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+const UPSTREAM_BHTTP_READ_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_MAX_CONNECTIONS: usize = 2048;
+const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const RL_RULE_UNFURL: u64 = u64::MAX - 1;
+const RL_RULE_OHTTP: u64 = u64::MAX - 2;
+const RL_RULE_EXEMPT_DEFAULT: u64 = u64::MAX - 3;
+const RL_RULE_LINK_PREVIEW_BOT: u64 = u64::MAX - 4;
+const DEFAULT_UNFURL_RATE_LIMIT_PER_MIN: u64 = 30;
+const DEFAULT_OHTTP_RATE_LIMIT_PER_MIN: u64 = 120;
+const DEFAULT_EXEMPT_RATE_LIMIT_PER_MIN: u64 = 300;
+const DEFAULT_LINK_PREVIEW_RATE_LIMIT_PER_MIN: u64 = 30;
+const LINK_PREVIEW_CACHE_TTL_SECS: u64 = 300;
+const MAX_LINK_PREVIEW_HTML_BYTES: usize = 512 * 1024;
+const MAX_LINK_PREVIEW_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+
+mod http;
+mod ohttp;
+mod preview;
+mod tls;
+
+pub use http::{forward_http, forward_http_with_timeouts, strip_client_ip_headers};
+pub use tls::{build_insecure_tls_connector, build_tls_connector, sign_origin_auth_header};
+
+use http::*;
+use ohttp::*;
+use preview::*;
+use tls::*;
+
+
+pub type SharedRuntimeIdentity = Arc<RwLock<Arc<EdgeRuntimeIdentity>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeProxyError;
+
+impl From<()> for EdgeProxyError {
+    fn from(_: ()) -> Self {
+        Self
+    }
+}
+
+const IP_STRIP_HEADERS: &[&str] = &[
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    EDGE_SOURCE_HEADER,
+    EDGE_SOURCE_AUTH_HEADER,
+    EDGE_LOCAL_PORT_HEADER,
+];
+
+/// Browser fingerprinting headers stripped on Elektrine platform traffic before
+/// forwarding to origin (verifiable non-logging inside the SEV-SNP gateway).
+const FINGERPRINT_STRIP_HEADERS: &[&str] = &[
+    "user-agent",
+    "accept-language",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "sec-ch-ua-platform-version",
+    "sec-ch-ua-arch",
+    "sec-ch-ua-bitness",
+    "sec-ch-ua-full-version",
+    "sec-ch-ua-full-version-list",
+    "sec-ch-ua-model",
+    "sec-ch-ua-wow64",
+    "dnt",
+    "sec-gpc",
+    "viewport-width",
+    "device-memory",
+    "dpr",
+    "save-data",
+];
+
+const HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+const UNTRUSTED_ROUTING_HEADERS: &[&str] = &[
+    "x-original-url",
+    "x-rewrite-url",
+    "x-host",
+    "x-forwarded-server",
+    "x-forwarded-scheme",
+    "x-elektrine-circuit-id",
+    "x-elektrine-circuit-auth",
+    "x-elektrine-tls-fingerprint",
+    EDGE_SOURCE_HEADER,
+    EDGE_SOURCE_AUTH_HEADER,
+    EDGE_LOCAL_PORT_HEADER,
+];
+
+/// Universal RFC / edge-plumbing / syndication feed paths exempted from Atomine JS PoW across all origins.
+const UNIVERSAL_ATOMINE_EXEMPT_PATHS: &[&str] = &[
+    "/health",
+    "/robots.txt",
+    "/llms.txt",
+    "/site.webmanifest",
+    "/sitemap.xml",
+    "/favicon.ico",
+    "/favicon.svg",
+    "/sw.js",
+    "/atom.xml",
+    "/rss.xml",
+    "/feed.xml",
+    "/index.xml",
+];
+
+const UNIVERSAL_ATOMINE_EXEMPT_PREFIXES: &[&str] = &[
+    "/.well-known/",
+    "/_edge/",
+    "/__atomine_edge/",
+    "/__atomine_gate/",
+];
+
+/// Static asset and edge-plumbing prefixes excluded from the built-in dynamic-exempt rate cap.
+const EXEMPT_RATE_LIMIT_SKIP_PREFIXES: &[&str] = &[
+    "/_edge/",
+    "/__atomine_edge/",
+    "/__atomine_gate/",
+    "/assets/",
+    "/wasm/",
+    "/fonts/",
+    "/images/",
+    "/models/",
+];
+
+/// Fallback Elektrine platform paths used only if a platform origin in `ConfigBundle`
+/// omits explicit `atomine_exempt_paths` / `atomine_exempt_prefixes`.
+/// Customer origins (`type != "platform"`) never inherit this list.
+const PLATFORM_FALLBACK_ATOMINE_EXEMPT_PATHS: &[&str] = &[
+    "/health/monarch",
+    "/health/monero",
+    "/canary/current.md",
+    "/canary/current.md.asc",
+    "/canary/current.md.mldsa65.sig",
+    "/canary-key.asc",
+    "/canary-key.mldsa65.pem",
+    "/inbox",
+    "/relay",
+    "/jmap",
+    "/dns-query",
+    "/calendars",
+    "/addressbooks",
+    "/principals/users",
+    "/mail/config-v1.1.xml",
+    "/autoconfig/v1.1/config-v1.1.xml",
+    "/autodiscover/autodiscover.xml",
+    "/mail.mobileconfig",
+    "/changelog.xml",
+    "/changelog.json",
+    "/finances.json",
+    "/oauth/jwks",
+    "/oauth/token",
+    "/oauth/revoke",
+    "/oauth/userinfo",
+    "/oauth/indieauth/metadata",
+    "/oauth/indieauth/auth",
+    "/oauth/indieauth/token",
+    "/login/oauth/access_token",
+    "/login/oauth/userinfo",
+];
+
+const PLATFORM_FALLBACK_ATOMINE_EXEMPT_PREFIXES: &[&str] = &[
+    "/_arblarg/",
+    "/api/",
+    "/atomine/",
+    "/assets/",
+    "/wasm/",
+    "/fonts/",
+    "/images/",
+    "/models/",
+    "/openapi/",
+    "/uploads/",
+    "/nodeinfo/",
+    "/elektrined/",
+    "/iwa/",
+    "/canary/archive/",
+    "/dav/",
+    "/jmap/",
+    "/dns-query/",
+    "/calendars/",
+    "/addressbooks/",
+    "/principals/users/",
+    "/soma-dav/",
+    "/drive-dav/",
+    "/users/",
+    "/relay/",
+    "/activities/",
+    "/contexts/",
+    "/tags/",
+    "/media_proxy/",
+    "/xrpc/",
+    "/health/",
+];
+
+
+#[derive(Clone)]
+pub struct EdgeProxyState {
+    pub identity: SharedRuntimeIdentity,
+    pub origins: SharedOriginTable,
+    pub metrics: Arc<EdgeMetrics>,
+    pub default_ohttp_upstream: Option<String>,
+    pub ohttp_gateway_url: String,
+    pub control_plane_url: Option<String>,
+    pub site_token: Option<Zeroizing<String>>,
+    pub unfurl_rate_limit_per_min: u64,
+    pub ohttp_rate_limit_per_min: u64,
+    pub exempt_rate_limit_per_min: u64,
+    pub atomine_gate: Arc<AtomineEdgeGate>,
+    pub privacy_pass: Arc<PrivacyPassVerifier>,
+    pub attested_rln: Arc<AttestedRlnVerifier>,
+    pub masque: Arc<MasqueConfig>,
+    pub atomine_gate_enabled: bool,
+    pub extra_tls_domains: Vec<String>,
+    pub allow_private_origins: bool,
+    pub max_connections: usize,
+    pub stream_idle_timeout: Duration,
+    pub rate_limiter: Arc<EdgeRateLimiter>,
+    pub cache: Arc<EdgeResponseCache>,
+    pub cache_enabled: bool,
+    pub source_hasher: Arc<EdgeSourceHasher>,
+    pub conn_sources: Arc<ConnSourceMap>,
+    pub unfurl_config: UnfurlConfig,
+    tls_connector: TlsConnector,
+    insecure_tls_connector: TlsConnector,
+}
+
+
+impl EdgeProxyState {
+    pub fn new(
+        identity: Arc<EdgeRuntimeIdentity>,
+        origins: SharedOriginTable,
+        metrics: Arc<EdgeMetrics>,
+        default_ohttp_upstream: Option<String>,
+    ) -> Self {
+        Self::with_shared_identity(
+            Arc::new(RwLock::new(identity)),
+            origins,
+            metrics,
+            default_ohttp_upstream,
+        )
+    }
+
+    pub fn with_shared_identity(
+        identity: SharedRuntimeIdentity,
+        origins: SharedOriginTable,
+        metrics: Arc<EdgeMetrics>,
+        default_ohttp_upstream: Option<String>,
+    ) -> Self {
+        let ohttp_gateway_url = default_ohttp_upstream
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|u| format!("{}/api/ohttp", u.trim().trim_end_matches('/')))
+            .unwrap_or_else(|| "https://elektrine.com/api/ohttp".to_string());
+        Self {
+            identity,
+            origins,
+            metrics,
+            default_ohttp_upstream,
+            ohttp_gateway_url,
+            control_plane_url: None,
+            site_token: None,
+            unfurl_rate_limit_per_min: DEFAULT_UNFURL_RATE_LIMIT_PER_MIN,
+            ohttp_rate_limit_per_min: DEFAULT_OHTTP_RATE_LIMIT_PER_MIN,
+            exempt_rate_limit_per_min: DEFAULT_EXEMPT_RATE_LIMIT_PER_MIN,
+            atomine_gate: Arc::new(AtomineEdgeGate::generate(18)),
+            privacy_pass: Arc::new(PrivacyPassVerifier::new()),
+            attested_rln: Arc::new(AttestedRlnVerifier::new()),
+            masque: Arc::new(MasqueConfig::from_env()),
+            atomine_gate_enabled: true,
+            extra_tls_domains: Vec::new(),
+            allow_private_origins: false,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
+            rate_limiter: Arc::new(EdgeRateLimiter::default()),
+            cache: Arc::new(EdgeResponseCache::new(DEFAULT_CACHE_MAX_BYTES)),
+            cache_enabled: true,
+            source_hasher: Arc::new(EdgeSourceHasher::generate(None)),
+            conn_sources: Arc::new(ConnSourceMap::default()),
+            unfurl_config: UnfurlConfig::default(),
+            tls_connector: build_tls_connector(),
+            insecure_tls_connector: build_insecure_tls_connector(),
+        }
+    }
+
+    pub fn with_ohttp_gateway_url(mut self, url: Option<String>) -> Self {
+        if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
+            self.ohttp_gateway_url = u.trim().to_string();
+        }
+        self
+    }
+
+    pub fn with_exempt_rate_limit_per_min(mut self, limit: u64) -> Self {
+        self.exempt_rate_limit_per_min = limit;
+        self
+    }
+
+    pub fn with_source_tracking(
+        mut self,
+        source_hasher: Arc<EdgeSourceHasher>,
+        conn_sources: Arc<ConnSourceMap>,
+    ) -> Self {
+        self.source_hasher = source_hasher;
+        self.conn_sources = conn_sources;
+        self
+    }
+
+    pub fn current_identity(&self) -> Arc<EdgeRuntimeIdentity> {
+        self.identity
+            .read()
+            .expect("identity lock poisoned")
+            .clone()
+    }
+
+    pub fn with_atomine_gate(mut self, enabled: bool, gate: Arc<AtomineEdgeGate>) -> Self {
+        self.atomine_gate_enabled = enabled;
+        self.atomine_gate = gate;
+        self
+    }
+
+    pub fn with_control_plane_url(mut self, url: Option<String>) -> Self {
+        self.control_plane_url = url.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_site_token(mut self, token: Option<Zeroizing<String>>) -> Self {
+        self.site_token = token.filter(|t| !t.trim().is_empty());
+        self
+    }
+
+    pub fn with_endpoint_rate_limits(mut self, unfurl_per_min: u64, ohttp_per_min: u64) -> Self {
+        self.unfurl_rate_limit_per_min = unfurl_per_min.max(1);
+        self.ohttp_rate_limit_per_min = ohttp_per_min.max(1);
+        self
+    }
+
+    pub fn with_extra_tls_domains(mut self, domains: Vec<String>) -> Self {
+        self.extra_tls_domains = domains
+            .into_iter()
+            .map(|d| ssrf::normalize_host(&d))
+            .filter(|d| !d.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_limits(mut self, max_connections: usize, stream_idle_timeout: Duration) -> Self {
+        self.max_connections = max_connections.max(1);
+        self.stream_idle_timeout = stream_idle_timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    pub fn with_cache(mut self, enabled: bool, max_total_bytes: usize) -> Self {
+        self.cache_enabled = enabled;
+        self.cache = Arc::new(EdgeResponseCache::new(max_total_bytes));
+        self
+    }
+
+    pub fn with_allow_private_origins_for_test(mut self, allow: bool) -> Self {
+        self.allow_private_origins = allow;
+        self
+    }
+
+    pub fn with_unfurl_config(mut self, config: UnfurlConfig) -> Self {
+        self.unfurl_config = config;
+        self
+    }
+}
+
+pub async fn copy_with_idle_timeout<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle_timeout: Duration,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = timeout(idle_timeout, reader.read(&mut buf))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "stream read idle timeout"))??;
+        if n == 0 {
+            return Ok(total);
+        }
+        timeout(idle_timeout, writer.write_all(&buf[..n]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "stream write idle timeout"))??;
+        total = total.saturating_add(n as u64);
+    }
+}
+
+pub async fn copy_bidirectional_with_idle_timeout<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle_timeout: Duration,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+
+    let client_to_upstream = async {
+        let n = copy_with_idle_timeout(&mut ar, &mut bw, idle_timeout).await?;
+        let _ = bw.shutdown().await;
+        Ok::<u64, io::Error>(n)
+    };
+    let upstream_to_client = async {
+        let n = copy_with_idle_timeout(&mut br, &mut aw, idle_timeout).await?;
+        let _ = aw.shutdown().await;
+        Ok::<u64, io::Error>(n)
+    };
+
+    tokio::try_join!(client_to_upstream, upstream_to_client)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptErrorAction {
+    RetryImmediate,
+    RetryWithBackoff,
+    Fatal,
+}
+
+pub(crate) fn classify_accept_error(err: &std::io::Error) -> AcceptErrorAction {
+    match err.kind() {
+        std::io::ErrorKind::ConnectionRefused
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::Interrupted
+        | std::io::ErrorKind::WouldBlock => return AcceptErrorAction::RetryImmediate,
+        std::io::ErrorKind::OutOfMemory => return AcceptErrorAction::RetryWithBackoff,
+        _ => {}
+    }
+
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        match code {
+            libc::ECONNABORTED
+            | libc::ECONNRESET
+            | libc::ECONNREFUSED
+            | libc::EINTR
+            | libc::EWOULDBLOCK
+            | libc::EPROTO
+            | libc::EPERM => return AcceptErrorAction::RetryImmediate,
+            libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM => {
+                return AcceptErrorAction::RetryWithBackoff;
+            }
+            _ => {}
+        }
+    }
+
+    AcceptErrorAction::Fatal
+}
+
+pub(crate) async fn accept_next(
+    listener: &TcpListener,
+    label: &str,
+) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    loop {
+        match listener.accept().await {
+            Ok(pair) => return Ok(pair),
+            Err(err) => match classify_accept_error(&err) {
+                AcceptErrorAction::RetryImmediate => continue,
+                AcceptErrorAction::RetryWithBackoff => {
+                    eprintln!("[elektrine-edge] {label} accept resource pressure: {err}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                AcceptErrorAction::Fatal => return Err(err),
+            },
+        }
+    }
+}
+
+pub async fn serve(listener: TcpListener, state: EdgeProxyState) -> std::io::Result<()> {
+    let semaphore = Arc::new(Semaphore::new(state.max_connections.max(1)));
+    loop {
+        let (mut stream, peer_addr) = accept_next(&listener, "http proxy").await?;
+        let _ = stream.set_nodelay(true);
+        let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+            let _ = timeout(
+                Duration::from_secs(1),
+                write_http_response(&mut stream, 503, "text/plain", b"Service Unavailable\n"),
+            )
+            .await;
+            continue;
+        };
+        let state_cloned = state.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = handle_connection(stream, peer_addr.ip(), state_cloned).await;
+        });
+    }
+}
+
+
+struct ParsedHttpHead {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    peer_ip: IpAddr,
+    state: EdgeProxyState,
+) -> Result<(), ()> {
+    let (head, leftover) =
+        read_http_head(&mut stream, MAX_CLIENT_HTTP_HEAD_BYTES, CLIENT_HEAD_TIMEOUT).await?;
+
+    let bare_path = head.path.split('?').next().unwrap_or(head.path.as_str());
+
+    match (head.method.as_str(), bare_path) {
+        ("GET", "/status") => {
+            let identity = state.current_identity();
+            let uki_mount_status = elektrine_core::runtime_invariants::read_uki_mount_status();
+            let body = serde_json::json!({
+                "ok": true,
+                "site_name": identity.site_name,
+                "ram_only": identity.ram_only,
+                "sev_snp_report_present": identity.sev_snp_report_b64.is_some(),
+                "ech_present": identity.ech_config_list_b64.is_some(),
+                "uki_mount_status": uki_mount_status,
+                "metrics": state.metrics.snapshot(),
+            });
+            let bytes = serde_json::to_vec(&body).unwrap_or_default();
+            state.metrics.record_response(200, bytes.len());
+            write_http_response(&mut stream, 200, "application/json", &bytes).await
+        }
+        ("GET", "/.well-known/ohttp-gateway") => {
+            let identity = state.current_identity();
+            let bytes = identity.ohttp_key_config_list.clone();
+            state.metrics.record_response(200, bytes.len());
+            write_ohttp_cors_response(
+                &mut stream,
+                200,
+                "application/ohttp-keys",
+                &bytes,
+                "GET, OPTIONS",
+            )
+            .await
+        }
+        ("OPTIONS", "/.well-known/ohttp-gateway") => {
+            state.metrics.record_response(204, 0);
+            write_ohttp_preflight_response(&mut stream, "GET, OPTIONS").await
+        }
+        ("POST" | "CONNECT", p) if p.starts_with("/.well-known/masque/udp/") => {
+            handle_masque_udp(&mut stream, &state, &head, leftover).await
+        }
+        ("GET", "/_edge/tls/allow") => {
+            handle_tls_allow(&mut stream, peer_ip, &state, &head).await
+        }
+        ("POST", "/_edge/unfurl") => {
+            handle_direct_unfurl_connection(&mut stream, peer_ip, &state, &head, leftover).await
+        }
+        ("OPTIONS", "/ohttp/relay") => {
+            state.metrics.record_response(204, 0);
+            write_ohttp_preflight_response(&mut stream, "POST, OPTIONS").await
+        }
+        ("POST", "/ohttp/relay") => {
+            handle_ohttp_relay_connection(&mut stream, &state, &head, leftover).await
+        }
+        (_, "/ohttp/relay") => {
+            let body =
+                b"Elektrine Blind OHTTP Relay (RFC 9458): POST message/ohttp-req to this endpoint.\n";
+            state.metrics.record_response(405, body.len());
+            write_ohttp_cors_response(
+                &mut stream,
+                405,
+                "text/plain",
+                if head.method == "HEAD" { b"" } else { body },
+                "POST, OPTIONS",
+            )
+            .await
+        }
+        ("OPTIONS", "/ohttp") => {
+            state.metrics.record_response(204, 0);
+            write_ohttp_preflight_response(&mut stream, "POST, OPTIONS").await
+        }
+        ("POST", "/ohttp") => {
+            let body = read_bounded_body(&mut stream, &head.headers, leftover, MAX_OHTTP_BODY_BYTES)
+                .await?;
+            let (source_token, _) = resolve_source_token(peer_ip, &head.headers, &state);
+            let (status, content_type, resp_body) =
+                handle_ohttp_request(&state, &source_token, &body).await;
+            write_ohttp_cors_response(
+                &mut stream,
+                status,
+                content_type,
+                &resp_body,
+                "POST, OPTIONS",
+            )
+            .await
+        }
+        (_, "/ohttp") => {
+            let body =
+                b"Elektrine OHTTP Gateway (RFC 9458): POST message/ohttp-req to this endpoint.\n";
+            state.metrics.record_response(405, body.len());
+            write_ohttp_cors_response(
+                &mut stream,
+                405,
+                "text/plain",
+                if head.method == "HEAD" { b"" } else { body },
+                "POST, OPTIONS",
+            )
+            .await
+        }
+        ("GET" | "HEAD", p) if embedded_asset(p).is_some() => {
+            if let Some((content_type, bytes)) = embedded_asset(p) {
+                state.metrics.record_response(200, bytes.len());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: public, max-age=31536000, immutable\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                stream.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+                if head.method != "HEAD" {
+                    stream.write_all(bytes).await.map_err(|_| ())?;
+                }
+                stream.flush().await.map_err(|_| ())
+            } else {
+                Ok(())
+            }
+        }
+        ("POST", p) if p == ATOMINE_VERIFY_PATH => {
+            let body =
+                read_bounded_body(&mut stream, &head.headers, leftover, MAX_FORM_BODY_BYTES).await?;
+            handle_atomine_verify(&mut stream, &state, &head, &body).await
+        }
+        _ => proxy_http_stream(&mut stream, peer_ip, &state, &head, leftover).await,
+    }
+}
+
+async fn handle_masque_udp(
+    stream: &mut TcpStream,
+    state: &EdgeProxyState,
+    head: &ParsedHttpHead,
+    leftover: Vec<u8>,
+) -> Result<(), ()> {
+    let auth = first_header(&head.headers, "proxy-authorization")
+        .or_else(|| first_header(&head.headers, "authorization"));
+    if !state.masque.is_authorized(auth) {
+        state.metrics.record_response(407, 29);
+        return write_http_response(
+            stream,
+            407,
+            "text/plain",
+            b"MASQUE Proxy Auth Required\n",
+        )
+        .await;
+    }
+    let Some(target) = parse_masque_udp_path(&head.path) else {
+        state.metrics.record_response(400, 21);
+        return write_http_response(stream, 400, "text/plain", b"Invalid MASQUE path\n").await;
+    };
+    if !state.masque.is_target_allowed(target) {
+        state.metrics.record_response(403, 25);
+        return write_http_response(stream, 403, "text/plain", b"MASQUE target forbidden\n").await;
+    }
+
+    let ok_hdr = "HTTP/1.1 200 OK\r\nCapsule-Protocol: ?1\r\nCache-Control: no-store\r\n\r\n";
+    stream.write_all(ok_hdr.as_bytes()).await.map_err(|_| ())?;
+    stream.flush().await.map_err(|_| ())?;
+    state.metrics.record_response(200, 0);
+
+    // Prepend any buffered capsule bytes before bridging to the live UDP target.
+    let prefixed = PrefixedStream {
+        prefix: leftover,
+        pos: 0,
+        inner: stream,
+    };
+    let _ = bridge_capsule_udp_stream(prefixed, target, state.stream_idle_timeout).await;
+    Ok(())
+}
+
+struct PrefixedStream<'a> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: &'a mut TcpStream,
+}
+
+impl AsyncRead for PrefixedStream<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let rem = &self.prefix[self.pos..];
+            let n = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..n]);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedStream<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+fn is_proxied_external_request(headers: &[(String, String)]) -> bool {
+    first_header(headers, EDGE_LOCAL_PORT_HEADER).is_some()
+        || first_header(headers, "x-forwarded-proto").is_some()
+}
+
+fn is_wg_cgnat_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (64..=127).contains(&b)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn has_valid_site_bearer_token(
+    headers: &[(String, String)],
+    expected: Option<&Zeroizing<String>>,
+) -> bool {
+    let Some(secret) = expected else {
+        return false;
+    };
+    let Some(auth) = first_header(headers, "authorization") else {
+        return false;
+    };
+    let trimmed = auth.trim();
+    let provided = if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        trimmed[7..].trim()
+    } else {
+        return false;
+    };
+    !provided.is_empty() && constant_time_eq_bytes(provided.as_bytes(), secret.as_bytes())
+}
+
+fn is_tls_allow_permitted(peer_ip: IpAddr, headers: &[(String, String)]) -> bool {
+    peer_ip.is_loopback() && !is_proxied_external_request(headers)
+}
+
+async fn handle_tls_allow(
+    stream: &mut TcpStream,
+    peer_ip: IpAddr,
+    state: &EdgeProxyState,
+    head: &ParsedHttpHead,
+) -> Result<(), ()> {
+    if !is_tls_allow_permitted(peer_ip, &head.headers) {
+        state.metrics.record_response(403, 9);
+        return write_http_response(stream, 403, "text/plain", b"forbidden").await;
+    }
+
+    let raw_domain = extract_query_param(&head.path, "domain").unwrap_or_default();
+    let domain = ssrf::normalize_host(&raw_domain);
+    let allowed = !domain.is_empty()
+        && (state.extra_tls_domains.iter().any(|d| d == &domain)
+            || state
+                .origins
+                .read()
+                .ok()
+                .is_some_and(|table| table.allows_l7_tls(&domain)));
+
+    if allowed {
+        state.metrics.record_response(200, 7);
+        write_http_response(stream, 200, "text/plain", b"allowed").await
+    } else {
+        state.metrics.record_response(403, 9);
+        write_http_response(stream, 403, "text/plain", b"forbidden").await
+    }
+}
+
+async fn handle_direct_unfurl_connection(
+    stream: &mut TcpStream,
+    peer_ip: IpAddr,
+    state: &EdgeProxyState,
+    head: &ParsedHttpHead,
+    leftover: Vec<u8>,
+) -> Result<(), ()> {
+    let proxied_external = is_proxied_external_request(&head.headers);
+    let direct_internal = (peer_ip.is_loopback() || is_wg_cgnat_ip(peer_ip)) && !proxied_external;
+    let token_authed = has_valid_site_bearer_token(&head.headers, state.site_token.as_ref());
+    if !direct_internal && !token_authed {
+        let err = br#"{"error":"unfurl_forbidden"}"#;
+        state.metrics.record_response(403, err.len());
+        return write_http_response(stream, 403, "application/json", err).await;
+    }
+
+    let (source_token, _) = resolve_source_token(peer_ip, &head.headers, state);
+    let now = AtomineEdgeGate::unix_now();
+    if !state.rate_limiter.check_and_increment(
+        RL_RULE_UNFURL,
+        "_edge/unfurl",
+        &source_token,
+        now,
+        60,
+        state.unfurl_rate_limit_per_min,
+    ) {
+        let err = br#"{"error":"rate_limited"}"#;
+        state.metrics.record_response(429, err.len());
+        let resp = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            err.len()
+        );
+        stream.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+        stream.write_all(err).await.map_err(|_| ())?;
+        return stream.flush().await.map_err(|_| ());
+    }
+
+    let body = read_bounded_body(stream, &head.headers, leftover, MAX_UNFURL_REQ_BYTES).await?;
+    let (status, content_type, resp_body) = handle_unfurl_request(state, &body).await;
+    write_http_response(stream, status, content_type, &resp_body).await
+}
+
+async fn handle_atomine_verify(
+    stream: &mut TcpStream,
+    state: &EdgeProxyState,
+    head: &ParsedHttpHead,
+    body: &[u8],
+) -> Result<(), ()> {
+    let host = first_header(&head.headers, "host").unwrap_or("");
+    let ua = first_header(&head.headers, "user-agent").unwrap_or("");
+    let form = parse_form_urlencoded(body);
+    let challenge = form.get("challenge").map(String::as_str).unwrap_or("");
+    let solution = form.get("solution").map(String::as_str).unwrap_or("");
+    let return_to = safe_return_to(form.get("return_to").map(String::as_str).unwrap_or("/"));
+    let now = AtomineEdgeGate::unix_now();
+
+    let shared_secret = state
+        .origins
+        .read()
+        .ok()
+        .and_then(|t| t.atomine_secret().copied());
+
+    if state.atomine_gate.verify_solution_with_key(
+        host,
+        ua,
+        challenge,
+        solution,
+        now,
+        shared_secret.as_ref(),
+    ) {
+        state
+            .metrics
+            .atomine_passed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.metrics.record_response(303, 0);
+        let cookie_val = state.atomine_gate.issue_clearance_cookie_with_key(
+            host,
+            ua,
+            now,
+            shared_secret.as_ref(),
+        );
+        let set_cookie_headers = match cookie_scope(host).1 {
+            Some(domain) => format!(
+                "Set-Cookie: {ATOMINE_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0\r\nSet-Cookie: {ATOMINE_COOKIE_NAME}={cookie_val}; Path=/; Domain={domain}; HttpOnly; Secure; SameSite=Lax; Max-Age={ATOMINE_CLEARANCE_TTL_SECS}\r\n"
+            ),
+            None => format!(
+                "Set-Cookie: {ATOMINE_COOKIE_NAME}={cookie_val}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={ATOMINE_CLEARANCE_TTL_SECS}\r\n"
+            ),
+        };
+        let resp = format!(
+            "HTTP/1.1 303 See Other\r\nLocation: {return_to}\r\n{set_cookie_headers}Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+        stream.flush().await.map_err(|_| ())
+    } else {
+        state
+            .metrics
+            .atomine_blocked
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.metrics.record_response(403, 19);
+        write_http_response(stream, 403, "text/plain", b"PoW check failed.\n").await
+    }
+}
+
+async fn handle_unfurl_request(
+    state: &EdgeProxyState,
+    body: &[u8],
+) -> (u16, &'static str, Vec<u8>) {
+    let Ok(req) = serde_json::from_slice::<UnfurlRequest>(body) else {
+        let err = br#"{"error":"invalid_json"}"#.to_vec();
+        state.metrics.record_response(400, err.len());
+        return (400, "application/json", err);
+    };
+
+    let identity = state.current_identity();
+    let blocked_ips = state
+        .origins
+        .read()
+        .ok()
+        .map(|g| g.blocked_edge_ips().to_vec())
+        .unwrap_or_default();
+
+    match unfurl::unfurl_url(
+        &req,
+        &state.tls_connector,
+        &blocked_ips,
+        &identity.site_name,
+        &state.unfurl_config,
+    )
+    .await
+    {
+        Ok(res) => {
+            let bytes = serde_json::to_vec(&res).unwrap_or_default();
+            state.metrics.record_response(200, bytes.len());
+            (200, "application/json", bytes)
+        }
+        Err(err) => {
+            let status = err.status_code();
+            let bytes = err.to_error_json();
+            state.metrics.record_response(status, bytes.len());
+            (status, "application/json", bytes)
+        }
+    }
+}
+
+
+async fn proxy_http_stream(
+    client: &mut TcpStream,
+    peer_ip: IpAddr,
+    state: &EdgeProxyState,
+    head: &ParsedHttpHead,
+    leftover: Vec<u8>,
+) -> Result<(), ()> {
+    if first_header(&head.headers, "x-elektrine-edge-proxy").is_some() {
+        state.metrics.record_response(508, 14);
+        return write_http_response(client, 508, "text/plain", b"Loop Detected\n").await;
+    }
+
+    let host = first_header(&head.headers, "host").unwrap_or("");
+    let (origin, rules_snapshot) = match lookup_origin_and_rules(&state.origins, host) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            state.metrics.record_response(404, 15);
+            return write_http_response(client, 404, "text/plain", b"Unknown host\n").await;
+        }
+        Err(()) => {
+            state.metrics.record_response(500, 0);
+            return write_http_response(client, 500, "text/plain", b"Internal Error\n").await;
+        }
+    };
+
+    if origin.mode == "blind_l4" {
+        state.metrics.record_response(421, 20);
+        return write_http_response(client, 421, "text/plain", b"Misdirected Request\n").await;
+    }
+    if origin.mode == "ohttp_relay" {
+        state.metrics.record_response(403, 21);
+        return write_http_response(client, 403, "text/plain", b"OHTTP Relay Required\n").await;
+    }
+
+    let ua = first_header(&head.headers, "user-agent").unwrap_or("");
+    let (source_token, per_visitor_source) = resolve_source_token(peer_ip, &head.headers, state);
+    let now = AtomineEdgeGate::unix_now();
+
+    // Evaluate pre-origin Edge Rules (redirects, WAF, rate limits, rewrites, cache opt-in, gate).
+    let (rewrites, cache_rule, force_gate, bypass_gate) = if !rules_snapshot.is_empty() {
+        match evaluate_rules(
+            &rules_snapshot,
+            &state.rate_limiter,
+            host,
+            &head.method,
+            &head.path,
+            &source_token,
+            now,
+        ) {
+            RuleOutcome::Redirect { status, location } => {
+                state.metrics.record_response(status, 0);
+                let reason = default_reason(status);
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nLocation: {location}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                client.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+                return client.flush().await.map_err(|_| ());
+            }
+            RuleOutcome::Deny { status, message } => {
+                return write_origin_error_response(
+                    client,
+                    state,
+                    &origin,
+                    status,
+                    message.as_bytes(),
+                    None,
+                )
+                .await;
+            }
+            RuleOutcome::RateLimited { retry_after_secs } => {
+                return write_origin_error_response(
+                    client,
+                    state,
+                    &origin,
+                    429,
+                    b"Too Many Requests\n",
+                    Some(retry_after_secs),
+                )
+                .await;
+            }
+            RuleOutcome::Allow {
+                rewrites,
+                cache,
+                force_atomine_gate,
+                bypass_atomine_gate,
+                ..
+            } => (rewrites, cache, force_atomine_gate, bypass_atomine_gate),
+        }
+    } else {
+        (HeaderRewrites::default(), None, false, false)
+    };
+
+    // Native Rust Atomine PoW gate for public and platform origins (record gate or rule gate).
+    // Exemptions come from universal RFC/edge/feed paths, signed ConfigBundle per-origin
+    // allowlists, or explicit `bypass_atomine` Edge Rules (customer origins never inherit
+    // Elektrine platform paths). Dynamic exempt requests are bounded by a built-in edge rate cap.
+    let mut consumed_edge_auth = false;
+    let gate_active = matches!(origin.origin_type.as_str(), "public" | "platform")
+        && state.atomine_gate_enabled
+        && (origin.atomine_gate || force_gate);
+    let gate_exempt = gate_active
+        && is_atomine_exempt_for_origin(
+            &origin,
+            &head.method,
+            &head.path,
+            &head.headers,
+            bypass_gate,
+        );
+    if gate_exempt
+        && state.exempt_rate_limit_per_min > 0
+        && !is_static_or_edge_plumbing_path(&head.path)
+        && !state.rate_limiter.check_and_increment(
+            RL_RULE_EXEMPT_DEFAULT,
+            host,
+            &source_token,
+            now,
+            60,
+            state.exempt_rate_limit_per_min,
+        )
+    {
+        return write_origin_error_response(
+            client,
+            state,
+            &origin,
+            429,
+            b"Too Many Requests\n",
+            Some(60),
+        )
+        .await;
+    }
+    if gate_active
+        && !gate_exempt
+        && !force_gate
+        && is_link_preview_bot_request(&head.method, &head.headers)
+    {
+        return handle_link_preview_bot_request(
+            client,
+            state,
+            &origin,
+            host,
+            head,
+            &rewrites,
+            &source_token,
+            per_visitor_source,
+            now,
+        )
+        .await;
+    }
+    if gate_active && !gate_exempt {
+        match evaluate_atomine_gate(state, host, ua, &head.headers, now) {
+            AtomineGateVerdict::Pass {
+                consumed_edge_auth: consumed,
+            } => {
+                consumed_edge_auth = consumed;
+                state
+                    .metrics
+                    .atomine_passed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            AtomineGateVerdict::RlnSlashed {
+                slashed_commitment_hex,
+            } => {
+                state
+                    .metrics
+                    .atomine_blocked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let resp_body = serde_json::json!({
+                    "error": "rln_slashed",
+                    "slashed_commitment_hex": slashed_commitment_hex,
+                })
+                .to_string();
+                state.metrics.record_response(403, resp_body.len());
+                return write_http_response(
+                    client,
+                    403,
+                    "application/json",
+                    resp_body.as_bytes(),
+                )
+                .await;
+            }
+            AtomineGateVerdict::RlnRejected { reason } => {
+                state
+                    .metrics
+                    .atomine_blocked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let resp_body = serde_json::json!({
+                    "error": "rln_rejected",
+                    "reason": reason,
+                })
+                .to_string();
+                state.metrics.record_response(403, resp_body.len());
+                return write_http_response(
+                    client,
+                    403,
+                    "application/json",
+                    resp_body.as_bytes(),
+                )
+                .await;
+            }
+            AtomineGateVerdict::Challenge {
+                pp_first_b64,
+                shared_secret,
+                wasm_integrity_json,
+            } => {
+                if head.method == "GET" || head.method == "HEAD" {
+                    state
+                        .metrics
+                        .atomine_issued
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.metrics.record_response(200, 0);
+                    let chal = state.atomine_gate.issue_challenge_with_key(
+                        host,
+                        ua,
+                        now,
+                        shared_secret.as_ref(),
+                    );
+                    let html = state.atomine_gate.render_challenge_html_with_meta(
+                        host,
+                        &head.path,
+                        &chal,
+                        wasm_integrity_json.as_deref(),
+                    );
+                    let www_auth_hdr = match pp_first_b64.as_deref() {
+                        Some(key_b64) => format!(
+                            "WWW-Authenticate: {}\r\n",
+                            build_www_authenticate_header(host, key_b64)
+                        ),
+                        None => String::new(),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{www_auth_hdr}Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        html.len()
+                    );
+                    client.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+                    if head.method != "HEAD" {
+                        client.write_all(&html).await.map_err(|_| ())?;
+                    }
+                    return client.flush().await.map_err(|_| ());
+                }
+                state
+                    .metrics
+                    .atomine_blocked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.metrics.record_response(403, 20);
+                return write_http_response(client, 403, "text/plain", b"Verification Failed\n")
+                    .await;
+            }
+        }
+    }
+
+    // Opt-in RAM cache lookup (strictly GET/HEAD without Authorization/Cookie).
+    let cache_lookup_key = if state.cache_enabled
+        && let Some(policy) = cache_rule
+        && EdgeResponseCache::is_cacheable_request(&head.method, &head.headers)
+    {
+        let key = EdgeResponseCache::build_key_with_epoch(
+            host,
+            &head.path,
+            &head.headers,
+            origin.cache_epoch,
+        );
+        if let Some(hit) = state.cache.get(&key) {
+            return write_cached_response(client, state, &head.method, hit, &rewrites, "HIT").await;
+        }
+        Some((key, policy.ttl_seconds))
+    } else {
+        None
+    };
+
+    let request_framing = match inspect_body_framing(&head.headers) {
+        Ok(f) => f,
+        Err(()) => {
+            state.metrics.record_response(400, 12);
+            return write_http_response(client, 400, "text/plain", b"Bad Request\n").await;
+        }
+    };
+
+    let is_ws_upgrade = is_websocket_upgrade(&head.headers);
+    let forward_host = if origin.origin_type == "public" {
+        origin
+            .origin_host_header
+            .as_deref()
+            .filter(|h| !h.starts_with("*."))
+            .unwrap_or(host)
+    } else {
+        host
+    };
+
+    let edge_source_auth = if origin.send_edge_source_token && per_visitor_source {
+        state
+            .source_hasher
+            .sign_source_token(&source_token)
+            .map(|sig| (source_token.as_str(), sig))
+    } else {
+        None
+    };
+
+    let origin_auth_header = origin
+        .origin_auth_secret
+        .as_deref()
+        .map(|sec| sign_origin_auth_header(sec, &head.method, forward_host, &head.path, now));
+
+    let upstream_headers: Vec<(String, String)> = if consumed_edge_auth {
+        strip_consumed_edge_auth_headers(&head.headers)
+    } else {
+        head.headers.clone()
+    };
+
+    let out_head = build_upstream_request_head(
+        &head.method,
+        &head.path,
+        forward_host,
+        &upstream_headers,
+        &rewrites.request,
+        origin.strip_client_ip,
+        origin.origin_type == "public",
+        is_ws_upgrade,
+        edge_source_auth
+            .as_ref()
+            .map(|(tok, sig)| (*tok, sig.as_str())),
+        origin_auth_header.as_deref(),
+    );
+
+    let can_retry_backup = origin.origin_type == "public"
+        && !origin.backup_origin_urls.is_empty()
+        && !is_ws_upgrade
+        && matches!(head.method.as_str(), "GET" | "HEAD" | "OPTIONS")
+        && request_framing == BodyFraming::None;
+
+    let mut upstream = match connect_origin_upstream(state, &origin, host, 0).await {
+        Ok(s) => s,
+        Err(_) => {
+            if let Some((ref key, _)) = cache_lookup_key
+                && let Some(stale) = state.cache.get_stale(key)
+            {
+                return write_cached_response(client, state, &head.method, stale, &rewrites, "STALE")
+                    .await;
+            }
+            return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
+                .await;
+        }
+    };
+
+    if upstream.write_all(out_head.as_bytes()).await.is_err() {
+        if let Some((ref key, _)) = cache_lookup_key
+            && let Some(stale) = state.cache.get_stale(key)
+        {
+            return write_cached_response(client, state, &head.method, stale, &rewrites, "STALE")
+                .await;
+        }
+        return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
+            .await;
+    }
+
+    if is_ws_upgrade {
+        if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
+            return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
+                .await;
+        }
+        if upstream.flush().await.is_err() {
+            return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
+                .await;
+        }
+        return proxy_websocket_handshake_and_tunnel(client, upstream, state).await;
+    }
+
+    if stream_request_body(
+        client,
+        &mut upstream,
+        leftover,
+        request_framing,
+        state.stream_idle_timeout,
+    )
+    .await
+    .is_err()
+    {
+        return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
+            .await;
+    }
+    if upstream.flush().await.is_err() {
+        return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
+            .await;
+    }
+
+    let mut upstream_head =
+        read_upstream_response_head(&mut upstream, MAX_HTTP_HEAD_BYTES, UPSTREAM_HEAD_TIMEOUT)
+            .await;
+
+    // On idempotent requests, fail over to configured backup origins if primary
+    // fails to respond or returns 502/503/504.
+    if can_retry_backup {
+        let should_failover = match &upstream_head {
+            Err(_) => true,
+            Ok((st, _, _, _)) => matches!(*st, 502..=504),
+        };
+        if should_failover {
+            for backup_idx in 1..=origin.backup_origin_urls.len() {
+                if let Ok(mut backup_stream) =
+                    connect_origin_upstream(state, &origin, host, backup_idx).await
+                    && backup_stream.write_all(out_head.as_bytes()).await.is_ok()
+                    && backup_stream.flush().await.is_ok()
+                {
+                    let backup_head = read_upstream_response_head(
+                        &mut backup_stream,
+                        MAX_HTTP_HEAD_BYTES,
+                        UPSTREAM_HEAD_TIMEOUT,
+                    )
+                    .await;
+                    if let Ok((st, _, _, _)) = &backup_head
+                        && !matches!(*st, 502..=504)
+                    {
+                        upstream = backup_stream;
+                        upstream_head = backup_head;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let Ok((status, reason, resp_headers, resp_leftover)) = upstream_head else {
+        if let Some((ref key, _)) = cache_lookup_key
+            && let Some(stale) = state.cache.get_stale(key)
+        {
+            return write_cached_response(client, state, &head.method, stale, &rewrites, "STALE")
+                .await;
+        }
+        return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
+            .await;
+    };
+
+    if matches!(status, 502..=504) {
+        if let Some((ref key, _)) = cache_lookup_key
+            && let Some(stale) = state.cache.get_stale(key)
+        {
+            return write_cached_response(client, state, &head.method, stale, &rewrites, "STALE")
+                .await;
+        }
+        if origin.custom_error_pages.contains_key(&status.to_string()) {
+            return write_origin_error_response(
+                client,
+                state,
+                &origin,
+                status,
+                format!("{reason}\n").as_bytes(),
+                None,
+            )
+            .await;
+        }
+    }
+
+    let bodyless = head.method == "HEAD"
+        || status == 204
+        || status == 304
+        || (100..200).contains(&status);
+
+    let cache_miss_hdr = cache_lookup_key.is_some();
+    let mut initial_body = resp_leftover;
+    if head.method == "GET"
+        && let Some((ref cache_key, ttl_seconds)) = cache_lookup_key
+        && !bodyless
+        && EdgeResponseCache::is_cacheable_response(status, &resp_headers)
+        && !resp_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        let content_len_opt = first_header(&resp_headers, "content-length")
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        if content_len_opt.is_none_or(|len| len <= MAX_CACHE_ENTRY_BYTES) {
+            match try_buffer_for_cache(&mut upstream, &initial_body, state.stream_idle_timeout)
+                .await?
+            {
+                CacheBufferOutcome::Complete(full_body) => {
+                    state.cache.put_with_stale(
+                        cache_key.clone(),
+                        status,
+                        reason.clone(),
+                        resp_headers.clone(),
+                        full_body.clone(),
+                        ttl_seconds,
+                        origin.stale_if_error_seconds,
+                    );
+                    return write_proxied_head_and_body(
+                        client,
+                        state,
+                        status,
+                        &reason,
+                        &resp_headers,
+                        &rewrites.response,
+                        Some("MISS"),
+                        &full_body,
+                    )
+                    .await;
+                }
+                CacheBufferOutcome::Overflow(buffered) => {
+                    initial_body = buffered;
+                }
+            }
+        }
+    }
+
+    let resp_head_bytes = build_response_head_bytes(
+        status,
+        &reason,
+        &resp_headers,
+        &rewrites.response,
+        cache_miss_hdr.then_some("MISS"),
+    );
+
+    if client.write_all(&resp_head_bytes).await.is_err() {
+        return Err(());
+    }
+
+    let mut forwarded_bytes = 0usize;
+    if !bodyless {
+        if !initial_body.is_empty() {
+            forwarded_bytes = forwarded_bytes.saturating_add(initial_body.len());
+            if timeout(state.stream_idle_timeout, client.write_all(&initial_body))
+                .await
+                .is_err()
+            {
+                return Err(());
+            }
+        }
+        if let Ok(copied) =
+            copy_with_idle_timeout(&mut upstream, client, state.stream_idle_timeout).await
+        {
+            forwarded_bytes = forwarded_bytes.saturating_add(usize::try_from(copied).unwrap_or(0));
+        }
+    }
+
+    state.metrics.record_response(status, forwarded_bytes);
+    client.flush().await.map_err(|_| ())
+}
+
+enum CacheBufferOutcome {
+    Complete(Vec<u8>),
+    Overflow(Vec<u8>),
+}
+
+async fn try_buffer_for_cache(
+    upstream: &mut UpstreamStream,
+    leftover: &[u8],
+    idle_timeout: Duration,
+) -> Result<CacheBufferOutcome, ()> {
+    if leftover.len() > MAX_CACHE_ENTRY_BYTES {
+        return Ok(CacheBufferOutcome::Overflow(leftover.to_vec()));
+    }
+    let mut body = Vec::with_capacity(leftover.len().min(64 * 1024));
+    body.extend_from_slice(leftover);
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = timeout(idle_timeout, upstream.read(&mut chunk))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 {
+            return Ok(CacheBufferOutcome::Complete(body));
+        }
+        body.extend_from_slice(&chunk[..n]);
+        if body.len() > MAX_CACHE_ENTRY_BYTES {
+            return Ok(CacheBufferOutcome::Overflow(body));
+        }
+    }
+}
+
+async fn write_cached_response(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    method: &str,
+    hit: crate::cache::CachedResponse,
+    rewrites: &HeaderRewrites,
+    cache_tag: &str,
+) -> Result<(), ()> {
+    let body = if method == "HEAD" {
+        &[][..]
+    } else {
+        &hit.body[..]
+    };
+    write_proxied_head_and_body(
+        client,
+        state,
+        hit.status,
+        &hit.reason,
+        &hit.headers,
+        &rewrites.response,
+        Some(cache_tag),
+        body,
+    )
+    .await
+}
+
+async fn write_origin_error_response(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    origin: &OriginEntry,
+    status: u16,
+    default_body: &[u8],
+    retry_after_secs: Option<u64>,
+) -> Result<(), ()> {
+    let (content_type, body): (&str, &[u8]) = match origin.custom_error_pages.get(&status.to_string()) {
+        Some(html) if !html.is_empty() => ("text/html; charset=utf-8", html.as_bytes()),
+        _ => ("text/plain", default_body),
+    };
+    state.metrics.record_response(status, body.len());
+    let reason = default_reason(status);
+    let retry_hdr = match retry_after_secs {
+        Some(s) => format!("Retry-After: {s}\r\n"),
+        None => String::new(),
+    };
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\n{retry_hdr}Content-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    client.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+    client.write_all(body).await.map_err(|_| ())?;
+    client.flush().await.map_err(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_proxied_head_and_body(
+    client: &mut TcpStream,
+    state: &EdgeProxyState,
+    status: u16,
+    reason: &str,
+    headers: &[(String, String)],
+    response_rewrites: &[(String, String)],
+    cache_tag: Option<&str>,
+    body: &[u8],
+) -> Result<(), ()> {
+    let head = build_response_head_bytes(status, reason, headers, response_rewrites, cache_tag);
+    client.write_all(&head).await.map_err(|_| ())?;
+    if !body.is_empty() {
+        timeout(state.stream_idle_timeout, client.write_all(body))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+    }
+    state.metrics.record_response(status, body.len());
+    client.flush().await.map_err(|_| ())
+}
+
+fn build_response_head_bytes(
+    status: u16,
+    reason: &str,
+    resp_headers: &[(String, String)],
+    response_rewrites: &[(String, String)],
+    cache_tag: Option<&str>,
+) -> Vec<u8> {
+    let mut head_bytes = Vec::with_capacity(1024);
+    head_bytes.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
+    let conn_nominated = connection_nominated_headers(resp_headers);
+    for (k, v) in resp_headers {
+        let lower = k.to_ascii_lowercase();
+        if HOP_BY_HOP_HEADERS.contains(&lower.as_str())
+            || conn_nominated.iter().any(|h| h == &lower)
+            || k.contains(['\r', '\n'])
+            || v.contains(['\r', '\n'])
+            || (lower == "x-elektrine-cache" && cache_tag.is_some())
+            || response_rewrites.iter().any(|(rk, _)| rk == &lower)
+        {
+            continue;
+        }
+        head_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    for (k, v) in response_rewrites {
+        head_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    if let Some(tag) = cache_tag {
+        head_bytes.extend_from_slice(format!("X-Elektrine-Cache: {tag}\r\n").as_bytes());
+        if tag == "STALE" {
+            head_bytes.extend_from_slice(b"Warning: 110 - \"Response is Stale\"\r\n");
+        }
+    }
+    let has_alt_svc = resp_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("alt-svc"))
+        || response_rewrites
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("alt-svc"));
+    if !has_alt_svc {
+        head_bytes.extend_from_slice(b"Alt-Svc: h3=\":443\"; ma=86400\r\n");
+    }
+    head_bytes.extend_from_slice(b"Connection: close\r\n\r\n");
+    head_bytes
+}
+
+fn lookup_origin_and_rules(
+    origins: &SharedOriginTable,
+    host: &str,
+) -> Result<Option<(OriginEntry, Vec<EdgeRuleEntry>)>, ()> {
+    let guard = origins.read().map_err(|_| ())?;
+    let Some(entry) = guard.lookup(host).cloned() else {
+        return Ok(None);
+    };
+    let matching_rules: Vec<EdgeRuleEntry> = guard
+        .rules()
+        .iter()
+        .filter(|r| r.zone_domain.is_empty() || host_in_zone(host, &r.zone_domain))
+        .cloned()
+        .collect();
+    Ok(Some((entry, matching_rules)))
+}
+
+fn host_in_zone(host: &str, zone_domain: &str) -> bool {
+    let bare = ssrf::normalize_host(host.split(':').next().unwrap_or(""));
+    let zone = zone_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    !zone.is_empty() && (bare == zone || bare.ends_with(&format!(".{zone}")))
+}
+
+async fn proxy_websocket_handshake_and_tunnel(
+    client: &mut TcpStream,
+    mut upstream: UpstreamStream,
+    state: &EdgeProxyState,
+) -> Result<(), ()> {
+    let Ok((status, reason, resp_headers, resp_leftover)) =
+        read_upstream_response_head(&mut upstream, MAX_HTTP_HEAD_BYTES, UPSTREAM_HEAD_TIMEOUT)
+            .await
+    else {
+        state.metrics.record_response(502, 12);
+        return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
+    };
+
+    let mut head_bytes = Vec::with_capacity(512);
+    head_bytes.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
+    for (k, v) in &resp_headers {
+        let lower = k.to_ascii_lowercase();
+        let allow_hop = status == 101 && (lower == "connection" || lower == "upgrade");
+        if (!HOP_BY_HOP_HEADERS.contains(&lower.as_str()) || allow_hop)
+            && !k.contains(['\r', '\n'])
+            && !v.contains(['\r', '\n'])
+        {
+            head_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        }
+    }
+    head_bytes.extend_from_slice(b"\r\n");
+    client.write_all(&head_bytes).await.map_err(|_| ())?;
+    if !resp_leftover.is_empty() {
+        client.write_all(&resp_leftover).await.map_err(|_| ())?;
+    }
+    client.flush().await.map_err(|_| ())?;
+
+    if status == 101 {
+        let (up_b, down_b) =
+            copy_bidirectional_with_idle_timeout(client, &mut upstream, state.stream_idle_timeout)
+                .await
+                .map_err(|_| ())?;
+        let total = resp_leftover.len() + usize::try_from(up_b + down_b).unwrap_or(0);
+        state.metrics.record_response(101, total);
+        Ok(())
+    } else {
+        state.metrics.record_response(status, resp_leftover.len());
+        let _ = copy_with_idle_timeout(&mut upstream, client, state.stream_idle_timeout).await;
+        client.flush().await.map_err(|_| ())
+    }
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyFraming {
+    None,
+    ContentLength(usize),
+    Chunked,
+}
+
+enum AtomineGateVerdict {
+    Pass {
+        consumed_edge_auth: bool,
+    },
+    RlnSlashed {
+        slashed_commitment_hex: String,
+    },
+    RlnRejected {
+        reason: String,
+    },
+    Challenge {
+        pp_first_b64: Option<String>,
+        shared_secret: Option<[u8; 32]>,
+        wasm_integrity_json: Option<String>,
+    },
+}
+
+fn evaluate_atomine_gate(
+    state: &EdgeProxyState,
+    host: &str,
+    ua: &str,
+    headers: &[(String, String)],
+    now: u64,
+) -> AtomineGateVerdict {
+    let cookie_hdr = join_headers(headers, "cookie", "; ");
+    let auth_hdr = first_header(headers, "authorization").unwrap_or("");
+    let (shared_secret, pp_keys, pp_first_b64, rln_keys, wasm_integrity_json) =
+        match state.origins.read() {
+            Ok(t) => (
+                t.atomine_secret().copied(),
+                t.privacy_pass_keys().clone(),
+                t.first_privacy_pass_key_b64url().map(str::to_string),
+                t.attested_rln_keys().clone(),
+                t.wasm_integrity_json().map(str::to_string),
+            ),
+            Err(_) => (None, Default::default(), None, Default::default(), None),
+        };
+    let privacy_pass_ok = !auth_hdr.is_empty()
+        && state
+            .privacy_pass
+            .verify_authorization_header(auth_hdr, host, &pp_keys);
+    let is_explicit_rln_scheme = {
+        let t = auth_hdr.trim_start();
+        t.len() >= 12 && t[..12].eq_ignore_ascii_case("attestedrln ")
+    };
+    let attested_rln_ok = if !privacy_pass_ok && is_explicit_rln_scheme {
+        match state
+            .attested_rln
+            .verify_authorization_header(auth_hdr, host, &rln_keys, now)
+        {
+            EdgeRlnOutcome::Allowed { .. } => true,
+            EdgeRlnOutcome::Slashed {
+                recovered_secret_hex,
+                slashed_commitment_hex,
+                ..
+            } => {
+                if let Some(cp_url) = state.control_plane_url.clone() {
+                    let tls = state.tls_connector.clone();
+                    let secret_hex = recovered_secret_hex;
+                    let commitment_hex = slashed_commitment_hex.clone();
+                    tokio::spawn(async move {
+                        let host_header = cp_url
+                            .split_once("://")
+                            .map(|(_, r)| r.split('/').next().unwrap_or("elektrine.com"))
+                            .unwrap_or("elektrine.com")
+                            .to_string();
+                        let payload = serde_json::json!({
+                            "secret_hex": secret_hex,
+                            "commitment_hex": commitment_hex,
+                        });
+                        let body = serde_json::to_vec(&payload).unwrap_or_default();
+                        let headers = vec![(
+                            "content-type".to_string(),
+                            "application/json".to_string(),
+                        )];
+                        let _ = timeout(
+                            Duration::from_secs(5),
+                            forward_http(
+                                &tls,
+                                cp_url.trim_end_matches('/'),
+                                "POST",
+                                "/api/atomine/rln/slash",
+                                &host_header,
+                                &headers,
+                                &body,
+                            ),
+                        )
+                        .await;
+                    });
+                }
+                return AtomineGateVerdict::RlnSlashed {
+                    slashed_commitment_hex,
+                };
+            }
+            EdgeRlnOutcome::Rejected(reason) => {
+                return AtomineGateVerdict::RlnRejected {
+                    reason: reason.to_string(),
+                };
+            }
+        }
+    } else {
+        false
+    };
+
+    if privacy_pass_ok
+        || attested_rln_ok
+        || state.atomine_gate.verify_clearance_cookie_with_key(
+            host,
+            ua,
+            &cookie_hdr,
+            now,
+            shared_secret.as_ref(),
+        )
+    {
+        AtomineGateVerdict::Pass {
+            consumed_edge_auth: privacy_pass_ok || attested_rln_ok,
+        }
+    } else {
+        AtomineGateVerdict::Challenge {
+            pp_first_b64,
+            shared_secret,
+            wasm_integrity_json,
+        }
+    }
+}
+
+fn strip_consumed_edge_auth_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(k, v)| {
+            if !k.eq_ignore_ascii_case("authorization") {
+                return true;
+            }
+            let trimmed = v.trim_start();
+            let is_pp = trimmed.len() >= 13 && trimmed[..13].eq_ignore_ascii_case("privatetoken ");
+            let is_rln = trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("attestedrln ");
+            !(is_pp || is_rln)
+        })
+        .cloned()
+        .collect()
+}
+
+fn inspect_body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()> {
+    let te_values: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+        .map(|(_, v)| v.trim())
+        .collect();
+    if te_values.len() > 1 {
+        return Err(());
+    }
+    let has_chunked = match te_values.first() {
+        Some(v) if v.eq_ignore_ascii_case("chunked") => true,
+        Some(_) => return Err(()),
+        None => false,
+    };
+
+    let mut cl_values = Vec::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-length") {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            cl_values.push(trimmed.parse::<usize>().map_err(|_| ())?);
+        }
+    }
+
+    if has_chunked && !cl_values.is_empty() {
+        return Err(());
+    }
+    if cl_values.len() > 1 && cl_values.windows(2).any(|w| w[0] != w[1]) {
+        return Err(());
+    }
+    if has_chunked {
+        return Ok(BodyFraming::Chunked);
+    }
+    match cl_values.first().copied() {
+        Some(len) if len > MAX_PROXY_BODY_BYTES => Err(()),
+        Some(len) if len > 0 => Ok(BodyFraming::ContentLength(len)),
+        _ => Ok(BodyFraming::None),
+    }
+}
+
+async fn stream_request_body(
+    client: &mut TcpStream,
+    upstream: &mut UpstreamStream,
+    leftover: Vec<u8>,
+    framing: BodyFraming,
+    idle_timeout: Duration,
+) -> Result<(), ()> {
+    match framing {
+        BodyFraming::None => Ok(()),
+        BodyFraming::ContentLength(total_len) => {
+            let mut sent = 0usize;
+            if !leftover.is_empty() {
+                let take = leftover.len().min(total_len);
+                timeout(idle_timeout, upstream.write_all(&leftover[..take]))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                sent += take;
+            }
+            let mut buf = [0u8; 8192];
+            while sent < total_len {
+                let want = (total_len - sent).min(buf.len());
+                let n = timeout(idle_timeout, client.read(&mut buf[..want]))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                if n == 0 {
+                    return Err(());
+                }
+                timeout(idle_timeout, upstream.write_all(&buf[..n]))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                sent += n;
+            }
+            Ok(())
+        }
+        BodyFraming::Chunked => {
+            let mut buf = leftover;
+            let mut tmp = [0u8; 8192];
+            let mut total_decoded = 0usize;
+
+            loop {
+                let line_end = loop {
+                    if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                        break pos;
+                    }
+                    if buf.len() > 4096 {
+                        return Err(());
+                    }
+                    let n = timeout(idle_timeout, client.read(&mut tmp))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    if n == 0 {
+                        return Err(());
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+
+                let size_line = std::str::from_utf8(&buf[..line_end]).map_err(|_| ())?;
+                let size_hex = size_line.split(';').next().unwrap_or("").trim();
+                if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(());
+                }
+                let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| ())?;
+                total_decoded = total_decoded.checked_add(chunk_len).ok_or(())?;
+                if total_decoded > MAX_PROXY_BODY_BYTES {
+                    return Err(());
+                }
+
+                timeout(idle_timeout, upstream.write_all(&buf[..line_end + 2]))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                buf.drain(..line_end + 2);
+
+                if chunk_len == 0 {
+                    loop {
+                        if buf.starts_with(b"\r\n") {
+                            timeout(idle_timeout, upstream.write_all(b"\r\n"))
+                                .await
+                                .map_err(|_| ())?
+                                .map_err(|_| ())?;
+                            return Ok(());
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            timeout(idle_timeout, upstream.write_all(&buf[..pos + 4]))
+                                .await
+                                .map_err(|_| ())?
+                                .map_err(|_| ())?;
+                            return Ok(());
+                        }
+                        if buf.len() > 16 * 1024 {
+                            return Err(());
+                        }
+                        let n = timeout(idle_timeout, client.read(&mut tmp))
+                            .await
+                            .map_err(|_| ())?
+                            .map_err(|_| ())?;
+                        if n == 0 {
+                            return Err(());
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                }
+
+                let mut sent_payload = 0usize;
+                if !buf.is_empty() {
+                    let take = buf.len().min(chunk_len);
+                    timeout(idle_timeout, upstream.write_all(&buf[..take]))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    buf.drain(..take);
+                    sent_payload += take;
+                }
+                while sent_payload < chunk_len {
+                    let want = (chunk_len - sent_payload).min(tmp.len());
+                    let n = timeout(idle_timeout, client.read(&mut tmp[..want]))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    if n == 0 {
+                        return Err(());
+                    }
+                    timeout(idle_timeout, upstream.write_all(&tmp[..n]))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    sent_payload += n;
+                }
+
+                // Strictly validate trailing `\r\n` after chunk payload.
+                while buf.len() < 2 {
+                    let need_crlf = 2 - buf.len();
+                    let n = timeout(idle_timeout, client.read(&mut tmp[..need_crlf]))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    if n == 0 {
+                        return Err(());
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                if &buf[..2] != b"\r\n" {
+                    return Err(());
+                }
+                timeout(idle_timeout, upstream.write_all(b"\r\n"))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                buf.drain(..2);
+            }
+        }
+    }
+}
+
+fn resolve_source_token(
+    peer_ip: IpAddr,
+    headers: &[(String, String)],
+    state: &EdgeProxyState,
+) -> (String, bool) {
+    if peer_ip.is_loopback() {
+        if let Some(port_raw) = first_header(headers, EDGE_LOCAL_PORT_HEADER)
+            && let Ok(local_port) = port_raw.trim().parse::<u16>()
+            && let Some(tok) = state.conn_sources.lookup(local_port)
+        {
+            return (tok, true);
+        }
+        // Never sign and forward hash(127.0.0.1) as a shared visitor source
+        // token when the loopback connection is missing from ConnSourceMap.
+        return (state.source_hasher.hash_ip(peer_ip), false);
+    }
+    (state.source_hasher.hash_ip(peer_ip), true)
+}
+
+fn is_static_or_edge_plumbing_path(path_with_query: &str) -> bool {
+    let bare = path_with_query.split('?').next().unwrap_or("/");
+    EXEMPT_RATE_LIMIT_SKIP_PREFIXES
+        .iter()
+        .any(|p| bare.starts_with(p))
+}
+
+
+fn is_atomine_exempt_for_origin(
+    origin: &OriginEntry,
+    method: &str,
+    path_with_query: &str,
+    _headers: &[(String, String)],
+    bypass_by_rule: bool,
+) -> bool {
+    if bypass_by_rule {
+        return true;
+    }
+    let bare = path_with_query.split('?').next().unwrap_or("/");
+    if UNIVERSAL_ATOMINE_EXEMPT_PATHS.contains(&bare)
+        || UNIVERSAL_ATOMINE_EXEMPT_PREFIXES
+            .iter()
+            .any(|p| bare.starts_with(p))
+    {
+        return true;
+    }
+    if origin.atomine_exempt_paths.iter().any(|p| p == bare)
+        || origin
+            .atomine_exempt_prefixes
+            .iter()
+            .any(|p| bare.starts_with(p.as_str()))
+    {
+        return true;
+    }
+
+    // Platform-only protocol patterns (RSS feeds, Git Smart HTTP, RFC 8058 unsubscribe)
+    // and backwards-compatible fallback list when ConfigBundle omits explicit lists.
+    if origin.origin_type == "platform" {
+        if origin.atomine_exempt_paths.is_empty()
+            && origin.atomine_exempt_prefixes.is_empty()
+            && (PLATFORM_FALLBACK_ATOMINE_EXEMPT_PATHS.contains(&bare)
+                || PLATFORM_FALLBACK_ATOMINE_EXEMPT_PREFIXES
+                    .iter()
+                    .any(|p| bare.starts_with(p)))
+        {
+            return true;
+        }
+        if let Some(seg) = bare.strip_prefix('/')
+            && !seg.contains('/')
+            && seg.ends_with(".rss")
+            && seg.len() > 4
+        {
+            return true;
+        }
+        if bare.ends_with("/info/refs")
+            || bare.ends_with("/git-upload-pack")
+            || bare.ends_with("/git-receive-pack")
+            || bare.contains("/info/lfs/")
+        {
+            return true;
+        }
+        // RFC 8058 one-click email unsubscribe (headless POST from mail providers);
+        // GET /unsubscribe/:token remains a browser confirmation page.
+        if method.eq_ignore_ascii_case("POST")
+            && let Some(token) = bare.strip_prefix("/unsubscribe/")
+            && !token.is_empty()
+            && !token.contains('/')
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
+fn is_atomine_exempt(path_with_query: &str, headers: &[(String, String)]) -> bool {
+    let platform = OriginEntry {
+        origin_type: "platform".to_string(),
+        ..OriginEntry::default()
+    };
+    is_atomine_exempt_for_origin(&platform, "GET", path_with_query, headers, false)
+}
+
+#[cfg(test)]
+fn is_atomine_exempt_request(
+    method: &str,
+    path_with_query: &str,
+    headers: &[(String, String)],
+) -> bool {
+    let platform = OriginEntry {
+        origin_type: "platform".to_string(),
+        ..OriginEntry::default()
+    };
+    is_atomine_exempt_for_origin(&platform, method, path_with_query, headers, false)
+}
+
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,2508 @@
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::RwLock;
+
+use elektrine_core::ohttp::{
+    decapsulate_response, decode_bhttp_response, encapsulate_request_deterministic,
+    encode_bhttp_request, BhttpRequest,
+};
+use sha2::{Digest, Sha256};
+
+use crate::atomine::has_leading_zero_bits;
+use crate::config_sync::OriginTable;
+use crate::rules::RuleMatch;
+
+fn solve_test_pow(challenge: &str, diff: u8) -> String {
+    for n in 0u64.. {
+        let candidate = n.to_string();
+        let digest: [u8; 32] = Sha256::digest(format!("{challenge}:{candidate}").as_bytes()).into();
+        if has_leading_zero_bits(&digest, diff) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+async fn read_raw_http_response(stream: &mut TcpStream) -> Vec<u8> {
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    raw
+}
+
+fn public_origin(host: &str, port: u16) -> OriginEntry {
+    OriginEntry {
+        host: host.to_string(),
+        origin_type: "public".to_string(),
+        origin_scheme: Some("http".to_string()),
+        origin_host: Some("127.0.0.1".to_string()),
+        origin_port: Some(port),
+        origin_host_header: Some(host.to_string()),
+        atomine_gate: false,
+        mode: "confidential_l7".to_string(),
+        strip_client_ip: true,
+        origin_tls_verify: true,
+        send_edge_source_token: false,
+        ..OriginEntry::default()
+    }
+}
+
+#[test]
+fn strip_client_ip_headers_removes_forwarding_headers() {
+    let headers = vec![
+        ("Accept".to_string(), "application/json".to_string()),
+        ("X-Forwarded-For".to_string(), "203.0.113.9".to_string()),
+        ("X-Real-IP".to_string(), "203.0.113.9".to_string()),
+        ("Forwarded".to_string(), "for=203.0.113.9".to_string()),
+        ("CF-Connecting-IP".to_string(), "203.0.113.9".to_string()),
+        ("True-Client-IP".to_string(), "203.0.113.9".to_string()),
+    ];
+    let stripped = strip_client_ip_headers(&headers);
+    assert_eq!(
+        stripped,
+        vec![("Accept".to_string(), "application/json".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn live_loopback_ohttp_gateway_forwards_without_ip_headers() {
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = origin_listener.accept().await.unwrap();
+        let (head, leftover) =
+            read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                .await
+                .unwrap();
+        let _ = read_bounded_body(&mut sock, &head.headers, leftover, 65536)
+            .await
+            .unwrap();
+        assert!(!head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for")));
+        let _ = write_http_response(&mut sock, 200, "application/json", br#"{"secret":"ok"}"#).await;
+    });
+
+    let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-loopback", 3, None));
+    let mut table_inner = OriginTable::default();
+    table_inner.insert_for_test(OriginEntry {
+        host: "elektrine.com".to_string(),
+        origin_type: "platform".to_string(),
+        origin_scheme: None,
+        origin_host: None,
+        origin_port: None,
+        origin_host_header: Some("elektrine.com".to_string()),
+        atomine_gate: false,
+        mode: "confidential_l7".to_string(),
+        strip_client_ip: true,
+        origin_tls_verify: true,
+        send_edge_source_token: false,
+        ..OriginEntry::default()
+    });
+    let table = Arc::new(RwLock::new(table_inner));
+    let metrics = Arc::new(EdgeMetrics::default());
+
+    let state = EdgeProxyState::new(
+        identity.clone(),
+        table,
+        metrics.clone(),
+        Some(format!("http://127.0.0.1:{}", origin_addr.port())),
+    )
+    .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)));
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    let bhttp_req = encode_bhttp_request(&BhttpRequest {
+        method: "GET".to_string(),
+        scheme: "https".to_string(),
+        authority: "elektrine.com".to_string(),
+        path: "/api/kt/head".to_string(),
+        headers: vec![("x-forwarded-for".to_string(), "198.51.100.5".to_string())],
+        body: Vec::new(),
+    })
+    .unwrap();
+    let eph_sk = [0x44u8; 32];
+    let (enc_req, client_ctx) =
+        encapsulate_request_deterministic(&identity.ohttp_key_config, &eph_sk, &bhttp_req)
+            .unwrap();
+
+    let mut client = TcpStream::connect(edge_addr).await.unwrap();
+    let http_req = format!(
+        "POST /ohttp HTTP/1.1\r\nHost: edge\r\nContent-Type: message/ohttp-req\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        enc_req.len()
+    );
+    client.write_all(http_req.as_bytes()).await.unwrap();
+    client.write_all(&enc_req).await.unwrap();
+    let raw_resp = read_raw_http_response(&mut client).await;
+
+    let resp = parse_http_response(&raw_resp).unwrap();
+    assert_eq!(resp.status, 200);
+    let dec_bhttp = decapsulate_response(&client_ctx, &resp.body).unwrap();
+    let inner = decode_bhttp_response(&dec_bhttp).unwrap();
+    assert_eq!(inner.status, 200);
+    assert_eq!(inner.body, br#"{"secret":"ok"}"#);
+    assert_eq!(metrics.requests_total.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn streams_customer_website_headers_cookies_and_chunked_body() {
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = origin_listener.accept().await.unwrap();
+        let (head, _) =
+            read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                .await
+                .unwrap();
+        assert!(!head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for")));
+        assert!(head.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-elektrine-edge-proxy") && v == "1"));
+
+        let payload = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "Set-Cookie: sid=abc; HttpOnly\r\n",
+            "Set-Cookie: theme=dark; Path=/\r\n",
+            "Location: /welcome\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Connection: close\r\n",
+            "\r\n",
+            "7\r\n<h1>hi!\r\n",
+            "5\r\n</h1>\r\n",
+            "0\r\n\r\n"
+        );
+        sock.write_all(payload.as_bytes()).await.unwrap();
+    });
+
+    let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-web", 1, None));
+    let mut table = OriginTable::default();
+    table.insert_for_test(public_origin("site.example", origin_addr.port()));
+    let state = EdgeProxyState::new(
+        identity,
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    let mut client = TcpStream::connect(edge_addr).await.unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: site.example\r\nX-Forwarded-For: 203.0.113.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let raw = read_raw_http_response(&mut client).await;
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(text.contains("Content-Type: text/html; charset=utf-8\r\n"));
+    assert!(text.contains("Set-Cookie: sid=abc; HttpOnly\r\n"));
+    assert!(text.contains("Set-Cookie: theme=dark; Path=/\r\n"));
+    assert!(text.contains("Location: /welcome\r\n"));
+
+    let decoded = decode_chunked_body(&raw[raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..]).unwrap();
+    assert_eq!(decoded, b"<h1>hi!</h1>");
+}
+
+#[tokio::test]
+async fn blocks_ssrf_loops_and_gates_tls_allowlist() {
+    let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-sec", 1, None));
+    let mut table = OriginTable::default();
+    table.insert_for_test(public_origin("ssrf.example", 8080));
+    let mut blind = public_origin("blind.example", 443);
+    blind.mode = "blind_l4".to_string();
+    table.insert_for_test(blind);
+
+    let state = EdgeProxyState::new(
+        identity,
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_extra_tls_domains(vec!["custom.example".to_string()]);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+    c1.write_all(b"GET / HTTP/1.1\r\nHost: ssrf.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r1 = String::from_utf8_lossy(&read_raw_http_response(&mut c1).await).into_owned();
+    assert!(r1.starts_with("HTTP/1.1 502 "));
+
+    let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+    c2.write_all(b"GET / HTTP/1.1\r\nHost: ssrf.example\r\nX-Elektrine-Edge-Proxy: 1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r2 = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
+    assert!(r2.starts_with("HTTP/1.1 508 "));
+
+    for (domain, expected) in [
+        ("ssrf.example", "200"),
+        ("custom.example", "200"),
+        ("blind.example", "403"),
+        ("nope.example", "403"),
+    ] {
+        let mut c = TcpStream::connect(edge_addr).await.unwrap();
+        let req = format!("GET /_edge/tls/allow?domain={domain} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        c.write_all(req.as_bytes()).await.unwrap();
+        let r = String::from_utf8_lossy(&read_raw_http_response(&mut c).await).into_owned();
+        assert!(r.starts_with(&format!("HTTP/1.1 {expected} ")), "domain={domain} resp={r}");
+    }
+}
+
+#[tokio::test]
+async fn atomine_edge_gate_challenges_and_clears_after_pow() {
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = origin_listener.accept().await.unwrap();
+        let _ = read_http_head(&mut sock, 65536, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let _ = write_http_response(&mut sock, 200, "text/plain", b"ORIGIN_CLEARED").await;
+    });
+
+    let mut gated = public_origin("protected.example", origin_addr.port());
+    gated.atomine_gate = true;
+    let mut table = OriginTable::default();
+    table.insert_for_test(gated);
+
+    let gate = Arc::new(AtomineEdgeGate::from_seed_for_test([0x77u8; 32], 4));
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-pow", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(true, gate);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+    c1.write_all(b"GET /app HTTP/1.1\r\nHost: protected.example\r\nUser-Agent: TestUA\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let html = String::from_utf8_lossy(&read_raw_http_response(&mut c1).await).into_owned();
+    let marker = "name=\"challenge\" value=\"";
+    let start = html.find(marker).expect("challenge input missing") + marker.len();
+    let end = html[start..].find('"').unwrap() + start;
+    let challenge = &html[start..end];
+    let solution = solve_test_pow(challenge, 4);
+
+    let body = format!("challenge={challenge}&solution={solution}&return_to=%2Fapp");
+    let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+    let post = format!(
+        "POST /__atomine_edge/verify HTTP/1.1\r\nHost: protected.example\r\nUser-Agent: TestUA\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    c2.write_all(post.as_bytes()).await.unwrap();
+    let verify_resp = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
+    assert!(verify_resp.starts_with("HTTP/1.1 303 "));
+    let cookie_prefix = format!("Set-Cookie: {ATOMINE_COOKIE_NAME}=");
+    let cstart = verify_resp.find(&cookie_prefix).unwrap() + "Set-Cookie: ".len();
+    let cend = verify_resp[cstart..].find(';').unwrap() + cstart;
+    let cookie_kv = &verify_resp[cstart..cend];
+
+    let mut c3 = TcpStream::connect(edge_addr).await.unwrap();
+    let get2 = format!(
+        "GET /app HTTP/1.1\r\nHost: protected.example\r\nUser-Agent: TestUA\r\nCookie: {cookie_kv}\r\nConnection: close\r\n\r\n"
+    );
+    c3.write_all(get2.as_bytes()).await.unwrap();
+    let final_resp = String::from_utf8_lossy(&read_raw_http_response(&mut c3).await).into_owned();
+    assert!(final_resp.ends_with("ORIGIN_CLEARED"));
+}
+
+#[tokio::test]
+async fn enforces_edge_rules_and_ram_get_cache_hit_miss() {
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let hits_cloned = origin_hits.clone();
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = origin_listener.accept().await {
+            hits_cloned.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_head(&mut sock, 4096, Duration::from_secs(5))
+                .await
+                .unwrap();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: public, max-age=60\r\nContent-Length: 9\r\nConnection: close\r\n\r\nCACHEABLE";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut table = OriginTable::default();
+    table.insert_for_test(public_origin("app.rules.example", origin_addr.port()));
+    table.insert_rule_for_test(EdgeRuleEntry {
+        id: 1,
+        zone_id: 1,
+        zone_domain: "rules.example".to_string(),
+        name: "old-redir".to_string(),
+        priority: 10,
+        match_cfg: RuleMatch {
+            path_prefix: Some("/old".to_string()),
+            ..Default::default()
+        },
+        action: serde_json::json!({"type": "redirect", "status": 301, "location": "/new"}),
+    });
+    table.insert_rule_for_test(EdgeRuleEntry {
+        id: 2,
+        zone_id: 1,
+        zone_domain: "rules.example".to_string(),
+        name: "rewrite".to_string(),
+        priority: 20,
+        match_cfg: RuleMatch::default(),
+        action: serde_json::json!({"type": "rewrite_headers", "response": {"x-edge-rule": "applied"}}),
+    });
+    table.insert_rule_for_test(EdgeRuleEntry {
+        id: 3,
+        zone_id: 1,
+        zone_domain: "rules.example".to_string(),
+        name: "cache-get".to_string(),
+        priority: 30,
+        match_cfg: RuleMatch::default(),
+        action: serde_json::json!({"type": "cache", "ttl_seconds": 120}),
+    });
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-rules", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_cache(true, 4 * 1024 * 1024);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // 1. Redirect rule short-circuits before origin
+    let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+    c1.write_all(b"GET /old HTTP/1.1\r\nHost: app.rules.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r1 = String::from_utf8_lossy(&read_raw_http_response(&mut c1).await).into_owned();
+    assert!(r1.starts_with("HTTP/1.1 301 "));
+    assert!(r1.contains("Location: /new\r\n"));
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    // 2. First GET populates cache (MISS + rewritten header)
+    let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+    c2.write_all(b"GET /page HTTP/1.1\r\nHost: app.rules.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r2 = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
+    assert!(r2.contains("X-Elektrine-Cache: MISS\r\n"));
+    assert!(r2.contains("x-edge-rule: applied\r\n"));
+    assert!(r2.ends_with("CACHEABLE"));
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Second GET hits cache without touching origin
+    let mut c3 = TcpStream::connect(edge_addr).await.unwrap();
+    c3.write_all(b"GET /page HTTP/1.1\r\nHost: app.rules.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r3 = String::from_utf8_lossy(&read_raw_http_response(&mut c3).await).into_owned();
+    assert!(r3.contains("X-Elektrine-Cache: HIT\r\n"));
+    assert!(r3.contains("x-edge-rule: applied\r\n"));
+    assert!(r3.ends_with("CACHEABLE"));
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn semaphore_rejects_excess_connections_with_503() {
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-cap", 1, None)),
+        Arc::new(RwLock::new(OriginTable::default())),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_limits(1, Duration::from_secs(5));
+
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // Hold the single slot open with a silent connection that has not sent CRLFCRLF yet.
+    let _holder = TcpStream::connect(edge_addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Second concurrent connection immediately hits 503 Service Unavailable.
+    let mut overflow = TcpStream::connect(edge_addr).await.unwrap();
+    let resp = String::from_utf8_lossy(&read_raw_http_response(&mut overflow).await).into_owned();
+    assert!(resp.starts_with("HTTP/1.1 503 "));
+}
+
+#[tokio::test]
+async fn upgrades_websocket_and_forwards_tunnel_without_loop_header() {
+    let ws_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_origin.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = ws_origin.accept().await.unwrap();
+        let _ = read_http_head(&mut sock, 4096, Duration::from_secs(5))
+            .await
+            .unwrap();
+        sock.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 64];
+        let n = sock.read(&mut buf).await.unwrap();
+        sock.write_all(&buf[..n]).await.unwrap();
+    });
+
+    let cp_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_port = cp_origin.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = cp_origin.accept().await.unwrap();
+        let (head, _) = read_http_head(&mut sock, 4096, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-elektrine-edge-proxy")));
+        assert!(head.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("host") && v == "home.example"));
+        let _ = write_http_response(&mut sock, 200, "text/plain", b"TUNNEL_OK").await;
+    });
+
+    let mut table = OriginTable::default();
+    table.insert_for_test(public_origin("ws.example", ws_port));
+    table.insert_for_test(OriginEntry {
+        host: "home.example".to_string(),
+        origin_type: "tunnel".to_string(),
+        origin_scheme: None,
+        origin_host: None,
+        origin_port: None,
+        origin_host_header: Some("home.example".to_string()),
+        atomine_gate: false,
+        mode: "confidential_l7".to_string(),
+        strip_client_ip: true,
+        origin_tls_verify: true,
+        send_edge_source_token: false,
+        ..OriginEntry::default()
+    });
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-ws", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://127.0.0.1:{cp_port}")),
+    )
+    .with_allow_private_origins_for_test(true);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    let mut ws_client = TcpStream::connect(edge_addr).await.unwrap();
+    ws_client
+        .write_all(
+            b"GET /chat HTTP/1.1\r\nHost: ws.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut ws_buf = vec![0u8; 256];
+    let n = ws_client.read(&mut ws_buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&ws_buf[..n]).starts_with("HTTP/1.1 101 "));
+    ws_client.write_all(b"ping-ws").await.unwrap();
+    let n2 = ws_client.read(&mut ws_buf).await.unwrap();
+    assert_eq!(&ws_buf[..n2], b"ping-ws");
+
+    let mut tun_client = TcpStream::connect(edge_addr).await.unwrap();
+    tun_client
+        .write_all(b"GET / HTTP/1.1\r\nHost: home.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let tun_resp = String::from_utf8_lossy(&read_raw_http_response(&mut tun_client).await).into_owned();
+    assert!(tun_resp.ends_with("TUNNEL_OK"));
+}
+
+#[tokio::test]
+async fn emits_signed_edge_source_only_for_platform_origins_and_strips_spoofed() {
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = origin_listener.accept().await.unwrap();
+            let (head, _) = read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                .await
+                .unwrap();
+            let src = first_header(&head.headers, EDGE_SOURCE_HEADER).unwrap_or("");
+            let auth = first_header(&head.headers, EDGE_SOURCE_AUTH_HEADER).unwrap_or("");
+            let xff = first_header(&head.headers, "x-forwarded-for").unwrap_or("");
+            let body = format!("src={src}|auth={auth}|xff={xff}");
+            let _ = write_http_response(&mut sock, 200, "text/plain", body.as_bytes()).await;
+        }
+    });
+
+    let mut platform = public_origin("elektrine.test", origin_port);
+    platform.send_edge_source_token = true;
+    let customer = public_origin("customer.test", origin_port);
+
+    let mut table = OriginTable::default();
+    table.insert_for_test(platform);
+    table.insert_for_test(customer);
+
+    let hasher = Arc::new(EdgeSourceHasher::from_seed_for_test(
+        [0x44u8; 32],
+        Some("edge-hmac-secret".to_string()),
+    ));
+    let conn_sources = Arc::new(ConnSourceMap::default());
+    let expected_tok = hasher.hash_ip(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 42)));
+    let expected_auth = hasher.sign_source_token(&expected_tok).unwrap();
+    let _guard = conn_sources.register(54321, expected_tok.clone());
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-src", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_source_tracking(hasher, conn_sources);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // Platform origin gets verified token from ConnSourceMap and never spoofed headers or XFF.
+    let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+    c1.write_all(
+        b"GET / HTTP/1.1\r\nHost: elektrine.test\r\nX-Elektrine-Edge-Local-Port: 54321\r\nX-Elektrine-Edge-Source: spoofed\r\nX-Elektrine-Edge-Source-Auth: deadbeef\r\nX-Forwarded-For: 1.2.3.4\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let resp1 = String::from_utf8_lossy(&read_raw_http_response(&mut c1).await).into_owned();
+    let want = format!("src={expected_tok}|auth={expected_auth}|xff=");
+    assert!(resp1.ends_with(&want), "unexpected platform resp: {resp1}");
+
+    // Third-party customer origin gets NEITHER edge source token NOR spoofed headers NOR XFF.
+    let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+    c2.write_all(
+        b"GET / HTTP/1.1\r\nHost: customer.test\r\nX-Elektrine-Edge-Local-Port: 54321\r\nX-Elektrine-Edge-Source: spoofed\r\nX-Forwarded-For: 1.2.3.4\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let resp2 = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
+    assert!(resp2.ends_with("src=|auth=|xff="), "unexpected customer resp: {resp2}");
+
+    // Missing ConnSourceMap entry on loopback must NEVER emit a shared hash(127.0.0.1) token.
+    let mut c3 = TcpStream::connect(edge_addr).await.unwrap();
+    c3.write_all(
+        b"GET / HTTP/1.1\r\nHost: elektrine.test\r\nX-Elektrine-Edge-Local-Port: 59999\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let resp3 = String::from_utf8_lossy(&read_raw_http_response(&mut c3).await).into_owned();
+    assert!(resp3.ends_with("src=|auth=|xff="), "unexpected loopback fallback resp: {resp3}");
+}
+
+#[test]
+fn atomine_edge_gate_exempts_api_federation_and_health_endpoints() {
+    assert!(is_atomine_exempt("/health", &[]));
+    assert!(is_atomine_exempt("/api/edge/attestations", &[]));
+    assert!(is_atomine_exempt("/.well-known/webfinger?resource=acct:a@b", &[]));
+    assert!(is_atomine_exempt("/users/alice", &[]));
+    assert!(is_atomine_exempt("/users/alice/inbox", &[]));
+    assert!(is_atomine_exempt("/users/alice/followers", &[]));
+    assert!(is_atomine_exempt("/relay", &[]));
+    assert!(is_atomine_exempt("/relay/inbox", &[]));
+    assert!(is_atomine_exempt("/activities/123", &[]));
+    assert!(is_atomine_exempt("/contexts/456", &[]));
+    assert!(is_atomine_exempt("/tags/elixir", &[]));
+    assert!(is_atomine_exempt("/media_proxy/sig/abc", &[]));
+    assert!(is_atomine_exempt("/dav/calendars/", &[]));
+    assert!(is_atomine_exempt("/calendars", &[]));
+    assert!(is_atomine_exempt("/calendars/alice/default/", &[]));
+    assert!(!is_atomine_exempt("/calendar", &[]));
+    assert!(is_atomine_exempt("/addressbooks", &[]));
+    assert!(is_atomine_exempt("/addressbooks/alice/contacts/", &[]));
+    assert!(is_atomine_exempt("/principals/users/alice", &[]));
+    assert!(is_atomine_exempt("/soma-dav/alice/notes.txt", &[]));
+    assert!(is_atomine_exempt("/drive-dav/alice/notes.txt", &[]));
+    assert!(is_atomine_exempt("/mail/config-v1.1.xml", &[]));
+    assert!(is_atomine_exempt("/autoconfig/v1.1/config-v1.1.xml", &[]));
+    assert!(is_atomine_exempt("/autodiscover/autodiscover.xml", &[]));
+    assert!(is_atomine_exempt("/mail.mobileconfig", &[]));
+    assert!(is_atomine_exempt("/changelog.xml", &[]));
+    assert!(is_atomine_exempt("/changelog.json", &[]));
+    assert!(is_atomine_exempt("/finances.json", &[]));
+    assert!(is_atomine_exempt("/alice.rss", &[]));
+    assert!(!is_atomine_exempt("/.rss", &[]));
+    assert!(!is_atomine_exempt("/some/nested/feed.rss", &[]));
+    assert!(is_atomine_exempt_request("POST", "/unsubscribe/tok123", &[]));
+    assert!(!is_atomine_exempt_request("GET", "/unsubscribe/tok123", &[]));
+    assert!(!is_atomine_exempt_request("POST", "/unsubscribe/confirm/tok123", &[]));
+    assert!(is_atomine_exempt("/dns-query", &[]));
+    assert!(is_atomine_exempt(
+        "/dns-query/ea94158d7892795a34a03bfb5fa77746?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB",
+        &[]
+    ));
+    assert!(is_atomine_exempt("/dns-query/oblivious", &[]));
+    assert!(is_atomine_exempt("/oauth/token", &[]));
+    assert!(is_atomine_exempt("/assets/app.js", &[]));
+    assert!(is_atomine_exempt("/wasm/elektrine_wasm.js", &[]));
+    assert!(is_atomine_exempt("/wasm/enclave_worker.js", &[]));
+    assert!(is_atomine_exempt("/wasm/elektrine_wasm_bg.wasm", &[]));
+    assert!(is_atomine_exempt("/sw.js", &[]));
+    assert!(is_atomine_exempt("/fonts/Geist-latin.woff2", &[]));
+    assert!(is_atomine_exempt("/nodeinfo/2.0", &[]));
+    assert!(is_atomine_exempt("/elektrined/SHA256SUMS", &[]));
+    assert!(is_atomine_exempt("/iwa/elektrine.swbn", &[]));
+    assert!(is_atomine_exempt("/iwa/update_manifest.json", &[]));
+    assert!(!is_atomine_exempt("/iwa", &[]));
+    assert!(is_atomine_exempt(
+        "/elektrine/elektrine.git/info/refs?service=git-upload-pack",
+        &[]
+    ));
+    assert!(is_atomine_exempt("/elektrine/elektrine.git/git-upload-pack", &[]));
+    assert!(is_atomine_exempt(
+        "/elektrine/elektrine.git/info/lfs/objects/batch",
+        &[]
+    ));
+    assert!(is_atomine_exempt("/openapi/v1.yaml", &[]));
+    assert!(is_atomine_exempt("/models/avatar.glb", &[]));
+    // Header-based 1-header bypasses MUST NEVER exempt non-API routes.
+    assert!(!is_atomine_exempt(
+        "/some-page",
+        &[("Authorization".to_string(), "Bearer tok".to_string())]
+    ));
+    assert!(!is_atomine_exempt(
+        "/app",
+        &[("Authorization".to_string(), "x".to_string())]
+    ));
+    assert!(!is_atomine_exempt(
+        "/app",
+        &[("Authorization".to_string(), "PrivateToken token=abc".to_string())]
+    ));
+    assert!(!is_atomine_exempt(
+        "/app",
+        &[("Authorization".to_string(), "AttestedRLN token=abc".to_string())]
+    ));
+    assert!(!is_atomine_exempt(
+        "/app",
+        &[("X-API-Key".to_string(), "1".to_string())]
+    ));
+    assert!(!is_atomine_exempt(
+        "/app",
+        &[("Signature".to_string(), "keyId=\"k\"".to_string())]
+    ));
+    assert!(!is_atomine_exempt(
+        "/app",
+        &[("Accept".to_string(), "application/json".to_string())]
+    ));
+    assert!(!is_atomine_exempt(
+        "/alice",
+        &[("Accept".to_string(), "application/activity+json".to_string())]
+    ));
+    assert!(!is_atomine_exempt("/app", &[]));
+    assert!(!is_atomine_exempt(
+        "/app",
+        &[("Accept".to_string(), "text/html,application/xhtml+xml,*/*".to_string())]
+    ));
+}
+
+#[tokio::test]
+async fn atomine_edge_gate_challenges_platform_origin_and_clears_after_pow() {
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = origin_listener.accept().await.unwrap();
+        let _ = read_http_head(&mut sock, 65536, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let _ = write_http_response(&mut sock, 200, "text/plain", b"PLATFORM_CLEARED").await;
+    });
+
+    let mut platform = public_origin("elektrine.test", origin_addr.port());
+    platform.origin_type = "platform".to_string();
+    platform.atomine_gate = true;
+    let mut table = OriginTable::default();
+    table.insert_for_test(platform);
+
+    let gate = Arc::new(AtomineEdgeGate::from_seed_for_test([0x55u8; 32], 4));
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-pow-plat", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://127.0.0.1:{}", origin_addr.port())),
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(true, gate);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+    c1.write_all(
+        b"GET / HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: TestUA\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let html = String::from_utf8_lossy(&read_raw_http_response(&mut c1).await).into_owned();
+    let marker = "name=\"challenge\" value=\"";
+    let start = html.find(marker).expect("platform challenge missing") + marker.len();
+    let end = html[start..].find('"').unwrap() + start;
+    let challenge = &html[start..end];
+    let solution = solve_test_pow(challenge, 4);
+
+    let body = format!("challenge={challenge}&solution={solution}&return_to=%2F");
+    let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+    let post = format!(
+        "POST /__atomine_edge/verify HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: TestUA\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    c2.write_all(post.as_bytes()).await.unwrap();
+    let verify_resp = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
+    assert!(verify_resp.starts_with("HTTP/1.1 303 "));
+    let cookie_prefix = format!("Set-Cookie: {ATOMINE_COOKIE_NAME}=");
+    let cstart = verify_resp.find(&cookie_prefix).unwrap() + "Set-Cookie: ".len();
+    let cend = verify_resp[cstart..].find(';').unwrap() + cstart;
+    let cookie_kv = &verify_resp[cstart..cend];
+
+    let mut c3 = TcpStream::connect(edge_addr).await.unwrap();
+    let get2 = format!(
+        "GET / HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: TestUA\r\nCookie: {cookie_kv}\r\nConnection: close\r\n\r\n"
+    );
+    c3.write_all(get2.as_bytes()).await.unwrap();
+    let final_resp = String::from_utf8_lossy(&read_raw_http_response(&mut c3).await).into_owned();
+    assert!(final_resp.ends_with("PLATFORM_CLEARED"));
+}
+
+#[tokio::test]
+async fn edge_unfurl_serves_direct_and_ohttp_without_contacting_origin() {
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let origin_hits_bg = origin_hits.clone();
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = origin_listener.accept().await {
+            origin_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = write_http_response(&mut sock, 200, "text/plain", b"ORIGIN").await;
+        }
+    });
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = target_listener.accept().await.unwrap();
+            let (head, _) = read_http_head(&mut sock, 16384, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(head.path, "/news?id=7");
+            let html = b"<!doctype html><html><head><title>Zero Origin News</title><meta property=\"og:description\" content=\"No origin DB saw this URL\"></head></html>";
+            let _ = write_http_response(&mut sock, 200, "text/html; charset=utf-8", html).await;
+        }
+    });
+
+    let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-unfurl-snp", 5, None));
+    let state = EdgeProxyState::new(
+        identity.clone(),
+        Arc::new(RwLock::new(OriginTable::default())),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://127.0.0.1:{origin_port}")),
+    )
+    .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)))
+    .with_unfurl_config(
+        UnfurlConfig::default()
+            .with_jitter_range_ms(0, 0)
+            .with_allow_private_targets_for_test(true),
+    );
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // 1. Direct POST /_edge/unfurl
+    let payload = serde_json::json!({
+        "url": format!("http://127.0.0.1:{target_port}/news?id=7&utm_source=leak&fbclid=xyz"),
+        "strip_canary": true
+    })
+    .to_string();
+    let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+    let req1 = format!(
+        "POST /_edge/unfurl HTTP/1.1\r\nHost: edge\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    c1.write_all(req1.as_bytes()).await.unwrap();
+    let raw1 = read_raw_http_response(&mut c1).await;
+    let parsed1 = parse_http_response(&raw1).unwrap();
+    assert_eq!(parsed1.status, 200);
+    let json1: unfurl::UnfurlResponse = serde_json::from_slice(&parsed1.body).unwrap();
+    assert_eq!(json1.title.as_deref(), Some("Zero Origin News"));
+    assert_eq!(json1.fetched_by_site, "edge-unfurl-snp");
+    assert!(json1.canary_warning);
+    assert_eq!(json1.canary_params_stripped, vec!["utm_source", "fbclid"]);
+
+    // 2. OHTTP-encapsulated POST /_edge/unfurl via POST /ohttp (never hits origin!)
+    let bhttp_req = encode_bhttp_request(&BhttpRequest {
+        method: "POST".to_string(),
+        scheme: "https".to_string(),
+        authority: "elektrine.com".to_string(),
+        path: "/_edge/unfurl".to_string(),
+        headers: vec![("content-type".to_string(), "application/json".to_string())],
+        body: payload.into_bytes(),
+    })
+    .unwrap();
+    let eph_sk = [0x91u8; 32];
+    let (enc_req, client_ctx) =
+        encapsulate_request_deterministic(&identity.ohttp_key_config, &eph_sk, &bhttp_req)
+            .unwrap();
+
+    let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+    let req2 = format!(
+        "POST /ohttp HTTP/1.1\r\nHost: edge\r\nContent-Type: message/ohttp-req\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        enc_req.len()
+    );
+    c2.write_all(req2.as_bytes()).await.unwrap();
+    c2.write_all(&enc_req).await.unwrap();
+    let raw2 = read_raw_http_response(&mut c2).await;
+    let parsed2 = parse_http_response(&raw2).unwrap();
+    assert_eq!(parsed2.status, 200);
+    let dec_bhttp = decapsulate_response(&client_ctx, &parsed2.body).unwrap();
+    let inner = decode_bhttp_response(&dec_bhttp).unwrap();
+    assert_eq!(inner.status, 200);
+    let json2: unfurl::UnfurlResponse = serde_json::from_slice(&inner.body).unwrap();
+    assert_eq!(json2.title.as_deref(), Some("Zero Origin News"));
+    assert_eq!(json2.description.as_deref(), Some("No origin DB saw this URL"));
+    assert_eq!(json2.fetched_by_site, "edge-unfurl-snp");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn edge_unfurl_rejects_ssrf_private_ip_with_403() {
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-unfurl-ssrf", 1, None)),
+        Arc::new(RwLock::new(OriginTable::default())),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_unfurl_config(UnfurlConfig::default().with_jitter_range_ms(0, 0));
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    let payload = r#"{"url":"http://169.254.169.254/latest/meta-data/","strip_canary":true}"#;
+    let mut c = TcpStream::connect(edge_addr).await.unwrap();
+    let req = format!(
+        "POST /_edge/unfurl HTTP/1.1\r\nHost: edge\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    c.write_all(req.as_bytes()).await.unwrap();
+    let raw = read_raw_http_response(&mut c).await;
+    let parsed = parse_http_response(&raw).unwrap();
+    assert_eq!(parsed.status, 403);
+    let body: serde_json::Value = serde_json::from_slice(&parsed.body).unwrap();
+    assert_eq!(body["error"], "forbidden_ip");
+}
+
+#[tokio::test]
+async fn blind_ohttp_relay_forwards_opaque_bytes_strips_ip_headers_and_handles_cors() {
+    let opaque_req = b"\x01\x00\x20\x00\x01\x00\x01OPAQUE_ENCRYPTED_FOR_OTHER_GATEWAY_KEY".to_vec();
+    let opaque_res = b"\xde\xad\xbe\xefOPAQUE_OHTTP_RESPONSE_BYTES".to_vec();
+
+    let expected_req = opaque_req.clone();
+    let gateway_res = opaque_res.clone();
+    let gateway_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_port = gateway_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut sock, _) = gateway_listener.accept().await.unwrap();
+        let (head, leftover) =
+            read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                .await
+                .unwrap();
+        assert_eq!(head.method, "POST");
+        assert_eq!(head.path, "/api/ohttp");
+        assert_eq!(
+            first_header(&head.headers, "content-type"),
+            Some("message/ohttp-req")
+        );
+        for forbidden in [
+            "x-forwarded-for",
+            "x-real-ip",
+            "forwarded",
+            "x-elektrine-edge-source",
+            "cf-connecting-ip",
+            "true-client-ip",
+            "cookie",
+            "user-agent",
+        ] {
+            assert!(
+                first_header(&head.headers, forbidden).is_none(),
+                "blind OHTTP relay leaked header {forbidden}"
+            );
+        }
+        let body = read_bounded_body(&mut sock, &head.headers, leftover, 65536)
+            .await
+            .unwrap();
+        assert_eq!(body, expected_req);
+        let _ = write_http_response(&mut sock, 200, "message/ohttp-res", &gateway_res).await;
+    });
+
+    // Relay uses its own unrelated keypair (proving it NEVER tries to decrypt the body).
+    let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-blind-relay", 9, None));
+    let state = EdgeProxyState::new(
+        identity,
+        Arc::new(RwLock::new(OriginTable::default())),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_ohttp_gateway_url(Some(format!("http://127.0.0.1:{gateway_port}/api/ohttp")));
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // 1. CORS preflight OPTIONS /ohttp/relay
+    let mut opt_client = TcpStream::connect(edge_addr).await.unwrap();
+    opt_client
+        .write_all(
+            b"OPTIONS /ohttp/relay HTTP/1.1\r\nHost: relay.example\r\nOrigin: https://elektrine.com\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let opt_raw = read_raw_http_response(&mut opt_client).await;
+    let opt_resp = parse_http_response(&opt_raw).unwrap();
+    assert_eq!(opt_resp.status, 204);
+    assert_eq!(
+        first_header(&opt_resp.headers, "access-control-allow-origin"),
+        Some("*")
+    );
+    assert_eq!(
+        first_header(&opt_resp.headers, "access-control-allow-methods"),
+        Some("POST, OPTIONS")
+    );
+    assert_eq!(
+        first_header(&opt_resp.headers, "access-control-allow-headers"),
+        Some("Content-Type")
+    );
+    assert_eq!(
+        first_header(&opt_resp.headers, "cache-control"),
+        Some("no-store")
+    );
+
+    // 1b. GET /ohttp/relay returns 405 Method Not Allowed instead of 404 Unknown host
+    let mut get_client = TcpStream::connect(edge_addr).await.unwrap();
+    get_client
+        .write_all(
+            b"GET /ohttp/relay HTTP/1.1\r\nHost: relay.example\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let get_raw = read_raw_http_response(&mut get_client).await;
+    let get_resp = parse_http_response(&get_raw).unwrap();
+    assert_eq!(get_resp.status, 405);
+    assert!(
+        String::from_utf8_lossy(&get_resp.body).contains("Blind OHTTP Relay (RFC 9458)"),
+        "unexpected body: {}",
+        String::from_utf8_lossy(&get_resp.body)
+    );
+
+    // 2. Reject invalid Content-Type with 415 + CORS
+    let mut bad_ct_client = TcpStream::connect(edge_addr).await.unwrap();
+    bad_ct_client
+        .write_all(
+            b"POST /ohttp/relay HTTP/1.1\r\nHost: relay.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .await
+        .unwrap();
+    let bad_ct_raw = read_raw_http_response(&mut bad_ct_client).await;
+    let bad_ct_resp = parse_http_response(&bad_ct_raw).unwrap();
+    assert_eq!(bad_ct_resp.status, 415);
+    assert_eq!(
+        first_header(&bad_ct_resp.headers, "access-control-allow-origin"),
+        Some("*")
+    );
+
+    // 3. Blind POST /ohttp/relay forwards opaque bytes & strips all IP headers
+    let mut relay_client = TcpStream::connect(edge_addr).await.unwrap();
+    let req_head = format!(
+        concat!(
+            "POST /ohttp/relay HTTP/1.1\r\n",
+            "Host: relay.example\r\n",
+            "Origin: https://elektrine.com\r\n",
+            "Content-Type: message/ohttp-req\r\n",
+            "X-Forwarded-For: 203.0.113.55\r\n",
+            "X-Real-IP: 203.0.113.55\r\n",
+            "Forwarded: for=203.0.113.55\r\n",
+            "X-Elektrine-Edge-Source: spoofed-source\r\n",
+            "CF-Connecting-IP: 203.0.113.55\r\n",
+            "True-Client-IP: 203.0.113.55\r\n",
+            "Cookie: session=secret\r\n",
+            "User-Agent: SecretBrowser/1.0\r\n",
+            "Content-Length: {}\r\n",
+            "Connection: close\r\n\r\n"
+        ),
+        opaque_req.len()
+    );
+    relay_client.write_all(req_head.as_bytes()).await.unwrap();
+    relay_client.write_all(&opaque_req).await.unwrap();
+    let relay_raw = read_raw_http_response(&mut relay_client).await;
+    let relay_resp = parse_http_response(&relay_raw).unwrap();
+    assert_eq!(relay_resp.status, 200);
+    assert_eq!(
+        first_header(&relay_resp.headers, "content-type"),
+        Some("message/ohttp-res")
+    );
+    assert_eq!(
+        first_header(&relay_resp.headers, "access-control-allow-origin"),
+        Some("*")
+    );
+    assert_eq!(
+        first_header(&relay_resp.headers, "access-control-allow-methods"),
+        Some("POST, OPTIONS")
+    );
+    assert_eq!(
+        first_header(&relay_resp.headers, "access-control-allow-headers"),
+        Some("Content-Type")
+    );
+    assert_eq!(
+        first_header(&relay_resp.headers, "cache-control"),
+        Some("no-store")
+    );
+    assert_eq!(relay_resp.body, opaque_res);
+
+    // 4. GET /.well-known/ohttp-gateway also serves CORS headers
+    let mut wk_client = TcpStream::connect(edge_addr).await.unwrap();
+    wk_client
+        .write_all(
+            b"GET /.well-known/ohttp-gateway HTTP/1.1\r\nHost: relay.example\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let wk_raw = read_raw_http_response(&mut wk_client).await;
+    let wk_resp = parse_http_response(&wk_raw).unwrap();
+    assert_eq!(wk_resp.status, 200);
+    assert_eq!(
+        first_header(&wk_resp.headers, "content-type"),
+        Some("application/ohttp-keys")
+    );
+    assert_eq!(
+        first_header(&wk_resp.headers, "access-control-allow-origin"),
+        Some("*")
+    );
+}
+
+fn format_utc_hour(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let hour = (unix_secs % 86_400) / 3600;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}")
+}
+
+#[tokio::test]
+async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_attested_rln() {
+    use data_encoding::BASE64URL_NOPAD;
+    use ed25519_dalek::{Signer, SigningKey};
+    use elektrine_core::attested_rln::{
+        RLN_PROTOCOL_VERSION, RlnRootBundle, RlnRootSignature, RlnWitness, bytes_to_fe4,
+        canonical_root_bundle_payload, commit_identity, derive_scope, fe4_to_hex,
+        hash_message, merkle_root_and_path, prove_rln,
+    };
+    use rsa::pkcs8::EncodePublicKey;
+    use rsa::pss::SigningKey as RsaPssSigningKey;
+    use rsa::signature::{RandomizedSigner, SignatureEncoding};
+    use rsa::{PrivateKey, PublicKey};
+    use sha2::Sha384;
+
+    use crate::attested_rln::{AttestedRlnEnvelope, RlnTrustedKeyEntry};
+    use crate::privacy_pass::{
+        TOKEN_INPUT_LEN, TOKEN_TYPE_BLIND_RSA, expected_challenge_digest,
+    };
+
+    struct DetRng(u64);
+    impl rsa::rand_core::TryRng for DetRng {
+        type Error = core::convert::Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(self.try_next_u64()? as u32)
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            Ok(x)
+        }
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            for chunk in dst.chunks_mut(8) {
+                let bytes = self.try_next_u64()?.to_le_bytes();
+                chunk.copy_from_slice(&bytes[..chunk.len()]);
+            }
+            Ok(())
+        }
+    }
+    impl rsa::rand_core::TryCryptoRng for DetRng {}
+
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = origin_hits.clone();
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = origin_listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_head(&mut sock, 65536, Duration::from_secs(5)).await;
+            let _ = write_http_response(&mut sock, 200, "text/plain", b"ORIGIN_SECRET").await;
+        }
+    });
+
+    // Build Privacy Pass RSA keypair & valid token for `gated.example`.
+    let mut rng = DetRng(0xCAFE_BABE_1234_5678);
+    let priv_key = PrivateKey::new(&mut rng, 2048).unwrap();
+    let pub_key = PublicKey::from(&priv_key);
+    let spki_der = pub_key.to_public_key_der().unwrap().into_vec();
+    let spki_b64 = BASE64URL_NOPAD.encode(&spki_der);
+    let kid: [u8; 32] = Sha256::digest(&spki_der).into();
+    let nonce = [0x19u8; 32];
+    let challenge_digest = expected_challenge_digest("gated.example");
+    let mut token_input = Vec::with_capacity(TOKEN_INPUT_LEN);
+    token_input.extend_from_slice(&TOKEN_TYPE_BLIND_RSA.to_be_bytes());
+    token_input.extend_from_slice(&nonce);
+    token_input.extend_from_slice(&challenge_digest);
+    token_input.extend_from_slice(&kid);
+    let rsa_signer = RsaPssSigningKey::<Sha384>::new(priv_key);
+    let sig = rsa_signer.sign_with_rng(&mut rng, &token_input);
+    let mut pp_token = token_input;
+    pp_token.extend_from_slice(&sig.to_bytes());
+    let pp_auth_hdr = format!("PrivateToken token=\"{}\"", BASE64URL_NOPAD.encode(&pp_token));
+
+    // Build Attested RLN trusted issuer key + valid proof + same-slot double-spend proof.
+    let rln_sk = SigningKey::from_bytes(&[0x61u8; 32]);
+    let rln_secret = bytes_to_fe4(b"proxy-rln-test\0", b"alice");
+    let commitment = commit_identity(&rln_secret);
+    let other = commit_identity(&bytes_to_fe4(b"proxy-rln-test\0", b"bob"));
+    let (root, siblings, bits) = merkle_root_and_path(&[other, commitment], 1).unwrap();
+    let now = AtomineEdgeGate::unix_now();
+    let epoch = format_utc_hour(now);
+    let mut root_bundle = RlnRootBundle {
+        version: RLN_PROTOCOL_VERSION.to_string(),
+        tier: "vdf".to_string(),
+        tree_id: "tree-test".to_string(),
+        epoch: epoch.clone(),
+        leaf_count: 2,
+        merkle_root_hex: fe4_to_hex(&root),
+        issued_at: now.saturating_sub(10),
+        expires_at: now + 3600,
+        signatures: Vec::new(),
+    };
+    let bundle_sig = rln_sk.sign(canonical_root_bundle_payload(&root_bundle).as_bytes());
+    root_bundle.signatures.push(RlnRootSignature {
+        key_id: "monarch-test".to_string(),
+        signer: "monarch-ca-sev-snp".to_string(),
+        signature_b64url: BASE64URL_NOPAD.encode(bundle_sig.to_bytes().as_slice()),
+    });
+    let scope = derive_scope("gated.example", &epoch, 0);
+    let p1 = prove_rln(
+        &RlnWitness {
+            secret: rln_secret,
+            merkle_siblings: siblings.clone(),
+            merkle_path_bits: bits.clone(),
+        },
+        &root,
+        &scope,
+        &hash_message(b"GET /app#1"),
+    )
+    .unwrap();
+    let env1 = AttestedRlnEnvelope {
+        proof: p1,
+        root_bundle: root_bundle.clone(),
+        epoch: epoch.clone(),
+        slot: 0,
+        message: "GET /app#1".to_string(),
+    };
+    let rln_hdr1 = format!(
+        "AttestedRLN token=\"{}\"",
+        BASE64URL_NOPAD.encode(serde_json::to_vec(&env1).unwrap().as_slice())
+    );
+
+    let p2 = prove_rln(
+        &RlnWitness {
+            secret: rln_secret,
+            merkle_siblings: siblings,
+            merkle_path_bits: bits,
+        },
+        &root,
+        &scope,
+        &hash_message(b"GET /app#2"),
+    )
+    .unwrap();
+    let env2 = AttestedRlnEnvelope {
+        proof: p2,
+        root_bundle,
+        epoch,
+        slot: 0,
+        message: "GET /app#2".to_string(),
+    };
+    let rln_hdr2 = format!(
+        "AttestedRLN token=\"{}\"",
+        BASE64URL_NOPAD.encode(serde_json::to_vec(&env2).unwrap().as_slice())
+    );
+
+    let mut gated = public_origin("gated.example", origin_port);
+    gated.atomine_gate = true;
+    let mut table = OriginTable::default();
+    table.insert_for_test(gated);
+    table.set_privacy_pass_keys_for_test(vec![spki_b64]);
+    table.set_attested_rln_keys_for_test(
+        vec![RlnTrustedKeyEntry {
+            key_id: "monarch-test".to_string(),
+            pubkey_b64url: BASE64URL_NOPAD.encode(rln_sk.verifying_key().as_bytes()),
+        }],
+        1,
+    );
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-rln", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(true, Arc::new(AtomineEdgeGate::from_seed_for_test([0x22u8; 32], 4)));
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // 1. `Authorization: x`, `X-API-Key: 1`, and `Accept: application/json` MUST NOT bypass Atomine PoW.
+    for extra_hdr in [
+        "Authorization: x",
+        "X-API-Key: 1",
+        "Accept: application/json",
+        "Signature: keyId=\"spoof\"",
+    ] {
+        let mut c = TcpStream::connect(edge_addr).await.unwrap();
+        let req = format!(
+            "GET /app HTTP/1.1\r\nHost: gated.example\r\n{extra_hdr}\r\nConnection: close\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let resp = String::from_utf8_lossy(&read_raw_http_response(&mut c).await).into_owned();
+        assert!(
+            !resp.contains("ORIGIN_SECRET") && resp.contains("name=\"challenge\""),
+            "header `{extra_hdr}` bypassed Atomine PoW! resp={resp}"
+        );
+    }
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Invalid AttestedRLN token MUST be rejected with 403 (never bypasses PoW).
+    let mut c_bad_rln = TcpStream::connect(edge_addr).await.unwrap();
+    c_bad_rln
+        .write_all(
+            b"GET /app HTTP/1.1\r\nHost: gated.example\r\nAuthorization: AttestedRLN token=\"bm90LXZhbGlk\"\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let bad_rln_resp =
+        String::from_utf8_lossy(&read_raw_http_response(&mut c_bad_rln).await).into_owned();
+    assert!(bad_rln_resp.starts_with("HTTP/1.1 403 "), "resp={bad_rln_resp}");
+    assert!(bad_rln_resp.contains("rln_rejected"));
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    // 3. Valid Privacy Pass token passes straight through to origin (and replay is rejected).
+    let mut c_pp = TcpStream::connect(edge_addr).await.unwrap();
+    let pp_req = format!(
+        "GET /app HTTP/1.1\r\nHost: gated.example\r\nAuthorization: {pp_auth_hdr}\r\nConnection: close\r\n\r\n"
+    );
+    c_pp.write_all(pp_req.as_bytes()).await.unwrap();
+    let pp_resp = String::from_utf8_lossy(&read_raw_http_response(&mut c_pp).await).into_owned();
+    assert!(pp_resp.ends_with("ORIGIN_SECRET"), "valid Privacy Pass failed: {pp_resp}");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+    let mut c_pp_replay = TcpStream::connect(edge_addr).await.unwrap();
+    c_pp_replay.write_all(pp_req.as_bytes()).await.unwrap();
+    let pp_replay_resp =
+        String::from_utf8_lossy(&read_raw_http_response(&mut c_pp_replay).await).into_owned();
+    assert!(!pp_replay_resp.contains("ORIGIN_SECRET"));
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+    // 4. Valid Attested RLN proof passes straight through to origin, and same-slot double-spend triggers Shamir slash (403).
+    let mut c_rln1 = TcpStream::connect(edge_addr).await.unwrap();
+    let rln_req1 = format!(
+        "GET /app HTTP/1.1\r\nHost: gated.example\r\nAuthorization: {rln_hdr1}\r\nConnection: close\r\n\r\n"
+    );
+    c_rln1.write_all(rln_req1.as_bytes()).await.unwrap();
+    let rln_resp1 =
+        String::from_utf8_lossy(&read_raw_http_response(&mut c_rln1).await).into_owned();
+    assert!(rln_resp1.ends_with("ORIGIN_SECRET"), "valid AttestedRLN failed: {rln_resp1}");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+
+    let mut c_rln2 = TcpStream::connect(edge_addr).await.unwrap();
+    let rln_req2 = format!(
+        "GET /app HTTP/1.1\r\nHost: gated.example\r\nAuthorization: {rln_hdr2}\r\nConnection: close\r\n\r\n"
+    );
+    c_rln2.write_all(rln_req2.as_bytes()).await.unwrap();
+    let rln_resp2 =
+        String::from_utf8_lossy(&read_raw_http_response(&mut c_rln2).await).into_owned();
+    assert!(rln_resp2.starts_with("HTTP/1.1 403 "), "expected slash 403, got {rln_resp2}");
+    assert!(rln_resp2.contains("rln_slashed"), "expected rln_slashed, got {rln_resp2}");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn tls_allow_and_unfurl_enforce_access_control_and_rate_limits() {
+    assert!(!is_tls_allow_permitted("203.0.113.5".parse().unwrap(), &[]));
+    assert!(is_tls_allow_permitted("127.0.0.1".parse().unwrap(), &[]));
+    assert!(!is_tls_allow_permitted(
+        "127.0.0.1".parse().unwrap(),
+        &[("X-Forwarded-Proto".to_string(), "https".to_string())]
+    ));
+    assert!(!is_tls_allow_permitted(
+        "127.0.0.1".parse().unwrap(),
+        &[(EDGE_LOCAL_PORT_HEADER.to_string(), "55555".to_string())]
+    ));
+
+    let mut table = OriginTable::default();
+    table.insert_for_test(public_origin("allowed.example", 8080));
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-acl", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_site_token(Some(Zeroizing::new("ess_valid_token".to_string())))
+    .with_endpoint_rate_limits(2, 2)
+    .with_unfurl_config(UnfurlConfig::default().with_jitter_range_ms(0, 0));
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // Caddy-proxied `/_edge/tls/allow` MUST return 403 even over loopback.
+    let mut c_tls = TcpStream::connect(edge_addr).await.unwrap();
+    c_tls
+        .write_all(
+            b"GET /_edge/tls/allow?domain=allowed.example HTTP/1.1\r\nHost: allowed.example\r\nX-Forwarded-Proto: https\r\nX-Elektrine-Edge-Local-Port: 41234\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let r_tls = String::from_utf8_lossy(&read_raw_http_response(&mut c_tls).await).into_owned();
+    assert!(r_tls.starts_with("HTTP/1.1 403 "), "proxied tls/allow must be 403: {r_tls}");
+
+    // Unauthenticated Caddy-proxied `POST /_edge/unfurl` MUST return 403.
+    let payload = r#"{"url":"http://169.254.169.254/","strip_canary":true}"#;
+    let mut c_unauth = TcpStream::connect(edge_addr).await.unwrap();
+    let unauth_req = format!(
+        "POST /_edge/unfurl HTTP/1.1\r\nHost: edge\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    c_unauth.write_all(unauth_req.as_bytes()).await.unwrap();
+    let r_unauth = parse_http_response(&read_raw_http_response(&mut c_unauth).await).unwrap();
+    assert_eq!(r_unauth.status, 403);
+    assert!(String::from_utf8_lossy(&r_unauth.body).contains("unfurl_forbidden"));
+
+    // Direct loopback `/_edge/unfurl` is rate-limited after 2 requests -> 3rd gets 429.
+    for expected_status in [403u16, 403u16, 429u16] {
+        let mut c = TcpStream::connect(edge_addr).await.unwrap();
+        let req = format!(
+            "POST /_edge/unfurl HTTP/1.1\r\nHost: edge\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let parsed = parse_http_response(&read_raw_http_response(&mut c).await).unwrap();
+        assert_eq!(parsed.status, expected_status);
+    }
+}
+
+#[tokio::test]
+async fn ohttp_rejects_unknown_authority_and_enforces_rate_limiter() {
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = origin_hits.clone();
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = origin_listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_head(&mut sock, 65536, Duration::from_secs(5)).await;
+            let _ = write_http_response(&mut sock, 200, "text/plain", b"UPSTREAM_OK").await;
+        }
+    });
+
+    let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-ohttp-acl", 7, None));
+    let state = EdgeProxyState::new(
+        identity.clone(),
+        Arc::new(RwLock::new(OriginTable::default())),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://127.0.0.1:{origin_port}")),
+    )
+    .with_endpoint_rate_limits(10, 2);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    let send_ohttp = |authority: &str, seed: u8| {
+        let id = identity.clone();
+        let auth = authority.to_string();
+        async move {
+            let bhttp_req = encode_bhttp_request(&BhttpRequest {
+                method: "GET".to_string(),
+                scheme: "https".to_string(),
+                authority: auth,
+                path: "/test".to_string(),
+                headers: vec![],
+                body: Vec::new(),
+            })
+            .unwrap();
+            let (enc_req, client_ctx) =
+                encapsulate_request_deterministic(&id.ohttp_key_config, &[seed; 32], &bhttp_req)
+                    .unwrap();
+            let mut c = TcpStream::connect(edge_addr).await.unwrap();
+            let req = format!(
+                "POST /ohttp HTTP/1.1\r\nHost: edge\r\nContent-Type: message/ohttp-req\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                enc_req.len()
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            c.write_all(&enc_req).await.unwrap();
+            let resp = parse_http_response(&read_raw_http_response(&mut c).await).unwrap();
+            (resp, client_ctx)
+        }
+    };
+
+    // 1. Unknown attacker-controlled authority MUST be rejected (inner 404, 0 hits to upstream).
+    let (outer1, ctx1) = send_ohttp("evil.attacker.example", 0x11).await;
+    assert_eq!(outer1.status, 200);
+    let inner1 = decode_bhttp_response(&decapsulate_response(&ctx1, &outer1.body).unwrap()).unwrap();
+    assert_eq!(inner1.status, 404);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Authority matching default_ohttp_upstream host IS allowed.
+    let (outer2, ctx2) = send_ohttp(&format!("127.0.0.1:{origin_port}"), 0x22).await;
+    assert_eq!(outer2.status, 200);
+    let inner2 = decode_bhttp_response(&decapsulate_response(&ctx2, &outer2.body).unwrap()).unwrap();
+    assert_eq!(inner2.status, 200);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+    // 3. 3rd request exceeds ohttp_rate_limit_per_min=2 -> outer 429 Too Many Requests.
+    let (outer3, _) = send_ohttp(&format!("127.0.0.1:{origin_port}"), 0x33).await;
+    assert_eq!(outer3.status, 429);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn bounded_upstream_response_rejects_oversized_and_stalled_streams() {
+    let oversized = vec![b'A'; 1025];
+    let mut cursor = std::io::Cursor::new(oversized);
+    assert!(
+        read_bounded_upstream_response(&mut cursor, 1024, Duration::from_secs(1))
+            .await
+            .is_err()
+    );
+
+    let exact = vec![b'B'; 1024];
+    let mut ok_cursor = std::io::Cursor::new(exact.clone());
+    let read_back = read_bounded_upstream_response(&mut ok_cursor, 1024, Duration::from_secs(1))
+        .await
+        .expect("exact limit succeeds");
+    assert_eq!(read_back, exact);
+
+    // Stalled upstream hits read timeout instead of hanging indefinitely.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        let (_sock, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    assert!(
+        read_bounded_upstream_response(&mut client, 1024, Duration::from_millis(50))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn nested_two_hop_ohttp_forwards_to_allowlisted_peer_relay_and_rejects_unlisted() {
+    // Mock Hop 2 (/ohttp/relay) that echoes back a fake message/ohttp-res
+    // and verifies zero client identifying headers leaked across hops.
+    let hop2_hits = Arc::new(AtomicUsize::new(0));
+    let hop2_hits_bg = hop2_hits.clone();
+    let hop2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hop2_port = hop2_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = hop2_listener.accept().await {
+            let (head, leftover) =
+                read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            let body = read_bounded_body(&mut sock, &head.headers, leftover, 65536)
+                .await
+                .unwrap();
+            assert_eq!(head.method, "POST");
+            assert_eq!(head.path, "/ohttp/relay");
+            assert!(first_header(&head.headers, "x-forwarded-for").is_none());
+            assert!(first_header(&head.headers, "x-secret-client-leak").is_none());
+            assert_eq!(body, b"INNER_OPAQUE_OHTTP_REQ");
+            hop2_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = write_http_response(
+                &mut sock,
+                200,
+                "message/ohttp-res",
+                b"INNER_OPAQUE_OHTTP_RES",
+            )
+            .await;
+        }
+    });
+
+    let mut table = OriginTable::default();
+    table.insert_ohttp_relay_for_test(
+        "hop2.nodes.elektrine.net",
+        &format!("http://127.0.0.1:{hop2_port}/ohttp/relay"),
+    );
+
+    let hop1_identity = Arc::new(EdgeRuntimeIdentity::generate(
+        "hop1.nodes.elektrine.net",
+        9,
+        None,
+    ));
+    let mut hop1_state = EdgeProxyState::new(
+        hop1_identity.clone(),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    );
+    hop1_state.allow_private_origins = true;
+
+    let hop1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hop1_addr = hop1_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(hop1_listener, hop1_state).await;
+    });
+
+    let send_nested = |target_authority: &str, seed: u8| {
+        let id = hop1_identity.clone();
+        let auth = target_authority.to_string();
+        async move {
+            let bhttp_req = encode_bhttp_request(&BhttpRequest {
+                method: "POST".to_string(),
+                scheme: "https".to_string(),
+                authority: auth,
+                path: "/ohttp/relay".to_string(),
+                headers: vec![
+                    ("content-type".to_string(), "message/ohttp-req".to_string()),
+                    ("x-secret-client-leak".to_string(), "must-strip".to_string()),
+                ],
+                body: b"INNER_OPAQUE_OHTTP_REQ".to_vec(),
+            })
+            .unwrap();
+            let (enc_req, client_ctx) =
+                encapsulate_request_deterministic(&id.ohttp_key_config, &[seed; 32], &bhttp_req)
+                    .unwrap();
+            let mut c = TcpStream::connect(hop1_addr).await.unwrap();
+            let req = format!(
+                "POST /ohttp HTTP/1.1\r\nHost: hop1.nodes.elektrine.net\r\nContent-Type: message/ohttp-req\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                enc_req.len()
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            c.write_all(&enc_req).await.unwrap();
+            let resp = parse_http_response(&read_raw_http_response(&mut c).await).unwrap();
+            (resp, client_ctx)
+        }
+    };
+
+    // 1. Allowlisted peer relay succeeds and strips client headers.
+    let (outer_ok, ctx_ok) = send_nested("hop2.nodes.elektrine.net", 0x41).await;
+    assert_eq!(outer_ok.status, 200);
+    let inner_ok =
+        decode_bhttp_response(&decapsulate_response(&ctx_ok, &outer_ok.body).unwrap()).unwrap();
+    assert_eq!(inner_ok.status, 200);
+    assert_eq!(inner_ok.body, b"INNER_OPAQUE_OHTTP_RES");
+    assert_eq!(hop2_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Unlisted relay authority is strictly rejected (403) with 0 outbound hits.
+    let (outer_bad, ctx_bad) = send_nested("evil.attacker.example", 0x42).await;
+    assert_eq!(outer_bad.status, 200);
+    let inner_bad =
+        decode_bhttp_response(&decapsulate_response(&ctx_bad, &outer_bad.body).unwrap())
+            .unwrap();
+    assert_eq!(inner_bad.status, 403);
+    assert_eq!(hop2_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Self-looping to own hostname is strictly rejected (403).
+    let (outer_self, ctx_self) = send_nested("hop1.nodes.elektrine.net", 0x43).await;
+    assert_eq!(outer_self.status, 200);
+    let inner_self =
+        decode_bhttp_response(&decapsulate_response(&ctx_self, &outer_self.body).unwrap())
+            .unwrap();
+    assert_eq!(inner_self.status, 403);
+}
+
+#[test]
+fn transient_accept_errors_do_not_crash_edge_listeners() {
+    assert_eq!(
+        classify_accept_error(&std::io::Error::from(std::io::ErrorKind::ConnectionAborted)),
+        AcceptErrorAction::RetryImmediate
+    );
+    assert_eq!(
+        classify_accept_error(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        AcceptErrorAction::RetryImmediate
+    );
+    assert_eq!(
+        classify_accept_error(&std::io::Error::from(std::io::ErrorKind::Interrupted)),
+        AcceptErrorAction::RetryImmediate
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::EMFILE)),
+            AcceptErrorAction::RetryWithBackoff
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::ENFILE)),
+            AcceptErrorAction::RetryWithBackoff
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::ENOBUFS)),
+            AcceptErrorAction::RetryWithBackoff
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::EPROTO)),
+            AcceptErrorAction::RetryImmediate
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::EPERM)),
+            AcceptErrorAction::RetryImmediate
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::EBADF)),
+            AcceptErrorAction::Fatal
+        );
+    }
+}
+
+#[tokio::test]
+async fn forward_http_times_out_on_stalled_tls_handshake() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hold_server = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let tls = build_tls_connector();
+    let started = std::time::Instant::now();
+    let res = forward_http_with_timeouts(
+        &tls,
+        &format!("https://127.0.0.1:{}", addr.port()),
+        "POST",
+        "/_edge/site/v1/heartbeat",
+        "elektrine.com",
+        &[],
+        b"{}",
+        Duration::from_millis(80),
+        Duration::from_millis(80),
+    )
+    .await;
+    assert!(res.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "stalled TLS handshake should fail promptly, took {:?}",
+        started.elapsed()
+    );
+    hold_server.abort();
+}
+
+#[test]
+fn decode_chunked_body_rejects_usize_max_overflow_and_bad_hex() {
+    assert!(decode_chunked_body(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n").is_err());
+    assert!(decode_chunked_body(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
+    assert!(decode_chunked_body(b"5\r\nhelloXX0\r\n\r\n").is_err());
+    assert_eq!(decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), b"hello");
+}
+
+#[test]
+fn h8_framing_and_connection_nomination_hardening() {
+    // Connection header must never nominate Content-Length, Transfer-Encoding, or Host.
+    let nominated = connection_nominated_headers(&[(
+        "Connection".to_string(),
+        "keep-alive, Content-Length, Transfer-Encoding, Host, X-Custom-Hop".to_string(),
+    )]);
+    assert_eq!(nominated, vec!["x-custom-hop".to_string()]);
+
+    // Reject non-chunked TE + CL smuggling, duplicate TE, and signed CL.
+    assert!(inspect_body_framing(&[
+        ("Transfer-Encoding".to_string(), "gzip".to_string()),
+        ("Content-Length".to_string(), "5".to_string()),
+    ])
+    .is_err());
+    assert!(inspect_body_framing(&[
+        ("Transfer-Encoding".to_string(), "chunked".to_string()),
+        ("Transfer-Encoding".to_string(), "chunked".to_string()),
+    ])
+    .is_err());
+    assert!(inspect_body_framing(&[(
+        "Transfer-Encoding".to_string(),
+        "gzip, chunked".to_string(),
+    )])
+    .is_err());
+    assert!(inspect_body_framing(&[(
+        "Content-Length".to_string(),
+        "+10".to_string(),
+    )])
+    .is_err());
+    assert_eq!(
+        inspect_body_framing(&[(
+            "Transfer-Encoding".to_string(),
+            "chunked".to_string(),
+        )]),
+        Ok(BodyFraming::Chunked)
+    );
+}
+
+#[tokio::test]
+async fn h9_ohttp_scrubs_headers_blocks_blind_l4_and_enforces_atomine_gate() {
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = origin_listener.accept().await.unwrap();
+        let (head, leftover) =
+            read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                .await
+                .unwrap();
+        let _ = read_bounded_body(&mut sock, &head.headers, leftover, 65536)
+            .await
+            .unwrap();
+        assert!(!head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-original-url")));
+        assert!(!head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for")));
+        assert_eq!(first_header(&head.headers, "x-forwarded-proto"), Some("https"));
+        assert_eq!(first_header(&head.headers, "x-elektrine-edge-proxy"), Some("1"));
+        assert_eq!(first_header(&head.headers, "host"), Some("sub.wild.test"));
+        let _ = write_http_response(&mut sock, 200, "text/plain", b"scrubbed-ok").await;
+    });
+
+    let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-ohttp-sec", 5, None));
+    let mut table_inner = OriginTable::default();
+    let mut blind = public_origin("blind.test", origin_addr.port());
+    blind.mode = "blind_l4".to_string();
+    table_inner.insert_for_test(blind);
+
+    let mut gated = public_origin("gated.test", origin_addr.port());
+    gated.atomine_gate = true;
+    table_inner.insert_for_test(gated);
+
+    let mut wild = public_origin("*.wild.test", origin_addr.port());
+    wild.origin_host_header = Some("*.wild.test".to_string());
+    table_inner.insert_for_test(wild);
+
+    let state = EdgeProxyState::new(
+        identity.clone(),
+        Arc::new(RwLock::new(table_inner)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(true, Arc::new(AtomineEdgeGate::generate(4)));
+
+    let send_ohttp = |req: BhttpRequest, sk: [u8; 32]| {
+        let identity = identity.clone();
+        let state = state.clone();
+        async move {
+            let raw = encode_bhttp_request(&req).unwrap();
+            let (enc, ctx) =
+                encapsulate_request_deterministic(&identity.ohttp_key_config, &sk, &raw)
+                    .unwrap();
+            let (status, _, body) = handle_ohttp_request(&state, "src-tok", &enc).await;
+            assert_eq!(status, 200);
+            let dec = decapsulate_response(&ctx, &body).unwrap();
+            decode_bhttp_response(&dec).unwrap()
+        }
+    };
+
+    // 1. blind_l4 rejected with 421
+    let r_blind = send_ohttp(
+        BhttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            authority: "blind.test".into(),
+            path: "/".into(),
+            headers: vec![],
+            body: vec![],
+        },
+        [0x11; 32],
+    )
+    .await;
+    assert_eq!(r_blind.status, 421);
+
+    // 2. atomine_gate enforced on unauthenticated OHTTP
+    let r_gated = send_ohttp(
+        BhttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            authority: "gated.test".into(),
+            path: "/private".into(),
+            headers: vec![],
+            body: vec![],
+        },
+        [0x22; 32],
+    )
+    .await;
+    assert_eq!(r_gated.status, 403);
+
+    // 3. wildcard origin_host_header guarded & untrusted headers scrubbed
+    let r_wild = send_ohttp(
+        BhttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            authority: "sub.wild.test".into(),
+            path: "/ok".into(),
+            headers: vec![
+                ("X-Original-URL".into(), "/admin".into()),
+                ("X-Forwarded-For".into(), "1.2.3.4".into()),
+            ],
+            body: vec![],
+        },
+        [0x33; 32],
+    )
+    .await;
+    assert_eq!(r_wild.status, 200);
+    assert_eq!(r_wild.body, b"scrubbed-ok");
+}
+
+#[tokio::test]
+async fn m12_cache_buffer_overflow_flushes_already_buffered_bytes_intact() {
+    let payload_len = MAX_CACHE_ENTRY_BYTES + 65_536;
+    let expected_body: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+    let origin_body = expected_body.clone();
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = origin_listener.accept().await.unwrap();
+        let _ = read_http_head(&mut sock, 65536, Duration::from_secs(5))
+            .await
+            .unwrap();
+        // Omit Content-Length so proxy attempts to buffer for cache and hits overflow mid-stream.
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n";
+        sock.write_all(head.as_bytes()).await.unwrap();
+        sock.write_all(&origin_body).await.unwrap();
+        sock.flush().await.unwrap();
+    });
+
+    let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-cache-ovf", 6, None));
+    let mut table_inner = OriginTable::default();
+    table_inner.insert_for_test(public_origin("big.test", origin_addr.port()));
+    table_inner.insert_rule_for_test(EdgeRuleEntry {
+        id: 1,
+        zone_id: 1,
+        zone_domain: "big.test".to_string(),
+        name: "cache-big".to_string(),
+        priority: 1,
+        match_cfg: RuleMatch::default(),
+        action: serde_json::json!({ "type": "cache", "ttl_seconds": 60 }),
+    });
+
+    let state = EdgeProxyState::new(
+        identity,
+        Arc::new(RwLock::new(table_inner)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_cache(true, DEFAULT_CACHE_MAX_BYTES)
+    .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)));
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    let mut client = TcpStream::connect(edge_addr).await.unwrap();
+    client
+        .write_all(b"GET /huge HTTP/1.1\r\nHost: big.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let raw_resp = read_raw_http_response(&mut client).await;
+    let parsed = parse_http_response(&raw_resp).unwrap();
+    assert_eq!(parsed.status, 200);
+    assert_eq!(parsed.body.len(), expected_body.len());
+    assert_eq!(parsed.body, expected_body);
+}
+
+#[test]
+fn platform_proxy_strips_browser_fingerprinting_headers_while_customer_sites_keep_them() {
+    let headers = vec![
+        ("User-Agent".to_string(), "Mozilla/5.0 SecretBrowser".to_string()),
+        ("Accept-Language".to_string(), "fr-FR,fr;q=0.9".to_string()),
+        ("Sec-CH-UA".to_string(), "\"Chromium\";v=\"131\"".to_string()),
+        ("Sec-CH-UA-Platform".to_string(), "\"Linux\"".to_string()),
+        ("X-Forwarded-For".to_string(), "203.0.113.10".to_string()),
+        ("Accept".to_string(), "application/json".to_string()),
+        ("Authorization".to_string(), "Bearer tok".to_string()),
+    ];
+
+    let platform = build_upstream_request_head(
+        "GET",
+        "/api/me",
+        "elektrine.com",
+        &headers,
+        &[],
+        true,
+        true,
+        false,
+        None,
+        None,
+    );
+    let lower_platform = platform.to_ascii_lowercase();
+    assert!(!lower_platform.contains("user-agent:"));
+    assert!(!lower_platform.contains("accept-language:"));
+    assert!(!lower_platform.contains("sec-ch-ua:"));
+    assert!(!lower_platform.contains("sec-ch-ua-platform:"));
+    assert!(!lower_platform.contains("x-forwarded-for:"));
+    assert!(lower_platform.contains("accept: application/json"));
+    assert!(lower_platform.contains("authorization: bearer tok"));
+
+    let customer = build_upstream_request_head(
+        "GET",
+        "/",
+        "customer.example",
+        &headers,
+        &[],
+        true,
+        false,
+        false,
+        None,
+        None,
+    );
+    let lower_customer = customer.to_ascii_lowercase();
+    assert!(lower_customer.contains("user-agent: mozilla/5.0 secretbrowser"));
+    assert!(lower_customer.contains("accept-language: fr-fr,fr;q=0.9"));
+    assert!(!lower_customer.contains("x-forwarded-for:"));
+}
+
+#[test]
+fn authenticated_origin_pull_signs_header_and_strips_spoofed_client_header() {
+    let auth_val = sign_origin_auth_header(
+        "super-secret-origin-key",
+        "POST",
+        "/webhook?ok=1",
+        "shop.example.com",
+        1_700_000_000,
+    );
+    assert!(auth_val.starts_with("v1=1700000000."));
+    assert_eq!(auth_val.len(), "v1=1700000000.".len() + 64);
+
+    let headers = vec![
+        (
+            "X-Elektrine-Origin-Auth".to_string(),
+            "v1=9999999999.forged".to_string(),
+        ),
+        ("Accept".to_string(), "application/json".to_string()),
+    ];
+    let head = build_upstream_request_head(
+        "POST",
+        "/webhook?ok=1",
+        "shop.example.com",
+        &headers,
+        &[],
+        true,
+        false,
+        false,
+        None,
+        Some(&auth_val),
+    );
+    assert!(!head.contains("forged"));
+    assert!(head.contains(&format!("X-Elektrine-Origin-Auth: {auth_val}\r\n")));
+}
+
+#[tokio::test]
+async fn failover_to_backup_origin_on_connect_error_and_503_and_emits_alt_svc() {
+    // Guaranteed closed port for primary.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = closed.local_addr().unwrap().port();
+    drop(closed);
+
+    // Backup origin responds 200 and asserts X-Elektrine-Origin-Auth is present.
+    let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_port = backup.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = backup.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let has_auth = req.to_ascii_lowercase().contains("x-elektrine-origin-auth: v1=");
+            let body = if has_auth { "BACKUP_AUTH_OK" } else { "NO_AUTH" };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // Flaky primary returns 503.
+    let primary_503 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_503_port = primary_503.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = primary_503.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDOWN";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut table = OriginTable::default();
+    table.insert_for_test(OriginEntry {
+        host: "dead-primary.test".to_string(),
+        origin_type: "public".to_string(),
+        origin_scheme: Some("http".to_string()),
+        origin_host: Some("127.0.0.1".to_string()),
+        origin_port: Some(dead_port),
+        origin_host_header: Some("dead-primary.test".to_string()),
+        atomine_gate: false,
+        origin_auth_secret: Some("origin-hmac-key".to_string()),
+        backup_origin_urls: vec![format!("http://127.0.0.1:{backup_port}")],
+        ..OriginEntry::default()
+    });
+    table.insert_for_test(OriginEntry {
+        host: "err-primary.test".to_string(),
+        origin_type: "public".to_string(),
+        origin_scheme: Some("http".to_string()),
+        origin_host: Some("127.0.0.1".to_string()),
+        origin_port: Some(primary_503_port),
+        origin_host_header: Some("err-primary.test".to_string()),
+        atomine_gate: false,
+        origin_auth_secret: Some("origin-hmac-key".to_string()),
+        backup_origin_urls: vec![format!("http://127.0.0.1:{backup_port}")],
+        ..OriginEntry::default()
+    });
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-failover", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // 1) Dead primary connects to backup + sends Origin Auth + emits Alt-Svc.
+    let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+    c1.write_all(b"GET /ok HTTP/1.1\r\nHost: dead-primary.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let raw1 = read_raw_http_response(&mut c1).await;
+    let parsed1 = parse_http_response(&raw1).unwrap();
+    assert_eq!(parsed1.status, 200);
+    assert_eq!(parsed1.body, b"BACKUP_AUTH_OK");
+    assert!(
+        parsed1
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("alt-svc") && v.contains("h3=\":443\""))
+    );
+
+    // 2) 503 primary fails over on idempotent GET.
+    let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+    c2.write_all(b"GET /ok HTTP/1.1\r\nHost: err-primary.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let raw2 = read_raw_http_response(&mut c2).await;
+    let parsed2 = parse_http_response(&raw2).unwrap();
+    assert_eq!(parsed2.status, 200);
+    assert_eq!(parsed2.body, b"BACKUP_AUTH_OK");
+
+    // 3) 503 primary does NOT retry non-idempotent POST.
+    let mut c3 = TcpStream::connect(edge_addr).await.unwrap();
+    c3.write_all(
+        b"POST /submit HTTP/1.1\r\nHost: err-primary.test\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+    )
+    .await
+    .unwrap();
+    let raw3 = read_raw_http_response(&mut c3).await;
+    let parsed3 = parse_http_response(&raw3).unwrap();
+    assert_eq!(parsed3.status, 503);
+}
+
+#[tokio::test]
+async fn serves_stale_if_error_and_custom_error_pages_when_origin_fails() {
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = closed.local_addr().unwrap().port();
+    drop(closed);
+
+    let mut custom_pages = std::collections::HashMap::new();
+    custom_pages.insert(
+        "502".to_string(),
+        "<h1>Custom 502 Maintenance</h1>".to_string(),
+    );
+
+    let mut table = OriginTable::default();
+    table.insert_for_test(OriginEntry {
+        host: "stale.test".to_string(),
+        origin_type: "public".to_string(),
+        origin_scheme: Some("http".to_string()),
+        origin_host: Some("127.0.0.1".to_string()),
+        origin_port: Some(dead_port),
+        origin_host_header: Some("stale.test".to_string()),
+        atomine_gate: false,
+        cache_epoch: 7,
+        stale_if_error_seconds: 3600,
+        custom_error_pages: custom_pages,
+        ..OriginEntry::default()
+    });
+    table.insert_rule_for_test(EdgeRuleEntry {
+        id: 10,
+        zone_id: 1,
+        zone_domain: "stale.test".to_string(),
+        name: "cache-all".to_string(),
+        priority: 1,
+        match_cfg: RuleMatch::default(),
+        action: serde_json::json!({"type": "cache", "ttl_seconds": 60}),
+    });
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-stale", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true);
+
+    // Pre-seed an expired cache entry for /cached at epoch 7 with stale window active.
+    let stale_key = EdgeResponseCache::build_key_with_epoch("stale.test", "/cached", &[], 7);
+    state.cache.put_with_stale(
+        stale_key,
+        200,
+        "OK".to_string(),
+        vec![("Content-Type".to_string(), "text/plain".to_string())],
+        b"ALWAYS_ONLINE_BODY".to_vec(),
+        0,
+        3600,
+    );
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // 1) /cached serves stale entry with X-Elektrine-Cache: STALE and Warning: 110.
+    let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+    c1.write_all(b"GET /cached HTTP/1.1\r\nHost: stale.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let raw1 = read_raw_http_response(&mut c1).await;
+    let parsed1 = parse_http_response(&raw1).unwrap();
+    assert_eq!(parsed1.status, 200);
+    assert_eq!(parsed1.body, b"ALWAYS_ONLINE_BODY");
+    assert!(parsed1
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("x-elektrine-cache") && v == "STALE"));
+    assert!(parsed1
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("warning") && v.contains("110")));
+
+    // 2) /uncached serves custom 502 HTML page.
+    let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+    c2.write_all(b"GET /uncached HTTP/1.1\r\nHost: stale.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let raw2 = read_raw_http_response(&mut c2).await;
+    let parsed2 = parse_http_response(&raw2).unwrap();
+    assert_eq!(parsed2.status, 502);
+    assert_eq!(parsed2.body, b"<h1>Custom 502 Maintenance</h1>");
+    assert!(parsed2
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("text/html")));
+}
+
+#[tokio::test]
+async fn customer_origins_do_not_inherit_platform_exempts_and_honor_feeds_rules_and_exempt_rl() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = origin.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nORIGIN_OK";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut table = OriginTable::default();
+    table.insert_for_test(OriginEntry {
+        host: "sigkill.test".to_string(),
+        origin_type: "public".to_string(),
+        origin_scheme: Some("http".to_string()),
+        origin_host: Some("127.0.0.1".to_string()),
+        origin_port: Some(origin_port),
+        origin_host_header: Some("sigkill.test".to_string()),
+        atomine_gate: true,
+        atomine_exempt_prefixes: vec!["/webhooks/".to_string()],
+        ..OriginEntry::default()
+    });
+    table.insert_rule_for_test(EdgeRuleEntry {
+        id: 50,
+        zone_id: 1,
+        zone_domain: "sigkill.test".to_string(),
+        name: "bypass-posts-json".to_string(),
+        priority: 1,
+        match_cfg: RuleMatch {
+            path_prefix: Some("/posts.json".to_string()),
+            ..Default::default()
+        },
+        action: serde_json::json!({"type": "bypass_atomine"}),
+    });
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-exempt", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_exempt_rate_limit_per_min(2);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // 1) Customer site does NOT inherit Elektrine's /api/ or /jmap/ exemptions: challenged by PoW.
+    let mut c_api = TcpStream::connect(edge_addr).await.unwrap();
+    c_api
+        .write_all(b"GET /api/secret HTTP/1.1\r\nHost: sigkill.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let api_resp = String::from_utf8_lossy(&read_raw_http_response(&mut c_api).await).into_owned();
+    assert!(api_resp.contains("name=\"challenge\""), "customer /api/ must be challenged: {api_resp}");
+
+    // 2) Universal feed /atom.xml passes through behind Atomine Gate (e.g. sigkill.is/atom.xml).
+    let mut c_feed = TcpStream::connect(edge_addr).await.unwrap();
+    c_feed
+        .write_all(b"GET /atom.xml HTTP/1.1\r\nHost: sigkill.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let feed_resp = parse_http_response(&read_raw_http_response(&mut c_feed).await).unwrap();
+    assert_eq!(feed_resp.status, 200);
+    assert_eq!(feed_resp.body, b"ORIGIN_OK");
+
+    // 3) Configured bypass_atomine Edge Rule allows /posts.json without PoW.
+    let mut c_rule = TcpStream::connect(edge_addr).await.unwrap();
+    c_rule
+        .write_all(b"GET /posts.json HTTP/1.1\r\nHost: sigkill.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let rule_resp = parse_http_response(&read_raw_http_response(&mut c_rule).await).unwrap();
+    assert_eq!(rule_resp.status, 200);
+    assert_eq!(rule_resp.body, b"ORIGIN_OK");
+
+    // 4) 3rd dynamic exempt request in the same minute hits built-in exempt_rate_limit_per_min (2) -> 429 at edge!
+    let mut c_rl = TcpStream::connect(edge_addr).await.unwrap();
+    c_rl.write_all(b"GET /webhooks/hook HTTP/1.1\r\nHost: sigkill.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let rl_resp = parse_http_response(&read_raw_http_response(&mut c_rl).await).unwrap();
+    assert_eq!(rl_resp.status, 429);
+}
+
+#[tokio::test]
+async fn atomine_edge_gate_serves_head_only_link_previews_and_blocks_body_scraping() {
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let origin_hits_srv = origin_hits.clone();
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = origin_listener.accept().await else {
+                break;
+            };
+            origin_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 4096];
+            let n = s.read(&mut req_buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            if first_line.starts_with("GET /post/hello ") {
+                let html = concat!(
+                    "<!doctype html><html><head>",
+                    "<title>Hello Post</title>",
+                    "<meta property=\"og:title\" content=\"Hello Post\">",
+                    "<meta property=\"og:description\" content=\"Shared from Elektrine\">",
+                    "<meta property=\"og:image\" content=\"https://elektrine.test/og.png\">",
+                    "<meta name=\"csrf-token\" content=\"do-not-leak\">",
+                    "</head><body><main>FULL_BODY_SHOULD_NOT_LEAK</main></body></html>"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: _sess=secret; HttpOnly\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            } else if first_line.starts_with("GET /og.png ") {
+                let png = b"\x89PNG\r\n\x1a\nFAKEPNG";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nSet-Cookie: _sess=secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    png.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(png).await;
+            } else if first_line.starts_with("GET /secret.json ") {
+                let body = br#"{"secret":"never-leak"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            } else {
+                let _ = s
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
+                    .await;
+            }
+        }
+    });
+
+    let mut table = OriginTable::default();
+    table.insert_for_test(OriginEntry {
+        host: "elektrine.test".to_string(),
+        origin_type: "platform".to_string(),
+        atomine_gate: true,
+        ..OriginEntry::default()
+    });
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-preview-test", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://{origin_addr}")),
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_cache(true, 1024 * 1024);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // 1) Normal browser gets Atomine PoW challenge ("Security Check").
+    let mut c_browser = TcpStream::connect(edge_addr).await.unwrap();
+    c_browser
+        .write_all(b"GET /post/hello HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: Mozilla/5.0 Firefox/135.0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let browser_raw = String::from_utf8_lossy(&read_raw_http_response(&mut c_browser).await).into_owned();
+    assert!(browser_raw.contains("name=\"challenge\""), "browser must be challenged");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    // 2) Discordbot gets <head>-only OpenGraph HTML (no body, no csrf-token, no Set-Cookie).
+    let mut c_discord = TcpStream::connect(edge_addr).await.unwrap();
+    c_discord
+        .write_all(b"GET /post/hello HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let discord_raw = read_raw_http_response(&mut c_discord).await;
+    let discord_str = String::from_utf8_lossy(&discord_raw);
+    assert!(discord_str.starts_with("HTTP/1.1 200 OK"), "{discord_str}");
+    assert!(discord_str.contains("og:title\" content=\"Hello Post\""));
+    assert!(discord_str.contains("og:description\" content=\"Shared from Elektrine\""));
+    assert!(discord_str.contains("X-Elektrine-Link-Preview: head-only"));
+    assert!(!discord_str.contains("FULL_BODY_SHOULD_NOT_LEAK"));
+    assert!(!discord_str.contains("do-not-leak"));
+    assert!(!discord_str.to_ascii_lowercase().contains("set-cookie"));
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+    // 3) Second preview fetch (Mastodon) serves straight from edge RAM cache (origin hits unchanged).
+    let mut c_masto = TcpStream::connect(edge_addr).await.unwrap();
+    c_masto
+        .write_all(b"GET /post/hello HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: http.rb/5.2.0 (Mastodon/4.3.0; +https://mastodon.social/)\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let masto_str = String::from_utf8_lossy(&read_raw_http_response(&mut c_masto).await).into_owned();
+    assert!(masto_str.contains("X-Elektrine-Cache: HIT"), "{masto_str}");
+    assert!(masto_str.contains("og:title\" content=\"Hello Post\""));
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+    // 4) Preview bot fetching og:image gets raw PNG without Set-Cookie.
+    let mut c_img = TcpStream::connect(edge_addr).await.unwrap();
+    c_img
+        .write_all(b"GET /og.png HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: facebookexternalhit/1.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let img_resp = parse_http_response(&read_raw_http_response(&mut c_img).await).unwrap();
+    assert_eq!(img_resp.status, 200);
+    assert_eq!(img_resp.body, b"\x89PNG\r\n\x1a\nFAKEPNG");
+
+    // 5) Preview UA requesting JSON endpoint gets 403 without leaking JSON body.
+    let mut c_json = TcpStream::connect(edge_addr).await.unwrap();
+    c_json
+        .write_all(b"GET /secret.json HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: Discordbot/2.0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let json_resp = parse_http_response(&read_raw_http_response(&mut c_json).await).unwrap();
+    assert_eq!(json_resp.status, 403);
+    assert!(!String::from_utf8_lossy(&json_resp.body).contains("never-leak"));
+
+    // 6) Preview UA carrying a Cookie header is NOT exempt and gets challenged.
+    let mut c_cookie = TcpStream::connect(edge_addr).await.unwrap();
+    c_cookie
+        .write_all(b"GET /post/hello HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: Discordbot/2.0\r\nCookie: _sess=1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let cookie_str = String::from_utf8_lossy(&read_raw_http_response(&mut c_cookie).await).into_owned();
+    assert!(cookie_str.contains("name=\"challenge\""));
+}
