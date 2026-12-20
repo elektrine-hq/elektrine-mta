@@ -175,7 +175,7 @@ fn run() -> Result<(), (u8, String)> {
                     return Err((
                         1,
                         format!(
-                            "--wrap-key-env is disallowed for domain '{}' (only caddy-cache and node-apps-state support upgrade-wrap binding)",
+                            "--wrap-key-env is disallowed for domain '{}' (secrets must remain measurement-bound)",
                             domain.as_str()
                         ),
                     ));

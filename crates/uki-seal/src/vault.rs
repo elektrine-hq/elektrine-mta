@@ -98,14 +98,19 @@ impl VaultDomain {
     }
 
     pub fn allows_upgrade_wrap_binding(self) -> bool {
-        matches!(self, Self::CaddyCache | Self::NodeAppsState)
+        matches!(
+            self,
+            Self::CaddyCache | Self::NodeAppsState | Self::MtaState | Self::KtWitnessState
+        )
     }
 
     pub fn wrap_key_env_var(self) -> Option<&'static str> {
         match self {
             Self::CaddyCache => Some("EDGE_CADDY_CACHE_WRAP_KEY"),
             Self::NodeAppsState => Some("NODE_APPS_STATE_WRAP_KEY"),
-            Self::Secrets | Self::KtWitnessState | Self::MtaState => None,
+            Self::MtaState => Some("ELEKTRINE_STATE_SEAL_KEY_HEX"),
+            Self::KtWitnessState => Some("KT_WITNESS_STATE_WRAP_KEY"),
+            Self::Secrets => None,
         }
     }
 
@@ -276,7 +281,9 @@ pub fn derive_wrapped_hardware_sealing_key(
 
 /// Loads the domain-specific per-host upgrade-wrap secret directly from a
 /// sealed runtime env file (`EDGE_CADDY_CACHE_WRAP_KEY` for `caddy-cache`,
-/// `NODE_APPS_STATE_WRAP_KEY` for `node-apps-state`) without passing secret
+/// `NODE_APPS_STATE_WRAP_KEY` for `node-apps-state`,
+/// `ELEKTRINE_STATE_SEAL_KEY_HEX` for `mta-state`,
+/// `KT_WITNESS_STATE_WRAP_KEY` for `kt-witness-state`) without passing secret
 /// material through argv or shell variables. Never falls back to control-plane
 /// bearer tokens (`EDGE_SITE_TOKEN` or `NODE_API_KEY`).
 pub fn load_optional_wrap_secret_from_env_file(
@@ -1598,7 +1605,65 @@ mod tests {
             .is_err()
         );
 
-        // Secrets, KtWitnessState, and MtaState MUST refuse upgrade-wrap binding on encrypt and decrypt.
+        // MtaState and KtWitnessState also support upgrade-wrap binding when a
+        // dedicated wrap secret is provisioned in their sealed env files.
+        let mta_payload = VaultPayload {
+            version: VAULT_VERSION,
+            files: vec![VaultFile {
+                path: "run/elektrine/mta-state/mx-tls.enc".to_string(),
+                mode: 0o600,
+                data_b64: BASE64.encode(b"sealed-enclave-mx-tls"),
+            }],
+            raw_seq: None,
+        };
+        let mta_blob = encrypt_payload_with_key_domain_seq_and_binding(
+            &mta_payload,
+            &wrapped_old,
+            VaultDomain::MtaState,
+            Some(3),
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+        )
+        .unwrap();
+        let mta_unsealed = decrypt_payload_with_key_domain_seq_and_binding(
+            &mta_blob,
+            &wrapped_new,
+            VaultDomain::MtaState,
+            Some(3),
+            true,
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+        )
+        .unwrap();
+        assert_eq!(mta_unsealed.files.len(), 1);
+
+        let kt_payload = VaultPayload {
+            version: VAULT_VERSION,
+            files: vec![VaultFile {
+                path: "var/lib/kt-witness/state.json".to_string(),
+                mode: 0o600,
+                data_b64: BASE64.encode(b"{\"tree_size\":42}"),
+            }],
+            raw_seq: None,
+        };
+        let kt_blob = encrypt_payload_with_key_domain_seq_and_binding(
+            &kt_payload,
+            &wrapped_old,
+            VaultDomain::KtWitnessState,
+            Some(4),
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+        )
+        .unwrap();
+        let kt_unsealed = decrypt_payload_with_key_domain_seq_and_binding(
+            &kt_blob,
+            &wrapped_new,
+            VaultDomain::KtWitnessState,
+            Some(4),
+            true,
+            BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP,
+        )
+        .unwrap();
+        assert_eq!(kt_unsealed.files.len(), 1);
+
+        // Secrets MUST ALWAYS refuse upgrade-wrap binding on encrypt and decrypt.
         let secret_payload = VaultPayload {
             version: VAULT_VERSION,
             files: vec![VaultFile {
