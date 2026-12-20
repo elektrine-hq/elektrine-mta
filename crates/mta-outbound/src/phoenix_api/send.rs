@@ -1,0 +1,651 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{Ordering, compiler_fence};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use data_encoding::BASE64;
+use elektrine_core::{
+    OUTBOUND_XWING_SEAL_KEY_ALG, OutboundEphemeralSealKey, OutboundSealedRecipientBytes,
+    OutboundXWingSealedRecipientBytes, XWING_CIPHERTEXT_LEN, zeroize_with_fence,
+};
+use serde_json::Value as JsonValue;
+use zeroize::Zeroizing;
+
+use crate::tls_dane::DispatcherError;
+
+use super::{
+    DEFAULT_STEALTH_WINDOW_MS, DOMAIN_DELIVERY_DEADLINE, DeferredItemMeta, EncryptedDeferredMime,
+    HttpRamDeferralRing, MAX_RECIPIENTS_PER_REQUEST, PhoenixOutboundServer, SendApiRequest,
+    build_structured_mime_with_date_override, collect_unique_recipients,
+    compute_stealth_release_plan, decode_fixed_b64, extract_angle_or_bare_email,
+    extract_email_domain, extract_header_value, format_post_hold_quantized_utc_date,
+    format_quantized_utc_date_secs, format_sanitized_delivery_warning, generate_msg_id,
+    normalize_crlf_in_ram, replace_or_insert_date_header_in_ram,
+    strip_dkim_signatures_for_domain_in_ram, strip_jpeg_exif_in_raw_mime_parts,
+    strip_privacy_leaking_client_headers_in_ram,
+};
+
+pub const MAX_OUTBOUND_MIN_DELAY_MS: u64 = 300_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendDispatchOutcome {
+    Delivered {
+        message_id: String,
+        content_sha256: Option<String>,
+    },
+    DeferredInRam {
+        message_id: String,
+        content_sha256: Option<String>,
+        stealth_window_ms: Option<u64>,
+    },
+}
+
+#[derive(Debug)]
+pub enum SendHttpError {
+    KeyRotated410,
+    Status(u16, String),
+}
+
+pub(crate) fn unseal_sealed_envelope_json_with_key(
+    seal_key: &OutboundEphemeralSealKey,
+    env_val: &JsonValue,
+) -> Result<Zeroizing<Vec<u8>>, SendHttpError> {
+    let obj = env_val.as_object().ok_or_else(|| {
+        SendHttpError::Status(400, "sealed_envelope must be a JSON object".into())
+    })?;
+    let version = obj.get("version").and_then(JsonValue::as_u64).unwrap_or(0);
+    let algorithm = obj
+        .get("algorithm")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let is_xwing_v2 = version == 2 && algorithm == OUTBOUND_XWING_SEAL_KEY_ALG;
+    let is_x25519_v1 = version == 1 && algorithm == "X25519-XChaCha20-Poly1305";
+    if !is_xwing_v2 && !is_x25519_v1 {
+        return Err(SendHttpError::Status(
+            400,
+            "unsupported sealed_envelope version or algorithm".into(),
+        ));
+    }
+
+    let recipients = obj
+        .get("recipients")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| {
+            SendHttpError::Status(400, "sealed_envelope missing recipients array".into())
+        })?;
+
+    let matching = recipients.iter().find(|r| {
+        r.get("key_id")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|kid| kid == seal_key.key_id())
+    });
+    let Some(rcpt_entry) = matching else {
+        return Err(SendHttpError::KeyRotated410);
+    };
+
+    let wrap_nonce = decode_fixed_b64::<24>(rcpt_entry, "nonce")?;
+    let wrap_ct = decode_fixed_b64::<32>(rcpt_entry, "ciphertext")?;
+    let wrap_tag = decode_fixed_b64::<16>(rcpt_entry, "tag")?;
+
+    let payload_nonce = decode_fixed_b64::<24>(env_val, "payload_nonce")?;
+    let payload_ct_str = obj
+        .get("ciphertext")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| SendHttpError::Status(400, "sealed_envelope missing ciphertext".into()))?;
+    let payload_ct = BASE64
+        .decode(payload_ct_str.trim().as_bytes())
+        .map_err(|_| {
+            SendHttpError::Status(400, "invalid base64 sealed_envelope ciphertext".into())
+        })?;
+    let payload_tag = decode_fixed_b64::<16>(env_val, "tag")?;
+
+    if is_xwing_v2 {
+        let ct_xwing = decode_fixed_b64::<XWING_CIPHERTEXT_LEN>(rcpt_entry, "ct_xwing")?;
+        let rcpt_bytes = OutboundXWingSealedRecipientBytes {
+            key_id: seal_key.key_id().to_string(),
+            ct_xwing,
+            nonce: wrap_nonce,
+            ciphertext: wrap_ct,
+            tag: wrap_tag,
+        };
+        seal_key
+            .unseal_xwing_payload(&rcpt_bytes, &payload_nonce, &payload_ct, &payload_tag)
+            .map_err(|e| {
+                SendHttpError::Status(400, format!("sealed_envelope decryption failed: {e}"))
+            })
+    } else {
+        let epk = decode_fixed_b64::<32>(rcpt_entry, "epk_x25519")?;
+        let rcpt_bytes = OutboundSealedRecipientBytes {
+            key_id: seal_key.key_id().to_string(),
+            epk_x25519: epk,
+            nonce: wrap_nonce,
+            ciphertext: wrap_ct,
+            tag: wrap_tag,
+        };
+
+        seal_key
+            .unseal_payload(&rcpt_bytes, &payload_nonce, &payload_ct, &payload_tag)
+            .map_err(|e| {
+                SendHttpError::Status(400, format!("sealed_envelope decryption failed: {e}"))
+            })
+    }
+}
+
+impl PhoenixOutboundServer {
+    pub async fn handle_send_or_sealed_request(
+        &self,
+        body_bytes: Zeroizing<Vec<u8>>,
+    ) -> Result<SendDispatchOutcome, SendHttpError> {
+        self.handle_send_or_sealed_request_with_permit(body_bytes, None)
+            .await
+    }
+
+    pub(crate) async fn handle_send_or_sealed_request_with_permit(
+        &self,
+        mut body_bytes: Zeroizing<Vec<u8>>,
+        body_budget_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<SendDispatchOutcome, SendHttpError> {
+        let parsed_val: JsonValue = serde_json::from_slice(&body_bytes)
+            .map_err(|e| SendHttpError::Status(400, format!("invalid send JSON payload: {e}")))?;
+
+        if let Some(env_val) = parsed_val.get("sealed_envelope").filter(|v| !v.is_null()) {
+            let content_sha256 = crate::attestation::canonical_sealed_envelope_digest_hex(env_val);
+            if let Some(ref digest_hex) = content_sha256 {
+                let cache = self
+                    .sealed_envelope_replay_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.0.contains(digest_hex) {
+                    zeroize_with_fence(&mut *body_bytes);
+                    return Err(SendHttpError::Status(
+                        409,
+                        "replayed sealed_envelope rejected".into(),
+                    ));
+                }
+            }
+            zeroize_with_fence(&mut *body_bytes);
+            drop(body_bytes);
+            let env_owned = env_val.clone();
+            drop(parsed_val);
+            let seal_key = Arc::clone(&self.seal_key);
+            let inner_plain = tokio::task::spawn_blocking(move || {
+                unseal_sealed_envelope_json_with_key(&seal_key, &env_owned)
+            })
+            .await
+            .map_err(|e| {
+                SendHttpError::Status(500, format!("sealed_envelope join error: {e}"))
+            })??;
+            // Insert into the replay cache ONLY AFTER AEAD authentication succeeds so
+            // malformed envelopes can never flush legitimate digests out of the cache.
+            if let Some(ref digest_hex) = content_sha256 {
+                let mut cache = self
+                    .sealed_envelope_replay_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !cache.0.insert(digest_hex.clone()) {
+                    return Err(SendHttpError::Status(
+                        409,
+                        "replayed sealed_envelope rejected".into(),
+                    ));
+                }
+                const MAX_SEALED_REPLAY_ENTRIES: usize = 65_536;
+                if cache.1.len() >= MAX_SEALED_REPLAY_ENTRIES
+                    && let Some(evicted) = cache.1.pop_front()
+                {
+                    cache.0.remove(&evicted);
+                }
+                cache.1.push_back(digest_hex.clone());
+            }
+            return self
+                .handle_send_payload_outcome_inner(
+                    inner_plain,
+                    body_budget_permit,
+                    self.http_send_delivery_deadline,
+                    content_sha256,
+                )
+                .await
+                .map_err(|(code, msg)| SendHttpError::Status(code, msg));
+        }
+
+        let content_sha256 = Some(crate::attestation::canonical_send_body_digest_hex(
+            &body_bytes,
+        ));
+        drop(parsed_val);
+        self.handle_send_payload_outcome_inner(
+            body_bytes,
+            body_budget_permit,
+            self.http_send_delivery_deadline,
+            content_sha256,
+        )
+        .await
+        .map_err(|(code, msg)| SendHttpError::Status(code, msg))
+    }
+
+    pub async fn handle_send_payload_outcome(
+        &self,
+        body_bytes: Zeroizing<Vec<u8>>,
+    ) -> Result<SendDispatchOutcome, (u16, String)> {
+        let content_sha256 = Some(crate::attestation::canonical_send_body_digest_hex(
+            &body_bytes,
+        ));
+        self.handle_send_payload_outcome_inner(
+            body_bytes,
+            None,
+            self.http_send_delivery_deadline,
+            content_sha256,
+        )
+        .await
+    }
+
+    pub(crate) async fn handle_send_payload_outcome_inner(
+        &self,
+        mut body_bytes: Zeroizing<Vec<u8>>,
+        body_budget_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        send_delivery_deadline: Duration,
+        content_sha256: Option<String>,
+    ) -> Result<SendDispatchOutcome, (u16, String)> {
+        let mut req: SendApiRequest = serde_json::from_slice(&body_bytes)
+            .map_err(|e| (400, format!("invalid send JSON payload: {e}")))?;
+        zeroize_with_fence(&mut *body_bytes);
+        drop(body_bytes);
+        // Release the global raw HTTP body budget semaphore as soon as the raw
+        // HTTP body buffer has been parsed, zeroized, and freed, so multi-second
+        // outbound SMTP deliveries do not hold raw HTTP body byte permits.
+        drop(body_budget_permit);
+
+        let min_delay_ms = req.min_delay_ms.unwrap_or(0).min(MAX_OUTBOUND_MIN_DELAY_MS);
+        let stealth_active = req.stealth_send == Some(true) || req.stealth_window_ms.is_some();
+        let stealth_plan = if stealth_active {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let requested_window = req.stealth_window_ms.unwrap_or(DEFAULT_STEALTH_WINDOW_MS);
+            Some(
+                compute_stealth_release_plan(now_ms, requested_window, req.min_delay_ms)
+                    .map_err(|e| (503, e))?,
+            )
+        } else {
+            None
+        };
+        let defer_hold_ms = stealth_plan.map(|p| p.hold_ms).unwrap_or(min_delay_ms);
+        let defer_in_ram = stealth_plan.is_some() || defer_hold_ms > 0;
+
+        let envelope_from = extract_angle_or_bare_email(
+            req.sender
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(req.from.as_deref())
+                .unwrap_or(""),
+        );
+
+        let all_recipients = collect_unique_recipients(&req);
+        if all_recipients.is_empty() {
+            return Err((400, "at least one recipient is required".into()));
+        }
+        // HIGH-5: Cap recipients per send request to prevent fan-out amplification
+        // and RAM exhaustion.
+        if all_recipients.len() > MAX_RECIPIENTS_PER_REQUEST {
+            return Err((
+                400,
+                format!("too many recipients (max {MAX_RECIPIENTS_PER_REQUEST})"),
+            ));
+        }
+
+        let sign_domain = extract_email_domain(&envelope_from)
+            .or_else(|| {
+                req.from
+                    .as_deref()
+                    .and_then(|f| extract_email_domain(&extract_angle_or_bare_email(f)))
+            })
+            .unwrap_or_else(|| self.primary_domain.clone());
+
+        let (mut mime_bytes, message_id) = if let Some(ref raw_b64) = req.raw_base64 {
+            let trimmed: String = raw_b64
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            let decoded = Zeroizing::new(
+                BASE64
+                    .decode(trimmed.as_bytes())
+                    .map_err(|_| (400, "invalid raw_base64 payload".into()))?,
+            );
+            let mut normalized = normalize_crlf_in_ram(&decoded);
+            let mut sanitized = strip_privacy_leaking_client_headers_in_ram(&normalized);
+            zeroize_with_fence(&mut *normalized);
+            // Strip any untrusted pre-existing DKIM-Signature headers for `sign_domain`
+            // so a forged syntactic header can never bypass EXIF scrubbing, post-hold
+            // Date quantization, or fresh server DKIM signing.
+            let stripped_dkim = strip_dkim_signatures_for_domain_in_ram(&sanitized, &sign_domain);
+            zeroize_with_fence(&mut *sanitized);
+            sanitized = stripped_dkim;
+            // LOW-6: Always scrub JPEG EXIF/GPS metadata from raw_base64 attachments.
+            let scrubbed = strip_jpeg_exif_in_raw_mime_parts(&sanitized);
+            zeroize_with_fence(&mut *sanitized);
+            sanitized = scrubbed;
+            if let Some(plan) = stealth_plan {
+                let stealth_date = format_quantized_utc_date_secs(plan.date_epoch_secs);
+                let rewritten = replace_or_insert_date_header_in_ram(&sanitized, &stealth_date);
+                zeroize_with_fence(&mut *sanitized);
+                sanitized = rewritten;
+            } else if min_delay_ms > 0 {
+                let post_hold_date = format_post_hold_quantized_utc_date(min_delay_ms);
+                let rewritten = replace_or_insert_date_header_in_ram(&sanitized, &post_hold_date);
+                zeroize_with_fence(&mut *sanitized);
+                sanitized = rewritten;
+            }
+            let msg_id = match extract_header_value(&sanitized, "message-id") {
+                Some(id) => id,
+                None => generate_msg_id(&sign_domain).map_err(|e| (500, e))?,
+            };
+            (sanitized, msg_id)
+        } else {
+            let date_override =
+                stealth_plan.map(|plan| format_quantized_utc_date_secs(plan.date_epoch_secs));
+            build_structured_mime_with_date_override(&mut req, &sign_domain, date_override.as_deref())
+                .map_err(|e| (400, e))?
+        };
+
+        let require_dkim = req.require_dkim;
+        let delivery_trace_id = req
+            .headers
+            .as_ref()
+            .and_then(|hdrs| {
+                hdrs.iter().find_map(|(k, v)| {
+                    if k.eq_ignore_ascii_case("x-elektrine-delivery-trace") {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .or_else(|| extract_header_value(&mime_bytes, "x-elektrine-delivery-trace"));
+        let deferred_meta = DeferredItemMeta {
+            message_id: Some(message_id.clone()),
+            trace_id: delivery_trace_id,
+            require_dkim,
+            is_cover: false,
+        };
+
+        // MED-1: When min_delay_ms > 0 or Stealth Send is enabled, defer DKIM signing
+        // until release from the RAM hold ring so `DKIM-Signature: t=` reflects post-hold
+        // batch release time rather than leaking the exact pre-hold click second.
+        let mut scan_and_send_mime = if defer_in_ram {
+            if require_dkim && !self.has_dkim_key_for_domain(&sign_domain).await {
+                zeroize_with_fence(&mut *mime_bytes);
+                return Err((503, format!("DKIM signing key not loaded for {sign_domain}")));
+            }
+            std::mem::replace(&mut mime_bytes, Zeroizing::new(Vec::new()))
+        } else {
+            let signed = self
+                .maybe_sign_dkim_in_ram_strict(&sign_domain, &mime_bytes, require_dkim)
+                .await
+                .map_err(|e| {
+                    let status = if e.contains("DKIM signing key not loaded") {
+                        503
+                    } else {
+                        500
+                    };
+                    (status, e)
+                })?;
+            zeroize_with_fence(&mut *mime_bytes);
+            signed
+        };
+
+        // Outbound content/malware scanning via pure-Rust local `mta-filter`
+        // (zero external network/DNS queries).
+        if self.builtin_filter_enabled
+            && mta_filter::scan_outbound_local(
+                &scan_and_send_mime,
+                self.builtin_filter_reject_score,
+            ) == mta_filter::OutboundVerdict::Reject
+        {
+            zeroize_with_fence(&mut *scan_and_send_mime);
+            return Err((422, "outbound message rejected by spam filter".into()));
+        }
+
+        if defer_in_ram {
+            let hold_delay = Duration::from_millis(defer_hold_ms);
+            let mut queued = 0usize;
+            let mut last_err: Option<String> = None;
+            {
+                let mut ring = self.deferral_ring.lock().await;
+                // HIGH-5: Encrypt MIME payload ONCE and share Arc across all recipients.
+                match ring.encrypt_shared_mime(&scan_and_send_mime) {
+                    Ok(shared_mime) => {
+                        for rcpt in &all_recipients {
+                            if extract_email_domain(rcpt).is_none() {
+                                last_err = Some(format!("invalid recipient address: {rcpt}"));
+                                continue;
+                            }
+                            match ring.push_with_shared_mime_meta(
+                                envelope_from.clone(),
+                                rcpt.clone(),
+                                sign_domain.clone(),
+                                Arc::clone(&shared_mime),
+                                0,
+                                hold_delay,
+                                true,
+                                deferred_meta.clone(),
+                            ) {
+                                Ok(()) => queued += 1,
+                                Err(e) => last_err = Some(e.to_string()),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                    }
+                }
+            }
+            zeroize_with_fence(&mut *scan_and_send_mime);
+            compiler_fence(Ordering::SeqCst);
+
+            if queued == 0 {
+                return Err((
+                    503,
+                    last_err.unwrap_or_else(|| "RAM deferral ring unavailable".into()),
+                ));
+            }
+            if stealth_plan.is_some() {
+                self.metrics
+                    .stealth_deferred_total
+                    .fetch_add(queued as u64, Ordering::Relaxed);
+            }
+            self.metrics
+                .deferred_in_ram_total
+                .fetch_add(queued as u64, Ordering::Relaxed);
+            return Ok(SendDispatchOutcome::DeferredInRam {
+                message_id,
+                content_sha256,
+                stealth_window_ms: stealth_plan.map(|p| p.window_ms),
+            });
+        }
+
+        let mut last_hard_err: Option<String> = None;
+        let mut delivered_now = 0usize;
+        let mut deferred_now = 0usize;
+        let mut deadline_exceeded = false;
+        let mut shared_deferred_mime: Option<Arc<EncryptedDeferredMime>> = None;
+
+        let mut domain_groups: Vec<(String, Vec<String>)> = Vec::new();
+        let mut domain_group_idx: HashMap<String, usize> = HashMap::new();
+        for rcpt in &all_recipients {
+            let Some(rcpt_domain) = extract_email_domain(rcpt) else {
+                last_hard_err = Some(format!("invalid recipient address: {rcpt}"));
+                continue;
+            };
+            let norm_dom = rcpt_domain
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if let Some(&idx) = domain_group_idx.get(&norm_dom) {
+                domain_groups[idx].1.push(rcpt.clone());
+            } else {
+                domain_group_idx.insert(norm_dom.clone(), domain_groups.len());
+                domain_groups.push((norm_dom, vec![rcpt.clone()]));
+            }
+        }
+
+        let request_deadline = Instant::now() + send_delivery_deadline;
+
+        for (rcpt_domain, rcpts) in domain_groups {
+            let remaining = request_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                deadline_exceeded = true;
+                let mut ring = self.deferral_ring.lock().await;
+                let shared_res = match shared_deferred_mime {
+                    Some(ref existing) => Ok(Arc::clone(existing)),
+                    None => match ring.encrypt_shared_mime(&scan_and_send_mime) {
+                        Ok(created) => {
+                            shared_deferred_mime = Some(Arc::clone(&created));
+                            Ok(created)
+                        }
+                        Err(e) => Err(e),
+                    },
+                };
+                match shared_res {
+                    Ok(shared) => {
+                        for rcpt in rcpts {
+                            match ring.push_with_shared_mime_meta(
+                                envelope_from.clone(),
+                                rcpt,
+                                sign_domain.clone(),
+                                Arc::clone(&shared),
+                                0,
+                                Duration::from_secs(1),
+                                false,
+                                deferred_meta.clone(),
+                            ) {
+                                Ok(()) => {
+                                    deferred_now += 1;
+                                    self.metrics
+                                        .deferred_in_ram_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(_) => {
+                                    last_hard_err = Some(
+                                        "request delivery deadline exceeded and RAM ring unavailable"
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        last_hard_err = Some(
+                            "request delivery deadline exceeded and RAM ring unavailable".into(),
+                        );
+                    }
+                }
+                continue;
+            }
+
+            let domain_deadline = DOMAIN_DELIVERY_DEADLINE.min(remaining);
+            let per_rcpt = self
+                .deliver_domain_recipients_with_deadline(
+                    &envelope_from,
+                    &rcpts,
+                    &rcpt_domain,
+                    &scan_and_send_mime,
+                    domain_deadline,
+                )
+                .await;
+            if Instant::now() >= request_deadline {
+                deadline_exceeded = true;
+            }
+            for (rcpt, res) in per_rcpt {
+                match res {
+                    Ok(()) => {
+                        delivered_now += 1;
+                    }
+                    Err(DispatcherError::RemoteTempDeferral4xx(reason)) => {
+                        let mut ring = self.deferral_ring.lock().await;
+                        let shared_res = match shared_deferred_mime {
+                            Some(ref existing) => Ok(Arc::clone(existing)),
+                            None => match ring.encrypt_shared_mime(&scan_and_send_mime) {
+                                Ok(created) => {
+                                    shared_deferred_mime = Some(Arc::clone(&created));
+                                    Ok(created)
+                                }
+                                Err(e) => Err(e),
+                            },
+                        };
+                        let delay = HttpRamDeferralRing::delay_for_attempt(1);
+                        let push_res = shared_res.and_then(|shared| {
+                            ring.push_with_shared_mime_meta(
+                                envelope_from.clone(),
+                                rcpt,
+                                sign_domain.clone(),
+                                shared,
+                                1,
+                                delay,
+                                false,
+                                deferred_meta.clone(),
+                            )
+                        });
+                        match push_res {
+                            Ok(()) => {
+                                deferred_now += 1;
+                                self.metrics
+                                    .deferred_in_ram_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                let _ = reason;
+                                eprintln!(
+                                    "mta-outbound warning: {}",
+                                    format_sanitized_delivery_warning(
+                                        "deferred delivery in RAM ring",
+                                        &DispatcherError::RemoteTempDeferral4xx(String::new())
+                                    )
+                                );
+                            }
+                            Err(_) => {
+                                eprintln!(
+                                    "mta-outbound warning: {}",
+                                    format_sanitized_delivery_warning(
+                                        "delivery deferred and RAM ring unavailable",
+                                        &DispatcherError::RemoteTempDeferral4xx(String::new())
+                                    )
+                                );
+                                last_hard_err = Some(format!("temporary deferral ({reason})"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "mta-outbound warning: {}",
+                            format_sanitized_delivery_warning("delivery failed", &err)
+                        );
+                        last_hard_err = Some(err.to_string());
+                    }
+                }
+            }
+        }
+
+        zeroize_with_fence(&mut *scan_and_send_mime);
+        compiler_fence(Ordering::SeqCst);
+
+        if delivered_now == 0 && deferred_now == 0 {
+            return Err((
+                502,
+                last_hard_err.unwrap_or_else(|| "SMTP delivery failed".into()),
+            ));
+        }
+
+        if delivered_now == 0 || (deadline_exceeded && deferred_now > 0) {
+            return Ok(SendDispatchOutcome::DeferredInRam {
+                message_id,
+                content_sha256,
+                stealth_window_ms: None,
+            });
+        }
+
+        Ok(SendDispatchOutcome::Delivered {
+            message_id,
+            content_sha256,
+        })
+    }
+}

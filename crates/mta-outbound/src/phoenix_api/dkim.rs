@@ -1,0 +1,357 @@
+use std::fs;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{Ordering, compiler_fence};
+
+use elektrine_core::zeroize_with_fence;
+use mail_auth::crypto::{RsaKey, Sha256 as MailSha256};
+use mail_auth::dkim::DkimSigner;
+use mail_auth::headers::HeaderWriter;
+use zeroize::Zeroizing;
+
+use crate::tls_dane::RsaSigningKeyRef;
+
+use super::{
+    PhoenixOutboundServer, parse_loaded_dkim_key, persist_dkim_key_on_disk, sanitize_domain_name,
+    sanitize_selector_name, strip_dkim_signatures_for_domain_in_ram,
+};
+
+pub struct LoadedDomainDkim {
+    pub domain: String,
+    pub selector: String,
+    rsa_key: std::sync::RwLock<Option<RsaKey<MailSha256>>>,
+    pub public_key_pem: String,
+    pub dns_txt_value: String,
+}
+
+impl LoadedDomainDkim {
+    pub(crate) fn new(
+        domain: String,
+        selector: String,
+        rsa_key: RsaKey<MailSha256>,
+        public_key_pem: String,
+        dns_txt_value: String,
+    ) -> Self {
+        Self {
+            domain,
+            selector,
+            rsa_key: std::sync::RwLock::new(Some(rsa_key)),
+            public_key_pem,
+            dns_txt_value,
+        }
+    }
+
+    /// Explicitly removes and drops the in-RAM RSA private signing key so
+    /// `rsa::PrivateKey::drop` (`ZeroizeOnDrop`) wipes `d`, primes, and CRT
+    /// precomputed factors immediately upon key rotation or domain deletion.
+    pub fn zeroize_private_key(&self) {
+        let taken = {
+            let mut guard = self.rsa_key.write().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        drop(taken);
+        compiler_fence(Ordering::SeqCst);
+    }
+
+    pub fn is_zeroized(&self) -> bool {
+        let guard = self.rsa_key.read().unwrap_or_else(|e| e.into_inner());
+        guard.is_none()
+    }
+
+    pub fn sign_dkim_header(&self, headers: &[&str], mime: &[u8]) -> Result<String, String> {
+        let guard = self
+            .rsa_key
+            .read()
+            .map_err(|_| "DKIM key lock poisoned".to_string())?;
+        let Some(ref key) = *guard else {
+            return Err("DKIM signing key has been rotated and zeroized".to_string());
+        };
+        DkimSigner::from_key(RsaSigningKeyRef(key))
+            .domain(&self.domain)
+            .selector(&self.selector)
+            .headers(headers.iter().copied())
+            .sign(mime)
+            .map(|sig| sig.to_header())
+            .map_err(|e| format!("DKIM signing failed: {e}"))
+    }
+}
+
+impl Drop for LoadedDomainDkim {
+    fn drop(&mut self) {
+        self.zeroize_private_key();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DkimDomainError {
+    Forbidden(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for DkimDomainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Forbidden(msg) | Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl PhoenixOutboundServer {
+    pub fn has_dkim_seal_key(&self) -> bool {
+        self.dkim_seal_key.is_some()
+    }
+
+    pub fn with_dkim_seal_key(self: Arc<Self>, key: [u8; 32]) -> Arc<Self> {
+        let mut inner = Arc::try_unwrap(self)
+            .unwrap_or_else(|_| panic!("with_dkim_seal_key requires unique Arc"));
+        inner.dkim_seal_key = Some(Zeroizing::new(key));
+        Arc::new(inner)
+    }
+
+    /// Generates an RSA-2048 DKIM signing keypair strictly inside enclave RAM,
+    /// seals it at rest under `dkim_seal_key` (if configured), loads it into
+    /// memory, and returns only the loaded public metadata. The private key
+    /// never leaves `mta-outbound` and is zeroized immediately after sealing.
+    pub async fn generate_enclave_dkim_domain(
+        &self,
+        domain: &str,
+        selector: Option<&str>,
+    ) -> Result<Arc<LoadedDomainDkim>, DkimDomainError> {
+        use rsa::pkcs1::EncodeRsaPrivateKey as _;
+
+        let clean_domain = sanitize_domain_name(domain).map_err(DkimDomainError::Invalid)?;
+        let raw_sel = selector
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.default_dkim_selector.as_str());
+        let clean_selector = sanitize_selector_name(raw_sel).map_err(DkimDomainError::Invalid)?;
+
+        let pem_zeroized = tokio::task::spawn_blocking(move || -> Result<Zeroizing<String>, String> {
+            let (rsa_sk, _spki_pem) = elektrine_core::edge_seal::generate_rsa_2048_spki_keypair()
+                .map_err(|_| "RSA-2048 DKIM key generation failed".to_string())?;
+            let pem = rsa_sk
+                .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+                .map_err(|e| format!("DKIM PKCS#1 PEM encode failed: {e}"))?;
+            Ok(Zeroizing::new(pem.as_str().to_string()))
+        })
+        .await
+        .map_err(|e| DkimDomainError::Invalid(format!("DKIM keygen task failed: {e}")))?
+        .map_err(DkimDomainError::Invalid)?;
+
+        let res = self
+            .upsert_dkim_domain(&clean_domain, &clean_selector, &pem_zeroized)
+            .await;
+        drop(pem_zeroized);
+        res
+    }
+
+    pub async fn upsert_dkim_domain(
+        &self,
+        domain: &str,
+        selector: &str,
+        private_key_pem: &str,
+    ) -> Result<Arc<LoadedDomainDkim>, DkimDomainError> {
+        let clean_domain = sanitize_domain_name(domain).map_err(DkimDomainError::Invalid)?;
+        let clean_selector = sanitize_selector_name(selector).map_err(DkimDomainError::Invalid)?;
+        let loaded = Arc::new(
+            parse_loaded_dkim_key(&clean_domain, &clean_selector, private_key_pem.as_bytes())
+                .map_err(DkimDomainError::Invalid)?,
+        );
+
+        // LOW-7: Serialize DKIM mutations with dkim_write_mutex so RAM and disk
+        // stay consistent while offloading blocking sync_all() disk I/O to
+        // spawn_blocking outside dkim_keys.write().await.
+        let _write_guard = self.dkim_write_mutex.lock().await;
+        if !self.dedicated_mode && clean_domain.eq_ignore_ascii_case(&self.primary_domain) {
+            let existing = {
+                let guard = self.dkim_keys.read().await;
+                guard.get(&clean_domain).cloned()
+            };
+            if let Some(existing) = existing {
+                if existing.selector == loaded.selector
+                    && existing.dns_txt_value == loaded.dns_txt_value
+                {
+                    return Ok(existing);
+                }
+                return Err(DkimDomainError::Forbidden(
+                    "cannot overwrite primary domain DKIM key".to_string(),
+                ));
+            }
+        }
+
+        if let Some(ref base_dir) = self.dkim_dir {
+            let base_dir_owned = base_dir.clone();
+            let domain_owned = clean_domain.clone();
+            let selector_owned = clean_selector.clone();
+            let pem_owned = Zeroizing::new(private_key_pem.to_string());
+            let seal_key_owned = self.dkim_seal_key.clone();
+            tokio::task::spawn_blocking(move || {
+                persist_dkim_key_on_disk(
+                    &base_dir_owned,
+                    &domain_owned,
+                    &selector_owned,
+                    &pem_owned,
+                    seal_key_owned.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| DkimDomainError::Invalid(format!("DKIM persist task failed: {e}")))?
+            .map_err(|e| DkimDomainError::Invalid(format!("failed to persist DKIM key: {e}")))?;
+        }
+
+        let previous = {
+            let mut guard = self.dkim_keys.write().await;
+            guard.insert(clean_domain, Arc::clone(&loaded))
+        };
+        if let Some(old_dkim) = previous {
+            old_dkim.zeroize_private_key();
+            drop(old_dkim);
+        }
+        Ok(loaded)
+    }
+
+    pub async fn get_dkim_domain(&self, domain: &str) -> Option<Arc<LoadedDomainDkim>> {
+        let clean_domain = sanitize_domain_name(domain).ok()?;
+        let guard = self.dkim_keys.read().await;
+        guard.get(&clean_domain).cloned()
+    }
+
+    pub async fn delete_dkim_domain(&self, domain: &str) -> Result<bool, DkimDomainError> {
+        let clean_domain = sanitize_domain_name(domain).map_err(DkimDomainError::Invalid)?;
+        if !self.dedicated_mode && clean_domain.eq_ignore_ascii_case(&self.primary_domain) {
+            return Err(DkimDomainError::Forbidden(
+                "cannot delete primary domain DKIM key".to_string(),
+            ));
+        }
+        let _write_guard = self.dkim_write_mutex.lock().await;
+        if let Some(ref base_dir) = self.dkim_dir {
+            let domain_dir = base_dir.join(&clean_domain);
+            tokio::task::spawn_blocking(move || {
+                if domain_dir.exists() {
+                    fs::remove_dir_all(&domain_dir)?;
+                }
+                Ok::<(), io::Error>(())
+            })
+            .await
+            .map_err(|e| DkimDomainError::Invalid(format!("DKIM delete task failed: {e}")))?
+            .map_err(|e| DkimDomainError::Invalid(format!("failed to delete DKIM key: {e}")))?;
+        }
+        let removed = {
+            let mut guard = self.dkim_keys.write().await;
+            guard.remove(&clean_domain)
+        };
+        if let Some(old_dkim) = removed {
+            old_dkim.zeroize_private_key();
+            drop(old_dkim);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(crate) async fn has_dkim_key_for_domain(&self, sender_domain: &str) -> bool {
+        let domain_key = sender_domain.to_ascii_lowercase();
+        let guard = self.dkim_keys.read().await;
+        guard.contains_key(&domain_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn maybe_sign_dkim_in_ram(
+        &self,
+        sender_domain: &str,
+        unsigned_mime: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        self.maybe_sign_dkim_in_ram_strict(sender_domain, unsigned_mime, false)
+            .await
+    }
+
+    pub(crate) async fn maybe_sign_dkim_in_ram_strict(
+        &self,
+        sender_domain: &str,
+        unsigned_mime: &[u8],
+        require_dkim: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        let stripped_mime = strip_dkim_signatures_for_domain_in_ram(unsigned_mime, sender_domain);
+        let domain_key = sender_domain.to_ascii_lowercase();
+
+        // Retry once if an ephemeral rotation zeroized the grabbed Arc right
+        // between map lookup and entering `spawn_blocking`.
+        let mut owned_mime = stripped_mime;
+        for attempt in 0..2 {
+            let dkim_key = {
+                let guard = self.dkim_keys.read().await;
+                guard.get(&domain_key).cloned()
+            };
+
+            let Some(dkim) = dkim_key else {
+                if require_dkim {
+                    return Err(format!("DKIM signing key not loaded for {domain_key}"));
+                }
+                return Ok(owned_mime);
+            };
+
+            let res = tokio::task::spawn_blocking(move || {
+                // HIGH-7: Oversign single-instance critical headers (RFC 6376 §5.4)
+                // and include `Sender` and `Content-Transfer-Encoding` so prepended
+                // duplicate headers invalidate the DKIM signature.
+                let signed_headers = [
+                    "From",
+                    "From",
+                    "Sender",
+                    "Sender",
+                    "To",
+                    "To",
+                    "Cc",
+                    "Cc",
+                    "Reply-To",
+                    "Reply-To",
+                    "Subject",
+                    "Subject",
+                    "Date",
+                    "Date",
+                    "Message-ID",
+                    "Message-ID",
+                    "MIME-Version",
+                    "MIME-Version",
+                    "Content-Type",
+                    "Content-Type",
+                    "Content-Transfer-Encoding",
+                    "Content-Transfer-Encoding",
+                    "In-Reply-To",
+                    "References",
+                ];
+
+                match dkim.sign_dkim_header(&signed_headers, &owned_mime) {
+                    Ok(sig_header) => {
+                        let mut out =
+                            Zeroizing::new(Vec::with_capacity(sig_header.len() + owned_mime.len()));
+                        out.extend_from_slice(sig_header.as_bytes());
+                        out.extend_from_slice(&owned_mime);
+                        let mut drop_mime = owned_mime;
+                        zeroize_with_fence(&mut *drop_mime);
+                        Ok(out)
+                    }
+                    Err(err) => Err((err, owned_mime)),
+                }
+            })
+            .await
+            .map_err(|e| format!("DKIM sign join error: {e}"))?;
+
+            match res {
+                Ok(signed) => return Ok(signed),
+                Err((err, returned_mime))
+                    if attempt == 0 && err.contains("rotated and zeroized") =>
+                {
+                    owned_mime = returned_mime;
+                    continue;
+                }
+                Err((err, mut returned_mime)) => {
+                    zeroize_with_fence(&mut *returned_mime);
+                    return Err(err);
+                }
+            }
+        }
+
+        Err("DKIM signing interrupted by key rotation".to_string())
+    }
+}
