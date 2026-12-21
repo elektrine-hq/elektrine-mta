@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::net::Ipv6Addr;
 use std::path::Path;
 
 use data_encoding::{BASE64, BASE64URL, BASE64URL_NOPAD, HEXLOWER};
@@ -234,6 +235,34 @@ fn is_valid_kt_min_tree_size(val: &str) -> bool {
     })
 }
 
+fn is_valid_public_ipv6(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return false;
+    }
+    let Ok(ip) = trimmed.parse::<Ipv6Addr>() else {
+        return false;
+    };
+    let seg0 = ip.segments()[0];
+    // Global unicast 2000::/3 only; excludes loopback, unspecified, link-local,
+    // ULA (fc00::/7), multicast (ff00::/8), and IPv4-mapped addresses.
+    (seg0 & 0xe000) == 0x2000
+}
+
+fn is_valid_public_ipv6_prefix(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((ip_str, prefix_str)) = trimmed.split_once('/') else {
+        return false;
+    };
+    if !is_valid_public_ipv6(ip_str) {
+        return false;
+    }
+    let Ok(prefix) = prefix_str.parse::<u8>() else {
+        return false;
+    };
+    (48..=128).contains(&prefix)
+}
+
 fn is_bool_token(val: &str) -> bool {
     matches!(val, "1" | "0" | "true" | "false" | "on" | "off")
 }
@@ -280,6 +309,8 @@ fn is_known_key(key: &str) -> bool {
             | "NODE_CONTROL_PLANE_HOST"
             | "NODE_ROLE_MASK_DIGEST"
             | "NODE_CUSTOM_DOMAIN"
+            | "NODE_IPV6"
+            | "NODE_IPV6_PREFIX"
             | "NODE_PUBLIC_IFACE"
             | "NODE_HEARTBEAT_INTERVAL_SECS"
             | "NODE_KT_WITNESS_PUBLIC_KEY"
@@ -512,6 +543,16 @@ pub fn verify_node_env_str(content: &str, require_digest: bool) -> Result<Verifi
         if !valid {
             return Err("invalid NODE_ONION_ADDRESS".to_string());
         }
+    }
+
+    let node_ipv6 = get("NODE_IPV6");
+    if !node_ipv6.is_empty() && !is_valid_public_ipv6(node_ipv6) {
+        return Err(format!("invalid NODE_IPV6: {node_ipv6}"));
+    }
+
+    let node_ipv6_prefix = get("NODE_IPV6_PREFIX");
+    if !node_ipv6_prefix.is_empty() && !is_valid_public_ipv6_prefix(node_ipv6_prefix) {
+        return Err(format!("invalid NODE_IPV6_PREFIX: {node_ipv6_prefix}"));
     }
 
     for domain_key in [
@@ -784,5 +825,29 @@ mod tests {
         assert!(verify_node_env_str(&no_digest, false).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_public_node_ipv6_and_prefix() {
+        let ok_v6 = format!(
+            "{}NODE_IPV6=2602:F41C:0:775::1\nNODE_IPV6_PREFIX=2602:F41C:0:775::/64\n",
+            valid_env("edge_proxy", false)
+        );
+        assert!(verify_node_env_str(&ok_v6, true).is_ok());
+
+        for bad in ["::1", "fe80::1", "fd00::1", "127.0.0.1", "2602:f41c::1/64"] {
+            let s = format!("{}NODE_IPV6={bad}\n", valid_env("edge_proxy", false));
+            assert!(verify_node_env_str(&s, true).is_err(), "should reject {bad}");
+        }
+        for bad_prefix in ["2602:f41c::/32", "fe80::/64", "2602:f41c::1", "2602:f41c::/129"] {
+            let s = format!(
+                "{}NODE_IPV6_PREFIX={bad_prefix}\n",
+                valid_env("edge_proxy", false)
+            );
+            assert!(
+                verify_node_env_str(&s, true).is_err(),
+                "should reject prefix {bad_prefix}"
+            );
+        }
     }
 }

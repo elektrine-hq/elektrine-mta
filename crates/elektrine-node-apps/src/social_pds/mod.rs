@@ -480,6 +480,20 @@ impl SocialPdsRuntime {
             .unwrap_or(&self.identity.handle)
     }
 
+    pub fn owner_atproto_handle(&self) -> String {
+        match sanitize_atproto_label(&self.identity.handle) {
+            Some(label) => format!("{label}.{}", self.handle_domain),
+            None => self.handle_domain.clone(),
+        }
+    }
+
+    fn member_atproto_handle(&self, member: &MemberAccount) -> String {
+        match sanitize_atproto_label(&member.handle) {
+            Some(label) => format!("{label}.{}", self.handle_domain),
+            None => format!("{}.{}", member.handle, self.handle_domain),
+        }
+    }
+
     /// Resolves `(username, did, handle_fqdn, p256_pkcs8_b64)` for either the
     /// root owner or a registered member matching `repo_or_did` (DID, handle,
     /// `<handle>.<handle_domain>`, or empty -> root owner).
@@ -489,8 +503,15 @@ impl SocialPdsRuntime {
         repo_or_did: &str,
     ) -> Option<(String, String, String, String)> {
         let q = repo_or_did.trim();
+        let owner_handle = self.owner_atproto_handle();
+        let owner_domain_handle =
+            sanitize_atproto_label(&self.identity.handle).map(|l| format!("{l}.{}", self.domain));
         if q.is_empty()
             || q == self.identity.did
+            || q.eq_ignore_ascii_case(&owner_handle)
+            || owner_domain_handle
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(q))
             || q.eq_ignore_ascii_case(&self.handle_domain)
             || q.eq_ignore_ascii_case(&self.domain)
             || q.eq_ignore_ascii_case(&self.identity.handle)
@@ -498,22 +519,24 @@ impl SocialPdsRuntime {
             return Some((
                 self.identity.handle.clone(),
                 self.identity.did.clone(),
-                self.handle_domain.clone(),
+                owner_handle,
                 self.identity.p256_private_pkcs8_b64.clone(),
             ));
         }
         st.members
             .values()
             .find(|m| {
+                let member_handle = self.member_atproto_handle(m);
                 m.did == q
                     || m.handle.eq_ignore_ascii_case(q)
+                    || member_handle.eq_ignore_ascii_case(q)
                     || format!("{}.{}", m.handle, self.handle_domain).eq_ignore_ascii_case(q)
             })
             .map(|m| {
                 (
                     m.handle.clone(),
                     m.did.clone(),
-                    format!("{}.{}", m.handle, self.handle_domain),
+                    self.member_atproto_handle(m),
                     m.p256_private_pkcs8_b64.clone(),
                 )
             })
@@ -1124,6 +1147,28 @@ impl SocialPdsRuntime {
         doc
     }
 
+    fn build_owner_did_document(&self) -> serde_json::Value {
+        serde_json::json!({
+            "@context": [
+                "https://www.w3.org/ns/did/v1",
+                "https://w3id.org/security/multikey/v1"
+            ],
+            "id": self.identity.did,
+            "alsoKnownAs": [format!("at://{}", self.owner_atproto_handle())],
+            "verificationMethod": [{
+                "id": format!("{}#atproto", self.identity.did),
+                "type": "Multikey",
+                "controller": self.identity.did,
+                "publicKeyMultibase": self.identity.p256_public_multibase
+            }],
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": format!("https://{}", self.domain)
+            }]
+        })
+    }
+
     fn build_member_did_document(&self, member: &MemberAccount) -> serde_json::Value {
         serde_json::json!({
             "@context": [
@@ -1131,7 +1176,7 @@ impl SocialPdsRuntime {
                 "https://w3id.org/security/multikey/v1"
             ],
             "id": member.did,
-            "alsoKnownAs": [format!("at://{}.{}", member.handle, self.handle_domain)],
+            "alsoKnownAs": [format!("at://{}", self.member_atproto_handle(member))],
             "verificationMethod": [{
                 "id": format!("{}#atproto", member.did),
                 "type": "Multikey",
@@ -1655,28 +1700,7 @@ impl SocialPdsRuntime {
                     }
                     Some("did.json") => {
                         if is_owner {
-                            HttpResponse::json(
-                                200,
-                                &serde_json::json!({
-                                    "@context": [
-                                        "https://www.w3.org/ns/did/v1",
-                                        "https://w3id.org/security/multikey/v1"
-                                    ],
-                                    "id": self.identity.did,
-                                    "alsoKnownAs": [format!("at://{}", self.handle_domain)],
-                                    "verificationMethod": [{
-                                        "id": format!("{}#atproto", self.identity.did),
-                                        "type": "Multikey",
-                                        "controller": self.identity.did,
-                                        "publicKeyMultibase": self.identity.p256_public_multibase
-                                    }],
-                                    "service": [{
-                                        "id": "#atproto_pds",
-                                        "type": "AtprotoPersonalDataServer",
-                                        "serviceEndpoint": format!("https://{}", self.domain)
-                                    }]
-                                }),
-                            )
+                            HttpResponse::json(200, &self.build_owner_did_document())
                         } else {
                             let member = st.members.get(handle).unwrap();
                             HttpResponse::json(200, &self.build_member_did_document(member))
@@ -1894,28 +1918,9 @@ impl SocialPdsRuntime {
                 "text/plain; charset=utf-8",
                 self.identity.did.as_bytes(),
             ),
-            ("GET", "/.well-known/did.json") => HttpResponse::json(
-                200,
-                &serde_json::json!({
-                    "@context": [
-                        "https://www.w3.org/ns/did/v1",
-                        "https://w3id.org/security/multikey/v1"
-                    ],
-                    "id": self.identity.did,
-                    "alsoKnownAs": [format!("at://{}", self.handle_domain)],
-                    "verificationMethod": [{
-                        "id": format!("{}#atproto", self.identity.did),
-                        "type": "Multikey",
-                        "controller": self.identity.did,
-                        "publicKeyMultibase": self.identity.p256_public_multibase
-                    }],
-                    "service": [{
-                        "id": "#atproto_pds",
-                        "type": "AtprotoPersonalDataServer",
-                        "serviceEndpoint": format!("https://{}", self.domain)
-                    }]
-                }),
-            ),
+            ("GET", "/.well-known/did.json") => {
+                HttpResponse::json(200, &self.build_owner_did_document())
+            }
             ("GET", "/xrpc/com.atproto.server.describeServer") => HttpResponse::json(
                 200,
                 &serde_json::json!({
@@ -1930,7 +1935,14 @@ impl SocialPdsRuntime {
                     .unwrap_or_default()
                     .trim()
                     .to_ascii_lowercase();
-                if handle == self.handle_domain || handle == self.domain {
+                let owner_handle = self.owner_atproto_handle();
+                let owner_domain_handle = sanitize_atproto_label(&self.identity.handle)
+                    .map(|l| format!("{l}.{}", self.domain));
+                if handle == owner_handle
+                    || owner_domain_handle.as_deref() == Some(handle.as_str())
+                    || handle == self.handle_domain
+                    || handle == self.domain
+                {
                     return HttpResponse::json(200, &serde_json::json!({"did": self.identity.did}));
                 }
                 let suffix_a = format!(".{}", self.handle_domain);
@@ -1940,7 +1952,11 @@ impl SocialPdsRuntime {
                     .or_else(|| handle.strip_suffix(&suffix_b));
                 if let Some(u) = maybe_user {
                     let st = self.state.read().unwrap();
-                    if let Some(m) = st.members.get(u) {
+                    if let Some(m) = st.members.get(u).or_else(|| {
+                        st.members
+                            .values()
+                            .find(|m| sanitize_atproto_label(&m.handle).as_deref() == Some(u))
+                    }) {
                         return HttpResponse::json(200, &serde_json::json!({"did": m.did}));
                     }
                 }
@@ -1955,25 +1971,7 @@ impl SocialPdsRuntime {
                     return HttpResponse::json(400, &serde_json::json!({"error": "RepoNotFound"}));
                 };
                 let did_doc = if target_user == self.identity.handle {
-                    serde_json::json!({
-                        "@context": [
-                            "https://www.w3.org/ns/did/v1",
-                            "https://w3id.org/security/multikey/v1"
-                        ],
-                        "id": self.identity.did,
-                        "alsoKnownAs": [format!("at://{}", self.handle_domain)],
-                        "verificationMethod": [{
-                            "id": format!("{}#atproto", self.identity.did),
-                            "type": "Multikey",
-                            "controller": self.identity.did,
-                            "publicKeyMultibase": self.identity.p256_public_multibase
-                        }],
-                        "service": [{
-                            "id": "#atproto_pds",
-                            "type": "AtprotoPersonalDataServer",
-                            "serviceEndpoint": format!("https://{}", self.domain)
-                        }]
-                    })
+                    self.build_owner_did_document()
                 } else {
                     self.build_member_did_document(st.members.get(&target_user).unwrap())
                 };

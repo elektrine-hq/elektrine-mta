@@ -157,6 +157,23 @@ pub(super) fn sanitize_handle(raw: &str) -> String {
     }
 }
 
+pub(super) fn sanitize_atproto_label(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c == '_' { '-' } else { c })
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(63)
+        .collect();
+    let trimmed = clean.trim_matches('-');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 pub(super) fn format_rfc7468_spki_pem(raw_pem: &str) -> String {
     let b64: String = raw_pem
         .lines()

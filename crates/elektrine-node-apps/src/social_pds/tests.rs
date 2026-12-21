@@ -64,6 +64,10 @@ async fn dual_protocol_post_serves_rfc3339_rsa_pem_and_real_carv1_repo() {
         .await;
     assert_eq!(did_doc.status, 200);
     let did_json: serde_json::Value = serde_json::from_slice(&did_doc.body).unwrap();
+    assert_eq!(
+        did_json["alsoKnownAs"],
+        serde_json::json!(["at://alice.alice.org"])
+    );
     let multikey = did_json["verificationMethod"][0]["publicKeyMultibase"]
         .as_str()
         .unwrap();
@@ -816,7 +820,62 @@ async fn atproto_pds_sync_and_repo_endpoints_share_deterministic_commit_cid_and_
     assert_eq!(desc.status, 200);
     let desc_json: serde_json::Value = serde_json::from_slice(&desc.body).unwrap();
     assert_eq!(desc_json["did"], pds.identity.did);
+    assert_eq!(desc_json["handle"], "alice.alice.org");
+    assert_eq!(
+        desc_json["didDoc"]["alsoKnownAs"],
+        serde_json::json!(["at://alice.alice.org"])
+    );
     assert_eq!(desc_json["handleIsCorrect"], true);
+
+    // resolveHandle resolves <owner>.<handle_domain> and keeps bare domain alias
+    let owner_resolve = pds
+        .handle(HttpRequest {
+            method: "GET".into(),
+            path: "/xrpc/com.atproto.identity.resolveHandle".into(),
+            query: "handle=alice.alice.org".into(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        })
+        .await;
+    assert_eq!(owner_resolve.status, 200);
+    let owner_resolve_json: serde_json::Value =
+        serde_json::from_slice(&owner_resolve.body).unwrap();
+    assert_eq!(owner_resolve_json["did"], pds.identity.did);
+
+    let legacy_resolve = pds
+        .handle(HttpRequest {
+            method: "GET".into(),
+            path: "/xrpc/com.atproto.identity.resolveHandle".into(),
+            query: "handle=alice.org".into(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        })
+        .await;
+    assert_eq!(legacy_resolve.status, 200);
+    let legacy_resolve_json: serde_json::Value =
+        serde_json::from_slice(&legacy_resolve.body).unwrap();
+    assert_eq!(legacy_resolve_json["did"], pds.identity.did);
+
+    // Underscore handles sanitize to DNS-valid hyphenated ATProto labels
+    let dir = std::env::temp_dir().join(format!("pds-test-{}", uuid::Uuid::new_v4()));
+    let underscore_pds = SocialPdsRuntime::new(
+        "47dd0454cc2b.nodes.elektrine.net".into(),
+        "47dd0454cc2b.nodes.elektrine.net".into(),
+        "max_field".into(),
+        "pds-admin-token".into(),
+        5000,
+        true,
+        SealedStoreConfig {
+            retention: RetentionMode::RamOnly,
+            state_root: dir,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        underscore_pds.owner_atproto_handle(),
+        "max-field.47dd0454cc2b.nodes.elektrine.net"
+    );
 
     // getRecord
     let rec = pds
