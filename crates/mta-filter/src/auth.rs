@@ -38,11 +38,7 @@ pub fn build_authenticator(dns_servers: &[SocketAddr]) -> Result<MessageAuthenti
     } else {
         let mut name_servers = Vec::with_capacity(dns_servers.len());
         for &addr in dns_servers {
-            let mut ns = NameServerConfig::udp_and_tcp(addr.ip());
-            for conn in &mut ns.connections {
-                conn.port = addr.port();
-            }
-            name_servers.push(ns);
+            name_servers.push(build_name_server_config(addr));
         }
         let cfg = ResolverConfig::from_parts(None, Vec::new(), name_servers);
         let mut opts = ResolverOpts::default();
@@ -50,6 +46,21 @@ pub fn build_authenticator(dns_servers: &[SocketAddr]) -> Result<MessageAuthenti
         opts.attempts = 2;
         MessageAuthenticator::new(cfg, opts).map_err(|e| format!("dns custom conf: {e}"))
     }
+}
+
+/// Builds a `NameServerConfig` for `addr`, preferring TCP-only for loopback
+/// port-53 stub resolvers (such as `systemd-resolved` on `127.0.0.53:53`) to
+/// avoid malformed UDP truncation on large DNSSEC/TXT responses.
+fn build_name_server_config(addr: SocketAddr) -> NameServerConfig {
+    let mut ns = if addr.ip().is_loopback() && addr.port() == 53 {
+        NameServerConfig::tcp(addr.ip())
+    } else {
+        NameServerConfig::udp_and_tcp(addr.ip())
+    };
+    for conn in &mut ns.connections {
+        conn.port = addr.port();
+    }
+    ns
 }
 
 /// Parses comma-separated `ELEKTRINE_DNS_SERVERS` (e.g. `127.0.0.53:53,9.9.9.9:53`).
@@ -377,5 +388,20 @@ mod tests {
         assert_eq!(fail.dmarc.as_deref(), Some("fail"));
         assert_eq!(fail.dmarc_policy, Some(DmarcPolicyKind::Reject));
         assert!(fail.dkim_domains.is_empty());
+    }
+
+    #[test]
+    fn loopback_port_53_dns_uses_tcp_only() {
+        use hickory_resolver::config::ProtocolConfig;
+
+        let stub = build_name_server_config("127.0.0.53:53".parse().unwrap());
+        assert_eq!(stub.connections.len(), 1);
+        assert!(matches!(stub.connections[0].protocol, ProtocolConfig::Tcp));
+        assert_eq!(stub.connections[0].port, 53);
+
+        let remote = build_name_server_config("9.9.9.9:53".parse().unwrap());
+        assert_eq!(remote.connections.len(), 2);
+        assert!(matches!(remote.connections[0].protocol, ProtocolConfig::Udp));
+        assert!(matches!(remote.connections[1].protocol, ProtocolConfig::Tcp));
     }
 }

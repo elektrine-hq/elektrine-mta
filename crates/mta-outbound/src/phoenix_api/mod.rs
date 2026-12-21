@@ -268,11 +268,7 @@ impl PhoenixOutboundServer {
             cfg.dnssec_validate || server_addrs.iter().all(|addr| addr.ip().is_loopback());
         let mut name_servers = Vec::with_capacity(server_addrs.len());
         for &addr in &server_addrs {
-            let mut ns = NameServerConfig::udp_and_tcp(addr.ip());
-            for conn in &mut ns.connections {
-                conn.port = addr.port();
-            }
-            name_servers.push(ns);
+            name_servers.push(build_name_server_config(addr));
         }
         let resolver_cfg = ResolverConfig::from_parts(None, Vec::new(), name_servers);
 
@@ -675,6 +671,27 @@ impl PhoenixOutboundServer {
             });
         }
     }
+}
+
+/// Builds a `NameServerConfig` for `addr`.
+///
+/// Loopback resolvers on standard port 53 (in particular `systemd-resolved`'s
+/// `127.0.0.53:53` / `127.0.0.54:53` stub listeners) use TCP-only so large
+/// DNSSEC responses (e.g. >1232-byte multi-key root `DNSKEY` RRsets) cannot
+/// trigger `systemd-resolved`'s malformed UDP truncation bug (`TC=1` with
+/// unadjusted `ANCOUNT`), which causes `hickory-proto` to abort with
+/// `IncorrectRDataLengthRead` before TCP fallback. Ephemeral loopback ports
+/// (e.g. test UDP mocks) and remote resolvers keep UDP+TCP.
+pub(crate) fn build_name_server_config(addr: SocketAddr) -> NameServerConfig {
+    let mut ns = if addr.ip().is_loopback() && addr.port() == 53 {
+        NameServerConfig::tcp(addr.ip())
+    } else {
+        NameServerConfig::udp_and_tcp(addr.ip())
+    };
+    for conn in &mut ns.connections {
+        conn.port = addr.port();
+    }
+    ns
 }
 
 #[cfg(test)]

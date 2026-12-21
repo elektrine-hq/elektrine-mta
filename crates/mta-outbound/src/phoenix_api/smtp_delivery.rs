@@ -876,7 +876,7 @@ pub(crate) async fn probe_mx_negative_ad_bit(
     dns_servers: &[SocketAddr],
     rcpt_domain: &str,
 ) -> bool {
-    use hickory_resolver::proto::op::{Message, MessageType, Query, ResponseCode};
+    use hickory_resolver::proto::op::{Edns, Message, MessageType, Query, ResponseCode};
     use hickory_resolver::proto::rr::Name;
 
     let fqdn = if rcpt_domain.ends_with('.') {
@@ -897,40 +897,38 @@ pub(crate) async fn probe_mx_negative_ad_bit(
     query_msg.metadata.id = tx_id;
     query_msg.metadata.recursion_desired = true;
     query_msg.metadata.authentic_data = true;
+    let mut edns = Edns::new();
+    edns.set_max_payload(1232);
+    edns.set_dnssec_ok(true);
+    query_msg.set_edns(edns);
     query_msg.add_query(Query::query(name, RecordType::MX));
     let Ok(wire) = query_msg.to_vec() else {
         return false;
     };
 
     for &server in dns_servers {
-        let bind_addr: SocketAddr = match server {
-            SocketAddr::V4(v4) if v4.ip().is_loopback() => SocketAddr::from(([127, 0, 0, 1], 0)),
-            SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
-            SocketAddr::V6(v6) if v6.ip().is_loopback() => {
-                SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0))
+        let prefer_tcp = server.ip().is_loopback() && server.port() == 53;
+        let raw_resp = if prefer_tcp {
+            exchange_dns_tcp(server, &wire).await
+        } else {
+            match exchange_dns_udp(server, &wire).await {
+                Some(udp_bytes) => {
+                    // Check the raw header TC bit before decoding so malformed
+                    // truncated UDP responses still trigger TCP retry.
+                    let raw_tc = udp_bytes.len() >= 4 && (udp_bytes[2] & 0x02) != 0;
+                    if raw_tc || Message::from_vec(&udp_bytes).is_err() {
+                        exchange_dns_tcp(server, &wire).await.or(Some(udp_bytes))
+                    } else {
+                        Some(udp_bytes)
+                    }
+                }
+                None => exchange_dns_tcp(server, &wire).await,
             }
-            SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
         };
-        let Ok(sock) = tokio::net::UdpSocket::bind(bind_addr).await else {
-            continue;
-        };
-        if sock.connect(server).await.is_err() {
-            continue;
-        }
-        if tokio::time::timeout(Duration::from_secs(2), sock.send(&wire))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .is_none()
-        {
-            continue;
-        }
-        let mut buf = [0u8; 4096];
-        let Ok(Ok(len)) = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut buf)).await
-        else {
+        let Some(resp_bytes) = raw_resp else {
             continue;
         };
-        let Ok(resp) = Message::from_vec(&buf[..len]) else {
+        let Ok(resp) = Message::from_vec(&resp_bytes) else {
             continue;
         };
         if resp.metadata.id != tx_id
@@ -949,4 +947,57 @@ pub(crate) async fn probe_mx_negative_ad_bit(
         return resp.metadata.authentic_data;
     }
     false
+}
+
+async fn exchange_dns_udp(server: SocketAddr, wire: &[u8]) -> Option<Vec<u8>> {
+    let bind_addr: SocketAddr = match server {
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => SocketAddr::from(([127, 0, 0, 1], 0)),
+        SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
+        SocketAddr::V6(v6) if v6.ip().is_loopback() => {
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0))
+        }
+        SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+    };
+    let sock = tokio::net::UdpSocket::bind(bind_addr).await.ok()?;
+    sock.connect(server).await.ok()?;
+    tokio::time::timeout(Duration::from_secs(2), sock.send(wire))
+        .await
+        .ok()?
+        .ok()?;
+    let mut buf = [0u8; 4096];
+    let len = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    Some(buf[..len].to_vec())
+}
+
+async fn exchange_dns_tcp(server: SocketAddr, wire: &[u8]) -> Option<Vec<u8>> {
+    let wire_len = u16::try_from(wire.len()).ok()?;
+    let mut stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(server))
+        .await
+        .ok()?
+        .ok()?;
+    let mut framed = Vec::with_capacity(2 + wire.len());
+    framed.extend_from_slice(&wire_len.to_be_bytes());
+    framed.extend_from_slice(wire);
+    tokio::time::timeout(Duration::from_secs(2), stream.write_all(&framed))
+        .await
+        .ok()?
+        .ok()?;
+    let mut len_buf = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut len_buf))
+        .await
+        .ok()?
+        .ok()?;
+    let resp_len = usize::from(u16::from_be_bytes(len_buf));
+    if resp_len == 0 || resp_len > 65_535 {
+        return None;
+    }
+    let mut resp_buf = vec![0u8; resp_len];
+    tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut resp_buf))
+        .await
+        .ok()?
+        .ok()?;
+    Some(resp_buf)
 }

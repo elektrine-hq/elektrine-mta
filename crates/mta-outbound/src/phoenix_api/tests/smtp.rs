@@ -2536,3 +2536,95 @@ async fn deferred_drop_posts_hmac_signed_provider_event_and_skips_cover_traffic(
     assert_eq!(payload["message_id"], "<real-123@custom.example>");
     assert_eq!(payload["trace_id"], "trace-real-123");
 }
+
+#[test]
+fn loopback_port_53_dns_uses_tcp_only_to_avoid_systemd_resolved_udp_truncation() {
+    use hickory_resolver::config::ProtocolConfig;
+
+    for addr_str in ["127.0.0.53:53", "127.0.0.54:53", "127.0.0.1:53", "[::1]:53"] {
+        let addr: SocketAddr = addr_str.parse().unwrap();
+        let ns = build_name_server_config(addr);
+        assert_eq!(ns.connections.len(), 1, "{addr_str} should use TCP-only");
+        assert!(
+            matches!(ns.connections[0].protocol, ProtocolConfig::Tcp),
+            "{addr_str} must use TCP"
+        );
+        assert_eq!(ns.connections[0].port, 53);
+    }
+
+    for addr_str in ["127.0.0.1:15353", "9.9.9.9:53", "[2620:fe::fe]:53"] {
+        let addr: SocketAddr = addr_str.parse().unwrap();
+        let ns = build_name_server_config(addr);
+        assert_eq!(ns.connections.len(), 2, "{addr_str} should keep UDP+TCP");
+        assert!(matches!(ns.connections[0].protocol, ProtocolConfig::Udp));
+        assert!(matches!(ns.connections[1].protocol, ProtocolConfig::Tcp));
+        assert_eq!(ns.connections[0].port, addr.port());
+        assert_eq!(ns.connections[1].port, addr.port());
+    }
+}
+
+#[tokio::test]
+async fn probe_mx_negative_ad_bit_retries_over_tcp_on_malformed_truncated_udp() {
+    use hickory_resolver::proto::op::{Message, MessageType, ResponseCode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UdpSocket};
+
+    // Bind TCP + UDP on the same loopback port so UDP can return a mangled
+    // TC=1 packet (like systemd-resolved) and TCP returns the full AD=1 reply.
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dns_addr = tcp_listener.local_addr().unwrap();
+    let udp_sock = UdpSocket::bind(dns_addr).await.unwrap();
+
+    let udp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        if let Ok((len, peer)) = udp_sock.recv_from(&mut buf).await
+            && len >= 12
+        {
+            // Craft a malformed truncated UDP packet: QR=1, TC=1 (0x8380),
+            // ANCOUNT=4, but truncated body so Message::from_vec fails.
+            let mut bad = vec![0u8; 32];
+            bad[0] = buf[0];
+            bad[1] = buf[1];
+            bad[2] = 0x83;
+            bad[3] = 0x80;
+            bad[6] = 0x00;
+            bad[7] = 0x04;
+            let _ = udp_sock.send_to(&bad, peer).await;
+        }
+    });
+
+    let tcp_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = tcp_listener.accept().await {
+            let mut len_buf = [0u8; 2];
+            if stream.read_exact(&mut len_buf).await.is_ok() {
+                let qlen = usize::from(u16::from_be_bytes(len_buf));
+                let mut qbuf = vec![0u8; qlen];
+                if stream.read_exact(&mut qbuf).await.is_ok()
+                    && let Ok(req) = Message::from_vec(&qbuf)
+                {
+                    let mut resp = Message::response(req.metadata.id, req.metadata.op_code);
+                    resp.metadata.message_type = MessageType::Response;
+                    resp.metadata.recursion_desired = req.metadata.recursion_desired;
+                    resp.metadata.recursion_available = true;
+                    resp.metadata.authentic_data = true;
+                    resp.metadata.response_code = ResponseCode::NoError;
+                    for q in req.queries {
+                        resp.add_query(q);
+                    }
+                    let wire = resp.to_vec().unwrap();
+                    let mut out = Vec::with_capacity(2 + wire.len());
+                    out.extend_from_slice(&(wire.len() as u16).to_be_bytes());
+                    out.extend_from_slice(&wire);
+                    let _ = stream.write_all(&out).await;
+                }
+            }
+        }
+    });
+
+    assert!(
+        probe_mx_negative_ad_bit(&[dns_addr], "implicit-truncated.example").await,
+        "must retry over TCP and return AD=1 after malformed truncated UDP reply"
+    );
+    let _ = udp_task.await;
+    let _ = tcp_task.await;
+}
