@@ -114,6 +114,8 @@ pub struct HttpApiMetrics {
     pub dkim_sync_error_total: AtomicU64,
     pub dkim_delete_ok_total: AtomicU64,
     pub dkim_delete_error_total: AtomicU64,
+    pub dns_errors_total: AtomicU64,
+    pub consecutive_dns_errors: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -257,10 +259,7 @@ impl PhoenixOutboundServer {
         let api_key_sha256: [u8; 32] = Sha256::digest(cfg.api_key.trim().as_bytes()).into();
 
         let server_addrs: Vec<SocketAddr> = if cfg.dns_servers.is_empty() {
-            vec![
-                SocketAddr::from(([1, 1, 1, 1], 53)),
-                SocketAddr::from(([9, 9, 9, 9], 53)),
-            ]
+            vec![SocketAddr::from(([127, 0, 0, 1], 53))]
         } else {
             cfg.dns_servers.clone()
         };
@@ -692,6 +691,22 @@ pub(crate) fn build_name_server_config(addr: SocketAddr) -> NameServerConfig {
         conn.port = addr.port();
     }
     ns
+}
+
+/// Returns true when the Linux kernel clock is synchronized (`STA_UNSYNC` clear).
+#[cfg(target_os = "linux")]
+pub(crate) fn is_kernel_clock_synced() -> bool {
+    // SAFETY: `timex` is a POD C struct and `adjtimex` with `modes = 0` is a
+    // read-only query of kernel clock state.
+    let mut tx: libc::timex = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::adjtimex(&mut tx) };
+    rc >= 0 && (tx.status & libc::STA_UNSYNC) == 0
+}
+
+/// Non-Linux fallback for local development and tests.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn is_kernel_clock_synced() -> bool {
+    true
 }
 
 #[cfg(test)]

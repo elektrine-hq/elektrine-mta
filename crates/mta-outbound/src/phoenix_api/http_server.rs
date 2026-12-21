@@ -287,12 +287,14 @@ where
         match (method.as_str(), path.as_str()) {
             ("GET", "/status") => {
                 let uki_mount_status = elektrine_core::runtime_invariants::read_uki_mount_status();
+                let clock_synced = is_kernel_clock_synced();
                 let mut status_obj = json!({
                     "ok": true,
                     "role": "elektrine-mta-rust",
                     "started_at": srv.started_at_iso,
                     "seal_key": srv.seal_key_descriptor_json(),
                     "oracle_only": srv.oracle_only,
+                    "clock_synced": clock_synced,
                     "uki_mount_status": uki_mount_status,
                 });
                 if !srv.oracle_only
@@ -306,6 +308,14 @@ where
                     obj.insert(
                         "stealth_cover_sent_total".into(),
                         json!(srv.metrics.stealth_cover_sent_total.load(Ordering::Relaxed)),
+                    );
+                    obj.insert(
+                        "dns_errors_total".into(),
+                        json!(srv.metrics.dns_errors_total.load(Ordering::Relaxed)),
+                    );
+                    obj.insert(
+                        "consecutive_dns_errors".into(),
+                        json!(srv.metrics.consecutive_dns_errors.load(Ordering::Relaxed)),
                     );
                     obj.insert(
                         "outbound_attestation".into(),
@@ -412,6 +422,7 @@ where
                 let uptime = srv.started_instant.elapsed().as_secs();
                 let ring_depth = srv.deferral_ring.lock().await.items.len();
                 let m = &srv.metrics;
+                let clock_synced_val: u8 = u8::from(is_kernel_clock_synced());
                 let prom = format!(
                     "# TYPE elektrine_http_api_requests_total counter\n\
                      elektrine_http_api_requests_total {}\n\
@@ -441,6 +452,12 @@ where
                      elektrine_http_api_dkim_delete_ok_total {}\n\
                      # TYPE elektrine_http_api_dkim_delete_error_total counter\n\
                      elektrine_http_api_dkim_delete_error_total {}\n\
+                     # TYPE elektrine_http_api_dns_errors_total counter\n\
+                     elektrine_http_api_dns_errors_total {}\n\
+                     # TYPE elektrine_http_api_consecutive_dns_errors gauge\n\
+                     elektrine_http_api_consecutive_dns_errors {}\n\
+                     # TYPE elektrine_clock_synced gauge\n\
+                     elektrine_clock_synced {}\n\
                      # TYPE elektrine_http_api_uptime_seconds gauge\n\
                      elektrine_http_api_uptime_seconds {}\n",
                     m.requests_total.load(Ordering::Relaxed),
@@ -457,6 +474,9 @@ where
                     m.dkim_sync_error_total.load(Ordering::Relaxed),
                     m.dkim_delete_ok_total.load(Ordering::Relaxed),
                     m.dkim_delete_error_total.load(Ordering::Relaxed),
+                    m.dns_errors_total.load(Ordering::Relaxed),
+                    m.consecutive_dns_errors.load(Ordering::Relaxed),
+                    clock_synced_val,
                     uptime,
                 );
                 write_raw_response(

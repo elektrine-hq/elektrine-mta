@@ -93,8 +93,8 @@ services:
       ELEKTRINE_LEGACY_DKIM_DIRS: /etc/elektrine/legacy-dkim
       ELEKTRINE_DKIM_SELECTOR: ${ELEKTRINE_DKIM_SELECTOR:-default}
       ELEKTRINE_FILTER_MODE: ${ELEKTRINE_FILTER_MODE:-builtin}
-      # Prefer host systemd-resolved DoT stub (127.0.0.53:53, DNSOverTLS=yes); override in mta-outbound.env if running without local DoT stub.
-      ELEKTRINE_DNS_SERVERS: ${ELEKTRINE_DNS_SERVERS:-127.0.0.53:53}
+      # Local validating Unbound on loopback (127.0.0.1:53).
+      ELEKTRINE_DNS_SERVERS: ${ELEKTRINE_DNS_SERVERS:-127.0.0.1:53}
       ELEKTRINE_DNSSEC_VALIDATE: ${ELEKTRINE_DNSSEC_VALIDATE:-1}
     tmpfs:
       - /tmp:size=16m,mode=1777,nosuid,nodev,noexec
@@ -159,7 +159,7 @@ services:
       ELEKTRINE_TLS_CERT: /etc/elektrine/tls/elektrine.com.fullchain.pem
       ELEKTRINE_TLS_KEY: /etc/elektrine/tls/elektrine.com.key.pem
       ELEKTRINE_FILTER_MODE: ${ELEKTRINE_FILTER_MODE:-builtin}
-      ELEKTRINE_DNS_SERVERS: ${ELEKTRINE_DNS_SERVERS:-9.9.9.9:53,149.112.112.112:53}
+      ELEKTRINE_DNS_SERVERS: ${ELEKTRINE_DNS_SERVERS:-172.17.0.1:53}
     tmpfs:
       - /tmp:size=16m,mode=1777,nosuid,nodev,noexec
     volumes:

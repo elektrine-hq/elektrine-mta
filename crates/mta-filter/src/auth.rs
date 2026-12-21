@@ -63,7 +63,7 @@ fn build_name_server_config(addr: SocketAddr) -> NameServerConfig {
     ns
 }
 
-/// Parses comma-separated `ELEKTRINE_DNS_SERVERS` (e.g. `127.0.0.53:53,9.9.9.9:53`).
+/// Parses comma-separated `ELEKTRINE_DNS_SERVERS` (e.g. `127.0.0.1:53`).
 pub fn parse_dns_servers_env(raw: Option<&str>) -> Vec<SocketAddr> {
     let Some(s) = raw else {
         return Vec::new();

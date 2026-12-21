@@ -2628,3 +2628,47 @@ async fn probe_mx_negative_ad_bit_retries_over_tcp_on_malformed_truncated_udp() 
     let _ = udp_task.await;
     let _ = tcp_task.await;
 }
+
+#[tokio::test]
+async fn status_and_metrics_expose_clock_sync_and_dns_error_counters() {
+    let srv = PhoenixOutboundServer::new(PhoenixOutboundConfig {
+        mx_hostname: "mx.elektrine.com".into(),
+        primary_domain: "elektrine.com".into(),
+        api_key: Zeroizing::new("health-metrics-key".into()),
+        dkim_dir: None,
+        legacy_dkim_dirs: Vec::new(),
+        default_dkim_selector: "default".into(),
+        dns_servers: Vec::new(),
+        dnssec_validate: false,
+        bind_ipv4: None,
+        bind_ipv6: None,
+        smtp_port_override: None,
+    })
+    .unwrap();
+    srv.metrics.dns_errors_total.store(3, Ordering::Relaxed);
+    srv.metrics
+        .consecutive_dns_errors
+        .store(2, Ordering::Relaxed);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_bg = Arc::clone(&srv);
+    tokio::spawn(async move {
+        let _ = srv_bg.serve_http(listener).await;
+    });
+
+    let (st_code, st_body) =
+        raw_http_call(addr, "GET", "/status", Some("health-metrics-key"), None).await;
+    assert_eq!(st_code, 200);
+    let st_json: JsonValue = serde_json::from_str(&st_body).unwrap();
+    assert!(st_json["clock_synced"].is_boolean());
+    assert_eq!(st_json["dns_errors_total"], 3);
+    assert_eq!(st_json["consecutive_dns_errors"], 2);
+
+    let (m_code, m_body) =
+        raw_http_call(addr, "GET", "/metrics", Some("health-metrics-key"), None).await;
+    assert_eq!(m_code, 200);
+    assert!(m_body.contains("elektrine_http_api_dns_errors_total 3"));
+    assert!(m_body.contains("elektrine_http_api_consecutive_dns_errors 2"));
+    assert!(m_body.contains("elektrine_clock_synced "));
+}

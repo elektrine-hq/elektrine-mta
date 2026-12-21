@@ -229,38 +229,46 @@ impl PhoenixOutboundServer {
             .mx_lookup(rcpt_domain)
             .await
         {
-            Ok(lookup) => match extract_mx_lookup_outcome(
-                lookup.answers(),
-                lookup.message().metadata.authentic_data,
-                mx_local_dnssec,
-                self.trust_dnssec_ad,
-            ) {
-                MxLookupOutcome::NullMx => {
-                    // MED-2: RFC 7505 Null MX (`0 .`) explicitly refuses mail
-                    // with a permanent 5xx hard bounce instead of falling back to A/AAAA.
-                    let err = DispatcherError::RemoteHardBounce5xx(format!(
-                        "domain {rcpt_domain} publishes RFC 7505 Null MX (accepts no mail)"
-                    ));
-                    return finalize_domain_rcpt_outcomes(rcpts, outcomes, per_idx_err, Some(err));
-                }
-                MxLookupOutcome::Hosts {
-                    hosts,
-                    authenticated,
-                } => {
-                    let implicit_ad = if hosts.is_empty() {
-                        if mx_local_dnssec {
-                            lookup.answers().iter().all(|r| r.proof == Proof::Secure)
-                                && lookup.message().metadata.authentic_data
+            Ok(lookup) => {
+                self.metrics
+                    .consecutive_dns_errors
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+                match extract_mx_lookup_outcome(
+                    lookup.answers(),
+                    lookup.message().metadata.authentic_data,
+                    mx_local_dnssec,
+                    self.trust_dnssec_ad,
+                ) {
+                    MxLookupOutcome::NullMx => {
+                        // MED-2: RFC 7505 Null MX (`0 .`) explicitly refuses mail
+                        // with a permanent 5xx hard bounce instead of falling back to A/AAAA.
+                        let err = DispatcherError::RemoteHardBounce5xx(format!(
+                            "domain {rcpt_domain} publishes RFC 7505 Null MX (accepts no mail)"
+                        ));
+                        return finalize_domain_rcpt_outcomes(rcpts, outcomes, per_idx_err, Some(err));
+                    }
+                    MxLookupOutcome::Hosts {
+                        hosts,
+                        authenticated,
+                    } => {
+                        let implicit_ad = if hosts.is_empty() {
+                            if mx_local_dnssec {
+                                lookup.answers().iter().all(|r| r.proof == Proof::Secure)
+                                    && lookup.message().metadata.authentic_data
+                            } else {
+                                self.trust_dnssec_ad && lookup.message().metadata.authentic_data
+                            }
                         } else {
-                            self.trust_dnssec_ad && lookup.message().metadata.authentic_data
-                        }
-                    } else {
-                        authenticated
-                    };
-                    (hosts, implicit_ad)
+                            authenticated
+                        };
+                        (hosts, implicit_ad)
+                    }
                 }
-            },
+            }
             Err(e) if is_dns_record_absent(&e) => {
+                self.metrics
+                    .consecutive_dns_errors
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
                 // MED-2 (RFC 7672 §2.2.1): When MX absence is DNSSEC-proven,
                 // enforce `_25._tcp.<rcpt_domain>` TLSA records on the implicit MX.
                 // Never blindly trust `self.trust_dnssec_ad` without a verified
@@ -275,6 +283,12 @@ impl PhoenixOutboundServer {
                 (Vec::new(), implicit_ad)
             }
             Err(e) => {
+                self.metrics
+                    .dns_errors_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.metrics
+                    .consecutive_dns_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let err = DispatcherError::RemoteTempDeferral4xx(format!(
                     "MX lookup for {rcpt_domain} failed (fail-closed): {e}"
                 ));
@@ -314,6 +328,12 @@ impl PhoenixOutboundServer {
                     ),
                     Err(e) if is_dns_record_absent(&e) => Vec::new(),
                     Err(e) => {
+                        self.metrics
+                            .dns_errors_total
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.metrics
+                            .consecutive_dns_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         last_err = Some(DispatcherError::RemoteTempDeferral4xx(format!(
                             "TLSA lookup for MX {mx_host} failed (fail-closed): {e}"
                         )));
@@ -359,6 +379,12 @@ impl PhoenixOutboundServer {
             let ips = match self.resolver.lookup_ip(mx_host.as_str()).await {
                 Ok(found) => found,
                 Err(e) => {
+                    self.metrics
+                        .dns_errors_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.metrics
+                        .consecutive_dns_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     last_err = Some(DispatcherError::RemoteTempDeferral4xx(format!(
                         "DNS lookup for MX {mx_host} failed: {e}"
                     )));
