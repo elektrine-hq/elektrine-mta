@@ -711,9 +711,19 @@ fn atomine_edge_gate_exempts_api_federation_and_health_endpoints() {
         "/app",
         &[("Accept".to_string(), "application/json".to_string())]
     ));
-    assert!(!is_atomine_exempt(
+    // Pure ActivityPub Accept on platform origins is exempt for federation
+    // (covered in depth by activitypub_accept_and_signal_preview_bypass_atomine_gate),
+    // while browser Accept headers containing text/html or */* are never exempt.
+    assert!(is_atomine_exempt(
         "/alice",
         &[("Accept".to_string(), "application/activity+json".to_string())]
+    ));
+    assert!(!is_atomine_exempt(
+        "/alice",
+        &[(
+            "Accept".to_string(),
+            "text/html,application/activity+json,*/*".to_string()
+        )]
     ));
     assert!(!is_atomine_exempt("/app", &[]));
     assert!(!is_atomine_exempt(
@@ -2505,4 +2515,41 @@ async fn atomine_edge_gate_serves_head_only_link_previews_and_blocks_body_scrapi
         .unwrap();
     let cookie_str = String::from_utf8_lossy(&read_raw_http_response(&mut c_cookie).await).into_owned();
     assert!(cookie_str.contains("name=\"challenge\""));
+}
+
+#[test]
+fn activitypub_accept_and_signal_preview_bypass_atomine_gate() {
+    let ap_headers = vec![
+        ("accept".to_string(), "application/activity+json".to_string()),
+        (
+            "user-agent".to_string(),
+            "http.rb/5.2.0 (Mastodon/4.3.0; +https://mastodon.social/)".to_string(),
+        ),
+    ];
+    assert!(is_atomine_exempt("/maxfield", &ap_headers));
+    assert!(is_atomine_exempt("/health", &[]));
+    assert!(is_atomine_exempt("/health/platform", &[]));
+
+    // Browser Accept headers containing text/html or */* must NOT bypass the gate.
+    let browser_headers = vec![(
+        "accept".to_string(),
+        "text/html,application/activity+json,*/*;q=0.8".to_string(),
+    )];
+    assert!(!is_atomine_exempt("/maxfield", &browser_headers));
+
+    // Customer origins never inherit platform ActivityPub Accept exemptions.
+    let customer = OriginEntry {
+        origin_type: "public".to_string(),
+        ..OriginEntry::default()
+    };
+    assert!(!is_atomine_exempt_for_origin(
+        &customer,
+        "GET",
+        "/maxfield",
+        &ap_headers,
+        false
+    ));
+
+    let signal_headers = vec![("user-agent".to_string(), "Signal/7.12".to_string())];
+    assert!(is_link_preview_bot_request("GET", &signal_headers));
 }

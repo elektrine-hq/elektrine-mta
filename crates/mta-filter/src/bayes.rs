@@ -14,8 +14,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 use zeroize::Zeroizing;
+
+static BAYES_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const BAYES_NUM_BUCKETS: usize = 4096;
 pub const BAYES_MAX_BUCKETS_PER_DOC: usize = 256;
@@ -73,6 +76,7 @@ struct BayesPersistedState {
 /// persistence on disk (`ELKBAY01` + XChaCha20-Poly1305).
 pub struct BayesianModel {
     state: RwLock<BayesPersistedState>,
+    persist_lock: Mutex<()>,
     state_path: Option<PathBuf>,
     seal_key: Option<Zeroizing<[u8; 32]>>,
 }
@@ -85,6 +89,7 @@ impl BayesianModel {
                 version: 1,
                 ..Default::default()
             }),
+            persist_lock: Mutex::new(()),
             state_path: None,
             seal_key: None,
         }
@@ -108,6 +113,7 @@ impl BayesianModel {
 
         Ok(Self {
             state: RwLock::new(loaded),
+            persist_lock: Mutex::new(()),
             state_path: Some(state_path),
             seal_key: Some(key),
         })
@@ -160,7 +166,7 @@ impl BayesianModel {
             return Err("empty_feature_vector".to_string());
         }
 
-        let snapshot = {
+        {
             let mut st = self.state.write().unwrap();
             match label {
                 TrainLabel::Spam => st.spam_docs = st.spam_docs.saturating_add(1),
@@ -182,10 +188,11 @@ impl BayesianModel {
                     pair[0] > 0 || pair[1] > 0
                 });
             }
-            st.clone()
-        };
+        }
 
         if let (Some(path), Some(key)) = (&self.state_path, &self.seal_key) {
+            let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let snapshot = self.state.read().unwrap().clone();
             let sealed = seal_state(&snapshot, key)?;
             write_atomic(path, &sealed)?;
         }
@@ -385,18 +392,59 @@ fn unseal_state(blob: &[u8], key: &[u8; 32]) -> Result<BayesPersistedState, Stri
     serde_json::from_slice(&plain).map_err(|e| format!("invalid sealed bayes payload: {e}"))
 }
 
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let seq = BAYES_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bayes.enc");
+    let tmp_name = format!(".{file_name}.tmp.{pid}.{seq}");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    use std::io::Write;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent).map_err(|e| format!("create bayes dir failed: {e}"))?;
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("write bayes tmp failed: {e}"))?;
+    let tmp = unique_tmp_path(path);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> Result<(), String> {
+        let mut file = opts
+            .open(&tmp)
+            .map_err(|e| format!("create bayes tmp failed: {e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("write bayes tmp failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("sync bayes tmp failed: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp, path).map_err(|e| format!("rename bayes tmp failed: {e}"))
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename bayes tmp failed: {err}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -467,6 +515,35 @@ mod tests {
         let wrong = BayesianModel::open_sealed(tmp.clone(), [0x99u8; 32]);
         assert!(wrong.is_err());
 
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn concurrent_sealed_training_preserves_all_updates_without_tmp_races() {
+        use std::sync::Arc;
+        let tmp = std::env::temp_dir().join(format!(
+            "elektrine-bayes-concurrent-{}.enc",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let key = [0x55u8; 32];
+        let model = Arc::new(BayesianModel::open_sealed(tmp.clone(), key).unwrap());
+
+        let mut handles = Vec::new();
+        for t in 0..8u16 {
+            let m = Arc::clone(&model);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10u16 {
+                    let b = (t * 20 + i) % 4096;
+                    m.train_buckets(TrainLabel::Spam, &[b]).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let reloaded = BayesianModel::open_sealed(tmp.clone(), key).unwrap();
+        assert_eq!(reloaded.stats().spam_docs, 80);
         let _ = fs::remove_file(&tmp);
     }
 }

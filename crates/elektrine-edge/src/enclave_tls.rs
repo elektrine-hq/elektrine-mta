@@ -167,6 +167,7 @@ https://{domain}:18443, https://*.{domain}:18443 {{\n\
     header_up Host {{host}}\n\
     header_up X-Forwarded-Proto https\n\
     header_up X-Elektrine-Edge-Local-Port {{remote_port}}\n\
+    header_up X-Elektrine-Edge-Local-Proto {{http.request.proto}}\n\
     header_up -X-Elektrine-Edge-Proxy\n\
     header_up -X-Elektrine-Edge-Source\n\
     header_up -X-Elektrine-Edge-Source-Auth\n\

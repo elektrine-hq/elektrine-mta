@@ -34,8 +34,8 @@ use crate::rules::{
     evaluate_rules, EdgeRateLimiter, EdgeRuleEntry, HeaderRewrites, RuleOutcome,
 };
 use crate::source_token::{
-    ConnSourceMap, EdgeSourceHasher, EDGE_LOCAL_PORT_HEADER, EDGE_SOURCE_AUTH_HEADER,
-    EDGE_SOURCE_HEADER,
+    ConnProto, ConnSourceMap, EdgeSourceHasher, EDGE_LOCAL_PORT_HEADER, EDGE_LOCAL_PROTO_HEADER,
+    EDGE_SOURCE_AUTH_HEADER, EDGE_SOURCE_HEADER,
 };
 use crate::ssrf;
 use crate::unfurl::{self, UnfurlConfig, UnfurlRequest, MAX_UNFURL_REQ_BYTES};
@@ -189,8 +189,10 @@ const EXEMPT_RATE_LIMIT_SKIP_PREFIXES: &[&str] = &[
 /// omits explicit `atomine_exempt_paths` / `atomine_exempt_prefixes`.
 /// Customer origins (`type != "platform"`) never inherit this list.
 const PLATFORM_FALLBACK_ATOMINE_EXEMPT_PATHS: &[&str] = &[
+    "/health",
     "/health/monarch",
     "/health/monero",
+    "/health/platform",
     "/canary/current.md",
     "/canary/current.md.asc",
     "/canary/current.md.mldsa65.sig",
@@ -2115,9 +2117,16 @@ fn resolve_source_token(
     if peer_ip.is_loopback() {
         if let Some(port_raw) = first_header(headers, EDGE_LOCAL_PORT_HEADER)
             && let Ok(local_port) = port_raw.trim().parse::<u16>()
-            && let Some(tok) = state.conn_sources.lookup(local_port)
         {
-            return (tok, true);
+            let tok = match first_header(headers, EDGE_LOCAL_PROTO_HEADER)
+                .and_then(ConnProto::from_header_value)
+            {
+                Some(proto) => state.conn_sources.lookup_proto(proto, local_port),
+                None => state.conn_sources.lookup(local_port),
+            };
+            if let Some(tok) = tok {
+                return (tok, true);
+            }
         }
         // Never sign and forward hash(127.0.0.1) as a shared visitor source
         // token when the loopback connection is missing from ConnSourceMap.
@@ -2138,7 +2147,7 @@ fn is_atomine_exempt_for_origin(
     origin: &OriginEntry,
     method: &str,
     path_with_query: &str,
-    _headers: &[(String, String)],
+    headers: &[(String, String)],
     bypass_by_rule: bool,
 ) -> bool {
     if bypass_by_rule {
@@ -2187,6 +2196,15 @@ fn is_atomine_exempt_for_origin(
         {
             return true;
         }
+        // Content-negotiated ActivityPub requests (e.g. Mastodon resolving
+        // `https://elektrine.com/maxfield` or profile subdomains with
+        // `Accept: application/activity+json`) must reach origin directly
+        // rather than getting trapped by the HTML link-preview handler or PoW gate.
+        if (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+            && is_activitypub_accept_header(headers)
+        {
+            return true;
+        }
         // RFC 8058 one-click email unsubscribe (headless POST from mail providers);
         // GET /unsubscribe/:token remains a browser confirmation page.
         if method.eq_ignore_ascii_case("POST")
@@ -2199,6 +2217,17 @@ fn is_atomine_exempt_for_origin(
     }
 
     false
+}
+
+fn is_activitypub_accept_header(headers: &[(String, String)]) -> bool {
+    let Some(accept) = first_header(headers, "accept") else {
+        return false;
+    };
+    let lower = accept.to_ascii_lowercase();
+    if lower.contains("text/html") || lower.contains("*/*") {
+        return false;
+    }
+    lower.contains("application/activity+json") || lower.contains("application/ld+json")
 }
 
 #[cfg(test)]

@@ -367,6 +367,7 @@ pub(super) async fn read_http_head(
 ) -> Result<(ParsedHttpHead, Vec<u8>), ()> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + read_timeout;
 
     loop {
         if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -393,7 +394,7 @@ pub(super) async fn read_http_head(
             return Ok((ParsedHttpHead { method, path, headers }, leftover));
         }
 
-        let n = timeout(read_timeout, stream.read(&mut chunk))
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;
@@ -418,6 +419,7 @@ pub(super) async fn read_upstream_response_head(
 ) -> Result<(u16, String, Vec<(String, String)>, Vec<u8>), ()> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + read_timeout;
 
     loop {
         if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -444,7 +446,7 @@ pub(super) async fn read_upstream_response_head(
             return Ok((status, reason, headers, leftover));
         }
 
-        let n = timeout(read_timeout, stream.read(&mut chunk))
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;
@@ -469,8 +471,9 @@ pub(super) async fn read_bounded_body(
     }
     let mut body = leftover;
     let mut chunk = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + CLIENT_HEAD_TIMEOUT;
     while body.len() < content_len {
-        let n = timeout(CLIENT_HEAD_TIMEOUT, stream.read(&mut chunk))
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;

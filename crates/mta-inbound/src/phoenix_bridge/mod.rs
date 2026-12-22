@@ -167,6 +167,7 @@ pub struct PhoenixBridgeConfig {
     pub kt_verify_pubkey: Option<KtVerifyingKey>,
     pub kt_witness_pubkeys: Vec<(String, KtVerifyingKey)>,
     pub kt_witness_quorum: usize,
+    pub kt_checkpoint_origin: String,
     pub kt_max_sth_age_ms: u64,
     pub kt_max_future_skew_ms: u64,
     pub kt_monotonic_state: Arc<StdMutex<KtMonotonicState>>,
@@ -282,6 +283,12 @@ impl PhoenixBridgeConfig {
             }
         };
 
+        let kt_checkpoint_origin = std::env::var("ELEKTRINE_KT_CHECKPOINT_ORIGIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_KT_CHECKPOINT_ORIGIN.to_string());
+
         let kt_max_sth_age_ms = std::env::var("ELEKTRINE_KT_MAX_STH_AGE_SECS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -310,6 +317,7 @@ impl PhoenixBridgeConfig {
             kt_verify_pubkey,
             kt_witness_pubkeys,
             kt_witness_quorum,
+            kt_checkpoint_origin,
             kt_max_sth_age_ms,
             kt_max_future_skew_ms,
             kt_monotonic_state: Arc::new(StdMutex::new(KtMonotonicState::default())),
@@ -878,16 +886,45 @@ pub fn parse_kt_witness_pubkeys_env(
     Ok(out)
 }
 
+pub const DEFAULT_KT_CHECKPOINT_ORIGIN: &str = "elektrine.com/kt/v1";
+
+fn valid_c2sp_witness_key_id(kid: &[u8], name: &str, vk: &KtVerifyingKey) -> bool {
+    if kid.len() != 4 {
+        return false;
+    }
+    let pk_bytes = vk.to_bytes();
+    for key_type in [0x04u8, 0x01u8] {
+        let mut buf = Vec::with_capacity(name.len() + 2 + pk_bytes.len());
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(b'\n');
+        buf.push(key_type);
+        buf.extend_from_slice(&pk_bytes);
+        let digest = sha256_bytes(&buf);
+        if digest[..4] == *kid {
+            return true;
+        }
+    }
+    false
+}
+
 /// Verifies C2SP witness cosignatures on `kt_proof.head.checkpoint` against
-/// pinned witness keys so the KT log operator alone cannot forge a split-view
-/// STH substituting a recipient's `edge_seal` public key.
+/// pinned witness keys, pinned log origin, and freshness window so the KT log
+/// operator alone cannot forge a split-view STH or replay a cross-log checkpoint.
 pub fn verify_edge_seal_kt_witness_cosignatures(
     edge_seal: &EdgeSealConfig,
     witness_pubkeys: &[(String, KtVerifyingKey)],
     quorum: usize,
+    expected_origin: &str,
+    freshness: KtFreshnessWindow,
 ) -> Result<(), AirlockError> {
     if quorum == 0 {
         return Ok(());
+    }
+    let expected_origin = expected_origin.trim();
+    if expected_origin.is_empty() {
+        return Err(AirlockError::Io(io::Error::other(
+            "expected KT checkpoint origin must not be empty",
+        )));
     }
     if witness_pubkeys.len() < quorum {
         return Err(AirlockError::Io(io::Error::other(
@@ -931,6 +968,12 @@ pub fn verify_edge_seal_kt_witness_cosignatures(
             "incomplete C2SP checkpoint body",
         )));
     }
+    let cp_origin = body_lines[0].trim();
+    if cp_origin != expected_origin {
+        return Err(AirlockError::Io(io::Error::other(format!(
+            "C2SP checkpoint origin mismatch: got '{cp_origin}', expected '{expected_origin}'"
+        ))));
+    }
     let cp_size: u64 = body_lines[1].trim().parse().map_err(|_| {
         AirlockError::Io(io::Error::other("invalid tree size in C2SP checkpoint"))
     })?;
@@ -955,24 +998,34 @@ pub fn verify_edge_seal_kt_witness_cosignatures(
         let Ok(raw) = BASE64.decode(sig_b64.trim().as_bytes()) else {
             continue;
         };
-        if raw.len() == 4 + 8 + 64 {
-            let ts = u64::from_be_bytes(raw[4..12].try_into().unwrap());
-            let sig_arr: [u8; 64] = raw[12..76].try_into().unwrap();
-            let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
-            let msg_v1 = format!("cosignature/v1\ntime {ts}\n{body_with_nl}");
-            let mut msg_legacy = body_with_nl.as_bytes().to_vec();
-            msg_legacy.extend_from_slice(&ts.to_be_bytes());
-            if vk.verify_strict(msg_v1.as_bytes(), &sig).is_ok()
-                || vk.verify_strict(&msg_legacy, &sig).is_ok()
-            {
-                verified_names.insert(name.to_string());
-            }
-        } else if raw.len() == 4 + 64 {
-            let sig_arr: [u8; 64] = raw[4..68].try_into().unwrap();
-            let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
-            if vk.verify_strict(body_with_nl.as_bytes(), &sig).is_ok() {
-                verified_names.insert(name.to_string());
-            }
+        // Require timestamped C2SP cosignatures (4-byte key hash + 8-byte Unix ts + 64-byte Ed25519 sig)
+        // so stale checkpoints cannot be replayed indefinitely.
+        if raw.len() != 4 + 8 + 64 {
+            continue;
+        }
+        if !valid_c2sp_witness_key_id(&raw[0..4], name, vk) {
+            continue;
+        }
+        let ts = u64::from_be_bytes(raw[4..12].try_into().unwrap());
+        if ts == 0 {
+            continue;
+        }
+        let ts_ms = ts.saturating_mul(1_000);
+        if ts_ms > freshness.now_ms.saturating_add(freshness.max_future_skew_ms) {
+            continue;
+        }
+        if freshness.now_ms > ts_ms.saturating_add(freshness.max_past_age_ms) {
+            continue;
+        }
+        let sig_arr: [u8; 64] = raw[12..76].try_into().unwrap();
+        let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+        let msg_v1 = format!("cosignature/v1\ntime {ts}\n{body_with_nl}");
+        let mut msg_legacy = body_with_nl.as_bytes().to_vec();
+        msg_legacy.extend_from_slice(&ts.to_be_bytes());
+        if vk.verify_strict(msg_v1.as_bytes(), &sig).is_ok()
+            || vk.verify_strict(&msg_legacy, &sig).is_ok()
+        {
+            verified_names.insert(name.to_string());
         }
     }
 
@@ -1144,6 +1197,8 @@ impl PhoenixBridgeConfig {
                     edge_seal,
                     &self.kt_witness_pubkeys,
                     self.kt_witness_quorum,
+                    &self.kt_checkpoint_origin,
+                    freshness,
                 )?;
             }
             verify_edge_seal_kt_proof_with_policy(

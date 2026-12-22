@@ -120,7 +120,7 @@ pub(super) fn generate_test_rsa_pem() -> String {
         .to_string()
 }
 
-pub(super) async fn raw_http_call(
+pub(super) async fn raw_http_call_unsigned(
     addr: SocketAddr,
     method: &str,
     path: &str,
@@ -132,6 +132,66 @@ pub(super) async fn raw_http_call(
     let auth_hdr = api_key
         .map(|k| format!("X-API-Key: {k}\r\n"))
         .unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         {auth_hdr}\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {payload}",
+        payload.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp).await.unwrap();
+    let text = String::from_utf8_lossy(&resp).into_owned();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(500);
+    (code, resp_body.to_string())
+}
+
+pub(super) async fn raw_http_call(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    api_key: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
+    static TEST_NONCE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut s = TcpStream::connect(addr).await.expect("connect HTTP");
+    let payload = body.unwrap_or("");
+    let auth_hdr = match api_key {
+        Some(k) => {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+                .to_string();
+            let seq = TEST_NONCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nonce = format!("test-nonce-{}-{seq}", std::process::id());
+            let sig = ::monarch::http::compute_http_hmac_sha256_hex(
+                k.as_bytes(),
+                method,
+                path,
+                &ts,
+                &nonce,
+                payload.as_bytes(),
+            );
+            format!(
+                "X-API-Key: {k}\r\n\
+                 X-Elektrine-Timestamp: {ts}\r\n\
+                 X-Elektrine-Nonce: {nonce}\r\n\
+                 X-Elektrine-Signature: {sig}\r\n"
+            )
+        }
+        None => String::new(),
+    };
     let req = format!(
         "{method} {path} HTTP/1.1\r\n\
          Host: localhost\r\n\

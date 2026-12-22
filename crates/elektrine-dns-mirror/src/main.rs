@@ -6,7 +6,9 @@
 //! `GET /_edge/dns/v1/snapshot` and serves UDP + TCP port 53 (`AA=1`, `RA=0`,
 //! never recursive).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,10 +37,13 @@ const MAX_TCP_MSG_LEN: usize = 65_535;
 const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 const SYNC_TIMEOUT: Duration = Duration::from_secs(20);
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_CONN_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_UDP_TASKS: usize = 512;
 const MAX_CONCURRENT_TCP_CONNS: usize = 256;
+const MAX_TCP_CONNS_PER_IP: usize = 8;
 const UDP_RRL_MAX_PER_SEC: u32 = 50;
-const UDP_RRL_MAX_PREFIXES: usize = 65_536;
+const UDP_RRL_BUCKETS: usize = 32_768;
+const UDP_RRL_WAYS: usize = 2;
 
 #[derive(Debug, Clone)]
 struct Config {
@@ -108,6 +113,7 @@ struct SnapshotZone {
 struct ZoneData {
     soa: Option<Record>,
     by_owner: HashMap<LowerName, Vec<Record>>,
+    ent_names: HashSet<LowerName>,
     nsec_records: Vec<Record>,
 }
 
@@ -155,7 +161,28 @@ impl ZoneTable {
                 }
             }
 
-            zones.insert(LowerName::from(apex), Arc::new(data));
+            let apex_lower = LowerName::from(apex.clone());
+            // Precompute Empty Non-Terminals (ancestors of existing owners up to apex)
+            // so ENT and closest-encloser lookups run in O(1)/O(L) instead of O(N)/O(L*N).
+            let mut ent_names = HashSet::new();
+            for owner in data.by_owner.keys() {
+                let mut cur = Name::from(owner.clone());
+                while cur != apex && !cur.is_root() {
+                    cur = cur.base_name();
+                    let lower = LowerName::from(cur.clone());
+                    if !data.by_owner.contains_key(&lower) {
+                        ent_names.insert(lower);
+                    }
+                    if cur == apex {
+                        break;
+                    }
+                }
+            }
+            data.ent_names = ent_names;
+            data.nsec_records
+                .sort_by(|a, b| canonical_dns_cmp(&a.name, &b.name));
+
+            zones.insert(apex_lower, Arc::new(data));
         }
 
         Ok(Self {
@@ -265,8 +292,8 @@ impl ZoneTable {
 
         match matched_owner_rrs {
             None => {
-                // Check for Empty Non-Terminal (any child under qname exists).
-                let is_ent = zone.by_owner.keys().any(|k| qname.zone_of(k) && k != &qname);
+                // O(1) Empty Non-Terminal check using precomputed ENT set.
+                let is_ent = zone.ent_names.contains(&qname);
                 if is_ent {
                     response.metadata.response_code = ResponseCode::NoError;
                 } else {
@@ -447,73 +474,85 @@ fn find_wildcard<'a>(qname: &LowerName, zone: &'a ZoneData) -> Option<&'a Vec<Re
 /// rightmost (TLD) to leftmost (leaf), ASCII-lowercasing bytes; shorter name
 /// sorts before longer descendant (`example.com.` < `a.example.com.`).
 fn canonical_dns_cmp(a: &Name, b: &Name) -> std::cmp::Ordering {
-    let la: Vec<&[u8]> = a.iter().collect();
-    let lb: Vec<&[u8]> = b.iter().collect();
-    let mut ia = la.len();
-    let mut ib = lb.len();
-    while ia > 0 && ib > 0 {
-        ia -= 1;
-        ib -= 1;
-        let ba = la[ia];
-        let bb = lb[ib];
-        for (&ca, &cb) in ba.iter().zip(bb.iter()) {
-            let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
+    let mut ia = a.iter().rev();
+    let mut ib = b.iter().rev();
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ba), Some(bb)) => {
+                for (&ca, &cb) in ba.iter().zip(bb.iter()) {
+                    let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                let len_ord = ba.len().cmp(&bb.len());
+                if len_ord != std::cmp::Ordering::Equal {
+                    return len_ord;
+                }
             }
-        }
-        let len_ord = ba.len().cmp(&bb.len());
-        if len_ord != std::cmp::Ordering::Equal {
-            return len_ord;
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
         }
     }
-    la.len().cmp(&lb.len())
+}
+
+fn nsec_covers_target(target_name: &Name, rr: &Record) -> bool {
+    let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = &rr.data else {
+        return false;
+    };
+    let owner = &rr.name;
+    let next = nsec.next_domain_name();
+    let owner_vs_next = canonical_dns_cmp(owner, next);
+    let owner_vs_target = canonical_dns_cmp(owner, target_name);
+    let target_vs_next = canonical_dns_cmp(target_name, next);
+
+    match owner_vs_next {
+        std::cmp::Ordering::Less => {
+            owner_vs_target == std::cmp::Ordering::Less
+                && target_vs_next == std::cmp::Ordering::Less
+        }
+        // Wrap-around (last NSEC in zone points back to apex, or single-owner zone):
+        // covers any name strictly after `owner` or strictly before `next`.
+        std::cmp::Ordering::Greater => {
+            owner_vs_target == std::cmp::Ordering::Less
+                || target_vs_next == std::cmp::Ordering::Less
+        }
+        std::cmp::Ordering::Equal => owner_vs_target != std::cmp::Ordering::Equal,
+    }
 }
 
 /// Finds the NSEC record whose `(owner, next_domain_name)` interval strictly covers
-/// `target` in RFC 4034 Section 6.1 canonical DNS order (handling zone wrap-around).
+/// `target` in RFC 4034 Section 6.1 canonical DNS order in O(log N) using the
+/// pre-sorted `nsecs` slice.
 fn find_covering_nsec<'a>(target: &LowerName, nsecs: &'a [Record]) -> Option<&'a Record> {
+    if nsecs.is_empty() {
+        return None;
+    }
     let target_name = Name::from(target.clone());
-    for rr in nsecs {
-        let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = &rr.data else {
-            continue;
-        };
-        let owner = &rr.name;
-        let next = nsec.next_domain_name();
-        let owner_vs_next = canonical_dns_cmp(owner, next);
-        let owner_vs_target = canonical_dns_cmp(owner, &target_name);
-        let target_vs_next = canonical_dns_cmp(&target_name, next);
-
-        let covers = match owner_vs_next {
-            std::cmp::Ordering::Less => {
-                owner_vs_target == std::cmp::Ordering::Less
-                    && target_vs_next == std::cmp::Ordering::Less
-            }
-            // Wrap-around (last NSEC in zone points back to apex, or single-owner zone):
-            // covers any name strictly after `owner` or strictly before `next`.
-            std::cmp::Ordering::Greater => {
-                owner_vs_target == std::cmp::Ordering::Less
-                    || target_vs_next == std::cmp::Ordering::Less
-            }
-            std::cmp::Ordering::Equal => owner_vs_target != std::cmp::Ordering::Equal,
-        };
-        if covers {
-            return Some(rr);
-        }
+    let idx = nsecs.partition_point(|rr| {
+        canonical_dns_cmp(&rr.name, &target_name) == std::cmp::Ordering::Less
+    });
+    let candidate = if idx > 0 {
+        &nsecs[idx - 1]
+    } else {
+        nsecs.last()?
+    };
+    if nsec_covers_target(&target_name, candidate) {
+        return Some(candidate);
     }
     None
 }
 
-/// Finds the longest existing ancestor (exact owner or ENT) of `qname` within `zone_apex`.
+/// Finds the longest existing ancestor (exact owner or ENT) of `qname` within `zone_apex`
+/// in O(L) hash lookups.
 fn find_closest_encloser(qname: &LowerName, zone_apex: &LowerName, zone: &ZoneData) -> Name {
     let mut cand = Name::from(qname.clone());
     let apex_name = Name::from(zone_apex.clone());
     while cand != apex_name && !cand.is_root() {
         cand = cand.base_name();
         let lower = LowerName::from(cand.clone());
-        if zone.by_owner.contains_key(&lower)
-            || zone.by_owner.keys().any(|k| lower.zone_of(k) && k != &lower)
-        {
+        if zone.by_owner.contains_key(&lower) || zone.ent_names.contains(&lower) {
             return cand;
         }
     }
@@ -974,38 +1013,87 @@ impl RrlPrefix {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RrlSlot {
+    prefix: Option<RrlPrefix>,
+    window_sec: u64,
+    count: u32,
+}
+
+impl Default for RrlSlot {
+    fn default() -> Self {
+        Self {
+            prefix: None,
+            window_sec: 0,
+            count: 0,
+        }
+    }
+}
+
+/// Fixed-size, 2-way set-associative O(1) UDP response rate limiter.
+/// Never runs linear scans and never fails globally closed when flooded with
+/// spoofed distinct prefixes.
 struct UdpRrl {
     max_per_sec: u32,
-    buckets: Mutex<HashMap<RrlPrefix, (u64, u32)>>,
+    hasher: RandomState,
+    buckets: Mutex<Vec<[RrlSlot; UDP_RRL_WAYS]>>,
 }
 
 impl UdpRrl {
     fn new(max_per_sec: u32) -> Self {
+        Self::with_buckets(max_per_sec, UDP_RRL_BUCKETS)
+    }
+
+    fn with_buckets(max_per_sec: u32, num_buckets: usize) -> Self {
+        let cap = num_buckets.max(1).next_power_of_two();
         Self {
             max_per_sec: max_per_sec.max(1),
-            buckets: Mutex::new(HashMap::new()),
+            hasher: RandomState::new(),
+            buckets: Mutex::new(vec![[RrlSlot::default(); UDP_RRL_WAYS]; cap]),
         }
     }
 
     fn allow(&self, ip: IpAddr, now_secs: u64) -> bool {
         let prefix = RrlPrefix::from_ip(ip);
-        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= UDP_RRL_MAX_PREFIXES && !map.contains_key(&prefix) {
-            map.retain(|_, (win, _)| *win == now_secs);
-            if map.len() >= UDP_RRL_MAX_PREFIXES {
-                return false;
+        let h = self.hasher.hash_one(prefix) as usize;
+        let mut table = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let mask = table.len() - 1;
+        let bucket = &mut table[h & mask];
+
+        // 1. Existing matching slot.
+        for slot in bucket.iter_mut() {
+            if slot.prefix == Some(prefix) {
+                if slot.window_sec != now_secs {
+                    slot.window_sec = now_secs;
+                    slot.count = 1;
+                    return true;
+                } else if slot.count < self.max_per_sec {
+                    slot.count += 1;
+                    return true;
+                } else {
+                    return false;
+                }
             }
         }
-        let entry = map.entry(prefix).or_insert((now_secs, 0));
-        if entry.0 != now_secs {
-            *entry = (now_secs, 1);
-            true
-        } else if entry.1 < self.max_per_sec {
-            entry.1 += 1;
-            true
-        } else {
-            false
+
+        // 2. Empty or expired slot, otherwise evict the lowest-count slot so
+        // heavy abusers stay throttled while unseen legitimate prefixes are not blocked.
+        let mut victim_idx = 0usize;
+        for (i, slot) in bucket.iter().enumerate() {
+            if slot.prefix.is_none() || slot.window_sec != now_secs {
+                victim_idx = i;
+                break;
+            }
+            if slot.count < bucket[victim_idx].count {
+                victim_idx = i;
+            }
         }
+        bucket[victim_idx] = RrlSlot {
+            prefix: Some(prefix),
+            window_sec: now_secs,
+            count: 1,
+        };
+        true
     }
 }
 
@@ -1060,28 +1148,98 @@ async fn serve_udp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Resu
     }
 }
 
+#[derive(Default)]
+struct TcpIpLimiter {
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+struct TcpIpPermit {
+    limiter: Arc<TcpIpLimiter>,
+    ip: IpAddr,
+}
+
+impl TcpIpLimiter {
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr, max_per_ip: usize) -> Option<TcpIpPermit> {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= max_per_ip.max(1) {
+            return None;
+        }
+        *entry += 1;
+        Some(TcpIpPermit {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+impl Drop for TcpIpPermit {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = counts.get_mut(&self.ip) {
+            if *cnt <= 1 {
+                counts.remove(&self.ip);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
 async fn serve_tcp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Result<(), String> {
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|e| format!("TCP bind {bind_addr}: {e}"))?;
     eprintln!("elektrine-dns-mirror: TCP listening on {bind_addr}");
+    serve_tcp_listener_with_limits(
+        listener,
+        table,
+        MAX_CONCURRENT_TCP_CONNS,
+        MAX_TCP_CONNS_PER_IP,
+        TCP_IO_TIMEOUT,
+        TCP_CONN_TOTAL_TIMEOUT,
+    )
+    .await
+}
 
-    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNS));
+async fn serve_tcp_listener_with_limits(
+    listener: TcpListener,
+    table: Arc<RwLock<ZoneTable>>,
+    max_conns: usize,
+    max_per_ip: usize,
+    io_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<(), String> {
+    let sem = Arc::new(Semaphore::new(max_conns.max(1)));
+    let ip_limiter = Arc::new(TcpIpLimiter::default());
     loop {
-        let Ok((mut stream, _peer)) = listener.accept().await else {
+        let Ok((mut stream, peer)) = listener.accept().await else {
             continue;
         };
         let Ok(permit) = sem.clone().try_acquire_owned() else {
             drop(stream);
             continue;
         };
+        let Some(ip_permit) = ip_limiter.try_acquire(peer.ip(), max_per_ip) else {
+            drop(permit);
+            drop(stream);
+            continue;
+        };
         let table_c = Arc::clone(&table);
         tokio::spawn(async move {
             let _permit = permit;
+            let _ip_permit = ip_permit;
+            let conn_deadline = tokio::time::Instant::now() + total_timeout;
             let mut len_buf = [0u8; 2];
             for _ in 0..16 {
+                let step_deadline =
+                    conn_deadline.min(tokio::time::Instant::now() + io_timeout);
                 let read_res =
-                    tokio::time::timeout(TCP_IO_TIMEOUT, stream.read_exact(&mut len_buf)).await;
+                    tokio::time::timeout_at(step_deadline, stream.read_exact(&mut len_buf)).await;
                 if !matches!(read_res, Ok(Ok(_))) {
                     break;
                 }
@@ -1090,8 +1248,10 @@ async fn serve_tcp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Resu
                     break;
                 }
                 let mut packet = vec![0u8; msg_len];
+                let body_deadline =
+                    conn_deadline.min(tokio::time::Instant::now() + io_timeout);
                 if !matches!(
-                    tokio::time::timeout(TCP_IO_TIMEOUT, stream.read_exact(&mut packet)).await,
+                    tokio::time::timeout_at(body_deadline, stream.read_exact(&mut packet)).await,
                     Ok(Ok(_))
                 ) {
                     break;
@@ -1113,7 +1273,9 @@ async fn serve_tcp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Resu
                     break;
                 }
                 let frame_len = (wire.len() as u16).to_be_bytes();
-                let write_res = tokio::time::timeout(TCP_IO_TIMEOUT, async {
+                let write_deadline =
+                    conn_deadline.min(tokio::time::Instant::now() + io_timeout);
+                let write_res = tokio::time::timeout_at(write_deadline, async {
                     stream.write_all(&frame_len).await?;
                     stream.write_all(&wire).await
                 })
@@ -1532,5 +1694,160 @@ mod tests {
             .map(|r| r.name.to_ascii())
             .collect();
         assert_eq!(w_nsecs, vec!["*.w.example.test.".to_string()]);
+    }
+
+    #[test]
+    fn udp_rrl_bounded_o1_never_fails_globally_closed_on_prefix_flood() {
+        let rrl = UdpRrl::with_buckets(3, 64);
+        let now = 1_750_000_000;
+        let abuser: IpAddr = "198.51.100.1".parse().unwrap();
+
+        assert!(rrl.allow(abuser, now));
+        assert!(rrl.allow(abuser, now));
+        assert!(rrl.allow(abuser, now));
+        assert!(!rrl.allow(abuser, now));
+
+        // Flood with far more distinct /24 prefixes than total slots (64 * 2 = 128).
+        for i in 0..1000u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                203,
+                ((i >> 8) & 0xFF) as u8,
+                (i & 0xFF) as u8,
+                1,
+            ));
+            assert!(
+                rrl.allow(ip, now),
+                "unseen prefix #{i} must not be globally fail-closed"
+            );
+        }
+
+        // Next second resets window cleanly.
+        assert!(rrl.allow(abuser, now + 1));
+    }
+
+    #[test]
+    fn precomputed_ent_and_sorted_nsec_binary_search_handle_unsorted_snapshot() {
+        use hickory_resolver::proto::dnssec::rdata::NSEC;
+        use hickory_resolver::proto::rr::rdata::{A, SOA};
+        use hickory_resolver::proto::op::Query;
+
+        let apex = Name::from_ascii("ent.test.").unwrap();
+        let deep = Name::from_ascii("leaf.mid.sub.ent.test.").unwrap();
+        let soa = Record::from_rdata(
+            apex.clone(),
+            300,
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns1.ent.test.").unwrap(),
+                Name::from_ascii("hostmaster.ent.test.").unwrap(),
+                1,
+                3600,
+                600,
+                86400,
+                300,
+            )),
+        );
+        // Deliberately insert NSEC records out of canonical order.
+        let nsec_deep = Record::from_rdata(
+            deep.clone(),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                apex.clone(),
+                vec![RecordType::A, RecordType::NSEC],
+            ))),
+        );
+        let nsec_apex = Record::from_rdata(
+            apex.clone(),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                deep.clone(),
+                vec![RecordType::SOA, RecordType::NSEC],
+            ))),
+        );
+
+        let mut axfr = Message::new(0, MessageType::Response, OpCode::Query);
+        axfr.add_answer(soa.clone());
+        axfr.add_answer(nsec_deep);
+        axfr.add_answer(nsec_apex);
+        axfr.add_answer(Record::from_rdata(
+            deep.clone(),
+            300,
+            RData::A(A::new(192, 0, 2, 7)),
+        ));
+        axfr.add_answer(soa);
+
+        let snap = SnapshotPayload {
+            version: "dns-mirror-snapshot-v1".to_string(),
+            etag: "etag-ent".to_string(),
+            exp: "2027-01-01T00:00:00Z".to_string(),
+            zones: vec![SnapshotZone {
+                domain: "ent.test".to_string(),
+                axfr_messages_b64: vec![BASE64.encode(&axfr.to_bytes().unwrap())],
+            }],
+        };
+        let table = ZoneTable::from_snapshot(&snap).unwrap();
+
+        // ENT `mid.sub.ent.test.` must return NOERROR (NODATA), not NXDOMAIN.
+        let mut ent_q = Message::new(20, MessageType::Query, OpCode::Query);
+        let mut edns = Edns::new();
+        edns.flags_mut().dnssec_ok = true;
+        ent_q.set_edns(edns.clone());
+        ent_q.add_query(Query::query(Name::from_ascii("mid.sub.ent.test.").unwrap(), RecordType::A));
+        let ent_resp = table.answer_query(&ent_q);
+        assert_eq!(ent_resp.metadata.response_code, ResponseCode::NoError);
+
+        // Deep NXDOMAIN under ENT `nope.mid.sub.ent.test.` finds covering NSEC via binary search.
+        let mut nx_q = Message::new(21, MessageType::Query, OpCode::Query);
+        nx_q.set_edns(edns);
+        nx_q.add_query(Query::query(
+            Name::from_ascii("nope.mid.sub.ent.test.").unwrap(),
+            RecordType::A,
+        ));
+        let nx_resp = table.answer_query(&nx_q);
+        assert_eq!(nx_resp.metadata.response_code, ResponseCode::NXDomain);
+        assert!(
+            nx_resp
+                .authorities
+                .iter()
+                .any(|r| r.record_type() == RecordType::NSEC),
+            "expected covering NSEC in authority section"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_tcp_enforces_per_ip_limit_and_total_connection_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let table = Arc::new(RwLock::new(ZoneTable::default()));
+
+        tokio::spawn(async move {
+            let _ = serve_tcp_listener_with_limits(
+                listener,
+                table,
+                16,
+                1,
+                Duration::from_secs(2),
+                Duration::from_millis(120),
+            )
+            .await;
+        });
+
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Second concurrent TCP connection from the same IP must be closed immediately.
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        let mut probe = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_millis(150), c2.read(&mut probe))
+            .await
+            .expect("second connection from same IP must be dropped promptly")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        // First idle connection must close when the total deadline expires.
+        let n1 = tokio::time::timeout(Duration::from_millis(300), c1.read(&mut probe))
+            .await
+            .expect("idle connection must close at total deadline")
+            .unwrap();
+        assert_eq!(n1, 0);
     }
 }

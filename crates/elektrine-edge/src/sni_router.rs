@@ -1,17 +1,17 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
 use crate::config_sync::{EdgeMetrics, OriginEntry, SharedOriginTable};
 use crate::proxy::{accept_next, copy_bidirectional_with_idle_timeout};
-use crate::source_token::{ConnSourceGuard, ConnSourceMap, EdgeSourceHasher};
+use crate::source_token::{ConnProto, ConnSourceGuard, ConnSourceMap, EdgeSourceHasher};
 use crate::ssrf;
 
 const MAX_CLIENT_HELLO_BUF: usize = 16 * 1024;
@@ -20,7 +20,11 @@ const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONNECTIONS: usize = 2048;
 const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const QUIC_MAX_DATAGRAM_BYTES: usize = 65_535;
+const QUIC_SESSION_BUF_BYTES: usize = 4096;
+const QUIC_MIN_INITIAL_DATAGRAM_BYTES: usize = 1200;
 const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const QUIC_DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+const QUIC_DEFAULT_MAX_SESSIONS_PER_IP: usize = 16;
 
 #[derive(Clone)]
 pub struct SniRouterState {
@@ -30,6 +34,8 @@ pub struct SniRouterState {
     pub platform_origin_target: Option<(String, u16)>,
     pub allow_private_origins: bool,
     pub max_connections: usize,
+    pub max_quic_sessions_per_ip: usize,
+    pub quic_handshake_timeout: Duration,
     pub stream_idle_timeout: Duration,
     pub source_hasher: Option<Arc<EdgeSourceHasher>>,
     pub conn_sources: Option<Arc<ConnSourceMap>>,
@@ -48,6 +54,8 @@ impl SniRouterState {
             platform_origin_target: None,
             allow_private_origins: false,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_quic_sessions_per_ip: QUIC_DEFAULT_MAX_SESSIONS_PER_IP,
+            quic_handshake_timeout: QUIC_DEFAULT_HANDSHAKE_TIMEOUT,
             stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             source_hasher: None,
             conn_sources: None,
@@ -72,6 +80,16 @@ impl SniRouterState {
     pub fn with_limits(mut self, max_connections: usize, stream_idle_timeout: Duration) -> Self {
         self.max_connections = max_connections.max(1);
         self.stream_idle_timeout = stream_idle_timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    pub fn with_quic_limits(
+        mut self,
+        max_sessions_per_ip: usize,
+        handshake_timeout: Duration,
+    ) -> Self {
+        self.max_quic_sessions_per_ip = max_sessions_per_ip.max(1);
+        self.quic_handshake_timeout = handshake_timeout.max(Duration::from_millis(50));
         self
     }
 
@@ -101,12 +119,88 @@ pub async fn serve_sni_router(listener: TcpListener, state: SniRouterState) -> s
 struct QuicUdpSession {
     upstream: Arc<UdpSocket>,
     last_active_ms: Arc<AtomicU64>,
+    established: Arc<AtomicBool>,
     _source_guard: Option<ConnSourceGuard>,
+}
+
+#[derive(Default)]
+struct QuicSessionTable {
+    sessions: HashMap<SocketAddr, QuicUdpSession>,
+    per_ip_counts: HashMap<IpAddr, usize>,
+}
+
+impl QuicSessionTable {
+    fn remove_peer(&mut self, peer: &SocketAddr) {
+        if self.sessions.remove(peer).is_some()
+            && let Some(cnt) = self.per_ip_counts.get_mut(&peer.ip())
+        {
+            if *cnt <= 1 {
+                self.per_ip_counts.remove(&peer.ip());
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+
+    fn prune_expired(&mut self, now_ms: u64, handshake_ms: u64, idle_ms: u64) {
+        let mut expired = Vec::new();
+        for (addr, session) in &self.sessions {
+            let limit = if session.established.load(Ordering::Relaxed) {
+                idle_ms
+            } else {
+                handshake_ms
+            };
+            if now_ms.saturating_sub(session.last_active_ms.load(Ordering::Relaxed)) > limit {
+                expired.push(*addr);
+            }
+        }
+        for addr in expired {
+            self.remove_peer(&addr);
+        }
+    }
+}
+
+/// Validates that an unauthenticated first UDP datagram is a syntactically valid
+/// RFC 9000 / RFC 9369 QUIC Initial packet (>= 1200 bytes, Long Header + Fixed Bit,
+/// non-zero version, Initial packet type, valid CID lengths) before allocating any
+/// loopback socket, Tokio task, or session slot.
+pub fn is_valid_quic_initial_packet(pkt: &[u8]) -> bool {
+    if pkt.len() < QUIC_MIN_INITIAL_DATAGRAM_BYTES {
+        return false;
+    }
+    let first = pkt[0];
+    // Long header bit (0x80) and Fixed bit (0x40) must both be set.
+    if (first & 0xC0) != 0xC0 {
+        return false;
+    }
+    let version = u32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
+    if version == 0 {
+        return false;
+    }
+    let pkt_type = (first & 0x30) >> 4;
+    let valid_initial_type = match version {
+        // QUIC v2 (RFC 9369): Initial packet type is 0b01.
+        0x6B33_43CF => pkt_type == 0x01,
+        // QUIC v1 (RFC 9000) and standard drafts: Initial packet type is 0b00.
+        _ => pkt_type == 0x00,
+    };
+    if !valid_initial_type {
+        return false;
+    }
+    let dcid_len = pkt[5] as usize;
+    if dcid_len > 20 || 6 + dcid_len >= pkt.len() {
+        return false;
+    }
+    let scid_len = pkt[6 + dcid_len] as usize;
+    if scid_len > 20 || 7 + dcid_len + scid_len >= pkt.len() {
+        return false;
+    }
+    true
 }
 
 /// Forwards HTTP/3 (QUIC) UDP datagrams on port 443 to the local L7 TLS/QUIC backend
 /// (Caddy on `127.0.0.1:18443`) while preserving rotating `ConnSourceMap` tokens per
-/// loopback ephemeral port and bounding concurrent UDP sessions.
+/// `(ConnProto::Udp, ephemeral_port)` and bounding concurrent and per-IP UDP sessions.
 pub async fn serve_quic_udp_router(
     socket: UdpSocket,
     state: SniRouterState,
@@ -122,9 +216,10 @@ pub async fn serve_quic_udp_router(
             )
         })?;
     let idle_timeout = state.stream_idle_timeout.min(QUIC_MAX_IDLE_TIMEOUT);
+    let handshake_timeout = state.quic_handshake_timeout.min(idle_timeout);
     let max_sessions = state.max_connections.max(1);
-    let sessions: Arc<Mutex<HashMap<SocketAddr, QuicUdpSession>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let max_per_ip = state.max_quic_sessions_per_ip.max(1);
+    let table: Arc<Mutex<QuicSessionTable>> = Arc::new(Mutex::new(QuicSessionTable::default()));
     let start_time = Instant::now();
     let mut recv_buf = vec![0u8; QUIC_MAX_DATAGRAM_BYTES];
 
@@ -148,11 +243,12 @@ pub async fn serve_quic_udp_router(
         }
         let now_ms = start_time.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let idle_ms = idle_timeout.as_millis().min(u64::MAX as u128) as u64;
+        let handshake_ms = handshake_timeout.as_millis().min(u64::MAX as u128) as u64;
 
         let existing_upstream = {
-            let guard = sessions.lock().ok();
-            guard.and_then(|map| {
-                map.get(&peer_addr).map(|s| {
+            let guard = table.lock().ok();
+            guard.and_then(|tbl| {
+                tbl.sessions.get(&peer_addr).map(|s| {
                     s.last_active_ms.store(now_ms, Ordering::Relaxed);
                     Arc::clone(&s.upstream)
                 })
@@ -162,18 +258,24 @@ pub async fn serve_quic_udp_router(
         let upstream = if let Some(sock) = existing_upstream {
             sock
         } else {
-            let mut needs_create = true;
-            if let Ok(mut map) = sessions.lock() {
-                if map.len() >= max_sessions {
-                    map.retain(|_, s| {
-                        now_ms.saturating_sub(s.last_active_ms.load(Ordering::Relaxed)) <= idle_ms
-                    });
-                }
-                if map.len() >= max_sessions {
-                    needs_create = false;
-                }
+            // Drop any unsolicited non-Initial or undersized UDP packet before allocating
+            // sockets, tasks, or session slots.
+            if !is_valid_quic_initial_packet(&recv_buf[..n]) {
+                continue;
             }
-            if !needs_create {
+            let peer_ip = peer_addr.ip();
+            let can_create = if let Ok(mut tbl) = table.lock() {
+                if tbl.sessions.len() >= max_sessions
+                    || tbl.per_ip_counts.get(&peer_ip).copied().unwrap_or(0) >= max_per_ip
+                {
+                    tbl.prune_expired(now_ms, handshake_ms, idle_ms);
+                }
+                tbl.sessions.len() < max_sessions
+                    && tbl.per_ip_counts.get(&peer_ip).copied().unwrap_or(0) < max_per_ip
+            } else {
+                false
+            };
+            if !can_create {
                 continue;
             }
 
@@ -193,24 +295,31 @@ pub async fn serve_quic_udp_router(
                 state.conn_sources.as_ref(),
                 up_sock.local_addr(),
             ) {
-                let token = hasher.hash_ip(peer_addr.ip());
-                Some(conn_sources.register(local_addr.port(), token))
+                let token = hasher.hash_ip(peer_ip);
+                Some(conn_sources.register_proto(ConnProto::Udp, local_addr.port(), token))
             } else {
                 None
             };
 
             let up_arc = Arc::new(up_sock);
             let last_active = Arc::new(AtomicU64::new(now_ms));
-            let inserted = if let Ok(mut map) = sessions.lock() {
-                if map.len() < max_sessions {
-                    map.insert(
+            let established = Arc::new(AtomicBool::new(false));
+            let inserted = if let Ok(mut tbl) = table.lock() {
+                let ip_count = tbl.per_ip_counts.get(&peer_ip).copied().unwrap_or(0);
+                if tbl.sessions.len() < max_sessions
+                    && ip_count < max_per_ip
+                    && !tbl.sessions.contains_key(&peer_addr)
+                {
+                    tbl.sessions.insert(
                         peer_addr,
                         QuicUdpSession {
                             upstream: Arc::clone(&up_arc),
                             last_active_ms: Arc::clone(&last_active),
+                            established: Arc::clone(&established),
                             _source_guard: source_guard,
                         },
                     );
+                    *tbl.per_ip_counts.entry(peer_ip).or_insert(0) += 1;
                     true
                 } else {
                     false
@@ -224,16 +333,23 @@ pub async fn serve_quic_udp_router(
 
             let front_clone = Arc::clone(&front);
             let up_reader = Arc::clone(&up_arc);
-            let sessions_clone = Arc::clone(&sessions);
+            let table_clone = Arc::clone(&table);
             let last_active_reader = Arc::clone(&last_active);
+            let established_reader = Arc::clone(&established);
             tokio::spawn(async move {
-                let mut down_buf = vec![0u8; QUIC_MAX_DATAGRAM_BYTES];
+                let mut down_buf = vec![0u8; QUIC_SESSION_BUF_BYTES];
                 loop {
-                    match timeout(idle_timeout, up_reader.recv(&mut down_buf)).await {
+                    let cur_timeout = if established_reader.load(Ordering::Relaxed) {
+                        idle_timeout
+                    } else {
+                        handshake_timeout
+                    };
+                    match timeout(cur_timeout, up_reader.recv(&mut down_buf)).await {
                         Ok(Ok(m)) if m > 0 => {
                             let cur_ms =
                                 start_time.elapsed().as_millis().min(u64::MAX as u128) as u64;
                             last_active_reader.store(cur_ms, Ordering::Relaxed);
+                            established_reader.store(true, Ordering::Relaxed);
                             if front_clone.send_to(&down_buf[..m], peer_addr).await.is_err() {
                                 break;
                             }
@@ -244,14 +360,19 @@ pub async fn serve_quic_udp_router(
                             let cur_ms =
                                 start_time.elapsed().as_millis().min(u64::MAX as u128) as u64;
                             let last = last_active_reader.load(Ordering::Relaxed);
-                            if cur_ms.saturating_sub(last) >= idle_ms {
+                            let limit_ms = if established_reader.load(Ordering::Relaxed) {
+                                idle_ms
+                            } else {
+                                handshake_ms
+                            };
+                            if cur_ms.saturating_sub(last) >= limit_ms {
                                 break;
                             }
                         }
                     }
                 }
-                if let Ok(mut map) = sessions_clone.lock() {
-                    map.remove(&peer_addr);
+                if let Ok(mut tbl) = table_clone.lock() {
+                    tbl.remove_peer(&peer_addr);
                 }
             });
 
@@ -354,7 +475,11 @@ async fn handle_sni_connection(
                 stream.local_addr(),
             ) {
                 let token = hasher.hash_ip(peer_ip);
-                _source_guard = Some(conn_sources.register(local_addr.port(), token));
+                _source_guard = Some(conn_sources.register_proto(
+                    ConnProto::Tcp,
+                    local_addr.port(),
+                    token,
+                ));
             }
             stream
         }
@@ -408,11 +533,19 @@ fn parse_origin_host_port(url: &str) -> Option<(String, u16)> {
 }
 
 async fn read_initial_tls_hello(stream: &mut TcpStream) -> Result<Vec<u8>, ()> {
+    read_initial_tls_hello_with_timeout(stream, CLIENT_HELLO_TIMEOUT).await
+}
+
+async fn read_initial_tls_hello_with_timeout(
+    stream: &mut TcpStream,
+    total_timeout: Duration,
+) -> Result<Vec<u8>, ()> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + total_timeout;
 
     loop {
-        let n = timeout(CLIENT_HELLO_TIMEOUT, stream.read(&mut chunk))
+        let n = timeout_at(deadline, stream.read(&mut chunk))
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;
@@ -778,6 +911,22 @@ mod tests {
         assert_eq!(resp, b"BACKUP_ORIGIN_OK");
     }
 
+    fn build_synthetic_quic_initial_v1(len: usize) -> Vec<u8> {
+        let mut pkt = vec![0u8; len.max(12)];
+        // Long header (0x80) | Fixed bit (0x40) | Initial type (0x00)
+        pkt[0] = 0xC0;
+        // QUIC v1 (RFC 9000)
+        pkt[1..5].copy_from_slice(&0x0000_0001u32.to_be_bytes());
+        // DCID len = 8, SCID len = 0
+        pkt[5] = 8;
+        let dcid_end = 14.min(pkt.len());
+        pkt[6..dcid_end].fill(0xAA);
+        if pkt.len() > 14 {
+            pkt[14] = 0;
+        }
+        pkt
+    }
+
     #[tokio::test]
     async fn quic_udp_router_forwards_datagrams_and_registers_source_token() {
         let backend_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -787,16 +936,20 @@ mod tests {
         let hasher = Arc::new(EdgeSourceHasher::from_seed_for_test([0x44u8; 32], None));
         let conn_sources_check = Arc::clone(&conn_sources);
         let hasher_check = Arc::clone(&hasher);
+        let initial_pkt = build_synthetic_quic_initial_v1(1200);
+        let expected_pkt = initial_pkt.clone();
 
         tokio::spawn(async move {
-            let mut buf = [0u8; 1024];
+            let mut buf = [0u8; 2048];
             let (n, src) = backend_udp.recv_from(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], b"QUIC_INITIAL_PACKET");
+            assert_eq!(&buf[..n], expected_pkt.as_slice());
             let expected_tok = hasher_check.hash_ip(std::net::IpAddr::V4(
                 std::net::Ipv4Addr::new(127, 0, 0, 1),
             ));
             assert_eq!(
-                conn_sources_check.lookup(src.port()).as_deref(),
+                conn_sources_check
+                    .lookup_proto(ConnProto::Udp, src.port())
+                    .as_deref(),
                 Some(expected_tok.as_str())
             );
             backend_udp.send_to(b"QUIC_SERVER_HELLO", src).await.unwrap();
@@ -818,7 +971,7 @@ mod tests {
 
         let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client_udp
-            .send_to(b"QUIC_INITIAL_PACKET", front_addr)
+            .send_to(&initial_pkt, front_addr)
             .await
             .unwrap();
         let mut resp = [0u8; 256];
@@ -827,5 +980,121 @@ mod tests {
             .expect("timed out waiting for QUIC reply")
             .unwrap();
         assert_eq!(&resp[..n], b"QUIC_SERVER_HELLO");
+    }
+
+    #[test]
+    fn quic_initial_validator_rejects_short_and_non_initial_packets() {
+        assert!(!is_valid_quic_initial_packet(b"QUIC_INITIAL_PACKET"));
+        assert!(!is_valid_quic_initial_packet(&build_synthetic_quic_initial_v1(1199)));
+        assert!(is_valid_quic_initial_packet(&build_synthetic_quic_initial_v1(1200)));
+
+        // Short header rejected
+        let mut short_hdr = build_synthetic_quic_initial_v1(1200);
+        short_hdr[0] = 0x40;
+        assert!(!is_valid_quic_initial_packet(&short_hdr));
+
+        // Version 0 (Version Negotiation) rejected
+        let mut ver0 = build_synthetic_quic_initial_v1(1200);
+        ver0[1..5].copy_from_slice(&0u32.to_be_bytes());
+        assert!(!is_valid_quic_initial_packet(&ver0));
+
+        // Handshake packet type (0b10) rejected for QUIC v1
+        let mut hs = build_synthetic_quic_initial_v1(1200);
+        hs[0] = 0xE0;
+        assert!(!is_valid_quic_initial_packet(&hs));
+
+        // QUIC v2 (RFC 9369) Initial uses packet type 0b01
+        let mut v2 = build_synthetic_quic_initial_v1(1200);
+        v2[0] = 0xD0;
+        v2[1..5].copy_from_slice(&0x6B33_43CFu32.to_be_bytes());
+        assert!(is_valid_quic_initial_packet(&v2));
+    }
+
+    #[tokio::test]
+    async fn quic_udp_router_enforces_per_ip_cap_and_drops_non_initial() {
+        let backend_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_udp.local_addr().unwrap();
+
+        let front_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front_udp.local_addr().unwrap();
+        let state = SniRouterState::new(
+            Arc::new(RwLock::new(OriginTable::default())),
+            Arc::new(EdgeMetrics::default()),
+            backend_addr.to_string(),
+        )
+        .with_limits(16, Duration::from_secs(5))
+        .with_quic_limits(1, Duration::from_millis(120));
+
+        tokio::spawn(async move {
+            let _ = serve_quic_udp_router(front_udp, state).await;
+        });
+
+        // 1. Short non-Initial datagram must be dropped without reaching backend.
+        let bad_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        bad_client.send_to(b"short-garbage", front_addr).await.unwrap();
+        let mut buf = [0u8; 2048];
+        assert!(
+            timeout(Duration::from_millis(80), backend_udp.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "non-Initial UDP datagram must not create a session"
+        );
+
+        // 2. First valid QUIC Initial reaches backend and occupies the 1-per-IP slot.
+        let initial = build_synthetic_quic_initial_v1(1200);
+        let c1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c1.send_to(&initial, front_addr).await.unwrap();
+        let (n1, _) = timeout(Duration::from_secs(1), backend_udp.recv_from(&mut buf))
+            .await
+            .expect("first valid Initial should be forwarded")
+            .unwrap();
+        assert_eq!(n1, 1200);
+
+        // 3. Second concurrent socket from same IP is blocked by per-IP cap = 1.
+        let c2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c2.send_to(&initial, front_addr).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(60), backend_udp.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "second session from same IP must be blocked by per-IP cap"
+        );
+
+        // 4. After short handshake timeout expires (backend never replied), slot frees up.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        c2.send_to(&initial, front_addr).await.unwrap();
+        let (n2, _) = timeout(Duration::from_secs(1), backend_udp.recv_from(&mut buf))
+            .await
+            .expect("expired unestablished session must free per-IP slot")
+            .unwrap();
+        assert_eq!(n2, 1200);
+    }
+
+    #[tokio::test]
+    async fn read_initial_tls_hello_enforces_total_deadline_against_slowloris() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let slow_client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            // Send a TLS handshake record header claiming 500 bytes, then trickle 1 byte every 40ms.
+            let _ = stream.write_all(&[0x16, 0x03, 0x01, 0x01, 0xF4]).await;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                if stream.write_all(&[0x00]).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+        let started = Instant::now();
+        let res = read_initial_tls_hello_with_timeout(&mut server_stream, Duration::from_millis(120)).await;
+        assert!(res.is_err(), "trickling TLS ClientHello must fail total deadline");
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "slowloris ClientHello exceeded total deadline"
+        );
+        let _ = slow_client.await;
     }
 }

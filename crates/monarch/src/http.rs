@@ -49,13 +49,16 @@ pub enum HttpHeadOutcome {
     Parsed(ParsedHttpHead),
 }
 
+pub fn parse_bool_env(val: Option<&str>, default: bool) -> bool {
+    match val.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(ref s) if matches!(s.as_str(), "1" | "true" | "yes" | "on") => true,
+        Some(ref s) if matches!(s.as_str(), "0" | "false" | "no" | "off") => false,
+        _ => default,
+    }
+}
+
 pub fn parse_http_require_hmac_env(val: Option<&str>) -> bool {
-    val.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    parse_bool_env(val, true)
 }
 
 pub fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
@@ -724,7 +727,7 @@ pub fn load_monarch_admin_api_key_from_env() -> Option<Zeroizing<String>> {
 }
 
 pub fn resolve_allow_mesh_admin(wg_mesh: Option<&str>) -> bool {
-    parse_http_require_hmac_env(wg_mesh.map(str::trim).filter(|s| !s.is_empty()))
+    parse_bool_env(wg_mesh.map(str::trim).filter(|s| !s.is_empty()), false)
 }
 
 pub fn load_monarch_admin_allow_mesh_from_env() -> bool {
@@ -753,10 +756,11 @@ impl MonarchServer {
     pub fn new(api_key: Zeroizing<String>, cfg: MonarchBlindOracleConfig) -> Arc<Self> {
         let hmac_verifier = HmacReplayVerifier::from_api_key_and_env(&api_key);
         let admin_key = load_monarch_admin_api_key_from_env();
-        let disable_tcp_loopback_control = parse_http_require_hmac_env(
+        let disable_tcp_loopback_control = parse_bool_env(
             std::env::var("MONARCH_DISABLE_LOOPBACK_CONTROL")
                 .ok()
                 .as_deref(),
+            false,
         );
         let allow_wg_mesh_admin = load_monarch_admin_allow_mesh_from_env();
         Self::new_with_full_options(
@@ -1256,7 +1260,7 @@ mod tests {
     };
     use tokio::net::TcpStream;
 
-    async fn raw_call(
+    async fn raw_call_unsigned(
         addr: std::net::SocketAddr,
         method: &str,
         path: &str,
@@ -1268,6 +1272,62 @@ mod tests {
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
         if let Some(k) = api_key {
             req.push_str(&format!("X-API-Key: {k}\r\n"));
+        }
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        ));
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let s = String::from_utf8_lossy(&buf);
+        let (head, resp_body) = s.split_once("\r\n\r\n").unwrap();
+        let code = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        (code, resp_body.to_string())
+    }
+
+    async fn raw_call(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        api_key: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        static TEST_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let payload = body.unwrap_or("");
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
+        if let Some(k) = api_key {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+                .to_string();
+            let seq = TEST_NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nonce = format!("monarch-test-nonce-{}-{seq}", std::process::id());
+            let sig = compute_http_hmac_sha256_hex(
+                k.as_bytes(),
+                method,
+                path,
+                &ts,
+                &nonce,
+                payload.as_bytes(),
+            );
+            req.push_str(&format!(
+                "X-API-Key: {k}\r\n\
+                 X-Elektrine-Timestamp: {ts}\r\n\
+                 X-Elektrine-Nonce: {nonce}\r\n\
+                 X-Elektrine-Signature: {sig}\r\n"
+            ));
         }
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1471,7 +1531,7 @@ mod tests {
         }
 
         // Unsigned request rejected when require_hmac = true.
-        let (st, _) = raw_call(addr, "GET", "/status", Some(secret), None).await;
+        let (st, _) = raw_call_unsigned(addr, "GET", "/status", Some(secret), None).await;
         assert_eq!(st, 401);
 
         let now_ts = SystemTime::now()
@@ -1866,6 +1926,18 @@ mod tests {
         assert!(!resolve_allow_mesh_admin(Some("0")));
         assert!(resolve_allow_mesh_admin(Some("1")));
         assert!(resolve_allow_mesh_admin(Some("true")));
+    }
+
+    #[test]
+    fn require_hmac_env_defaults_to_true_with_explicit_opt_out() {
+        assert!(parse_http_require_hmac_env(None));
+        assert!(parse_http_require_hmac_env(Some("")));
+        assert!(parse_http_require_hmac_env(Some("1")));
+        assert!(parse_http_require_hmac_env(Some("true")));
+        assert!(!parse_http_require_hmac_env(Some("0")));
+        assert!(!parse_http_require_hmac_env(Some("false")));
+        assert!(!parse_http_require_hmac_env(Some("no")));
+        assert!(!parse_http_require_hmac_env(Some("off")));
     }
 
     #[test]

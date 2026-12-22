@@ -114,6 +114,126 @@ fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn drop_xdp_capabilities() -> Result<(), String> {
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const CAP_NET_ADMIN: u32 = 12;
+    const CAP_BPF: u32 = 39;
+    const PR_CAPBSET_DROP: libc::c_int = 24;
+    const PR_CAP_AMBIENT: libc::c_int = 47;
+    const PR_CAP_AMBIENT_LOWER: libc::c_ulong = 3;
+
+    // Lower ambient capabilities first (ignores EINVAL/EPERM if already absent).
+    for cap in [CAP_NET_ADMIN, CAP_BPF] {
+        // SAFETY: prctl takes scalar arguments only.
+        unsafe {
+            let _ = libc::prctl(
+                PR_CAP_AMBIENT,
+                PR_CAP_AMBIENT_LOWER,
+                cap as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            );
+            // Best-effort bounding-set drop (may return EPERM without CAP_SETPCAP).
+            let _ = libc::prctl(
+                PR_CAPBSET_DROP,
+                cap as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            );
+        }
+    }
+
+    let mut hdr = CapUserHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData::default(); 2];
+
+    // SAFETY: hdr and 2-element data array match LINUX_CAPABILITY_VERSION_3 ABI.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_capget,
+            std::ptr::addr_of_mut!(hdr),
+            data.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(format!("capget failed: {}", std::io::Error::last_os_error()));
+    }
+
+    let mask_lo = !(1u32 << CAP_NET_ADMIN);
+    let mask_hi = !(1u32 << (CAP_BPF - 32));
+    data[0].effective &= mask_lo;
+    data[0].permitted &= mask_lo;
+    data[0].inheritable &= mask_lo;
+    data[1].effective &= mask_hi;
+    data[1].permitted &= mask_hi;
+    data[1].inheritable &= mask_hi;
+
+    // SAFETY: hdr and 2-element data array match LINUX_CAPABILITY_VERSION_3 ABI.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_capset,
+            std::ptr::addr_of_mut!(hdr),
+            data.as_ptr(),
+        )
+    } != 0
+    {
+        return Err(format!("capset failed: {}", std::io::Error::last_os_error()));
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drop_xdp_capabilities() -> Result<(), String> {
+    Ok(())
+}
+
+fn attach_startup_xdp_and_drop_caps() {
+    let tcp_forwards_raw = env::var("EDGE_TCP_FORWARDS").unwrap_or_default();
+    let tcp_forward_rules = parse_tcp_forwards(&tcp_forwards_raw);
+    let masque_cfg = MasqueConfig::from_env();
+
+    let xdp_enabled = env::var("EDGE_XDP_ENABLED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    if xdp_enabled {
+        let xdp_iface = env::var("EDGE_XDP_INTERFACE").unwrap_or_else(|_| "eth0".to_string());
+        let xdp_policy = elektrine_edge::xdp::XdpPolicy::default()
+            .with_extra_tcp_ports(tcp_forward_rules.iter().map(|r| r.listen_port))
+            .with_extra_udp_ports(masque_cfg.listen_port());
+        match elektrine_edge::xdp::try_attach_xdp_with_mode(&xdp_iface, &xdp_policy) {
+            Ok((fd, mode)) => {
+                eprintln!("[elektrine-edge] attached eBPF/XDP DDoS guard to {xdp_iface} (fd={fd}, mode={mode})")
+            }
+            Err(err) => eprintln!("[elektrine-edge] eBPF/XDP attach skipped on {xdp_iface} (falling back to nftables): {err}"),
+        }
+    }
+
+    // Drop CAP_BPF and CAP_NET_ADMIN while still single-threaded, before building the
+    // Tokio runtime, so no worker thread retains privileged kernel capabilities at runtime.
+    if let Err(err) = drop_xdp_capabilities() {
+        eprintln!("FATAL: [elektrine-edge] failed to drop CAP_BPF/CAP_NET_ADMIN: {err}");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     if let Err(err) = block_sev_snp_derived_key_ioctl() {
         if std::path::Path::new("/dev/sev-guest").exists() {
@@ -122,6 +242,7 @@ fn main() {
         }
         eprintln!("WARN: {err}");
     }
+    attach_startup_xdp_and_drop_caps();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -279,21 +400,6 @@ async fn async_main() {
     let tcp_forward_rules = parse_tcp_forwards(&tcp_forwards_raw);
     let masque_cfg = Arc::new(MasqueConfig::from_env());
 
-    let xdp_enabled = env::var("EDGE_XDP_ENABLED")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
-    if xdp_enabled {
-        let xdp_iface = env::var("EDGE_XDP_INTERFACE").unwrap_or_else(|_| "eth0".to_string());
-        let xdp_policy = elektrine_edge::xdp::XdpPolicy::default()
-            .with_extra_tcp_ports(tcp_forward_rules.iter().map(|r| r.listen_port))
-            .with_extra_udp_ports(masque_cfg.listen_port());
-        match elektrine_edge::xdp::try_attach_xdp_with_mode(&xdp_iface, &xdp_policy) {
-            Ok((fd, mode)) => {
-                eprintln!("[elektrine-edge] attached eBPF/XDP DDoS guard to {xdp_iface} (fd={fd}, mode={mode})")
-            }
-            Err(err) => eprintln!("[elektrine-edge] eBPF/XDP attach skipped on {xdp_iface} (falling back to nftables): {err}"),
-        }
-    }
     let tcp_max_conns_per_ip: usize = env::var("EDGE_TCP_MAX_CONNS_PER_IP")
         .ok()
         .and_then(|s| s.parse().ok())

@@ -764,10 +764,27 @@ async fn enclave_generate_dkim_endpoint_seals_at_rest_reloads_and_omits_private_
     });
 
     let body = r#"{"selector":"tee1"}"#;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    let nonce = "enclave-dkim-gen-nonce-1";
+    let sig = ::monarch::http::compute_http_hmac_sha256_hex(
+        b"enclave-dkim-key",
+        "POST",
+        "/api/v1/dkim/domains/sealed.example/generate",
+        &ts,
+        nonce,
+        body.as_bytes(),
+    );
     let raw_req = format!(
         "POST /api/v1/dkim/domains/sealed.example/generate HTTP/1.1\r\n\
          Host: 127.0.0.1\r\n\
          X-API-Key: enclave-dkim-key\r\n\
+         X-Elektrine-Timestamp: {ts}\r\n\
+         X-Elektrine-Nonce: {nonce}\r\n\
+         X-Elektrine-Signature: {sig}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n{}",
@@ -907,4 +924,83 @@ async fn dedicated_mode_allows_enclave_rotation_and_delete_of_primary_domain_dki
     assert_eq!(code, 200);
 
     let _ = fs::remove_dir_all(&tmp_dkim);
+}
+
+#[tokio::test]
+async fn raw_base64_rejects_mismatched_multiple_missing_from_and_missing_sender_domain() {
+    let srv = PhoenixOutboundServer::new(base_test_outbound_cfg("from-align-key")).unwrap();
+
+    // 1. Mismatched From domain vs envelope sender domain -> 400
+    let raw_mismatch = b"From: ceo@victim.example\r\nTo: bob@external.org\r\nSubject: Spoof\r\n\r\nhi\r\n";
+    let p_mismatch = Zeroizing::new(
+        json!({
+            "from": "alice@elektrine.com",
+            "to": ["bob@external.org"],
+            "raw_base64": BASE64.encode(raw_mismatch),
+            "min_delay_ms": 60_000,
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let err = srv.handle_send_payload_outcome(p_mismatch).await.unwrap_err();
+    assert_eq!(err.0, 400);
+
+    // 2. Multiple top-level From headers -> 400
+    let raw_multi_hdr = b"From: alice@elektrine.com\r\nFrom: ceo@victim.example\r\nTo: bob@external.org\r\nSubject: Multi\r\n\r\nhi\r\n";
+    let p_multi_hdr = Zeroizing::new(
+        json!({
+            "from": "alice@elektrine.com",
+            "to": ["bob@external.org"],
+            "raw_base64": BASE64.encode(raw_multi_hdr),
+            "min_delay_ms": 60_000,
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let err = srv.handle_send_payload_outcome(p_multi_hdr).await.unwrap_err();
+    assert_eq!(err.0, 400);
+
+    // 3. Multiple comma-separated addresses inside single From header -> 400
+    let raw_multi_addr = b"From: alice@elektrine.com, ceo@victim.example\r\nTo: bob@external.org\r\nSubject: MultiAddr\r\n\r\nhi\r\n";
+    let p_multi_addr = Zeroizing::new(
+        json!({
+            "from": "alice@elektrine.com",
+            "to": ["bob@external.org"],
+            "raw_base64": BASE64.encode(raw_multi_addr),
+            "min_delay_ms": 60_000,
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let err = srv.handle_send_payload_outcome(p_multi_addr).await.unwrap_err();
+    assert_eq!(err.0, 400);
+
+    // 4. Missing top-level From header -> 400
+    let raw_no_from = b"To: bob@external.org\r\nSubject: NoFrom\r\n\r\nhi\r\n";
+    let p_no_from = Zeroizing::new(
+        json!({
+            "from": "alice@elektrine.com",
+            "to": ["bob@external.org"],
+            "raw_base64": BASE64.encode(raw_no_from),
+            "min_delay_ms": 60_000,
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let err = srv.handle_send_payload_outcome(p_no_from).await.unwrap_err();
+    assert_eq!(err.0, 400);
+
+    // 5. Empty/missing envelope sender/from must refuse silent primary_domain fallback -> 400
+    let raw_ok_body = b"From: alice@elektrine.com\r\nTo: bob@external.org\r\nSubject: NoEnv\r\n\r\nhi\r\n";
+    let p_no_env = Zeroizing::new(
+        json!({
+            "to": ["bob@external.org"],
+            "raw_base64": BASE64.encode(raw_ok_body),
+            "min_delay_ms": 60_000,
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let err = srv.handle_send_payload_outcome(p_no_env).await.unwrap_err();
+    assert_eq!(err.0, 400);
 }

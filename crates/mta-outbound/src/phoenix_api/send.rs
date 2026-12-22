@@ -165,6 +165,21 @@ impl PhoenixOutboundServer {
             }
             zeroize_with_fence(&mut *body_bytes);
             drop(body_bytes);
+            let expected_sender_binding = parsed_val
+                .get("expected_sender")
+                .and_then(|v| v.as_str())
+                .map(extract_angle_or_bare_email)
+                .filter(|s| !s.is_empty());
+            let expected_domain_binding = parsed_val
+                .get("expected_domain")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    expected_sender_binding
+                        .as_deref()
+                        .and_then(extract_email_domain)
+                });
             let env_owned = env_val.clone();
             drop(parsed_val);
             let seal_key = Arc::clone(&self.seal_key);
@@ -197,11 +212,13 @@ impl PhoenixOutboundServer {
                 cache.1.push_back(digest_hex.clone());
             }
             return self
-                .handle_send_payload_outcome_inner(
+                .handle_send_payload_outcome_inner_bound(
                     inner_plain,
                     body_budget_permit,
                     self.http_send_delivery_deadline,
                     content_sha256,
+                    expected_sender_binding.as_deref(),
+                    expected_domain_binding.as_deref(),
                 )
                 .await
                 .map_err(|(code, msg)| SendHttpError::Status(code, msg));
@@ -211,11 +228,13 @@ impl PhoenixOutboundServer {
             &body_bytes,
         ));
         drop(parsed_val);
-        self.handle_send_payload_outcome_inner(
+        self.handle_send_payload_outcome_inner_bound(
             body_bytes,
             body_budget_permit,
             self.http_send_delivery_deadline,
             content_sha256,
+            None,
+            None,
         )
         .await
         .map_err(|(code, msg)| SendHttpError::Status(code, msg))
@@ -239,10 +258,30 @@ impl PhoenixOutboundServer {
 
     pub(crate) async fn handle_send_payload_outcome_inner(
         &self,
+        body_bytes: Zeroizing<Vec<u8>>,
+        body_budget_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        send_delivery_deadline: Duration,
+        content_sha256: Option<String>,
+    ) -> Result<SendDispatchOutcome, (u16, String)> {
+        self.handle_send_payload_outcome_inner_bound(
+            body_bytes,
+            body_budget_permit,
+            send_delivery_deadline,
+            content_sha256,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn handle_send_payload_outcome_inner_bound(
+        &self,
         mut body_bytes: Zeroizing<Vec<u8>>,
         body_budget_permit: Option<tokio::sync::OwnedSemaphorePermit>,
         send_delivery_deadline: Duration,
         content_sha256: Option<String>,
+        expected_sender: Option<&str>,
+        expected_domain: Option<&str>,
     ) -> Result<SendDispatchOutcome, (u16, String)> {
         let mut req: SendApiRequest = serde_json::from_slice(&body_bytes)
             .map_err(|e| (400, format!("invalid send JSON payload: {e}")))?;
@@ -292,15 +331,40 @@ impl PhoenixOutboundServer {
             ));
         }
 
-        let sign_domain = extract_email_domain(&envelope_from)
-            .or_else(|| {
-                req.from
-                    .as_deref()
-                    .and_then(|f| extract_email_domain(&extract_angle_or_bare_email(f)))
-            })
-            .unwrap_or_else(|| self.primary_domain.clone());
+        let explicit_sign_domain = extract_email_domain(&envelope_from).or_else(|| {
+            req.from
+                .as_deref()
+                .and_then(|f| extract_email_domain(&extract_angle_or_bare_email(f)))
+        });
 
-        let (mut mime_bytes, message_id) = if let Some(ref raw_b64) = req.raw_base64 {
+        if let Some(exp_sender) = expected_sender
+            && !envelope_from.eq_ignore_ascii_case(exp_sender)
+        {
+            return Err((
+                400,
+                "inner envelope sender does not match authenticated outer expected_sender".into(),
+            ));
+        }
+        if let Some(exp_dom) = expected_domain {
+            let actual_dom = explicit_sign_domain
+                .as_deref()
+                .map(|d| d.trim_end_matches('.'))
+                .unwrap_or("");
+            if !actual_dom.eq_ignore_ascii_case(exp_dom) {
+                return Err((
+                    400,
+                    "inner sender domain does not match authenticated outer expected_domain".into(),
+                ));
+            }
+        }
+
+        let (mut mime_bytes, message_id, sign_domain) = if let Some(ref raw_b64) = req.raw_base64 {
+            let sign_domain = explicit_sign_domain.ok_or_else(|| {
+                (
+                    400,
+                    "raw_base64 send requires a valid sender/from domain (refusing primary_domain fallback)".into(),
+                )
+            })?;
             let trimmed: String = raw_b64
                 .chars()
                 .filter(|c| !c.is_ascii_whitespace())
@@ -311,6 +375,7 @@ impl PhoenixOutboundServer {
                     .map_err(|_| (400, "invalid raw_base64 payload".into()))?,
             );
             let mut normalized = normalize_crlf_in_ram(&decoded);
+            validate_raw_mime_single_from_alignment(&normalized, &sign_domain)?;
             let mut sanitized = strip_privacy_leaking_client_headers_in_ram(&normalized);
             zeroize_with_fence(&mut *normalized);
             // Strip any untrusted pre-existing DKIM-Signature headers for `sign_domain`
@@ -338,12 +403,18 @@ impl PhoenixOutboundServer {
                 Some(id) => id,
                 None => generate_msg_id(&sign_domain).map_err(|e| (500, e))?,
             };
-            (sanitized, msg_id)
+            (sanitized, msg_id, sign_domain)
         } else {
+            let sign_domain = explicit_sign_domain.unwrap_or_else(|| self.primary_domain.clone());
             let date_override =
                 stealth_plan.map(|plan| format_quantized_utc_date_secs(plan.date_epoch_secs));
-            build_structured_mime_with_date_override(&mut req, &sign_domain, date_override.as_deref())
-                .map_err(|e| (400, e))?
+            let (mime, msg_id) = build_structured_mime_with_date_override(
+                &mut req,
+                &sign_domain,
+                date_override.as_deref(),
+            )
+            .map_err(|e| (400, e))?;
+            (mime, msg_id, sign_domain)
         };
 
         let require_dkim = req.require_dkim;
@@ -648,4 +719,140 @@ impl PhoenixOutboundServer {
             content_sha256,
         })
     }
+}
+
+fn split_rfc5322_address_list(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut comment_depth = 0usize;
+    let mut angle_depth = 0usize;
+
+    for (i, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '\\' if comment_depth > 0 => escaped = true,
+            '(' => comment_depth += 1,
+            ')' => comment_depth = comment_depth.saturating_sub(1),
+            '"' if comment_depth == 0 => in_quotes = true,
+            '<' if comment_depth == 0 => angle_depth += 1,
+            '>' if comment_depth == 0 => angle_depth = angle_depth.saturating_sub(1),
+            ',' if comment_depth == 0 && angle_depth == 0 => {
+                parts.push(input[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() || parts.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn extract_raw_from_headers(crlf_mime: &[u8]) -> Vec<String> {
+    if crlf_mime.starts_with(b"\r\n") {
+        return Vec::new();
+    }
+    let header_block = match crlf_mime.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(pos) => &crlf_mime[..pos + 2],
+        None => crlf_mime,
+    };
+
+    let mut from_values = Vec::new();
+    let mut idx = 0usize;
+    while idx < header_block.len() {
+        let mut hdr_end = match header_block[idx..].windows(2).position(|w| w == b"\r\n") {
+            Some(rel) => idx + rel + 2,
+            None => header_block.len(),
+        };
+        while hdr_end < header_block.len() && matches!(header_block[hdr_end], b' ' | b'\t') {
+            hdr_end = match header_block[hdr_end..]
+                .windows(2)
+                .position(|w| w == b"\r\n")
+            {
+                Some(rel) => hdr_end + rel + 2,
+                None => header_block.len(),
+            };
+        }
+        let raw_hdr = &header_block[idx..hdr_end];
+        let hdr_str = String::from_utf8_lossy(raw_hdr);
+        let unfolded = hdr_str
+            .replace("\r\n\t", " ")
+            .replace("\r\n ", " ")
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+        if let Some((name, val)) = unfolded.split_once(':')
+            && name.trim().eq_ignore_ascii_case("from")
+        {
+            from_values.push(val.trim().to_string());
+        }
+        idx = hdr_end;
+    }
+    from_values
+}
+
+pub(crate) fn validate_raw_mime_single_from_alignment(
+    crlf_mime: &[u8],
+    expected_sign_domain: &str,
+) -> Result<(), (u16, String)> {
+    let expected_dom = expected_sign_domain
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if expected_dom.is_empty() {
+        return Err((400, "missing expected signing domain".into()));
+    }
+    let from_headers = extract_raw_from_headers(crlf_mime);
+    if from_headers.is_empty() {
+        return Err((400, "raw_base64 message missing top-level From header".into()));
+    }
+    if from_headers.len() > 1 {
+        return Err((
+            400,
+            "raw_base64 message contains multiple top-level From headers".into(),
+        ));
+    }
+    let addrs = split_rfc5322_address_list(&from_headers[0]);
+    if addrs.len() != 1 || addrs[0].is_empty() {
+        return Err((
+            400,
+            "raw_base64 From header must contain exactly one sender address".into(),
+        ));
+    }
+    // Reject multiple angle-bracketed addresses hidden without commas.
+    let single = addrs[0];
+    if single.matches('<').count() > 1 || single.matches('>').count() > 1 {
+        return Err((
+            400,
+            "raw_base64 From header contains malformed or multiple angle addresses".into(),
+        ));
+    }
+    let from_email = extract_angle_or_bare_email(single);
+    let from_dom = extract_email_domain(&from_email)
+        .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .ok_or_else(|| (400, "raw_base64 From header has invalid sender domain".into()))?;
+    if from_dom != expected_dom {
+        return Err((
+            400,
+            format!(
+                "raw_base64 From domain '{from_dom}' does not match envelope signing domain '{expected_dom}'"
+            ),
+        ));
+    }
+    Ok(())
 }

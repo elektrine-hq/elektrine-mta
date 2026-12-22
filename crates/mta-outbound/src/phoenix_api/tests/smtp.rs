@@ -227,9 +227,28 @@ async fn phoenix_api_http11_keep_alive_reuses_single_tcp_stream() {
     let (rh, mut wh) = stream.split();
     let mut reader = BufReader::new(rh);
 
-    for path in ["/status", "/metrics", "/api/v1/dkim/domains/elektrine.com"] {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    for (idx, path) in ["/status", "/metrics", "/api/v1/dkim/domains/elektrine.com"]
+        .into_iter()
+        .enumerate()
+    {
+        let nonce = format!("keepalive-nonce-{idx}");
+        let sig = ::monarch::http::compute_http_hmac_sha256_hex(
+            b"keepalive-api-key",
+            "GET",
+            path,
+            &ts,
+            &nonce,
+            b"",
+        );
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: keepalive-api-key\r\nContent-Length: 0\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: keepalive-api-key\r\n\
+             X-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+             X-Elektrine-Signature: {sig}\r\nContent-Length: 0\r\n\r\n"
         );
         wh.write_all(req.as_bytes()).await.unwrap();
         wh.flush().await.unwrap();
@@ -814,13 +833,25 @@ async fn http_head_bounds_auth_before_body_and_oracle_64kib_cap() {
         );
     }
 
-    for (addr, key, path) in [
+    let ts_413 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    for (idx, (addr, key, path)) in [
         (oracle_addr, "mon12-oracle-key", "/api/v1/blind/eval"),
         (full_addr, "mon12-full-key", "/api/v1/oracle/eval"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut sock = TcpStream::connect(addr).await.unwrap();
+        let nonce = format!("cap-64k-nonce-{idx}");
+        let sig = "0".repeat(64);
         let over_64k = format!(
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {key}\r\nContent-Length: 70000\r\n\r\n"
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {key}\r\n\
+             X-Elektrine-Timestamp: {ts_413}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+             X-Elektrine-Signature: {sig}\r\nContent-Length: 70000\r\n\r\n"
         );
         sock.write_all(over_64k.as_bytes()).await.unwrap();
         let mut resp = Vec::new();
@@ -1633,7 +1664,7 @@ async fn high5_high6_and_med12_http_route_caps_health_close_newlines_and_hmac() 
     }
 
     // MED-12: Unsigned authenticated request rejected when require_hmac = true.
-    let (st, _) = raw_http_call(addr, "GET", "/status", Some(secret), None).await;
+    let (st, _) = raw_http_call_unsigned(addr, "GET", "/status", Some(secret), None).await;
     assert_eq!(st, 401);
 
     let now_ts = SystemTime::now()

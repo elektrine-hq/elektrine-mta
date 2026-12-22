@@ -3,11 +3,14 @@
 //!
 //! All inspection runs strictly in bounded RAM with zero disk writes.
 
-use data_encoding::BASE64;
 use zeroize::Zeroizing;
 
-/// Maximum decoded bytes per attachment inspected in RAM (2 MiB).
+/// Maximum decoded bytes per attachment inspected in the head pass (2 MiB).
 const MAX_DECODE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum attachment size inspected for archive tail/Central Directory reads (25 MiB, matching mta-inbound).
+const MAX_ATTACHMENT_SCAN_BYTES: usize = 25 * 1024 * 1024;
+/// Maximum decoded tail window inspected for ZIP EOCD + Central Directory (2 MiB).
+const MAX_ARCHIVE_TAIL_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum MIME recursion depth to prevent nested-multipart stack exhaustion.
 const MAX_MIME_DEPTH: usize = 8;
 /// Maximum parts inspected per message.
@@ -74,20 +77,17 @@ fn walk_mime_entity(
 
     let content_type = header_value(&headers, "content-type").unwrap_or("");
     let content_disp = header_value(&headers, "content-disposition").unwrap_or("");
-    let transfer_enc = header_value(&headers, "content-transfer-encoding")
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let transfer_enc = normalize_cte(header_value(&headers, "content-transfer-encoding").unwrap_or(""));
 
-    let media_type = content_type
-        .split(';')
-        .next()
+    let media_type = split_mime_header_segments(content_type)
+        .first()
+        .copied()
         .unwrap_or("text/plain")
         .trim()
         .to_ascii_lowercase();
 
     if media_type.starts_with("multipart/") {
-        if let Some(boundary) = extract_param(content_type, "boundary") {
+        if let Some(boundary) = extract_mime_param(content_type, "boundary") {
             let delimiter = format!("--{boundary}");
             let delim_bytes = delimiter.as_bytes();
             let mut pos = 0usize;
@@ -156,7 +156,7 @@ fn walk_mime_entity(
         return;
     }
 
-    let decoded = decode_transfer_body(body_bytes, &transfer_enc);
+    let (decoded, truncated) = decode_transfer_body_head(body_bytes, &transfer_enc);
     if decoded.is_empty() {
         return;
     }
@@ -170,8 +170,17 @@ fn walk_mime_entity(
     }
 
     if is_attachment {
-        inspect_magic_bytes(&decoded, filename.as_deref().unwrap_or(""), findings);
-        inspect_archives(&decoded, filename.as_deref().unwrap_or(""), findings);
+        let fname = filename.as_deref().unwrap_or("");
+        inspect_magic_bytes(&decoded, fname, findings);
+        inspect_archives(
+            &decoded,
+            truncated,
+            body_bytes,
+            &transfer_enc,
+            &media_type,
+            fname,
+            findings,
+        );
     }
 }
 
@@ -339,16 +348,88 @@ fn inspect_magic_bytes(data: &[u8], filename: &str, findings: &mut Vec<Attachmen
     }
 }
 
-fn inspect_archives(data: &[u8], filename: &str, findings: &mut Vec<AttachmentFinding>) {
+fn looks_like_zip_archive(head: &[u8], media_type: &str, filename: &str) -> bool {
+    (head.len() >= 4 && &head[..4] == b"PK\x03\x04")
+        || find_zip_eocd(head).is_some()
+        || matches!(
+            media_type,
+            "application/zip" | "application/x-zip-compressed" | "application/java-archive"
+        )
+        || media_type.starts_with("application/vnd.openxmlformats-officedocument.")
+        || has_any_ext(
+            filename,
+            &["zip", "jar", "docx", "xlsx", "pptx", "docm", "xlsm", "pptm", "apk"],
+        )
+}
+
+fn inspect_archives(
+    head: &[u8],
+    truncated: bool,
+    raw_body: &[u8],
+    transfer_enc: &str,
+    media_type: &str,
+    filename: &str,
+    findings: &mut Vec<AttachmentFinding>,
+) {
     // ZIP / OOXML / JAR (`PK\x03\x04` or EOCD `PK\x05\x06`)
-    if data.len() >= 22 && (&data[..4] == b"PK\x03\x04" || find_zip_eocd(data).is_some()) {
-        inspect_zip_central_directory(data, filename, findings);
+    if head.len() >= 22 && looks_like_zip_archive(head, media_type, filename) {
+        if !truncated {
+            if !inspect_zip_central_directory(head, 0, filename, findings) {
+                inspect_zip_local_headers(head, findings);
+            }
+            return;
+        }
+
+        // Attachment exceeded MAX_DECODE_BYTES: decode the tail window to read the
+        // ZIP EOCD and Central Directory up to MAX_ATTACHMENT_SCAN_BYTES.
+        let mut cd_inspected = false;
+        if let Some((tail_bytes, base_offset, exceeded_cap)) = decode_transfer_body_tail(
+            raw_body,
+            transfer_enc,
+            MAX_ARCHIVE_TAIL_BYTES,
+            MAX_ATTACHMENT_SCAN_BYTES,
+        ) && !exceeded_cap
+        {
+            cd_inspected =
+                inspect_zip_central_directory(&tail_bytes, base_offset, filename, findings);
+        }
+
+        if !cd_inspected {
+            inspect_zip_local_headers(head, findings);
+            findings.push(AttachmentFinding {
+                symbol: "MIME_TRUNCATED_ARCHIVE",
+                score: 4.0,
+                detail: format!("oversized or truncated ZIP archive could not be fully inspected ({filename})"),
+                hard_reject: false,
+            });
+        }
         return;
     }
 
     // POSIX / USTAR TAR (`ustar` at offset 257)
-    if data.len() >= 512 && &data[257..262] == b"ustar" {
-        inspect_tar_entries(data, findings);
+    if head.len() >= 512 && &head[257..262] == b"ustar" {
+        if !truncated {
+            inspect_tar_entries(head, findings);
+        } else if transfer_enc != "base64" && transfer_enc != "quoted-printable" {
+            let capped = &raw_body[..raw_body.len().min(MAX_ATTACHMENT_SCAN_BYTES)];
+            inspect_tar_entries(capped, findings);
+            if raw_body.len() > MAX_ATTACHMENT_SCAN_BYTES {
+                findings.push(AttachmentFinding {
+                    symbol: "MIME_TRUNCATED_ARCHIVE",
+                    score: 4.0,
+                    detail: format!("oversized TAR archive exceeded scan cap ({filename})"),
+                    hard_reject: false,
+                });
+            }
+        } else {
+            inspect_tar_entries(head, findings);
+            findings.push(AttachmentFinding {
+                symbol: "MIME_TRUNCATED_ARCHIVE",
+                score: 4.0,
+                detail: format!("oversized encoded TAR archive truncated at scan cap ({filename})"),
+                hard_reject: false,
+            });
+        }
     }
 }
 
@@ -376,42 +457,46 @@ fn find_zip_eocd(data: &[u8]) -> Option<usize> {
 
 fn inspect_zip_central_directory(
     data: &[u8],
+    base_offset: usize,
     archive_name: &str,
     findings: &mut Vec<AttachmentFinding>,
-) {
-    let Some(eocd) = find_zip_eocd(data) else {
-        // Fallback: scan local file headers (`PK\x03\x04`) in truncated/streamed ZIPs
-        inspect_zip_local_headers(data, findings);
-        return;
+) -> bool {
+    let Some(eocd_rel) = find_zip_eocd(data) else {
+        return false;
     };
 
     let cd_size = u32::from_le_bytes([
-        data[eocd + 12],
-        data[eocd + 13],
-        data[eocd + 14],
-        data[eocd + 15],
+        data[eocd_rel + 12],
+        data[eocd_rel + 13],
+        data[eocd_rel + 14],
+        data[eocd_rel + 15],
     ]) as usize;
     let cd_offset = u32::from_le_bytes([
-        data[eocd + 16],
-        data[eocd + 17],
-        data[eocd + 18],
-        data[eocd + 19],
+        data[eocd_rel + 16],
+        data[eocd_rel + 17],
+        data[eocd_rel + 18],
+        data[eocd_rel + 19],
     ]) as usize;
 
-    let Some(cd_end) = cd_offset.checked_add(cd_size) else {
-        return;
+    let Some(eocd_abs) = base_offset.checked_add(eocd_rel) else {
+        return false;
     };
-    if cd_end > data.len() || cd_offset > eocd {
-        inspect_zip_local_headers(data, findings);
-        return;
+    let Some(cd_rel_start) = cd_offset.checked_sub(base_offset) else {
+        return false;
+    };
+    let Some(cd_rel_end) = cd_rel_start.checked_add(cd_size) else {
+        return false;
+    };
+    if cd_rel_end > data.len() || cd_offset > eocd_abs {
+        return false;
     }
 
-    let mut pos = cd_offset;
+    let mut pos = cd_rel_start;
     let mut entries = 0usize;
     let mut total_uncompressed: u64 = 0;
     let mut total_compressed: u64 = 0;
 
-    while pos + 46 <= cd_end && entries < MAX_ARCHIVE_ENTRIES {
+    while pos + 46 <= cd_rel_end && entries < MAX_ARCHIVE_ENTRIES {
         if &data[pos..pos + 4] != b"PK\x01\x02" {
             break;
         }
@@ -436,7 +521,7 @@ fn inspect_zip_central_directory(
         let Some(name_end) = name_start.checked_add(name_len) else {
             break;
         };
-        if name_end > cd_end {
+        if name_end > cd_rel_end {
             break;
         }
 
@@ -469,6 +554,7 @@ fn inspect_zip_central_directory(
             hard_reject: true,
         });
     }
+    true
 }
 
 fn inspect_zip_local_headers(data: &[u8], findings: &mut Vec<AttachmentFinding>) {
@@ -580,29 +666,183 @@ fn inspect_html_smuggling(data: &[u8], is_attachment: bool, findings: &mut Vec<A
     }
 }
 
-fn decode_transfer_body(body: &[u8], encoding: &str) -> Zeroizing<Vec<u8>> {
-    match encoding {
-        "base64" => {
-            let mut compact = Zeroizing::new(Vec::with_capacity(body.len().min(MAX_DECODE_BYTES * 4 / 3 + 16)));
-            for &b in body {
-                if !b.is_ascii_whitespace() {
-                    compact.push(b);
-                    if compact.len() >= (MAX_DECODE_BYTES * 4 / 3) {
-                        break;
-                    }
-                }
-            }
-            // Trim trailing incomplete base64 quantum when truncated at cap
-            let aligned_len = compact.len() - (compact.len() % 4);
-            compact.truncate(aligned_len);
-            Zeroizing::new(BASE64.decode(&compact).unwrap_or_default())
-        }
-        "quoted-printable" => Zeroizing::new(decode_quoted_printable(body, MAX_DECODE_BYTES)),
-        _ => Zeroizing::new(body[..body.len().min(MAX_DECODE_BYTES)].to_vec()),
+#[inline]
+fn base64_sextet(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
     }
 }
 
-fn decode_quoted_printable(input: &[u8], cap: usize) -> Vec<u8> {
+fn decode_base64_lenient_bounded(raw: &[u8], max_bytes: usize) -> (Zeroizing<Vec<u8>>, bool) {
+    let mut out = Zeroizing::new(Vec::with_capacity(raw.len().min(max_bytes)));
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut truncated = false;
+
+    for &b in raw {
+        let Some(v) = base64_sextet(b) else {
+            continue;
+        };
+        if out.len() >= max_bytes {
+            truncated = true;
+            break;
+        }
+        quad[qlen] = v;
+        qlen += 1;
+        if qlen == 4 {
+            let b0 = (quad[0] << 2) | (quad[1] >> 4);
+            let b1 = (quad[1] << 4) | (quad[2] >> 2);
+            let b2 = (quad[2] << 6) | quad[3];
+            for byte in [b0, b1, b2] {
+                if out.len() < max_bytes {
+                    out.push(byte);
+                } else {
+                    truncated = true;
+                }
+            }
+            qlen = 0;
+        }
+    }
+
+    if !truncated {
+        if qlen == 2 && out.len() < max_bytes {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+        } else if qlen == 3 {
+            if out.len() < max_bytes {
+                out.push((quad[0] << 2) | (quad[1] >> 4));
+            } else {
+                truncated = true;
+            }
+            if out.len() < max_bytes {
+                out.push((quad[1] << 4) | (quad[2] >> 2));
+            } else {
+                truncated = true;
+            }
+        }
+    }
+
+    (out, truncated)
+}
+
+fn decode_base64_lenient_tail(
+    raw: &[u8],
+    tail_max_bytes: usize,
+    max_total_bytes: usize,
+) -> Option<(Zeroizing<Vec<u8>>, usize, bool)> {
+    // Count valid base64 sextets (bounded to max_total_bytes).
+    let max_syms = (max_total_bytes / 3)
+        .saturating_mul(4)
+        .saturating_add(4);
+    let mut total_syms = 0usize;
+    for &b in raw {
+        if base64_sextet(b).is_some() {
+            total_syms += 1;
+            if total_syms > max_syms {
+                return Some((Zeroizing::new(Vec::new()), 0, true));
+            }
+        }
+    }
+    if total_syms == 0 {
+        return None;
+    }
+
+    let tail_syms = (tail_max_bytes / 3).saturating_mul(4);
+    let start_sym = total_syms.saturating_sub(tail_syms) & !3;
+    let base_offset = (start_sym / 4) * 3;
+    let expected_tail_bytes = ((total_syms - start_sym) * 3) / 4 + 4;
+    let mut out = Zeroizing::new(Vec::with_capacity(expected_tail_bytes.min(tail_max_bytes + 4)));
+    let mut seen_syms = 0usize;
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+
+    for &b in raw {
+        let Some(v) = base64_sextet(b) else {
+            continue;
+        };
+        if seen_syms < start_sym {
+            seen_syms += 1;
+            continue;
+        }
+        seen_syms += 1;
+        quad[qlen] = v;
+        qlen += 1;
+        if qlen == 4 {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            out.push((quad[1] << 4) | (quad[2] >> 2));
+            out.push((quad[2] << 6) | quad[3]);
+            qlen = 0;
+        }
+    }
+    if qlen == 2 {
+        out.push((quad[0] << 2) | (quad[1] >> 4));
+    } else if qlen == 3 {
+        out.push((quad[0] << 2) | (quad[1] >> 4));
+        out.push((quad[1] << 4) | (quad[2] >> 2));
+    }
+
+    Some((out, base_offset, false))
+}
+
+fn decode_transfer_body_head(body: &[u8], encoding: &str) -> (Zeroizing<Vec<u8>>, bool) {
+    match encoding {
+        "base64" => {
+            let (decoded, truncated) = decode_base64_lenient_bounded(body, MAX_DECODE_BYTES);
+            if decoded.is_empty() && !body.is_empty() {
+                let capped = body.len().min(MAX_DECODE_BYTES);
+                (
+                    Zeroizing::new(body[..capped].to_vec()),
+                    body.len() > MAX_DECODE_BYTES,
+                )
+            } else {
+                (decoded, truncated)
+            }
+        }
+        "quoted-printable" => {
+            let (decoded, truncated) = decode_quoted_printable_bounded(body, MAX_DECODE_BYTES);
+            (Zeroizing::new(decoded), truncated)
+        }
+        _ => {
+            let capped = body.len().min(MAX_DECODE_BYTES);
+            (
+                Zeroizing::new(body[..capped].to_vec()),
+                body.len() > MAX_DECODE_BYTES,
+            )
+        }
+    }
+}
+
+fn decode_transfer_body_tail(
+    body: &[u8],
+    encoding: &str,
+    tail_max_bytes: usize,
+    max_total_bytes: usize,
+) -> Option<(Zeroizing<Vec<u8>>, usize, bool)> {
+    match encoding {
+        "base64" => decode_base64_lenient_tail(body, tail_max_bytes, max_total_bytes),
+        "quoted-printable" => {
+            let (full, truncated) = decode_quoted_printable_bounded(body, max_total_bytes);
+            if truncated {
+                return Some((Zeroizing::new(Vec::new()), 0, true));
+            }
+            let start = full.len().saturating_sub(tail_max_bytes);
+            Some((Zeroizing::new(full[start..].to_vec()), start, false))
+        }
+        _ => {
+            if body.len() > max_total_bytes {
+                return Some((Zeroizing::new(Vec::new()), 0, true));
+            }
+            let start = body.len().saturating_sub(tail_max_bytes);
+            Some((Zeroizing::new(body[start..].to_vec()), start, false))
+        }
+    }
+}
+
+fn decode_quoted_printable_bounded(input: &[u8], cap: usize) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(input.len().min(cap));
     let mut i = 0usize;
     while i < input.len() && out.len() < cap {
@@ -626,7 +866,12 @@ fn decode_quoted_printable(input: &[u8], cap: usize) -> Vec<u8> {
         out.push(input[i]);
         i += 1;
     }
-    out
+    let truncated = i < input.len();
+    (out, truncated)
+}
+
+fn decode_quoted_printable(input: &[u8], cap: usize) -> Vec<u8> {
+    decode_quoted_printable_bounded(input, cap).0
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -678,41 +923,128 @@ fn header_value<'a>(headers: &'a [(String, String)], key: &str) -> Option<&'a st
         .map(|(_, v)| v.as_str())
 }
 
-fn extract_filename(content_disp: &str, content_type: &str) -> Option<String> {
-    extract_param(content_disp, "filename*")
-        .map(|v| strip_rfc2231_prefix(&v))
-        .or_else(|| extract_param(content_disp, "filename"))
-        .or_else(|| extract_param(content_type, "name*").map(|v| strip_rfc2231_prefix(&v)))
-        .or_else(|| extract_param(content_type, "name"))
-        .map(|v| decode_rfc2047_simple(&v))
-        .filter(|v| !v.is_empty())
+fn normalize_cte(raw: &str) -> String {
+    raw.split([';', '('])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .trim()
+        .to_ascii_lowercase()
 }
 
-fn extract_param(header_val: &str, param_name: &str) -> Option<String> {
-    let target = param_name.to_ascii_lowercase();
-    for segment in header_val.split(';').skip(1) {
-        let seg = segment.trim();
-        let Some((k, v)) = seg.split_once('=') else {
+fn split_mime_header_segments(header_val: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, ch) in header_val.char_indices() {
+        if escaped {
+            escaped = false;
             continue;
-        };
-        if k.trim().to_ascii_lowercase() == target {
-            let val = v.trim();
-            let unquoted = val
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(val);
-            return Some(unquoted.to_string());
+        }
+        match ch {
+            '\\' if in_quotes => {
+                escaped = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            ';' if !in_quotes => {
+                segments.push(&header_val[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    segments.push(&header_val[start..]);
+    segments
+}
+
+fn unquote_mime_param_value_checked(raw_val: &str) -> (String, bool) {
+    let trimmed = raw_val.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut escaped = false;
+        for (i, ch) in rest.char_indices() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => {
+                    if i + ch.len_utf8() == rest.len() {
+                        return (out, true);
+                    }
+                    break;
+                }
+                _ => out.push(ch),
+            }
+        }
+        return (trimmed.to_string(), false);
+    }
+    (trimmed.to_string(), true)
+}
+
+fn unquote_mime_param_value(raw_val: &str) -> String {
+    unquote_mime_param_value_checked(raw_val).0
+}
+
+fn extract_mime_param_raw<'a>(header_val: &'a str, param_name: &str) -> Option<&'a str> {
+    for seg in split_mime_header_segments(header_val).into_iter().skip(1) {
+        if let Some((k, v)) = seg.split_once('=')
+            && k.trim().eq_ignore_ascii_case(param_name)
+        {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
         }
     }
     None
 }
 
-fn strip_rfc2231_prefix(val: &str) -> String {
-    // Format: charset'lang'percent-encoded-filename
-    let encoded = val.splitn(3, '\'').nth(2).unwrap_or(val);
-    let bytes = encoded.as_bytes();
+fn extract_mime_param(header_val: &str, param_name: &str) -> Option<String> {
+    extract_mime_param_raw(header_val, param_name)
+        .map(unquote_mime_param_value)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_valid_rfc2231_charset(cs: &str) -> bool {
+    cs.bytes().all(|b| {
+        b.is_ascii_graphic()
+            && !matches!(
+                b,
+                b'(' | b')'
+                    | b'<'
+                    | b'>'
+                    | b'@'
+                    | b','
+                    | b';'
+                    | b':'
+                    | b'\\'
+                    | b'"'
+                    | b'/'
+                    | b'['
+                    | b']'
+                    | b'?'
+                    | b'='
+                    | b'\''
+            )
+    })
+}
+
+fn is_valid_rfc2231_lang(lang: &str) -> bool {
+    lang.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
+    let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
@@ -725,34 +1057,221 @@ fn strip_rfc2231_prefix(val: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
-fn decode_rfc2047_simple(val: &str) -> String {
-    let trimmed = val.trim();
-    let Some(inner) = trimmed
-        .strip_prefix("=?")
-        .and_then(|s| s.strip_suffix("?="))
-    else {
-        return trimmed.to_string();
-    };
-    let mut parts = inner.splitn(3, '?');
-    let _charset = parts.next();
-    let enc = parts.next().unwrap_or("");
-    let payload = parts.next().unwrap_or("");
-    if enc.eq_ignore_ascii_case("B") {
-        BASE64
-            .decode(payload.as_bytes())
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_else(|| trimmed.to_string())
-    } else if enc.eq_ignore_ascii_case("Q") {
-        let replaced = payload.replace('_', " ");
-        String::from_utf8(decode_quoted_printable(replaced.as_bytes(), 1024))
-            .unwrap_or_else(|_| trimmed.to_string())
-    } else {
-        trimmed.to_string()
+fn decode_charset_bytes_lossy(bytes: &[u8], charset: &str) -> String {
+    match charset.trim().to_ascii_lowercase().as_str() {
+        "iso-8859-1" | "latin1" | "latin-1" | "windows-1252" | "cp1252" => bytes
+            .iter()
+            .copied()
+            .filter(|&b| b != 0)
+            .map(char::from)
+            .collect(),
+        _ => String::from_utf8_lossy(bytes).replace('\0', ""),
     }
+}
+
+fn decode_rfc2231_payload(val: &str, allow_charset_split: bool) -> Option<String> {
+    let (charset, encoded) = if allow_charset_split
+        && let Some((cs, rest)) = val.split_once('\'')
+        && let Some((lang, payload)) = rest.split_once('\'')
+        && is_valid_rfc2231_charset(cs)
+        && is_valid_rfc2231_lang(lang)
+    {
+        (cs.to_ascii_lowercase(), payload)
+    } else {
+        ("utf-8".to_string(), val)
+    };
+
+    let bytes = percent_decode_bytes(encoded);
+    let decoded = decode_charset_bytes_lossy(&bytes, &charset);
+    let clean = decoded.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn decode_rfc2231_value(raw_val: &str) -> Option<String> {
+    let (unquoted, closed_or_unquoted) = unquote_mime_param_value_checked(raw_val);
+    decode_rfc2231_payload(&unquoted, closed_or_unquoted)
+}
+
+fn extract_mime_filename(header_val: &str, base_param: &str) -> Option<String> {
+    let ext_key = format!("{base_param}*");
+    if let Some(ext_val) = extract_mime_param_raw(header_val, &ext_key)
+        && let Some(decoded) = decode_rfc2231_value(ext_val)
+    {
+        return Some(decoded);
+    }
+
+    let prefix = format!("{base_param}*");
+    let mut segments: Vec<(usize, bool, String, bool)> = Vec::new();
+    for seg in split_mime_header_segments(header_val).into_iter().skip(1) {
+        if let Some((k, v)) = seg.split_once('=') {
+            let k_trim = k.trim();
+            if k_trim.len() > prefix.len()
+                && k_trim
+                    .as_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+            {
+                let suffix = &k_trim[prefix.len()..];
+                let (idx_str, is_ext) = match suffix.strip_suffix('*') {
+                    Some(s) => (s, true),
+                    None => (suffix, false),
+                };
+                if let Ok(idx) = idx_str.parse::<usize>() {
+                    let (unquoted, closed) = unquote_mime_param_value_checked(v);
+                    segments.push((idx, is_ext, unquoted, closed));
+                }
+            }
+        }
+    }
+    if !segments.is_empty() {
+        segments.sort_by_key(|(idx, _, _, _)| *idx);
+        let any_ext = segments.iter().any(|(_, is_ext, _, _)| *is_ext);
+        if any_ext {
+            let mut combined = String::new();
+            let mut allow_charset_split = false;
+            for (i, (_, is_ext, val, closed)) in segments.into_iter().enumerate() {
+                if i == 0 {
+                    allow_charset_split = is_ext && closed;
+                }
+                if is_ext {
+                    combined.push_str(&val);
+                } else {
+                    for b in val.bytes() {
+                        combined.push_str(&format!("%{b:02X}"));
+                    }
+                }
+            }
+            if let Some(decoded) = decode_rfc2231_payload(&combined, allow_charset_split) {
+                return Some(decoded);
+            }
+        } else {
+            let joined: String = segments.into_iter().map(|(_, _, v, _)| v).collect();
+            let decoded = decode_rfc2047_header(&joined);
+            if !decoded.trim().is_empty() {
+                return Some(decoded.trim().to_string());
+            }
+        }
+    }
+
+    extract_mime_param(header_val, base_param)
+        .map(|raw| decode_rfc2047_header(&raw))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_filename(content_disp: &str, content_type: &str) -> Option<String> {
+    extract_mime_filename(content_disp, "filename")
+        .or_else(|| extract_mime_filename(content_type, "name"))
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_rfc2047_word_at(s: &str) -> Option<(usize, &str, u8, &str)> {
+    let rest = s.strip_prefix("=?")?;
+    let q1 = rest.find('?')?;
+    let charset = &rest[..q1];
+    if charset.is_empty() || charset.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let after_q1 = &rest[q1 + 1..];
+    let q2 = after_q1.find('?')?;
+    if q2 != 1 {
+        return None;
+    }
+    let encoding = after_q1.as_bytes()[0];
+    if !matches!(encoding, b'b' | b'B' | b'q' | b'Q') {
+        return None;
+    }
+    let after_q2 = &after_q1[q2 + 1..];
+    let end = after_q2.find("?=")?;
+    let payload = &after_q2[..end];
+    if payload.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let total_len = 2 + q1 + 1 + q2 + 1 + end + 2;
+    Some((total_len, charset, encoding, payload))
+}
+
+fn decode_rfc2047_word_bytes(encoding: u8, payload: &str) -> Option<Vec<u8>> {
+    match encoding {
+        b'b' | b'B' => {
+            let (decoded, _) = decode_base64_lenient_bounded(payload.as_bytes(), 4096);
+            if decoded.is_empty() && !payload.is_empty() {
+                None
+            } else {
+                Some(decoded.to_vec())
+            }
+        }
+        b'q' | b'Q' => {
+            let replaced = payload.replace('_', " ");
+            Some(decode_quoted_printable(replaced.as_bytes(), 4096))
+        }
+        _ => None,
+    }
+}
+
+fn decode_rfc2047_header(input: &str) -> String {
+    if !input.contains("=?") || !input.contains("?=") {
+        return input.to_string();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut last_emit = 0usize;
+    let mut run_charset: Option<String> = None;
+    let mut run_bytes: Vec<u8> = Vec::new();
+
+    let flush_run =
+        |out: &mut String, run_charset: &mut Option<String>, run_bytes: &mut Vec<u8>| {
+            if let Some(cs) = run_charset.take() {
+                out.push_str(&decode_charset_bytes_lossy(run_bytes, &cs));
+                run_bytes.clear();
+            }
+        };
+
+    while let Some(rel_idx) = input[cursor..].find("=?") {
+        let word_start = cursor + rel_idx;
+        if let Some((word_len, charset, enc, payload)) = parse_rfc2047_word_at(&input[word_start..])
+            && let Some(decoded) = decode_rfc2047_word_bytes(enc, payload)
+        {
+            let between = &input[last_emit..word_start];
+            let cs_norm = charset.to_ascii_lowercase();
+            let only_ws = between
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+
+            if run_charset.is_some() && only_ws {
+                if run_charset.as_deref() != Some(cs_norm.as_str()) {
+                    flush_run(&mut out, &mut run_charset, &mut run_bytes);
+                    run_charset = Some(cs_norm);
+                }
+            } else {
+                flush_run(&mut out, &mut run_charset, &mut run_bytes);
+                out.push_str(between);
+                run_charset = Some(cs_norm);
+            }
+            run_bytes.extend_from_slice(&decoded);
+            cursor = word_start + word_len;
+            last_emit = cursor;
+        } else {
+            cursor = word_start + 2;
+        }
+    }
+
+    flush_run(&mut out, &mut run_charset, &mut run_bytes);
+    out.push_str(&input[last_emit..]);
+    out
+}
+
+#[cfg(test)]
+fn decode_rfc2047_simple(val: &str) -> String {
+    decode_rfc2047_header(val.trim())
 }
 
 fn file_extension(name: &str) -> Option<&str> {
@@ -790,6 +1309,7 @@ pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use data_encoding::BASE64;
 
     fn build_single_zip(entry_name: &str, content: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -907,5 +1427,143 @@ mod tests {
             Content-Type: application/octet-stream\r\n\
             Content-Disposition: attachment; filename=\"=?=\"\r\n\r\nhello";
         assert!(scan_attachments(msg.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn catches_mime_parser_differentials_base64_quotes_rfc2231_rfc2047_and_cte() {
+        let mut pe = vec![0u8; 128];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+        pe[64..68].copy_from_slice(b"PE\0\0");
+
+        // 1. Unpadded + dirty Base64 with quoted/commented CTE inside a quoted-semicolon boundary.
+        let dirty_b64 = format!("!{}#", BASE64.encode(&pe).trim_end_matches('='));
+        let msg_b64 = format!(
+            "From: a@example.com\r\nTo: b@elektrine.com\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"bnd;part\"\r\n\r\n\
+             --bnd;part\r\n\
+             Content-Type: application/pdf\r\n\
+             Content-Disposition: attachment; filename=\"report;2026.pdf\"\r\n\
+             Content-Transfer-Encoding: \"base64\" (comment)\r\n\r\n\
+             {dirty_b64}\r\n\
+             --bnd;part--\r\n"
+        );
+        let f_b64 = scan_attachments(msg_b64.as_bytes());
+        assert!(
+            f_b64
+                .iter()
+                .any(|f| f.symbol == "MIME_MAGIC_PE_EXECUTABLE" && f.hard_reject),
+            "expected PE magic detection despite dirty base64/quoted boundary/commented CTE, got {f_b64:?}"
+        );
+
+        // 2. RFC 2231 filename continuations (filename*0 + filename*1).
+        let msg_2231 = "From: a@example.com\r\nTo: b@elektrine.com\r\n\
+            Content-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename*0=\"invoice.\"; filename*1=\"pdf.exe\"\r\n\r\nhello";
+        let f_2231 = scan_attachments(msg_2231.as_bytes());
+        assert!(
+            f_2231.iter().any(|f| f.symbol == "MIME_BAD_EXTENSION" && f.hard_reject),
+            "expected RFC 2231 continuation detection, got {f_2231:?}"
+        );
+        assert!(
+            f_2231.iter().any(|f| f.symbol == "MIME_DOUBLE_EXTENSION" && f.hard_reject),
+            "expected double-extension detection on RFC 2231 continuation, got {f_2231:?}"
+        );
+
+        // 3. Multi-word RFC 2047 filename.
+        let w1 = BASE64.encode(b"invoice.pdf");
+        let w2 = BASE64.encode(b".exe");
+        let msg_2047 = format!(
+            "From: a@example.com\r\nTo: b@elektrine.com\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"=?UTF-8?B?{w1}?= =?UTF-8?B?{w2}?=\"\r\n\r\nhello"
+        );
+        let f_2047 = scan_attachments(msg_2047.as_bytes());
+        assert!(
+            f_2047.iter().any(|f| f.symbol == "MIME_BAD_EXTENSION" && f.hard_reject),
+            "expected multi-word RFC 2047 detection, got {f_2047:?}"
+        );
+    }
+
+    #[test]
+    fn inspects_zip_central_directory_from_tail_beyond_2mib_cap() {
+        // Build a 2-entry ZIP where entry 1 is >2 MiB of harmless padding and
+        // entry 2 is a trailing `.exe` whose local header and Central Directory
+        // live past MAX_DECODE_BYTES (2 MiB).
+        let pad_name = "readme.txt";
+        let pad_data = vec![b'A'; MAX_DECODE_BYTES + 256 * 1024];
+        let bad_name = "dropper.exe";
+        let bad_data = b"payload";
+
+        let mut zip = Vec::with_capacity(pad_data.len() + 1024);
+        let write_lh = |out: &mut Vec<u8>, name: &str, data: &[u8]| -> u32 {
+            let off = out.len() as u32;
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            off
+        };
+        let off1 = write_lh(&mut zip, pad_name, &pad_data);
+        let off2 = write_lh(&mut zip, bad_name, bad_data);
+
+        let cd_offset = zip.len() as u32;
+        let write_cd = |out: &mut Vec<u8>, name: &str, data_len: usize, lh_off: u32| {
+            out.extend_from_slice(b"PK\x01\x02");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(data_len as u32).to_le_bytes());
+            out.extend_from_slice(&(data_len as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&lh_off.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+        };
+        write_cd(&mut zip, pad_name, pad_data.len(), off1);
+        write_cd(&mut zip, bad_name, bad_data.len(), off2);
+        let cd_size = (zip.len() as u32) - cd_offset;
+
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&2u16.to_le_bytes());
+        zip.extend_from_slice(&2u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let msg = format!(
+            "From: a@example.com\r\nTo: b@elektrine.com\r\n\
+             Content-Type: application/zip\r\n\
+             Content-Disposition: attachment; filename=\"large.zip\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            BASE64.encode(&zip)
+        );
+        let findings = scan_attachments(msg.as_bytes());
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.symbol == "MIME_ARCHIVE_BAD_EXT" && f.hard_reject),
+            "expected tail Central Directory scan to catch trailing .exe beyond 2 MiB, got {findings:?}"
+        );
     }
 }

@@ -18,10 +18,12 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout, timeout_at};
 
 const MAX_REQ_BYTES: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONTROL_API_CONNS: usize = 64;
 
 #[derive(Clone)]
 pub struct ControlApiState {
@@ -46,31 +48,56 @@ struct InstallCertRequest {
 }
 
 pub async fn serve_control_api(listener: TcpListener, state: Arc<ControlApiState>) {
+    serve_control_api_with_limits(listener, state, MAX_CONTROL_API_CONNS, IO_TIMEOUT).await;
+}
+
+async fn serve_control_api_with_limits(
+    listener: TcpListener,
+    state: Arc<ControlApiState>,
+    max_conns: usize,
+    request_timeout: Duration,
+) {
+    let sem = Arc::new(Semaphore::new(max_conns.max(1)));
     loop {
         let Ok((stream, _peer)) = listener.accept().await else {
             continue;
         };
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let st = Arc::clone(&state);
         tokio::spawn(async move {
-            let _ = handle_conn(stream, st).await;
+            let _permit = permit;
+            let _ = handle_conn(stream, st, request_timeout).await;
         });
     }
 }
 
-async fn handle_conn(mut stream: TcpStream, state: Arc<ControlApiState>) -> std::io::Result<()> {
+async fn handle_conn(
+    mut stream: TcpStream,
+    state: Arc<ControlApiState>,
+    request_timeout: Duration,
+) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let mut header_end: Option<usize> = None;
     let mut content_len: usize = 0;
+    let deadline = Instant::now() + request_timeout;
 
     loop {
-        let n = match timeout(IO_TIMEOUT, stream.read(&mut chunk)).await {
+        let n = match timeout_at(deadline, stream.read(&mut chunk)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => n,
             _ => return Ok(()),
         };
         if buf.len().saturating_add(n) > MAX_REQ_BYTES {
-            return write_json(&mut stream, 413, &json!({"ok": false, "error": "payload_too_large"})).await;
+            return timeout(
+                request_timeout,
+                write_json(&mut stream, 413, &json!({"ok": false, "error": "payload_too_large"})),
+            )
+            .await
+            .unwrap_or(Ok(()));
         }
         buf.extend_from_slice(&chunk[..n]);
 
@@ -80,7 +107,12 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ControlApiState>) -> std:
             header_end = Some(pos);
             content_len = parse_content_length(&buf[..pos]);
             if content_len > MAX_REQ_BYTES {
-                return write_json(&mut stream, 413, &json!({"ok": false, "error": "payload_too_large"})).await;
+                return timeout(
+                    request_timeout,
+                    write_json(&mut stream, 413, &json!({"ok": false, "error": "payload_too_large"})),
+                )
+                .await
+                .unwrap_or(Ok(()));
             }
         }
         if let Some(pos) = header_end
@@ -91,13 +123,23 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ControlApiState>) -> std:
     }
 
     let Some(pos) = header_end else {
-        return write_json(&mut stream, 400, &json!({"ok": false, "error": "bad_request"})).await;
+        return timeout(
+            request_timeout,
+            write_json(&mut stream, 400, &json!({"ok": false, "error": "bad_request"})),
+        )
+        .await
+        .unwrap_or(Ok(()));
     };
 
     let mut headers_storage = [httparse::EMPTY_HEADER; 32];
     let mut req = httparse::Request::new(&mut headers_storage);
     if !matches!(req.parse(&buf[..pos]), Ok(httparse::Status::Complete(_))) {
-        return write_json(&mut stream, 400, &json!({"ok": false, "error": "bad_request"})).await;
+        return timeout(
+            request_timeout,
+            write_json(&mut stream, 400, &json!({"ok": false, "error": "bad_request"})),
+        )
+        .await
+        .unwrap_or(Ok(()));
     }
 
     let method = req.method.unwrap_or("");
@@ -112,7 +154,9 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<ControlApiState>) -> std:
         .unwrap_or("");
 
     let (status, resp) = dispatch_request(&state, method, path, auth_header, body);
-    write_json(&mut stream, status, &resp).await
+    timeout(request_timeout, write_json(&mut stream, status, &resp))
+        .await
+        .unwrap_or(Ok(()))
 }
 
 pub fn dispatch_request(
@@ -318,5 +362,58 @@ mod tests {
             br#"{"label":"bogus","buckets":[12]}"#,
         );
         assert_eq!(s, 422);
+    }
+
+    #[tokio::test]
+    async fn control_api_enforces_concurrency_cap_and_slowloris_total_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(ControlApiState {
+            api_key: "secret-control-key".to_string(),
+            hostname: "mx.elektrine.com".to_string(),
+            tls_spki_sha256: "0".repeat(64),
+            tls_key_enclave_generated: true,
+            tls_csr_pem: None,
+            cert_resolver: None,
+            bayes: None,
+        });
+
+        tokio::spawn(serve_control_api_with_limits(
+            listener,
+            state,
+            1,
+            Duration::from_millis(120),
+        ));
+
+        // 1. Slowloris client occupies the single permit and trickles 1 byte every 35ms.
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        c1.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 2. Concurrent second connection must be dropped immediately by the semaphore cap.
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        let mut probe = [0u8; 1];
+        let n2 = timeout(Duration::from_millis(150), c2.read(&mut probe))
+            .await
+            .expect("second connection must be closed when semaphore is full")
+            .unwrap();
+        assert_eq!(n2, 0);
+
+        // 3. Trickling on c1 must still hit the total deadline and close.
+        let started = Instant::now();
+        let mut closed = false;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            if c1.write_all(b"X-Pad: a\r\n").await.is_err() {
+                closed = true;
+                break;
+            }
+            if let Ok(Ok(0)) = timeout(Duration::from_millis(10), c1.read(&mut probe)).await {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "trickling slowloris client must be closed by total deadline");
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 }

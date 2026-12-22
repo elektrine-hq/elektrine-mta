@@ -767,6 +767,7 @@ pub fn write_platform_acme_caddy_snippet(cert_dir: &Path, raw_domain: &str) -> R
     header_up Host {{host}}\n\
     header_up X-Forwarded-Proto https\n\
     header_up X-Elektrine-Edge-Local-Port {{remote_port}}\n\
+    header_up X-Elektrine-Edge-Local-Proto {{http.request.proto}}\n\
     header_up -X-Elektrine-Edge-Proxy\n\
     header_up -X-Elektrine-Edge-Source\n\
     header_up -X-Elektrine-Edge-Source-Auth\n\

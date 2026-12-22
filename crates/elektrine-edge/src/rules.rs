@@ -90,6 +90,7 @@ const PROTECTED_REWRITE_HEADERS: &[&str] = &[
     "x-elektrine-edge-source",
     "x-elektrine-edge-source-auth",
     "x-elektrine-edge-local-port",
+    "x-elektrine-edge-local-proto",
     "x-elektrine-circuit-id",
     "x-elektrine-circuit-auth",
     "x-elektrine-tls-fingerprint",

@@ -49,6 +49,14 @@ pub(super) const LINK_PREVIEW_BOT_UA_TOKENS: &[&str] = &[
     "mattermost",
     "rocketchat",
     "zulip",
+    "signal",
+    "beeper",
+    "simplex",
+    "conversations",
+    "gajim",
+    "dino",
+    "cheogram",
+    "monal",
     "elektrine-linkpreview",
 ];
 

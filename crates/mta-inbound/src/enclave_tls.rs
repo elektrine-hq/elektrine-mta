@@ -45,6 +45,7 @@ pub struct EnclaveTlsMaterial {
 #[derive(Debug)]
 pub struct DynamicEnclaveCertResolver {
     active: RwLock<Arc<CertifiedKey>>,
+    persist_lock: std::sync::Mutex<()>,
     signing_key: Arc<dyn rustls::sign::SigningKey>,
     spki_sha256_hex: String,
     cert_out_path: Option<PathBuf>,
@@ -62,6 +63,7 @@ impl DynamicEnclaveCertResolver {
         let certified = Arc::new(CertifiedKey::new(initial_certs, Arc::clone(&signing_key)));
         Ok(Self {
             active: RwLock::new(certified),
+            persist_lock: std::sync::Mutex::new(()),
             signing_key,
             spki_sha256_hex,
             cert_out_path,
@@ -100,6 +102,10 @@ impl DynamicEnclaveCertResolver {
         }
         let count = certs.len();
         let next = Arc::new(CertifiedKey::new(certs, Arc::clone(&self.signing_key)));
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         {
             let mut guard = self
                 .active
@@ -536,32 +542,70 @@ fn unseal_pkcs8(blob: &[u8], key: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, Strin
         .map_err(|_| "sealed enclave MX TLS key decryption failed".to_string())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create seal dir failed: {e}"))?;
+fn unique_enclave_tmp_path(path: &Path, suffix: &str) -> PathBuf {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("enclave");
+    let tmp_name = format!(".{file_name}.{suffix}.{pid}.{seq}");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("write seal tmp failed: {e}"))?;
+}
+
+fn write_atomic_with_mode(path: &Path, bytes: &[u8], mode: u32, label: &str) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create {label} dir failed: {e}"))?;
+    }
+    let tmp = unique_enclave_tmp_path(path, "tmp");
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let write_res = (|| -> Result<(), String> {
+        let mut file = opts
+            .open(&tmp)
+            .map_err(|e| format!("create {label} tmp failed: {e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("write {label} tmp failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("sync {label} tmp failed: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
     }
-    fs::rename(&tmp, path).map_err(|e| format!("rename seal tmp failed: {e}"))
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {label} tmp failed: {err}"));
+    }
+    Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_with_mode(path, bytes, 0o600, "seal")
 }
 
 fn write_public_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create cert dir failed: {e}"))?;
-    }
-    let tmp = path.with_extension("pem.tmp");
-    fs::write(&tmp, bytes).map_err(|e| format!("write cert tmp failed: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
-    }
-    fs::rename(&tmp, path).map_err(|e| format!("rename cert tmp failed: {e}"))
+    write_atomic_with_mode(path, bytes, 0o644, "cert")
 }
 
 #[cfg(test)]

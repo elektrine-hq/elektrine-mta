@@ -270,15 +270,17 @@ pub fn evaluate_outbound_heuristics(subject_and_body: &str, html_snippet: Option
             hard_reject: false,
         });
     }
-    if let Some(html) = html_snippet
-        && has_anchor_domain_mismatch(html)
-    {
-        hits.push(HeuristicHit {
-            symbol: "OUTBOUND_PHISH_ANCHOR_MISMATCH",
-            score: 6.0,
-            detail: "outbound HTML anchor display URL mismatches href target".into(),
-            hard_reject: false,
-        });
+    if let Some(html) = html_snippet {
+        let end = floor_char_boundary(html, 128 * 1024);
+        let lower_html = Zeroizing::new(html[..end].to_ascii_lowercase());
+        if has_anchor_domain_mismatch(&lower_html) {
+            hits.push(HeuristicHit {
+                symbol: "OUTBOUND_PHISH_ANCHOR_MISMATCH",
+                score: 6.0,
+                detail: "outbound HTML anchor display URL mismatches href target".into(),
+                hard_reject: false,
+            });
+        }
     }
     let lower = Zeroizing::new(subject_and_body.to_ascii_lowercase());
     let phish_signals = [
@@ -520,5 +522,15 @@ mod tests {
         let mut hits = Vec::new();
         evaluate_html_heuristics(&html, &mut hits);
         assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn outbound_anchor_domain_mismatch_is_case_insensitive() {
+        let html = r#"<HTML><BODY><A HREF="https://evil.example/steal">https://bank.example/login</A></BODY></HTML>"#;
+        let hits = evaluate_outbound_heuristics("Please log in", Some(html));
+        assert!(
+            hits.iter().any(|h| h.symbol == "OUTBOUND_PHISH_ANCHOR_MISMATCH"),
+            "uppercase anchor tag must trigger outbound mismatch heuristic, got {hits:?}"
+        );
     }
 }

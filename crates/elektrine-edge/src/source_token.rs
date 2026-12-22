@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,6 +12,7 @@ use zeroize::Zeroizing;
 pub const EDGE_SOURCE_HEADER: &str = "x-elektrine-edge-source";
 pub const EDGE_SOURCE_AUTH_HEADER: &str = "x-elektrine-edge-source-auth";
 pub const EDGE_LOCAL_PORT_HEADER: &str = "x-elektrine-edge-local-port";
+pub const EDGE_LOCAL_PROTO_HEADER: &str = "x-elektrine-edge-local-proto";
 pub const DEFAULT_SOURCE_TOKEN_EPOCH_SECS: u64 = 3_600;
 pub const MIN_SOURCE_TOKEN_EPOCH_SECS: u64 = 60;
 pub const MAX_SOURCE_TOKEN_EPOCH_SECS: u64 = 86_400;
@@ -110,38 +112,93 @@ impl EdgeSourceHasher {
     }
 }
 
-/// Maps local SNI-router -> Caddy loopback ephemeral ports to opaque
-/// `EdgeSourceHasher` tokens (never raw IPs) for the lifetime of each TCP socket.
+/// Transport protocol namespace for loopback ephemeral ports in `ConnSourceMap`.
+/// TCP and UDP allocate ephemeral ports from independent kernel namespaces, so
+/// entries MUST be keyed by `(ConnProto, u16)` to avoid cross-protocol collisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConnProto {
+    Tcp,
+    Udp,
+}
+
+impl ConnProto {
+    pub fn from_header_value(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.starts_with("http/3") || matches!(lower.as_str(), "udp" | "quic" | "h3") {
+            Some(Self::Udp)
+        } else if lower.starts_with("http/1")
+            || lower.starts_with("http/2")
+            || matches!(lower.as_str(), "tcp" | "h1" | "h2")
+        {
+            Some(Self::Tcp)
+        } else {
+            None
+        }
+    }
+}
+
+/// Maps local SNI/QUIC-router -> Caddy loopback `(ConnProto, ephemeral_port)` to opaque
+/// `EdgeSourceHasher` tokens (never raw IPs) for the lifetime of each socket.
 #[derive(Debug, Default)]
 pub struct ConnSourceMap {
-    entries: Mutex<HashMap<u16, String>>,
+    entries: Mutex<HashMap<(ConnProto, u16), (u64, String)>>,
+    next_gen: AtomicU64,
 }
 
 impl ConnSourceMap {
     pub fn register(self: &Arc<Self>, local_port: u16, token: String) -> ConnSourceGuard {
+        self.register_proto(ConnProto::Tcp, local_port, token)
+    }
+
+    pub fn register_proto(
+        self: &Arc<Self>,
+        proto: ConnProto,
+        local_port: u16,
+        token: String,
+    ) -> ConnSourceGuard {
+        let gen_id = self.next_gen.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut map) = self.entries.lock() {
-            map.insert(local_port, token);
+            map.insert((proto, local_port), (gen_id, token));
         }
         ConnSourceGuard {
             map: Arc::clone(self),
+            proto,
             local_port,
+            gen_id,
         }
     }
 
+    pub fn lookup_proto(&self, proto: ConnProto, local_port: u16) -> Option<String> {
+        self.entries
+            .lock()
+            .ok()?
+            .get(&(proto, local_port))
+            .map(|(_, tok)| tok.clone())
+    }
+
     pub fn lookup(&self, local_port: u16) -> Option<String> {
-        self.entries.lock().ok()?.get(&local_port).cloned()
+        let map = self.entries.lock().ok()?;
+        map.get(&(ConnProto::Tcp, local_port))
+            .or_else(|| map.get(&(ConnProto::Udp, local_port)))
+            .map(|(_, tok)| tok.clone())
     }
 }
 
 pub struct ConnSourceGuard {
     map: Arc<ConnSourceMap>,
+    proto: ConnProto,
     local_port: u16,
+    gen_id: u64,
 }
 
 impl Drop for ConnSourceGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.map.entries.lock() {
-            map.remove(&self.local_port);
+        if let Ok(mut map) = self.map.entries.lock()
+            && map
+                .get(&(self.proto, self.local_port))
+                .is_some_and(|(id, _)| *id == self.gen_id)
+        {
+            map.remove(&(self.proto, self.local_port));
         }
     }
 }
@@ -194,5 +251,34 @@ mod tests {
         let t1_next_hour = hasher.hash_ip_at(ip, 1_700_000_000 + DEFAULT_SOURCE_TOKEN_EPOCH_SECS);
         assert_eq!(t0, t0_same_hour);
         assert_ne!(t0, t1_next_hour);
+    }
+
+    #[test]
+    fn tcp_and_udp_same_port_entries_do_not_collide_or_evict_each_other() {
+        let map = Arc::new(ConnSourceMap::default());
+        let tcp_guard = map.register_proto(ConnProto::Tcp, 51234, "tcp-visitor".to_string());
+        {
+            let _udp_guard = map.register_proto(ConnProto::Udp, 51234, "udp-visitor".to_string());
+            assert_eq!(
+                map.lookup_proto(ConnProto::Tcp, 51234).as_deref(),
+                Some("tcp-visitor")
+            );
+            assert_eq!(
+                map.lookup_proto(ConnProto::Udp, 51234).as_deref(),
+                Some("udp-visitor")
+            );
+        }
+        // Dropping the UDP guard must never remove or corrupt the TCP entry on the same port.
+        assert_eq!(
+            map.lookup_proto(ConnProto::Tcp, 51234).as_deref(),
+            Some("tcp-visitor")
+        );
+        assert_eq!(map.lookup_proto(ConnProto::Udp, 51234), None);
+        drop(tcp_guard);
+        assert_eq!(map.lookup_proto(ConnProto::Tcp, 51234), None);
+
+        assert_eq!(ConnProto::from_header_value("HTTP/3.0"), Some(ConnProto::Udp));
+        assert_eq!(ConnProto::from_header_value("HTTP/2.0"), Some(ConnProto::Tcp));
+        assert_eq!(ConnProto::from_header_value("HTTP/1.1"), Some(ConnProto::Tcp));
     }
 }
