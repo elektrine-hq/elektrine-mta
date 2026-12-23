@@ -16,6 +16,7 @@ pub mod attested_rln;
 pub mod canary_trap;
 pub mod edge_seal;
 pub mod epoch_chain;
+pub mod frost_ed25519;
 pub mod hybrid;
 pub mod kt_vrf;
 pub mod mail_format;
@@ -36,6 +37,7 @@ pub use canary_trap::*;
 pub use ed25519_dalek::VerifyingKey as KtVerifyingKey;
 pub use edge_seal::*;
 pub use epoch_chain::*;
+pub use frost_ed25519::*;
 pub use hybrid::*;
 pub use kt_vrf::*;
 pub use mail_format::*;
@@ -138,6 +140,7 @@ pub enum CoreError {
     InvalidVoprfScalar,
     ShamirSplitError,
     InvalidShamirShard,
+    FrostError(&'static str),
 }
 
 impl fmt::Display for CoreError {
@@ -234,6 +237,7 @@ impl fmt::Display for CoreError {
             }
             Self::ShamirSplitError => write!(f, "invalid Shamir secret split parameters"),
             Self::InvalidShamirShard => write!(f, "invalid or corrupted Shamir recovery shard"),
+            Self::FrostError(reason) => write!(f, "FROST threshold signature error: {reason}"),
         }
     }
 }

@@ -2652,3 +2652,77 @@ async fn atomine_edge_gate_allows_seo_crawlers_full_html_and_blocks_ai_or_creden
     let ws_raw = String::from_utf8_lossy(&read_raw_http_response(&mut c_ws).await).into_owned();
     assert!(ws_raw.contains("name=\"challenge\""));
 }
+
+#[tokio::test]
+async fn adaptive_under_attack_keeps_static_origin_fast_then_auto_engages_pow_on_spike() {
+    use crate::atomine::{AdaptiveAtomineGate, AdaptiveGateConfig};
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = origin_listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let body = "SIGKILL_STATIC";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut table = OriginTable::default();
+    let mut static_site = public_origin("sigkill.test", origin_addr.port());
+    static_site.atomine_gate = false;
+    table.insert_for_test(static_site);
+
+    let adaptive = Arc::new(AdaptiveAtomineGate::new(AdaptiveGateConfig {
+        host_rps_threshold: 2,
+        per_source_rps_threshold: 0,
+        window_secs: 1,
+        hold_secs: 60,
+        max_difficulty: 22,
+    }));
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-adaptive", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(true, Arc::new(AtomineEdgeGate::generate(4)))
+    .with_adaptive_gate(Some(adaptive));
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // Request 1 (below 2 RPS threshold): static site loads with ZERO PoW friction.
+    let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+    c1.write_all(
+        b"GET / HTTP/1.1\r\nHost: sigkill.test\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let r1 = String::from_utf8_lossy(&read_raw_http_response(&mut c1).await).into_owned();
+    assert!(r1.starts_with("HTTP/1.1 200 OK"), "normal request ok: {r1}");
+    assert!(r1.contains("SIGKILL_STATIC"), "normal request bypasses PoW: {r1}");
+    assert!(!r1.contains("name=\"challenge\""), "no PoW during normal traffic");
+
+    // Request 2 in same 1-second window crosses 2 RPS threshold -> auto under-attack engages PoW!
+    let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+    c2.write_all(
+        b"GET / HTTP/1.1\r\nHost: sigkill.test\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let r2 = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
+    assert!(
+        r2.contains("name=\"challenge\""),
+        "spike must auto-engage Atomine PoW: {r2}"
+    );
+}

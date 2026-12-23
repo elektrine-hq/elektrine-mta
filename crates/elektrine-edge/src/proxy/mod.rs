@@ -21,8 +21,8 @@ use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
 use crate::atomine::{
-    cookie_scope, embedded_asset, parse_form_urlencoded, safe_return_to, AtomineEdgeGate,
-    ATOMINE_CLEARANCE_TTL_SECS, ATOMINE_COOKIE_NAME, ATOMINE_VERIFY_PATH,
+    cookie_scope, embedded_asset, parse_form_urlencoded, safe_return_to, AdaptiveAtomineGate,
+    AtomineEdgeGate, ATOMINE_CLEARANCE_TTL_SECS, ATOMINE_COOKIE_NAME, ATOMINE_VERIFY_PATH,
 };
 use crate::attest::EdgeRuntimeIdentity;
 use crate::cache::{EdgeResponseCache, DEFAULT_CACHE_MAX_BYTES, MAX_CACHE_ENTRY_BYTES};
@@ -272,6 +272,7 @@ pub struct EdgeProxyState {
     pub ohttp_rate_limit_per_min: u64,
     pub exempt_rate_limit_per_min: u64,
     pub atomine_gate: Arc<AtomineEdgeGate>,
+    pub adaptive_gate: Option<Arc<AdaptiveAtomineGate>>,
     pub privacy_pass: Arc<PrivacyPassVerifier>,
     pub attested_rln: Arc<AttestedRlnVerifier>,
     pub masque: Arc<MasqueConfig>,
@@ -329,6 +330,7 @@ impl EdgeProxyState {
             ohttp_rate_limit_per_min: DEFAULT_OHTTP_RATE_LIMIT_PER_MIN,
             exempt_rate_limit_per_min: DEFAULT_EXEMPT_RATE_LIMIT_PER_MIN,
             atomine_gate: Arc::new(AtomineEdgeGate::generate(18)),
+            adaptive_gate: None,
             privacy_pass: Arc::new(PrivacyPassVerifier::new()),
             attested_rln: Arc::new(AttestedRlnVerifier::new()),
             masque: Arc::new(MasqueConfig::from_env()),
@@ -380,6 +382,11 @@ impl EdgeProxyState {
     pub fn with_atomine_gate(mut self, enabled: bool, gate: Arc<AtomineEdgeGate>) -> Self {
         self.atomine_gate_enabled = enabled;
         self.atomine_gate = gate;
+        self
+    }
+
+    pub fn with_adaptive_gate(mut self, adaptive: Option<Arc<AdaptiveAtomineGate>>) -> Self {
+        self.adaptive_gate = adaptive;
         self
     }
 
@@ -1045,67 +1052,85 @@ async fn proxy_http_stream(
     let now = AtomineEdgeGate::unix_now();
 
     // Evaluate pre-origin Edge Rules (redirects, WAF, rate limits, rewrites, cache opt-in, gate).
-    let (rewrites, cache_rule, force_gate, bypass_gate) = if !rules_snapshot.is_empty() {
-        match evaluate_rules(
-            &rules_snapshot,
-            &state.rate_limiter,
-            host,
-            &head.method,
-            &head.path,
-            &source_token,
-            now,
-        ) {
-            RuleOutcome::Redirect { status, location } => {
-                state.metrics.record_response(status, 0);
-                let reason = default_reason(status);
-                let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nLocation: {location}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                client.write_all(resp.as_bytes()).await.map_err(|_| ())?;
-                return client.flush().await.map_err(|_| ());
+    let (rewrites, cache_rule, force_gate, bypass_gate, rule_difficulty) =
+        if !rules_snapshot.is_empty() {
+            match evaluate_rules(
+                &rules_snapshot,
+                &state.rate_limiter,
+                host,
+                &head.method,
+                &head.path,
+                &source_token,
+                now,
+            ) {
+                RuleOutcome::Redirect { status, location } => {
+                    state.metrics.record_response(status, 0);
+                    let reason = default_reason(status);
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nLocation: {location}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    client.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+                    return client.flush().await.map_err(|_| ());
+                }
+                RuleOutcome::Deny { status, message } => {
+                    return write_origin_error_response(
+                        client,
+                        state,
+                        &origin,
+                        status,
+                        message.as_bytes(),
+                        None,
+                    )
+                    .await;
+                }
+                RuleOutcome::RateLimited { retry_after_secs } => {
+                    return write_origin_error_response(
+                        client,
+                        state,
+                        &origin,
+                        429,
+                        b"Too Many Requests\n",
+                        Some(retry_after_secs),
+                    )
+                    .await;
+                }
+                RuleOutcome::Allow {
+                    rewrites,
+                    cache,
+                    force_atomine_gate,
+                    bypass_atomine_gate,
+                    atomine_difficulty,
+                } => (
+                    rewrites,
+                    cache,
+                    force_atomine_gate,
+                    bypass_atomine_gate,
+                    atomine_difficulty,
+                ),
             }
-            RuleOutcome::Deny { status, message } => {
-                return write_origin_error_response(
-                    client,
-                    state,
-                    &origin,
-                    status,
-                    message.as_bytes(),
-                    None,
-                )
-                .await;
-            }
-            RuleOutcome::RateLimited { retry_after_secs } => {
-                return write_origin_error_response(
-                    client,
-                    state,
-                    &origin,
-                    429,
-                    b"Too Many Requests\n",
-                    Some(retry_after_secs),
-                )
-                .await;
-            }
-            RuleOutcome::Allow {
-                rewrites,
-                cache,
-                force_atomine_gate,
-                bypass_atomine_gate,
-                ..
-            } => (rewrites, cache, force_atomine_gate, bypass_atomine_gate),
-        }
-    } else {
-        (HeaderRewrites::default(), None, false, false)
-    };
+        } else {
+            (HeaderRewrites::default(), None, false, false, None)
+        };
 
-    // Native Rust Atomine PoW gate for public and platform origins (record gate or rule gate).
-    // Exemptions come from universal RFC/edge/feed paths, signed ConfigBundle per-origin
-    // allowlists, or explicit `bypass_atomine` Edge Rules (customer origins never inherit
-    // Elektrine platform paths). Dynamic exempt requests are bounded by a built-in edge rate cap.
+    // Native Rust Atomine PoW gate for public and platform origins (record gate, rule gate,
+    // or adaptive under-attack auto-trigger). Exemptions come from universal RFC/edge/feed
+    // paths, signed ConfigBundle per-origin allowlists, or explicit `bypass_atomine` Edge Rules.
     let mut consumed_edge_auth = false;
-    let gate_active = matches!(origin.origin_type.as_str(), "public" | "platform")
+    let is_public_or_platform = matches!(origin.origin_type.as_str(), "public" | "platform");
+    let adaptive_diff = if is_public_or_platform
         && state.atomine_gate_enabled
-        && (origin.atomine_gate || force_gate);
+        && !is_static_or_edge_plumbing_path(&head.path)
+    {
+        state.adaptive_gate.as_ref().and_then(|adaptive| {
+            adaptive.observe(host, &source_token, now, state.atomine_gate.difficulty)
+        })
+    } else {
+        None
+    };
+    let effective_difficulty = rule_difficulty.into_iter().chain(adaptive_diff).max();
+    let gate_active = is_public_or_platform
+        && state.atomine_gate_enabled
+        && (origin.atomine_gate || force_gate || adaptive_diff.is_some());
     let gate_exempt = gate_active
         && is_atomine_exempt_for_origin(
             &origin,
@@ -1241,11 +1266,12 @@ async fn proxy_http_stream(
                         .atomine_issued
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     state.metrics.record_response(200, 0);
-                    let chal = state.atomine_gate.issue_challenge_with_key(
+                    let chal = state.atomine_gate.issue_challenge_with_difficulty(
                         host,
                         ua,
                         now,
                         shared_secret.as_ref(),
+                        effective_difficulty,
                     );
                     let html = state.atomine_gate.render_challenge_html_with_meta(
                         host,

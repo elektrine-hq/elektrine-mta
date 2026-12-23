@@ -243,6 +243,20 @@ impl AtomineEdgeGate {
         now_secs: u64,
         shared_secret: Option<&[u8; 32]>,
     ) -> String {
+        self.issue_challenge_with_difficulty(host, user_agent, now_secs, shared_secret, None)
+    }
+
+    pub fn issue_challenge_with_difficulty(
+        &self,
+        host: &str,
+        user_agent: &str,
+        now_secs: u64,
+        shared_secret: Option<&[u8; 32]>,
+        difficulty_override: Option<u8>,
+    ) -> String {
+        let diff = difficulty_override
+            .map(|d| d.max(self.difficulty).clamp(1, 26))
+            .unwrap_or(self.difficulty);
         let exp = now_secs.saturating_add(ATOMINE_CHALLENGE_TTL_SECS);
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).expect("OS CSPRNG unavailable for Atomine challenge nonce");
@@ -250,12 +264,11 @@ impl AtomineEdgeGate {
         let (scope_host, _) = cookie_scope(host);
         let ua_hash = ua_sha256_hex(user_agent);
         let msg = format!(
-            "v1|chal|{scope_host}|{ua_hash}|{exp}|{}|{nonce_hex}",
-            self.difficulty
+            "v1|chal|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}"
         );
         let key = shared_secret.unwrap_or(&*self.secret);
         let mac_hex = sign_hex_with_key(key, msg.as_bytes());
-        format!("v1.{exp}.{}.{nonce_hex}.{mac_hex}", self.difficulty)
+        format!("v1.{exp}.{diff}.{nonce_hex}.{mac_hex}")
     }
 
     pub fn verify_solution(
@@ -1136,5 +1149,234 @@ mod tests {
             assert!(bytes.len() > 1024);
         }
         assert!(embedded_asset("/__atomine_gate/fonts/nope.woff2").is_none());
+    }
+
+    #[test]
+    fn adaptive_gate_stays_off_normally_escalates_on_flood_and_cools_down() {
+        let adaptive = AdaptiveAtomineGate::new(AdaptiveGateConfig {
+            host_rps_threshold: 4,
+            per_source_rps_threshold: 3,
+            window_secs: 5,
+            hold_secs: 60,
+            max_difficulty: 22,
+        });
+        let now = 1_750_000_000u64;
+
+        // Normal low traffic across two clean visitors -> PoW stays OFF (None)
+        assert_eq!(adaptive.observe("sigkill.is", "src-a", now, 16), None);
+        assert_eq!(adaptive.observe("sigkill.is", "src-b", now, 16), None);
+
+        // Single noisy source exceeds per_source_rps_threshold (3 rps * 5s = 15 reqs)
+        // without hitting host threshold (4 rps * 5s = 20 reqs): ONLY noisy source gets gated.
+        let mut last = None;
+        for _ in 0..16 {
+            last = adaptive.observe("sigkill.is", "bot-1", now + 10, 16);
+        }
+        assert_eq!(last, Some(16));
+        assert_eq!(adaptive.observe("sigkill.is", "clean-reader", now + 10, 16), None);
+
+        // Distributed flood pushes host past 2x host threshold (40+ reqs in 5s) ->
+        // host latches into under-attack mode and escalates difficulty 16 -> 18.
+        let mut escalated = None;
+        for i in 0..42 {
+            let src = format!("bot-{i}");
+            escalated = adaptive.observe("sigkill.is", &src, now + 20, 16);
+        }
+        assert_eq!(escalated, Some(18));
+        // Even a brand new visitor sees the active under-attack difficulty during hold window
+        assert_eq!(adaptive.observe("sigkill.is", "new-visitor", now + 35, 16), Some(18));
+        // Unrelated host is unaffected
+        assert_eq!(adaptive.observe("other.example", "new-visitor", now + 35, 16), None);
+
+        // Massive 5x spike pushes difficulty to base + 4 (16 -> 20, clamped to max_difficulty 22)
+        let mut heavy = None;
+        for i in 0..105 {
+            let src = format!("heavy-{i}");
+            heavy = adaptive.observe("sigkill.is", &src, now + 40, 16);
+        }
+        assert_eq!(heavy, Some(20));
+
+        // After hold_secs elapses with quiet traffic, under-attack disengages cleanly
+        assert_eq!(adaptive.observe("sigkill.is", "clean-reader", now + 120, 16), None);
+    }
+}
+
+/// Configuration for automatic "under-attack" adaptive Atomine PoW gating.
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptiveGateConfig {
+    /// Per-host sustained RPS threshold (over `window_secs`) that engages host-wide PoW.
+    /// `0` disables host-wide auto-triggering.
+    pub host_rps_threshold: u64,
+    /// Per-source-token RPS threshold (over `window_secs`) that challenges only that source.
+    /// `0` disables per-source auto-triggering.
+    pub per_source_rps_threshold: u64,
+    /// Sliding bucket window in seconds (default 5s).
+    pub window_secs: u64,
+    /// Minimum duration (seconds) a host remains in under-attack mode after a spike.
+    pub hold_secs: u64,
+    /// Upper bound for escalated PoW difficulty bits (clamped to <= 26).
+    pub max_difficulty: u8,
+}
+
+impl Default for AdaptiveGateConfig {
+    fn default() -> Self {
+        Self {
+            host_rps_threshold: 60,
+            per_source_rps_threshold: 20,
+            window_secs: 5,
+            hold_secs: 120,
+            max_difficulty: 22,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HostAdaptiveState {
+    window_id: u64,
+    count: u64,
+    under_attack_until: u64,
+    latched_difficulty: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SourceAdaptiveBucket {
+    window_id: u64,
+    count: u64,
+}
+
+struct AdaptiveTables {
+    hosts: std::collections::HashMap<String, HostAdaptiveState>,
+    sources: std::collections::HashMap<(String, String), SourceAdaptiveBucket>,
+}
+
+const MAX_ADAPTIVE_HOSTS: usize = 4_096;
+const MAX_ADAPTIVE_SOURCES: usize = 16_384;
+
+/// Lock-light, memory-bounded adaptive PoW controller. Keeps static origins
+/// (`atomine_gate: false`) PoW-free during normal traffic and automatically
+/// engages and scales Atomine PoW when a host or source token spikes.
+pub struct AdaptiveAtomineGate {
+    cfg: AdaptiveGateConfig,
+    tables: std::sync::Mutex<AdaptiveTables>,
+}
+
+impl AdaptiveAtomineGate {
+    pub fn new(mut cfg: AdaptiveGateConfig) -> Self {
+        cfg.window_secs = cfg.window_secs.max(1);
+        cfg.hold_secs = cfg.hold_secs.max(5);
+        cfg.max_difficulty = cfg.max_difficulty.clamp(1, 26);
+        Self {
+            cfg,
+            tables: std::sync::Mutex::new(AdaptiveTables {
+                hosts: std::collections::HashMap::new(),
+                sources: std::collections::HashMap::new(),
+            }),
+        }
+    }
+
+    /// Records a request for `(host, source_token)` at `now_secs` and returns
+    /// `Some(difficulty_bits)` if adaptive under-attack PoW should be enforced.
+    pub fn observe(
+        &self,
+        host: &str,
+        source_token: &str,
+        now_secs: u64,
+        base_difficulty: u8,
+    ) -> Option<u8> {
+        if self.cfg.host_rps_threshold == 0 && self.cfg.per_source_rps_threshold == 0 {
+            return None;
+        }
+        let norm_host = host.trim().to_ascii_lowercase();
+        if norm_host.is_empty() {
+            return None;
+        }
+        let window_id = now_secs / self.cfg.window_secs;
+        let base_diff = base_difficulty.clamp(1, self.cfg.max_difficulty);
+
+        let mut guard = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Prune expired buckets if tables approach their hard RAM cap.
+        if guard.hosts.len() >= MAX_ADAPTIVE_HOSTS && !guard.hosts.contains_key(&norm_host) {
+            guard
+                .hosts
+                .retain(|_, st| st.window_id == window_id || now_secs < st.under_attack_until);
+            if guard.hosts.len() >= MAX_ADAPTIVE_HOSTS {
+                guard.hosts.clear();
+            }
+        }
+        let source_key = (norm_host.clone(), source_token.to_string());
+        if guard.sources.len() >= MAX_ADAPTIVE_SOURCES && !guard.sources.contains_key(&source_key) {
+            guard.sources.retain(|_, b| b.window_id == window_id);
+            if guard.sources.len() >= MAX_ADAPTIVE_SOURCES {
+                guard.sources.clear();
+            }
+        }
+
+        // 1. Update host-wide window and under-attack latch
+        let host_state = guard
+            .hosts
+            .entry(norm_host)
+            .or_insert(HostAdaptiveState {
+                window_id,
+                count: 0,
+                under_attack_until: 0,
+                latched_difficulty: base_diff,
+            });
+        if host_state.window_id != window_id {
+            host_state.window_id = window_id;
+            host_state.count = 0;
+        }
+        host_state.count = host_state.count.saturating_add(1);
+
+        if self.cfg.host_rps_threshold > 0 {
+            let threshold_reqs = self
+                .cfg
+                .host_rps_threshold
+                .saturating_mul(self.cfg.window_secs);
+            if host_state.count >= threshold_reqs {
+                let escalated = if host_state.count >= threshold_reqs.saturating_mul(5) {
+                    base_diff.saturating_add(4).min(self.cfg.max_difficulty)
+                } else if host_state.count >= threshold_reqs.saturating_mul(2) {
+                    base_diff.saturating_add(2).min(self.cfg.max_difficulty)
+                } else {
+                    base_diff
+                };
+                if now_secs < host_state.under_attack_until {
+                    host_state.latched_difficulty = host_state.latched_difficulty.max(escalated);
+                } else {
+                    host_state.latched_difficulty = escalated;
+                }
+                host_state.under_attack_until = now_secs.saturating_add(self.cfg.hold_secs);
+            }
+        }
+
+        if now_secs < host_state.under_attack_until {
+            return Some(host_state.latched_difficulty);
+        }
+
+        // 2. Per-source burst protection (challenges only the abusive source token)
+        if self.cfg.per_source_rps_threshold > 0 && !source_token.is_empty() {
+            let src_bucket = guard
+                .sources
+                .entry(source_key)
+                .or_insert(SourceAdaptiveBucket {
+                    window_id,
+                    count: 0,
+                });
+            if src_bucket.window_id != window_id {
+                src_bucket.window_id = window_id;
+                src_bucket.count = 0;
+            }
+            src_bucket.count = src_bucket.count.saturating_add(1);
+            let src_threshold_reqs = self
+                .cfg
+                .per_source_rps_threshold
+                .saturating_mul(self.cfg.window_secs);
+            if src_bucket.count >= src_threshold_reqs {
+                return Some(base_diff);
+            }
+        }
+
+        None
     }
 }

@@ -1,8 +1,15 @@
 pub mod cli;
+pub mod frost;
+pub mod frost_client;
 pub mod http;
 pub mod oracle;
 pub mod ram;
 
+pub use frost::{
+    MonarchFrostCeremonyOutput, MonarchFrostState, ParsedFrostToken, format_frost_share_token,
+    generate_frost_ceremony, parse_frost_share_token, refresh_frost_tokens,
+};
+pub use frost_client::{FrostQuorumConfig, parse_verifying_shares_csv};
 pub use http::MonarchServer;
 pub use oracle::{
     DEFAULT_BLIND_ORACLE_BURST, DEFAULT_BLIND_ORACLE_RPS, MAX_BLIND_EVAL_BATCH_SIZE,

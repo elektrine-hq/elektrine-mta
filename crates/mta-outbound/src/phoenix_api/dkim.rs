@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{Ordering, compiler_fence};
 
 use elektrine_core::zeroize_with_fence;
-use mail_auth::crypto::{RsaKey, Sha256 as MailSha256};
+use mail_auth::crypto::{Algorithm, RsaKey, Sha256 as MailSha256, SigningKey};
 use mail_auth::dkim::DkimSigner;
-use mail_auth::headers::HeaderWriter;
+use mail_auth::headers::{HeaderWriter, Writable};
+use monarch::FrostQuorumConfig;
 use zeroize::Zeroizing;
 
 use crate::tls_dane::RsaSigningKeyRef;
@@ -15,6 +16,103 @@ use super::{
     PhoenixOutboundServer, parse_loaded_dkim_key, persist_dkim_key_on_disk, sanitize_domain_name,
     sanitize_selector_name, strip_dkim_signatures_for_domain_in_ram,
 };
+
+/// Monarch FROST RFC 8463 Ed25519 DKIM signing configuration (`a=ed25519-sha256`).
+///
+/// The outbound MX holds ZERO Ed25519 DKIM private key material in RAM; every
+/// secondary Ed25519 DKIM signature is produced by the `t-of-n` Monarch FROST
+/// quorum (`key_id: "dkim"` by default) so single-box `tee.fail` cannot steal it.
+#[derive(Clone, Debug)]
+pub struct FrostEd25519DkimConfig {
+    pub domain: String,
+    pub selector: String,
+    pub quorum: FrostQuorumConfig,
+}
+
+impl FrostEd25519DkimConfig {
+    /// Loads optional FROST Ed25519 DKIM config from env (`MONARCH_FROST_DKIM_*`,
+    /// `DKIM_FROST_DOMAIN`, `DKIM_FROST_SELECTOR` defaulting to `"ed25519"`).
+    pub fn from_env(default_domain: &str) -> Option<Self> {
+        let key_id = std::env::var("DKIM_FROST_KEY_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "dkim".to_string());
+        let quorum = FrostQuorumConfig::from_env(&key_id).ok()??;
+        let domain = std::env::var("DKIM_FROST_DOMAIN")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_domain.trim().to_ascii_lowercase());
+        let selector = std::env::var("DKIM_FROST_SELECTOR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ed25519".to_string());
+        Some(Self {
+            domain,
+            selector,
+            quorum,
+        })
+    }
+
+    /// Returns the RFC 8463 DNS TXT value to publish at `<selector>._domainkey.<domain>`.
+    #[allow(dead_code)]
+    pub fn dns_txt_value(&self) -> String {
+        format!("v=DKIM1; k=ed25519; p={}", self.quorum.group_pubkey_base64())
+    }
+
+    pub fn sign_dkim_header(&self, headers: &[&str], mime: &[u8]) -> Result<String, String> {
+        let signer_key = FrostEd25519SigningKey::new(|digest| self.quorum.sign_sync(digest));
+        DkimSigner::from_key(signer_key)
+            .domain(&self.domain)
+            .selector(&self.selector)
+            .headers(headers.iter().copied())
+            .sign(mime)
+            .map(|sig| sig.to_header())
+            .map_err(|e| format!("FROST Ed25519 DKIM signing failed: {e}"))
+    }
+}
+
+/// Generic `mail_auth::crypto::SigningKey` adapter for RFC 8463 `ed25519-sha256`
+/// delegating the 32-byte SHA-256 header digest to Monarch FROST (or test transport).
+pub struct FrostEd25519SigningKey<F>
+where
+    F: Fn(&[u8]) -> Result<[u8; 64], String>,
+{
+    sign_fn: F,
+}
+
+impl<F> FrostEd25519SigningKey<F>
+where
+    F: Fn(&[u8]) -> Result<[u8; 64], String>,
+{
+    pub fn new(sign_fn: F) -> Self {
+        Self { sign_fn }
+    }
+}
+
+impl<F> SigningKey for FrostEd25519SigningKey<F>
+where
+    F: Fn(&[u8]) -> Result<[u8; 64], String>,
+{
+    type Hasher = MailSha256;
+
+    fn sign(&self, input: impl Writable) -> mail_auth::Result<Vec<u8>> {
+        let hash = self.hash(input);
+        (self.sign_fn)(hash.as_ref())
+            .map(|sig| sig.to_vec())
+            .map_err(mail_auth::Error::Io)
+    }
+
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::Ed25519Sha256
+    }
+
+    fn heap_size(&self) -> usize {
+        0
+    }
+}
 
 pub struct LoadedDomainDkim {
     pub domain: String,
@@ -290,6 +388,14 @@ impl PhoenixOutboundServer {
                 return Ok(owned_mime);
             };
 
+            let frost_dkim = {
+                let guard = self.frost_dkim.read().await;
+                guard
+                    .as_ref()
+                    .filter(|cfg| cfg.domain.eq_ignore_ascii_case(&domain_key))
+                    .cloned()
+            };
+
             let res = tokio::task::spawn_blocking(move || {
                 // HIGH-7: Oversign single-instance critical headers (RFC 6376 §5.4)
                 // and include `Sender` and `Content-Transfer-Encoding` so prepended
@@ -322,10 +428,18 @@ impl PhoenixOutboundServer {
                 ];
 
                 match dkim.sign_dkim_header(&signed_headers, &owned_mime) {
-                    Ok(sig_header) => {
-                        let mut out =
-                            Zeroizing::new(Vec::with_capacity(sig_header.len() + owned_mime.len()));
-                        out.extend_from_slice(sig_header.as_bytes());
+                    Ok(rsa_sig_header) => {
+                        // Optional secondary RFC 8463 Ed25519 DKIM signature via Monarch FROST
+                        // (zero Ed25519 private key in outbound MX RAM).
+                        let ed_sig_header = frost_dkim
+                            .as_ref()
+                            .and_then(|cfg| cfg.sign_dkim_header(&signed_headers, &owned_mime).ok())
+                            .unwrap_or_default();
+                        let mut out = Zeroizing::new(Vec::with_capacity(
+                            ed_sig_header.len() + rsa_sig_header.len() + owned_mime.len(),
+                        ));
+                        out.extend_from_slice(ed_sig_header.as_bytes());
+                        out.extend_from_slice(rsa_sig_header.as_bytes());
                         out.extend_from_slice(&owned_mime);
                         let mut drop_mime = owned_mime;
                         zeroize_with_fence(&mut *drop_mime);

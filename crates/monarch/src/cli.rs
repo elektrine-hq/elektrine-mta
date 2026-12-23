@@ -13,6 +13,8 @@ use elektrine_core::zeroize_with_fence;
 use serde_json::{Value as JsonValue, json};
 use zeroize::Zeroizing;
 
+use crate::frost::{generate_frost_ceremony, refresh_frost_tokens};
+use crate::frost_client::FrostQuorumConfig;
 use crate::http::compute_http_hmac_sha256_hex;
 use crate::oracle::{
     compute_monarch_r255_rekey_delta, generate_monarch_ceremony, generate_monarch_r255_ceremony,
@@ -30,6 +32,11 @@ pub fn maybe_dispatch_cli(args: &[String]) -> Option<Result<(), Box<dyn std::err
     let sub = args.get(1)?.as_str();
     match sub {
         "keygen" => Some(cmd_keygen(&args[2..])),
+        "frost-keygen" => Some(cmd_frost_keygen(&args[2..])),
+        "frost-refresh" => Some(cmd_frost_refresh()),
+        "frost-unseal" => Some(cmd_frost_unseal(&args[2..])),
+        "frost-seal" => Some(cmd_frost_seal(&args[2..])),
+        "frost-sign" => Some(cmd_frost_sign(&args[2..])),
         "reshare" => Some(cmd_reshare(&args[2..])),
         "rekey-delta" => Some(cmd_rekey_delta(&args[2..])),
         "init" | "install" => Some(cmd_init()),
@@ -50,6 +57,11 @@ fn print_usage() {
         "Monarch RAM Key-Share Node CLI\n\n\
          Commands:\n  \
            monarch keygen [--v2] [threshold nodes]        Generate app server env + node unseal tokens (default: 2 2; --v2 emits compact Ristretto255 mk2t tokens)\n  \
+           monarch frost-keygen <key_id> [t n]            Generate RFC 9591 FROST Ed25519 threshold key ceremony (default: 2 3, e.g. edge_cp, kt_log, dnssec, dkim)\n  \
+           monarch frost-refresh                          Proactively refresh all mf1 FROST shares (same group pubkey, invalidates any prior single-box share)\n  \
+           monarch frost-unseal [--refresh]               Load an mf1:... FROST share into locked RAM\n  \
+           monarch frost-seal [key_id]                    Wipe one or all FROST key shares + ephemeral nonces from RAM\n  \
+           monarch frost-sign <key_id> <file> [--out f]   Threshold-sign a file (e.g. frontend-manifest.json) via 2-of-3 Monarch FROST quorum\n  \
            monarch reshare <new_t> <new_n> [--from-shamir]  Re-split existing shares into fresh shares for the SAME root key (e.g. 2-of-2 -> 2-of-3)\n  \
            monarch rekey-delta [--old-shamir] [--new-shamir] Compute instant zero-plaintext Ristretto255 rotation delta Δ between old and new token quorums\n  \
            sudo monarch init                              One-time Linux node setup (disables swap, installs systemd unit, boots sealed)\n  \
@@ -623,6 +635,186 @@ fn cmd_status() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|v| v.as_str())
             .unwrap_or("-");
         println!("PREVIOUS SLOT LOADED (node {prev_nid}, canary: {prev_canary})");
+    }
+    if let Some(frost_ids) = parsed.get("frost_key_ids").and_then(|v| v.as_array()) {
+        let names: Vec<&str> = frost_ids.iter().filter_map(|v| v.as_str()).collect();
+        if !names.is_empty() {
+            println!("FROST KEYS UNSEALED: {}", names.join(", "));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_frost_keygen(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let key_id = rest
+        .first()
+        .map(String::as_str)
+        .ok_or("usage: monarch frost-keygen <key_id> [threshold nodes] (e.g. edge_cp 2 3)")?;
+    let (threshold, nodes) = match rest.get(1..) {
+        Some([t_str, n_str, ..]) => (t_str.parse::<u16>()?, n_str.parse::<u16>()?),
+        Some([n_str]) => {
+            let n = n_str.parse::<u16>()?;
+            (n, n)
+        }
+        _ => (2u16, 3u16),
+    };
+
+    let ceremony = generate_frost_ceremony(key_id, threshold, nodes)?;
+    let vs_csv = ceremony
+        .verifying_shares
+        .iter()
+        .map(|(nid, hex_pk)| format!("{nid}:{hex_pk}"))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    println!("=== Monarch FROST(Ed25519, SHA-512) Ceremony ({threshold}-of-{nodes}) ===");
+    println!("Key ID:       {}", ceremony.key_id);
+    println!("Group Pubkey: {}", ceremony.group_pubkey_hex);
+    println!();
+    println!("Coordinator pinning env:");
+    println!(
+        "MONARCH_FROST_{}_GROUP_PUBKEY={}",
+        ceremony.key_id.to_ascii_uppercase(),
+        ceremony.group_pubkey_hex
+    );
+    println!(
+        "MONARCH_FROST_{}_VERIFYING_SHARES={}",
+        ceremony.key_id.to_ascii_uppercase(),
+        vs_csv
+    );
+    println!(
+        "MONARCH_FROST_{}_THRESHOLD={}",
+        ceremony.key_id.to_ascii_uppercase(),
+        ceremony.threshold
+    );
+    println!();
+    println!("Per-node RAM unseal tokens (run `monarch frost-unseal` on each SEV-SNP host):");
+    for (nid, tok) in &ceremony.node_tokens {
+        println!("Node {nid}: {}", tok.as_str());
+    }
+    Ok(())
+}
+
+fn cmd_frost_refresh() -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("Paste all mf1:... tokens for the quorum (one per line), then press Ctrl-D:");
+    let stdin = io::stdin();
+    let mut tokens: Vec<String> = Vec::new();
+    for line in stdin.lock().lines() {
+        let l = line?;
+        let t = l.trim();
+        if !t.is_empty() {
+            tokens.push(t.to_string());
+        }
+    }
+    let refreshed = refresh_frost_tokens(&tokens)?;
+    for t in &mut tokens {
+        zeroize_with_fence(t);
+    }
+    let vs_csv = refreshed
+        .verifying_shares
+        .iter()
+        .map(|(nid, hex_pk)| format!("{nid}:{hex_pk}"))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    println!("=== Monarch FROST Proactive Share Refresh (SAME group pubkey) ===");
+    println!("Key ID:       {}", refreshed.key_id);
+    println!("Group Pubkey: {}", refreshed.group_pubkey_hex);
+    println!(
+        "MONARCH_FROST_{}_VERIFYING_SHARES={}",
+        refreshed.key_id.to_ascii_uppercase(),
+        vs_csv
+    );
+    println!();
+    println!("Updated per-node tokens (run `monarch frost-unseal --refresh` on each host):");
+    for (nid, tok) in &refreshed.node_tokens {
+        println!("Node {nid}: {}", tok.as_str());
+    }
+    Ok(())
+}
+
+fn cmd_frost_unseal(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let refresh = rest.iter().any(|a| a == "--refresh");
+    let api_key = find_configured_control_api_key().ok_or(
+        "Could not find MONARCH_ADMIN_API_KEY or MONARCH_ORACLE_API_KEY (try `sudo monarch frost-unseal`)",
+    )?;
+    eprint!("Paste mf1:... FROST share token: ");
+    let _ = io::stderr().flush();
+    let mut raw = Zeroizing::new(String::new());
+    io::stdin().read_line(&mut raw)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty FROST token".into());
+    }
+    let mut payload = Zeroizing::new(
+        json!({ "token": trimmed, "refresh": refresh }).to_string(),
+    );
+    zeroize_with_fence(&mut *raw);
+
+    let req_res = loopback_http_request(
+        "POST",
+        "/api/v1/frost/unseal",
+        &api_key,
+        Some(payload.as_bytes()),
+    );
+    zeroize_with_fence(&mut *payload);
+    let (status, resp_body) = req_res?;
+    if status == 200 {
+        let parsed: JsonValue = serde_json::from_str(&resp_body).unwrap_or_else(|_| json!({}));
+        println!(
+            "Unsealed FROST key '{}' on node {} (group_pubkey: {})",
+            parsed["key_id"].as_str().unwrap_or("?"),
+            parsed["node_id"].as_u64().unwrap_or(0),
+            parsed["group_pubkey_hex"].as_str().unwrap_or("?")
+        );
+        Ok(())
+    } else {
+        Err(format!("frost-unseal failed (HTTP {status}): {resp_body}").into())
+    }
+}
+
+fn cmd_frost_seal(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let api_key = find_configured_control_api_key().ok_or(
+        "Could not find MONARCH_ADMIN_API_KEY or MONARCH_ORACLE_API_KEY (try `sudo monarch frost-seal`)",
+    )?;
+    let body = match rest.first().map(String::as_str) {
+        Some(kid) => json!({ "key_id": kid }).to_string(),
+        None => "{}".to_string(),
+    };
+    let (status, resp_body) =
+        loopback_http_request("POST", "/api/v1/frost/seal", &api_key, Some(body.as_bytes()))?;
+    if status == 200 {
+        println!("Sealed FROST shares and wiped ephemeral nonces from RAM.");
+        Ok(())
+    } else {
+        Err(format!("frost-seal failed (HTTP {status}): {resp_body}").into())
+    }
+}
+
+fn cmd_frost_sign(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let key_id = rest
+        .first()
+        .map(String::as_str)
+        .ok_or("usage: monarch frost-sign <key_id> <file> [--out <sig_path>]")?;
+    let file_path = rest
+        .get(1)
+        .map(String::as_str)
+        .ok_or("usage: monarch frost-sign <key_id> <file> [--out <sig_path>]")?;
+    let out_path = rest
+        .windows(2)
+        .find_map(|w| if w[0] == "--out" { Some(w[1].as_str()) } else { None });
+
+    let quorum = FrostQuorumConfig::from_env(key_id)?
+        .ok_or_else(|| format!("MONARCH_FROST_{}_GROUP_PUBKEY is not set", key_id.to_ascii_uppercase()))?;
+    let bytes = fs::read(file_path)?;
+    let sig = quorum.sign_sync(&bytes)?;
+    let sig_b64 = data_encoding::BASE64.encode(&sig);
+
+    if let Some(out) = out_path {
+        fs::write(out, format!("{sig_b64}\n"))?;
+        println!("Wrote FROST Ed25519 signature to {out} (group_pubkey: {})", quorum.group_pubkey_hex());
+    } else {
+        println!("{sig_b64}");
     }
     Ok(())
 }

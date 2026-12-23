@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use data_encoding::{BASE64, HEXLOWER_PERMISSIVE};
-use elektrine_edge::atomine::AtomineEdgeGate;
+use elektrine_edge::atomine::{AdaptiveAtomineGate, AdaptiveGateConfig, AtomineEdgeGate};
 use elektrine_edge::attest::{load_tls_spki_sha256, EdgeRuntimeIdentity};
 use elektrine_edge::cache::DEFAULT_CACHE_MAX_BYTES;
 use elektrine_edge::config_sync::{
@@ -363,6 +363,39 @@ async fn async_main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(18);
+    let adaptive_gate_enabled = env::var("EDGE_ADAPTIVE_GATE_ENABLED")
+        .ok()
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true);
+    let adaptive_gate_rps: u64 = env::var("EDGE_ADAPTIVE_GATE_RPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60);
+    let adaptive_gate_per_source_rps: u64 = env::var("EDGE_ADAPTIVE_GATE_PER_SOURCE_RPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20);
+    let adaptive_gate_hold_secs: u64 = env::var("EDGE_ADAPTIVE_GATE_HOLD_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120);
+    let adaptive_gate_max_difficulty: u8 = env::var("EDGE_ADAPTIVE_GATE_MAX_DIFFICULTY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(22);
+    let adaptive_gate = if adaptive_gate_enabled
+        && (adaptive_gate_rps > 0 || adaptive_gate_per_source_rps > 0)
+    {
+        Some(Arc::new(AdaptiveAtomineGate::new(AdaptiveGateConfig {
+            host_rps_threshold: adaptive_gate_rps,
+            per_source_rps_threshold: adaptive_gate_per_source_rps,
+            window_secs: 5,
+            hold_secs: adaptive_gate_hold_secs,
+            max_difficulty: adaptive_gate_max_difficulty,
+        })))
+    } else {
+        None
+    };
     let exempt_rate_limit_per_min: u64 = env::var("EDGE_EXEMPT_RATE_LIMIT_PER_MIN")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -937,6 +970,7 @@ async fn async_main() {
             .with_control_plane_url(control_plane_url)
             .with_site_token(site_token)
             .with_atomine_gate(atomine_gate_enabled, atomine_gate)
+            .with_adaptive_gate(adaptive_gate)
             .with_exempt_rate_limit_per_min(exempt_rate_limit_per_min)
             .with_source_tracking(source_hasher, conn_sources)
             .with_extra_tls_domains(extra_tls_domains)

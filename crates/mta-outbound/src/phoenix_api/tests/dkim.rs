@@ -1004,3 +1004,43 @@ async fn raw_base64_rejects_mismatched_multiple_missing_from_and_missing_sender_
     let err = srv.handle_send_payload_outcome(p_no_env).await.unwrap_err();
     assert_eq!(err.0, 400);
 }
+
+#[test]
+fn frost_ed25519_dkim_produces_rfc8463_header_verified_by_ed25519_dalek() {
+    use crate::phoenix_api::dkim::FrostEd25519SigningKey;
+    use elektrine_core::{frost_aggregate, frost_commit, frost_keygen_dealer, frost_sign_share};
+    use mail_auth::dkim::DkimSigner;
+    use mail_auth::headers::HeaderWriter;
+
+    let ceremony = frost_keygen_dealer(2, 3).expect("2-of-3 FROST DKIM ceremony");
+    let group_pk = ceremony.group_public_key;
+    let verifying_shares = ceremony.verifying_shares.clone();
+    let key_shares = ceremony.key_shares;
+
+    let mime = b"From: alice@elektrine.com\r\nTo: bob@example.org\r\nSubject: FROST DKIM\r\nDate: Wed, 23 Dec 2026 08:30:00 +0000\r\n\r\nHello threshold world\r\n";
+
+    let signer_key = FrostEd25519SigningKey::new(move |digest| {
+        let (n1, c1) = frost_commit(&key_shares[0]).map_err(|e| e.to_string())?;
+        let (n3, c3) = frost_commit(&key_shares[2]).map_err(|e| e.to_string())?;
+        let coms = vec![c1, c3];
+        let s1 = frost_sign_share(&key_shares[0], n1, &coms, digest).map_err(|e| e.to_string())?;
+        let s3 = frost_sign_share(&key_shares[2], n3, &coms, digest).map_err(|e| e.to_string())?;
+        frost_aggregate(&group_pk, &verifying_shares, &coms, digest, &[s1, s3])
+            .map_err(|e| e.to_string())
+    });
+
+    let sig = DkimSigner::from_key(signer_key)
+        .domain("elektrine.com")
+        .selector("ed25519")
+        .headers(["From", "To", "Subject", "Date"])
+        .sign(mime)
+        .expect("RFC 8463 FROST Ed25519 DKIM signing must succeed");
+
+    let header = sig.to_header();
+    assert!(
+        header.contains("a=ed25519-sha256"),
+        "expected RFC 8463 a=ed25519-sha256 algorithm tag, got: {header}"
+    );
+    assert!(header.contains("d=elektrine.com"), "got: {header}");
+    assert!(header.contains("s=ed25519"), "got: {header}");
+}

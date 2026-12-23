@@ -151,6 +151,7 @@ pub struct PhoenixOutboundServer {
     dkim_seal_key: Option<Zeroizing<[u8; 32]>>,
     default_dkim_selector: String,
     dkim_keys: RwLock<HashMap<String, Arc<LoadedDomainDkim>>>,
+    frost_dkim: RwLock<Option<Arc<dkim::FrostEd25519DkimConfig>>>,
     dkim_write_mutex: Mutex<()>,
     builtin_filter_enabled: bool,
     builtin_filter_reject_score: f64,
@@ -382,9 +383,12 @@ impl PhoenixOutboundServer {
             _ => (None, None, None, false),
         };
 
+        let primary_domain = cfg.primary_domain.to_ascii_lowercase();
+        let frost_dkim_cfg = dkim::FrostEd25519DkimConfig::from_env(&primary_domain).map(Arc::new);
+
         let srv = Arc::new(Self {
             mx_hostname: cfg.mx_hostname,
-            primary_domain: cfg.primary_domain.to_ascii_lowercase(),
+            primary_domain,
             dedicated_mode,
             api_key_sha256,
             hmac_verifier,
@@ -400,6 +404,7 @@ impl PhoenixOutboundServer {
             dkim_seal_key,
             default_dkim_selector: cfg.default_dkim_selector,
             dkim_keys: RwLock::new(initial_keys),
+            frost_dkim: RwLock::new(frost_dkim_cfg),
             dkim_write_mutex: Mutex::new(()),
             builtin_filter_enabled,
             builtin_filter_reject_score,
