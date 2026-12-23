@@ -2553,3 +2553,97 @@ fn activitypub_accept_and_signal_preview_bypass_atomine_gate() {
     let signal_headers = vec![("user-agent".to_string(), "Signal/7.12".to_string())];
     assert!(is_link_preview_bot_request("GET", &signal_headers));
 }
+
+#[tokio::test]
+async fn atomine_edge_gate_allows_seo_crawlers_full_html_and_blocks_ai_or_credentialed_bots() {
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = origin_listener.accept().await else {
+                break;
+            };
+            let mut req_buf = [0u8; 4096];
+            let _ = s.read(&mut req_buf).await;
+            let html = "<!doctype html><html><head><title>Elektrine</title></head><body><main>FULL_SEO_BODY</main></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut table = OriginTable::default();
+    table.insert_for_test(OriginEntry {
+        host: "elektrine.test".to_string(),
+        origin_type: "platform".to_string(),
+        atomine_gate: true,
+        ..OriginEntry::default()
+    });
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-seo-test", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://{origin_addr}")),
+    )
+    .with_allow_private_origins_for_test(true);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // 1) Googlebot, Google-InspectionTool, Bingbot, DuckDuckBot, and Applebot get full HTML.
+    for ua in [
+        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        "Mozilla/5.0 (compatible; Google-InspectionTool/1.0;)",
+        "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+        "DuckDuckBot/1.1; (+http://duckduckgo.com/duckduckbot.html)",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.1.1 Safari/605.1.15 (Applebot/0.1; +http://www.apple.com/go/applebot)",
+    ] {
+        let mut c = TcpStream::connect(edge_addr).await.unwrap();
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: {ua}\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let raw = String::from_utf8_lossy(&read_raw_http_response(&mut c).await).into_owned();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "ua={ua}: {raw}");
+        assert!(raw.contains("FULL_SEO_BODY"), "ua={ua} must get full body: {raw}");
+        assert!(!raw.contains("name=\"challenge\""), "ua={ua} must not be challenged");
+    }
+
+    // 2) AI training/scraping bots (including Applebot-Extended and Google-Extended) stay challenged.
+    for ua in [
+        "Mozilla/5.0 (compatible; Applebot-Extended/0.1)",
+        "Google-Extended",
+        "Mozilla/5.0 AppleWebKit/537.36 (compatible; GPTBot/1.0)",
+        "ClaudeBot/1.0",
+    ] {
+        let mut c = TcpStream::connect(edge_addr).await.unwrap();
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: {ua}\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let raw = String::from_utf8_lossy(&read_raw_http_response(&mut c).await).into_owned();
+        assert!(raw.contains("name=\"challenge\""), "AI bot ua={ua} must be challenged: {raw}");
+    }
+
+    // 3) Credentialed or WebSocket-upgrade requests spoofing Googlebot stay challenged.
+    let mut c_cookie = TcpStream::connect(edge_addr).await.unwrap();
+    c_cookie
+        .write_all(b"GET / HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: Googlebot/2.1\r\nCookie: _sess=1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let cookie_raw = String::from_utf8_lossy(&read_raw_http_response(&mut c_cookie).await).into_owned();
+    assert!(cookie_raw.contains("name=\"challenge\""));
+
+    let mut c_ws = TcpStream::connect(edge_addr).await.unwrap();
+    c_ws.write_all(b"GET / HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: Googlebot/2.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+        .await
+        .unwrap();
+    let ws_raw = String::from_utf8_lossy(&read_raw_http_response(&mut c_ws).await).into_owned();
+    assert!(ws_raw.contains("name=\"challenge\""));
+}

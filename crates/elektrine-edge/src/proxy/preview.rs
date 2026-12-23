@@ -35,7 +35,6 @@ pub(super) const LINK_PREVIEW_BOT_UA_TOKENS: &[&str] = &[
     "element/",
     "linkedinbot",
     "redditbot",
-    "applebot",
     "embedly",
     "iframely",
     "skypeuripreview",
@@ -59,6 +58,98 @@ pub(super) const LINK_PREVIEW_BOT_UA_TOKENS: &[&str] = &[
     "monal",
     "elektrine-linkpreview",
 ];
+
+/// Recognized search engine SEO crawler User-Agent tokens allowed to fetch
+/// full public HTML/assets past the default Atomine PoW gate on credential-less
+/// GET/HEAD requests (bounded by a dedicated per-visitor rate limit).
+/// AI training/scraping bots are explicitly excluded even when their UA shares
+/// a prefix (such as `Applebot-Extended` or `Google-Extended`).
+pub(super) const SEO_CRAWLER_UA_TOKENS: &[&str] = &[
+    "googlebot",
+    "google-inspectiontool",
+    "storebot-google",
+    "apis-google",
+    "adsbot-google",
+    "mediapartners-google",
+    "bingbot",
+    "msnbot",
+    "adidxbot",
+    "duckduckbot",
+    "applebot",
+    "yandexbot",
+    "yandexmobilebot",
+    "yandeximages",
+    "baiduspider",
+    "slurp",
+    "qwantbot",
+    "qwantify",
+    "mojeekbot",
+    "seznambot",
+    "yeti/",
+    "sogou",
+    "kagibot",
+    "teoma",
+    "marginalia",
+    "wiby",
+    "rakebot",
+];
+
+pub(super) const SEO_EXCLUDED_AI_UA_TOKENS: &[&str] = &[
+    "applebot-extended",
+    "google-extended",
+    "gptbot",
+    "oai-searchbot",
+    "chatgpt-user",
+    "claudebot",
+    "claude-web",
+    "anthropic-ai",
+    "ccbot",
+    "bytespider",
+    "exasearchbot",
+    "meta-externalagent",
+    "amazonbot",
+    "perplexitybot",
+    "diffbot",
+    "omgilibot",
+    "cohere-ai",
+    "petalbot",
+    "imagesiftbot",
+    "youbot",
+    "timpibot",
+    "velenpublicwebcrawler",
+    "webzio-extended",
+    "turnitinbot",
+    "img2dataset",
+    "scrapy",
+    "dataforseobot",
+];
+
+pub(super) fn is_seo_crawler_request(method: &str, headers: &[(String, String)]) -> bool {
+    if !(method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")) {
+        return false;
+    }
+    if headers.iter().any(|(k, _)| {
+        k.eq_ignore_ascii_case("cookie")
+            || k.eq_ignore_ascii_case("authorization")
+            || k.eq_ignore_ascii_case("sec-fetch-user")
+            || k.eq_ignore_ascii_case("upgrade")
+    }) {
+        return false;
+    }
+    let Some(ua) = first_header(headers, "user-agent") else {
+        return false;
+    };
+    let ua_lower = ua.to_ascii_lowercase();
+    if SEO_EXCLUDED_AI_UA_TOKENS
+        .iter()
+        .any(|tok| ua_lower.contains(tok))
+    {
+        return false;
+    }
+    SEO_CRAWLER_UA_TOKENS
+        .iter()
+        .any(|tok| ua_lower.contains(tok))
+}
 
 pub(super) fn is_link_preview_bot_request(method: &str, headers: &[(String, String)]) -> bool {
     if !(method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")) {

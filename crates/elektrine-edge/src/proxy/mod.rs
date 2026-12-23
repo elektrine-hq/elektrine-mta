@@ -56,10 +56,12 @@ const RL_RULE_UNFURL: u64 = u64::MAX - 1;
 const RL_RULE_OHTTP: u64 = u64::MAX - 2;
 const RL_RULE_EXEMPT_DEFAULT: u64 = u64::MAX - 3;
 const RL_RULE_LINK_PREVIEW_BOT: u64 = u64::MAX - 4;
+const RL_RULE_SEO_CRAWLER: u64 = u64::MAX - 5;
 const DEFAULT_UNFURL_RATE_LIMIT_PER_MIN: u64 = 30;
 const DEFAULT_OHTTP_RATE_LIMIT_PER_MIN: u64 = 120;
 const DEFAULT_EXEMPT_RATE_LIMIT_PER_MIN: u64 = 300;
 const DEFAULT_LINK_PREVIEW_RATE_LIMIT_PER_MIN: u64 = 30;
+const DEFAULT_SEO_CRAWLER_RATE_LIMIT_PER_MIN: u64 = 60;
 const LINK_PREVIEW_CACHE_TTL_SECS: u64 = 300;
 const MAX_LINK_PREVIEW_HTML_BYTES: usize = 512 * 1024;
 const MAX_LINK_PREVIEW_IMAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -1134,8 +1136,33 @@ async fn proxy_http_stream(
         )
         .await;
     }
+    let seo_crawler_exempt = gate_active
+        && !gate_exempt
+        && !force_gate
+        && is_seo_crawler_request(&head.method, &head.headers);
+    if seo_crawler_exempt
+        && !state.rate_limiter.check_and_increment(
+            RL_RULE_SEO_CRAWLER,
+            host,
+            &source_token,
+            now,
+            60,
+            DEFAULT_SEO_CRAWLER_RATE_LIMIT_PER_MIN,
+        )
+    {
+        return write_origin_error_response(
+            client,
+            state,
+            &origin,
+            429,
+            b"Too Many Requests\n",
+            Some(60),
+        )
+        .await;
+    }
     if gate_active
         && !gate_exempt
+        && !seo_crawler_exempt
         && !force_gate
         && is_link_preview_bot_request(&head.method, &head.headers)
     {
@@ -1152,7 +1179,7 @@ async fn proxy_http_stream(
         )
         .await;
     }
-    if gate_active && !gate_exempt {
+    if gate_active && !gate_exempt && !seo_crawler_exempt {
         match evaluate_atomine_gate(state, host, ua, &head.headers, now) {
             AtomineGateVerdict::Pass {
                 consumed_edge_auth: consumed,
