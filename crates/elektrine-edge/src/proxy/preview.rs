@@ -57,6 +57,14 @@ pub(super) const LINK_PREVIEW_BOT_UA_TOKENS: &[&str] = &[
     "cheogram",
     "monal",
     "elektrine-linkpreview",
+    "opengraph",
+    "metatags",
+    "socialsharepreview",
+    "heymeta",
+    "microlink",
+    "linkpreview",
+    "unfurl",
+    "previewbot",
 ];
 
 /// Recognized search engine SEO crawler User-Agent tokens allowed to fetch

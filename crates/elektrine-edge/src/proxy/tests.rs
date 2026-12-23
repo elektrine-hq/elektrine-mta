@@ -2552,6 +2552,11 @@ fn activitypub_accept_and_signal_preview_bypass_atomine_gate() {
 
     let signal_headers = vec![("user-agent".to_string(), "Signal/7.12".to_string())];
     assert!(is_link_preview_bot_request("GET", &signal_headers));
+    let og_checker_headers = vec![(
+        "user-agent".to_string(),
+        "OpenGraph.io/1.0 (+https://www.opengraph.io)".to_string(),
+    )];
+    assert!(is_link_preview_bot_request("GET", &og_checker_headers));
 }
 
 #[tokio::test]
