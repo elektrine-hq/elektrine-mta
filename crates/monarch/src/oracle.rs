@@ -9,8 +9,90 @@ use data_encoding::{BASE64URL_NOPAD, HEXLOWER, HEXLOWER_PERMISSIVE};
 use elektrine_core::*;
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
+use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
+
+pub fn monarch_sev_snp_report_data(r255_pubkey_hex: &str) -> [u8; 64] {
+    let mut hasher = Sha512::new();
+    hasher.update(b"elektrine-monarch-oracle-v1:");
+    hasher.update(r255_pubkey_hex.trim().to_ascii_lowercase().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 64];
+    out.copy_from_slice(&digest);
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn capture_sev_snp_report(report_data: &[u8; 64]) -> Option<String> {
+    use data_encoding::BASE64;
+    use std::os::unix::io::AsRawFd;
+
+    #[repr(C)]
+    struct SnpReportReq {
+        user_data: [u8; 64],
+        vmpl: u32,
+        rsvd: [u8; 28],
+    }
+
+    #[repr(C)]
+    struct SnpReportResp {
+        data: [u8; 4000],
+    }
+
+    #[repr(C)]
+    struct SnpGuestRequestIoctl {
+        msg_version: u8,
+        req_data: u64,
+        resp_data: u64,
+        exitinfo2: u64,
+    }
+
+    const SNP_GET_REPORT: libc::c_ulong = 0xC020_5300;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/sev-guest")
+        .ok()?;
+
+    let mut req = SnpReportReq {
+        user_data: *report_data,
+        vmpl: 0,
+        rsvd: [0u8; 28],
+    };
+    let mut resp = SnpReportResp { data: [0u8; 4000] };
+    let mut ioctl_arg = SnpGuestRequestIoctl {
+        msg_version: 1,
+        req_data: (&mut req as *mut SnpReportReq) as u64,
+        resp_data: (&mut resp as *mut SnpReportResp) as u64,
+        exitinfo2: 0,
+    };
+
+    // SAFETY: `ioctl_arg` points to stack-allocated POD structs sized per Linux `sev-guest` UAPI.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), SNP_GET_REPORT as _, &mut ioctl_arg) };
+    if rc != 0 {
+        return None;
+    }
+
+    let status = u32::from_le_bytes(resp.data[0..4].try_into().ok()?);
+    let size = u32::from_le_bytes(resp.data[4..8].try_into().ok()?) as usize;
+    if status != 0 || !(1184..=3968).contains(&size) {
+        return None;
+    }
+    Some(BASE64.encode(&resp.data[32..32 + 1184]))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn capture_sev_snp_report(_report_data: &[u8; 64]) -> Option<String> {
+    None
+}
+
+fn capture_monarch_sev_snp_report_for_key(r255_key: Option<&Arc<RistrettoOracleNodeKey>>) -> Option<String> {
+    let rk = r255_key?;
+    let pubkey_hex = HEXLOWER.encode(rk.public_key_bytes());
+    let report_data = monarch_sev_snp_report_data(&pubkey_hex);
+    capture_sev_snp_report(&report_data)
+}
 
 #[derive(Debug)]
 pub enum MonarchError {
@@ -1065,6 +1147,7 @@ struct MonarchRuntimeKeys {
     oracle_key: Option<Arc<MonarchOracleNodeKey>>,
     r255_key: Option<Arc<RistrettoOracleNodeKey>>,
     siv_key: Option<Arc<Zeroizing<[u8; 64]>>>,
+    sev_snp_report: Option<String>,
     previous_oracle_key: Option<Arc<MonarchOracleNodeKey>>,
     previous_r255_key: Option<Arc<RistrettoOracleNodeKey>>,
     previous_siv_key: Option<Arc<Zeroizing<[u8; 64]>>>,
@@ -1079,11 +1162,13 @@ pub struct MonarchOracleState {
 
 impl MonarchOracleState {
     pub fn new(cfg: &MonarchBlindOracleConfig) -> Self {
+        let sev_snp_report = capture_monarch_sev_snp_report_for_key(cfg.r255_key.as_ref());
         Self {
             keys: RwLock::new(MonarchRuntimeKeys {
                 oracle_key: cfg.oracle_key.clone(),
                 r255_key: cfg.r255_key.clone(),
                 siv_key: cfg.alias_siv_key.clone(),
+                sev_snp_report,
                 previous_oracle_key: None,
                 previous_r255_key: None,
                 previous_siv_key: None,
@@ -1207,6 +1292,11 @@ impl MonarchOracleState {
             .map(|rk| HEXLOWER.encode(rk.public_key_bytes()))
     }
 
+    pub fn sev_snp_report_b64(&self) -> Option<String> {
+        let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        guard.sev_snp_report.clone()
+    }
+
     pub fn previous_canary_hex(&self) -> Option<String> {
         let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
         if let Some(ref ok) = guard.previous_oracle_key {
@@ -1245,6 +1335,9 @@ impl MonarchOracleState {
         }
         if let Some(r255_pubkey) = self.r255_pubkey_hex() {
             status_obj["monarch_r255_pubkey_hex"] = json!(r255_pubkey);
+        }
+        if let Some(report) = self.sev_snp_report_b64() {
+            status_obj["sev_snp_report"] = json!(report);
         }
         // Security note (MED-11): surface explicitly that burner alias_siv_key is
         // replicated per unlocked node (1-of-N) rather than threshold-split.
@@ -1949,6 +2042,8 @@ impl MonarchOracleState {
                             guard.previous_siv_key = guard.siv_key.take();
                         }
                         guard.oracle_key = parsed.oracle_key;
+                        guard.sev_snp_report =
+                            capture_monarch_sev_snp_report_for_key(parsed.r255_key.as_ref());
                         guard.r255_key = parsed.r255_key;
                         guard.siv_key = parsed.alias_siv_key;
                     }
@@ -2027,6 +2122,7 @@ impl MonarchOracleState {
         guard.oracle_key = None;
         guard.r255_key = None;
         guard.siv_key = None;
+        guard.sev_snp_report = None;
         guard.previous_oracle_key = None;
         guard.previous_r255_key = None;
         guard.previous_siv_key = None;
@@ -2054,6 +2150,17 @@ mod status_tests {
         assert_eq!(
             status["runtime_invariants_digest"].as_str(),
             Some(inv.invariants_digest_hex.as_str())
+        );
+    }
+
+    #[test]
+    fn monarch_sev_snp_report_data_matches_elixir_domain_binding() {
+        let pub_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let expected = Sha512::digest(format!("elektrine-monarch-oracle-v1:{pub_hex}").as_bytes());
+        assert_eq!(monarch_sev_snp_report_data(pub_hex), expected.as_slice());
+        assert_eq!(
+            monarch_sev_snp_report_data(&pub_hex.to_ascii_uppercase()),
+            expected.as_slice()
         );
     }
 
