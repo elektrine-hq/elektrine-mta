@@ -421,7 +421,11 @@ async fn connect_blind_l4_origin(
     };
 
     for (host, port) in candidates {
-        let connected = if state.allow_private_origins {
+        // Platform origins come from operator-sealed EDGE_ORIGIN_URL (often
+        // resolved to a WireGuard wg-mesh CGNAT IP via /etc/hosts), never
+        // untrusted customer DNS records, so skip the public-IP SSRF filter
+        // just like L7 platform routing does in proxy::tls::connect_origin_upstream.
+        let connected = if state.allow_private_origins || origin.origin_type == "platform" {
             timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect((host.as_str(), port)))
                 .await
                 .ok()
@@ -1096,5 +1100,50 @@ mod tests {
             "slowloris ClientHello exceeded total deadline"
         );
         let _ = slow_client.await;
+    }
+
+    #[tokio::test]
+    async fn platform_blind_l4_dials_private_mesh_origin_while_public_stays_blocked() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+
+        let state = SniRouterState::new(
+            Arc::new(RwLock::new(OriginTable::default())),
+            Arc::new(EdgeMetrics::default()),
+            "127.0.0.1:18443".to_string(),
+        )
+        .with_platform_origin_url(Some(&format!("https://127.0.0.1:{}", origin_addr.port())));
+
+        assert!(!state.allow_private_origins);
+
+        let platform_origin = OriginEntry {
+            host: "netbird.elektrine.com".to_string(),
+            origin_type: "platform".to_string(),
+            mode: "blind_l4".to_string(),
+            ..OriginEntry::default()
+        };
+        let accept_task = tokio::spawn(async move { origin_listener.accept().await.is_ok() });
+        let stream = connect_blind_l4_origin(&platform_origin, &state).await;
+        assert!(
+            stream.is_ok(),
+            "platform blind_l4 must reach operator-configured private/wg-mesh origin"
+        );
+        drop(stream);
+        assert!(accept_task.await.unwrap());
+
+        let public_origin = OriginEntry {
+            host: "evil.example".to_string(),
+            origin_type: "public".to_string(),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(origin_addr.port()),
+            mode: "blind_l4".to_string(),
+            ..OriginEntry::default()
+        };
+        assert!(
+            connect_blind_l4_origin(&public_origin, &state)
+                .await
+                .is_err(),
+            "public blind_l4 must still block loopback/private SSRF targets"
+        );
     }
 }
