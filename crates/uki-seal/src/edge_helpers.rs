@@ -408,11 +408,6 @@ https://{domain}:18443, https://*.{domain}:18443 {{\n\
   bind 127.0.0.1\n\
   tls {{\n\
     issuer acme {{\n\
-      dns elektrine\n\
-      propagation_delay 5s\n\
-      propagation_timeout 90s\n\
-    }}\n\
-    issuer acme {{\n\
       dir https://acme.zerossl.com/v2/DV90\n\
       email acme@{domain}\n\
       dns elektrine\n\

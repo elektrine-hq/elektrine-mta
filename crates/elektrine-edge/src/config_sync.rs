@@ -746,11 +746,6 @@ pub fn write_platform_acme_caddy_snippet(cert_dir: &Path, raw_domain: &str) -> R
   bind 127.0.0.1\n\
   tls {{\n\
     issuer acme {{\n\
-      dns elektrine\n\
-      propagation_delay 5s\n\
-      propagation_timeout 90s\n\
-    }}\n\
-    issuer acme {{\n\
       dir https://acme.zerossl.com/v2/DV90\n\
       email acme@{domain}\n\
       dns elektrine\n\
@@ -1249,8 +1244,9 @@ mod tests {
         assert!(!tmp.join("fullchain.pem").exists());
         let caddy = fs::read_to_string(tmp.join("platform-tls.caddy")).unwrap();
         assert!(caddy.contains("https://elektrine.com:18443, https://*.elektrine.com:18443"));
-        assert!(caddy.contains("issuer acme"));
+        assert_eq!(caddy.matches("issuer acme").count(), 1);
         assert!(caddy.contains("dir https://acme.zerossl.com/v2/DV90"));
+        assert!(!caddy.contains("letsencrypt"));
         assert!(caddy.contains("email acme@elektrine.com"));
         assert!(caddy.contains("dns elektrine"));
         assert!(!caddy.contains("key.pem"));
