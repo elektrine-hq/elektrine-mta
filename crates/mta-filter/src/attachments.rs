@@ -13,8 +13,8 @@ const MAX_ATTACHMENT_SCAN_BYTES: usize = 25 * 1024 * 1024;
 const MAX_ARCHIVE_TAIL_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum MIME recursion depth to prevent nested-multipart stack exhaustion.
 const MAX_MIME_DEPTH: usize = 8;
-/// Maximum parts inspected per message.
-const MAX_MIME_PARTS: usize = 64;
+/// Maximum parts inspected per message (large enough to defeat text/plain padding evasion).
+const MAX_MIME_PARTS: usize = 512;
 /// Maximum ZIP central-directory entries scanned.
 const MAX_ARCHIVE_ENTRIES: usize = 512;
 /// Maximum claimed uncompressed total before flagging a zip-bomb (512 MiB).
@@ -75,6 +75,20 @@ fn walk_mime_entity(
     let (headers_bytes, body_bytes) = split_headers_body(entity);
     let headers = parse_unfolded_headers(headers_bytes);
 
+    // Flag duplicate MIME structural headers (used for parser-differential evasion)
+    // and select the LAST header value to match mta-inbound extraction semantics.
+    for dup_key in ["content-type", "content-disposition", "content-transfer-encoding"] {
+        let count = headers.iter().filter(|(k, _)| k == dup_key).count();
+        if count > 1 {
+            findings.push(AttachmentFinding {
+                symbol: "MIME_DUPLICATE_PART_HEADER",
+                score: 12.0,
+                detail: format!("Duplicate {dup_key} header ({count} occurrences) in MIME part"),
+                hard_reject: true,
+            });
+        }
+    }
+
     let content_type = header_value(&headers, "content-type").unwrap_or("");
     let content_disp = header_value(&headers, "content-disposition").unwrap_or("");
     let transfer_enc = normalize_cte(header_value(&headers, "content-transfer-encoding").unwrap_or(""));
@@ -131,20 +145,7 @@ fn walk_mime_entity(
             .trim()
             .to_ascii_lowercase()
             .starts_with("attachment")
-        || matches!(
-            media_type.as_str(),
-            "application/octet-stream"
-                | "application/zip"
-                | "application/x-zip-compressed"
-                | "application/x-tar"
-                | "application/x-msdownload"
-                | "application/x-dosexec"
-                | "application/x-executable"
-                | "application/pdf"
-                | "application/vnd.ms-excel"
-                | "application/msword"
-        )
-        || media_type.starts_with("application/vnd.openxmlformats-officedocument.");
+        || (!media_type.is_empty() && media_type != "text/plain" && media_type != "text/html");
 
     if let Some(ref fname) = filename {
         inspect_filename(fname, findings);
@@ -917,9 +918,10 @@ pub(crate) fn parse_unfolded_headers(headers_bytes: &[u8]) -> Vec<(String, Strin
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    // Match mta-inbound's last-header-wins semantics on duplicate MIME headers.
     headers
         .iter()
-        .find(|(k, _)| k == key)
+        .rfind(|(k, _)| k == key)
         .map(|(_, v)| v.as_str())
 }
 

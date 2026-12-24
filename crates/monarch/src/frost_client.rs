@@ -73,7 +73,8 @@ impl FrostQuorumConfig {
         let urls_raw = std::env::var("MONARCH_FROST_URLS")
             .or_else(|_| std::env::var("MONARCH_ORACLE_URLS"))
             .map_err(|_| "missing MONARCH_FROST_URLS / MONARCH_ORACLE_URLS".to_string())?;
-        let api_key = std::env::var("MONARCH_ORACLE_API_KEY")
+        let api_key = std::env::var("MONARCH_FROST_API_KEY")
+            .or_else(|_| std::env::var("MONARCH_ORACLE_API_KEY"))
             .or_else(|_| std::env::var("MTA_HTTP_API_KEY"))
             .or_else(|_| std::env::var("MTA_API_KEY"))
             .unwrap_or_default();
@@ -288,6 +289,21 @@ fn decode_32_hex(raw: &str) -> Result<[u8; 32], String> {
     Ok(arr)
 }
 
+fn is_allowed_mesh_plaintext_host(host_only: &str) -> bool {
+    let clean = host_only.trim_matches(|c| c == '[' || c == ']');
+    if clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match clean.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback() || (a == 100 && (64..=127).contains(&b))
+        }
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    }
+}
+
 fn parse_http_host_port(base_url: &str) -> Result<(String, String), String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let rest = trimmed
@@ -296,6 +312,16 @@ fn parse_http_host_port(base_url: &str) -> Result<(String, String), String> {
     let host_port = rest.split('/').next().unwrap_or(rest);
     if host_port.is_empty() {
         return Err("empty host in Monarch URL".to_string());
+    }
+    let host_only = if host_port.starts_with('[') {
+        host_port.split(']').next().unwrap_or(host_port)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    if !is_allowed_mesh_plaintext_host(host_only) {
+        return Err(format!(
+            "Monarch FROST plaintext http:// URL must target loopback or WireGuard CGNAT (100.64.0.0/10), got {host_only}"
+        ));
     }
     let addr = if host_port.contains(':') {
         host_port.to_string()
@@ -345,10 +371,15 @@ fn http_post_json(
         .and_then(|_| stream.flush())
         .map_err(|e| format!("HTTP write failed: {e}"))?;
 
+    const MAX_CLIENT_RESP_BYTES: u64 = 256 * 1024;
     let mut raw = Vec::new();
     stream
+        .take(MAX_CLIENT_RESP_BYTES + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("HTTP read failed: {e}"))?;
+    if raw.len() as u64 > MAX_CLIENT_RESP_BYTES {
+        return Err("HTTP response exceeded 256 KiB limit".to_string());
+    }
     let raw_str = String::from_utf8(raw).map_err(|_| "non-UTF-8 HTTP response".to_string())?;
     let (resp_head, resp_body) = raw_str
         .split_once("\r\n\r\n")
@@ -401,10 +432,10 @@ mod tests {
                 let mut buf = body.to_vec();
                 let (st, resp) = match (url, path) {
                     ("http://vpsbg-down.mesh:18081", _) => return Err("timeout".to_string()),
-                    ("http://servury.mesh:18081", "/api/v1/frost/commit") => n1.handle_commit(&mut buf),
-                    ("http://servury.mesh:18081", "/api/v1/frost/sign") => n1.handle_sign(&mut buf),
-                    ("http://onidel.mesh:18081", "/api/v1/frost/commit") => n3.handle_commit(&mut buf),
-                    ("http://onidel.mesh:18081", "/api/v1/frost/sign") => n3.handle_sign(&mut buf),
+                    ("http://servury.mesh:18081", "/api/v1/frost/commit") => n1.handle_commit(&mut buf, false),
+                    ("http://servury.mesh:18081", "/api/v1/frost/sign") => n1.handle_sign(&mut buf, false),
+                    ("http://onidel.mesh:18081", "/api/v1/frost/commit") => n3.handle_commit(&mut buf, false),
+                    ("http://onidel.mesh:18081", "/api/v1/frost/sign") => n3.handle_sign(&mut buf, false),
                     _ => return Err("unknown route".to_string()),
                 };
                 if st == 200 {

@@ -264,7 +264,8 @@ pub(super) async fn handle_link_preview_bot_request(
         &clean_headers,
         &rewrites.request,
         origin.strip_client_ip,
-        origin.origin_type == "public",
+        matches!(origin.origin_type.as_str(), "public" | "platform"),
+        origin.origin_type == "platform",
         false,
         edge_source_auth
             .as_ref()

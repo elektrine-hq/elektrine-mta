@@ -21,13 +21,17 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::XChaCha20Poly1305;
 use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::IsIdentity;
 use ed25519_dalek::{Signature, VerifyingKey};
-use sha2::{Digest, Sha512};
+use hkdf::Hkdf;
+use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{CoreError, zeroize_with_fence};
@@ -681,6 +685,196 @@ pub fn frost_refresh_finalize(
     Ok((refreshed, delta_verifying_shares))
 }
 
+/// Strict RFC 8032 Ed25519 verification helper shared by Monarch boot-gate and threshold modules.
+pub fn verify_ed25519_strict_bytes(
+    pubkey: &[u8; 32],
+    message: &[u8],
+    sig: &[u8; 64],
+) -> Result<(), CoreError> {
+    let vk = VerifyingKey::from_bytes(pubkey)
+        .map_err(|_| CoreError::FrostError("invalid Ed25519 verifying key"))?;
+    vk.verify_strict(message, &Signature::from_bytes(sig))
+        .map_err(|_| CoreError::FrostError("Ed25519 signature verification failed"))
+}
+
+/// Length of an X25519 DKG transport public key.
+pub const FROST_DKG_TRANSPORT_PK_LEN: usize = 32;
+/// Length of an XChaCha20-Poly1305 nonce used for DKG share encryption.
+pub const FROST_DKG_SHARE_NONCE_LEN: usize = 24;
+/// Length of an encrypted 32-byte DKG share (32B ciphertext + 16B Poly1305 tag).
+pub const FROST_DKG_ENCRYPTED_SHARE_LEN: usize = FROST_SCALAR_LEN + 16;
+
+/// Ephemeral per-DKG-session X25519 keypair so Monarch enclaves encrypt Round-2
+/// polynomial shares end-to-end and the coordinator never sees plaintext shares.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct FrostDkgTransportKeypair {
+    secret: [u8; 32],
+    #[zeroize(skip)]
+    public: [u8; FROST_DKG_TRANSPORT_PK_LEN],
+}
+
+impl FrostDkgTransportKeypair {
+    pub fn generate() -> Result<Self, CoreError> {
+        let mut raw = Zeroizing::new([0u8; 32]);
+        crate::fill_random(&mut *raw)?;
+        let sk = X25519Secret::from(*raw);
+        let pk = X25519PublicKey::from(&sk).to_bytes();
+        zeroize_with_fence(&mut *raw);
+        Ok(Self {
+            secret: sk.to_bytes(),
+            public: pk,
+        })
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; FROST_DKG_TRANSPORT_PK_LEN] {
+        self.public
+    }
+}
+
+fn derive_dkg_share_aead_key(
+    shared_secret: &[u8; 32],
+    key_id: &str,
+    sender_id: u16,
+    recipient_id: u16,
+    sender_pk: &[u8; 32],
+    recipient_pk: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+    let mut info = Vec::with_capacity(96 + key_id.len());
+    info.extend_from_slice(b"elektrine-frost-dkg-share-v1\0");
+    info.extend_from_slice(key_id.as_bytes());
+    info.push(0);
+    info.extend_from_slice(&sender_id.to_be_bytes());
+    info.extend_from_slice(&recipient_id.to_be_bytes());
+    info.extend_from_slice(sender_pk);
+    info.extend_from_slice(recipient_pk);
+
+    let hk = Hkdf::<Sha256>::new(Some(b"elektrine-frost-dkg-v1"), shared_secret);
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(&info, &mut *okm)
+        .map_err(|_| CoreError::FrostError("DKG share HKDF expand failed"))?;
+    Ok(okm)
+}
+
+fn build_dkg_share_aad(
+    key_id: &str,
+    sender_id: u16,
+    recipient_id: u16,
+    sender_pk: &[u8; 32],
+    recipient_pk: &[u8; 32],
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(96 + key_id.len());
+    aad.extend_from_slice(b"elektrine-frost-dkg-share-aad-v1\0");
+    aad.extend_from_slice(key_id.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(&sender_id.to_be_bytes());
+    aad.extend_from_slice(&recipient_id.to_be_bytes());
+    aad.extend_from_slice(sender_pk);
+    aad.extend_from_slice(recipient_pk);
+    aad
+}
+
+/// Encrypts a Round-2 DKG scalar share `f_i(j)` end-to-end from sender `i` to
+/// recipient `j` using X25519 + HKDF-SHA256 + XChaCha20-Poly1305.
+pub fn frost_dkg_seal_share(
+    sender_kp: &FrostDkgTransportKeypair,
+    recipient_pk: &[u8; FROST_DKG_TRANSPORT_PK_LEN],
+    key_id: &str,
+    sender_id: u16,
+    recipient_id: u16,
+    share_bytes: &[u8; FROST_SCALAR_LEN],
+) -> Result<([u8; FROST_DKG_SHARE_NONCE_LEN], [u8; FROST_DKG_ENCRYPTED_SHARE_LEN]), CoreError> {
+    let sk = X25519Secret::from(sender_kp.secret);
+    let shared = Zeroizing::new(sk.diffie_hellman(&X25519PublicKey::from(*recipient_pk)).to_bytes());
+    if bool::from(shared.ct_eq(&[0u8; 32])) {
+        return Err(CoreError::FrostError("low-order X25519 peer public key in DKG"));
+    }
+    let aead_key = derive_dkg_share_aead_key(
+        &shared,
+        key_id,
+        sender_id,
+        recipient_id,
+        &sender_kp.public,
+        recipient_pk,
+    )?;
+    let aad = build_dkg_share_aad(
+        key_id,
+        sender_id,
+        recipient_id,
+        &sender_kp.public,
+        recipient_pk,
+    );
+
+    let mut nonce = [0u8; FROST_DKG_SHARE_NONCE_LEN];
+    crate::fill_random(&mut nonce)?;
+    let cipher = XChaCha20Poly1305::new((&*aead_key).into());
+    let ct_vec = cipher
+        .encrypt(
+            (&nonce).into(),
+            Payload {
+                msg: share_bytes,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CoreError::FrostError("DKG share AEAD encryption failed"))?;
+    if ct_vec.len() != FROST_DKG_ENCRYPTED_SHARE_LEN {
+        return Err(CoreError::FrostError("unexpected DKG ciphertext length"));
+    }
+    let mut ct = [0u8; FROST_DKG_ENCRYPTED_SHARE_LEN];
+    ct.copy_from_slice(&ct_vec);
+    Ok((nonce, ct))
+}
+
+/// Decrypts a Round-2 DKG scalar share `f_i(j)` encrypted with `frost_dkg_seal_share`.
+pub fn frost_dkg_open_share(
+    recipient_kp: &FrostDkgTransportKeypair,
+    sender_pk: &[u8; FROST_DKG_TRANSPORT_PK_LEN],
+    key_id: &str,
+    sender_id: u16,
+    recipient_id: u16,
+    nonce: &[u8; FROST_DKG_SHARE_NONCE_LEN],
+    ciphertext: &[u8; FROST_DKG_ENCRYPTED_SHARE_LEN],
+) -> Result<Zeroizing<[u8; FROST_SCALAR_LEN]>, CoreError> {
+    let sk = X25519Secret::from(recipient_kp.secret);
+    let shared = Zeroizing::new(sk.diffie_hellman(&X25519PublicKey::from(*sender_pk)).to_bytes());
+    if bool::from(shared.ct_eq(&[0u8; 32])) {
+        return Err(CoreError::FrostError("low-order X25519 sender public key in DKG"));
+    }
+    let aead_key = derive_dkg_share_aead_key(
+        &shared,
+        key_id,
+        sender_id,
+        recipient_id,
+        sender_pk,
+        &recipient_kp.public,
+    )?;
+    let aad = build_dkg_share_aad(
+        key_id,
+        sender_id,
+        recipient_id,
+        sender_pk,
+        &recipient_kp.public,
+    );
+
+    let cipher = XChaCha20Poly1305::new((&*aead_key).into());
+    let mut pt_vec = cipher
+        .decrypt(
+            nonce.into(),
+            Payload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CoreError::FrostError("DKG share AEAD decryption failed"))?;
+    if pt_vec.len() != FROST_SCALAR_LEN {
+        zeroize_with_fence(&mut pt_vec);
+        return Err(CoreError::FrostError("unexpected DKG plaintext share length"));
+    }
+    let mut out = Zeroizing::new([0u8; FROST_SCALAR_LEN]);
+    out.copy_from_slice(&pt_vec);
+    zeroize_with_fence(&mut pt_vec);
+    Ok(out)
+}
+
 fn verify_dkg_packages_and_sum(
     secret: &FrostDkgRound1Secret,
     round1_packages: &[FrostDkgRound1Package],
@@ -693,6 +887,20 @@ fn verify_dkg_packages_and_sum(
             "DKG requires packages and shares from all max_signers participants",
         ));
     }
+    if secret.coefficients.len() != expected_t {
+        return Err(CoreError::FrostError(
+            "local DKG round1 secret polynomial degree mismatch",
+        ));
+    }
+
+    // Recompute this node's own Feldman commitments from `secret.coefficients` so a
+    // compromised coordinator can NEVER discard or replace this enclave's polynomial.
+    let expected_local_commitments: Vec<[u8; FROST_ELEMENT_LEN]> = secret
+        .coefficients
+        .iter()
+        .map(|c| (c * ED25519_BASEPOINT_POINT).compress().to_bytes())
+        .collect();
+    let mut saw_local_package = false;
 
     let mut peer_commitments: BTreeMap<u16, Vec<EdwardsPoint>> = BTreeMap::new();
     let mut group_pt = EdwardsPoint::default();
@@ -706,6 +914,17 @@ fn verify_dkg_packages_and_sum(
         }
         if peer_commitments.contains_key(&pkg.node_id) {
             return Err(CoreError::FrostError("duplicate DKG round1 package"));
+        }
+
+        if pkg.node_id == secret.node_id {
+            for (expected_c, wire_c) in expected_local_commitments.iter().zip(pkg.commitments.iter()) {
+                if expected_c.ct_eq(wire_c).unwrap_u8() != 1 {
+                    return Err(CoreError::FrostError(
+                        "DKG round1 package for local node does not match local polynomial",
+                    ));
+                }
+            }
+            saw_local_package = true;
         }
 
         let mut pts = Vec::with_capacity(expected_t);
@@ -739,7 +958,17 @@ fn verify_dkg_packages_and_sum(
         peer_commitments.insert(pkg.node_id, pts);
     }
 
+    if !saw_local_package {
+        return Err(CoreError::FrostError(
+            "missing local node package in DKG round1_packages",
+        ));
+    }
+
     let recipient_x = Scalar::from(secret.node_id as u64);
+    let mut local_self_eval = eval_polynomial(&secret.coefficients, recipient_x);
+    let local_self_bytes = Zeroizing::new(local_self_eval.to_bytes());
+    local_self_eval.zeroize();
+
     let mut seen_senders = BTreeMap::new();
     let mut summed = Scalar::ZERO;
 
@@ -754,6 +983,14 @@ fn verify_dkg_packages_and_sum(
             .get(&share_pkg.sender_id)
             .ok_or(CoreError::FrostError("unknown DKG share sender"))?;
         let s_ij = parse_scalar_le(&share_pkg.share)?;
+
+        if share_pkg.sender_id == secret.node_id
+            && share_pkg.share.ct_eq(&*local_self_bytes).unwrap_u8() != 1
+        {
+            return Err(CoreError::FrostError(
+                "DKG self-share does not match local polynomial evaluation",
+            ));
+        }
 
         // Feldman VSS check: s_ij * B == sum_{k=0}^{t-1} C_{i,k} * (recipient_id^k)
         let mut expected_pt = EdwardsPoint::default();
@@ -1176,6 +1413,50 @@ mod tests {
                 &[s1, bad_s2],
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn dkg_finalize_rejects_coordinator_replacing_local_polynomial() {
+        let (honest_sec1, _honest_pkg1) = frost_dkg_round1(1, 2, 3).unwrap();
+        let (evil_sec1, evil_pkg1) = frost_dkg_round1(1, 2, 3).unwrap();
+        let (sec2, pkg2) = frost_dkg_round1(2, 2, 3).unwrap();
+        let (sec3, pkg3) = frost_dkg_round1(3, 2, 3).unwrap();
+
+        let all_r1 = alloc::vec![evil_pkg1, pkg2, pkg3];
+        let mut all_r2 = Vec::new();
+        all_r2.extend(frost_dkg_round2_shares(&evil_sec1).unwrap());
+        all_r2.extend(frost_dkg_round2_shares(&sec2).unwrap());
+        all_r2.extend(frost_dkg_round2_shares(&sec3).unwrap());
+        let for_node1: Vec<_> = all_r2.into_iter().filter(|s| s.recipient_id == 1).collect();
+
+        // Node 1 holds `honest_sec1` while coordinator substituted `evil_pkg1` + `evil_sec1`'s shares:
+        // MUST be rejected!
+        assert!(frost_dkg_finalize(honest_sec1, &all_r1, &for_node1).is_err());
+    }
+
+    #[test]
+    fn dkg_x25519_share_sealing_roundtrip_and_tamper_rejection() {
+        let kp1 = FrostDkgTransportKeypair::generate().unwrap();
+        let kp2 = FrostDkgTransportKeypair::generate().unwrap();
+        let share = [0x5Au8; FROST_SCALAR_LEN];
+
+        let (nonce, mut ct) =
+            frost_dkg_seal_share(&kp1, &kp2.public_key_bytes(), "kt_log", 1, 2, &share).unwrap();
+        let opened =
+            frost_dkg_open_share(&kp2, &kp1.public_key_bytes(), "kt_log", 1, 2, &nonce, &ct)
+                .unwrap();
+        assert_eq!(*opened, share);
+
+        // Wrong key_id / sender_id / recipient_id / tampered ciphertext MUST fail AEAD!
+        assert!(
+            frost_dkg_open_share(&kp2, &kp1.public_key_bytes(), "dnssec", 1, 2, &nonce, &ct)
+                .is_err()
+        );
+        ct[0] ^= 0x80;
+        assert!(
+            frost_dkg_open_share(&kp2, &kp1.public_key_bytes(), "kt_log", 1, 2, &nonce, &ct)
+                .is_err()
         );
     }
 }

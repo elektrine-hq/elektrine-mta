@@ -103,6 +103,7 @@ const IP_STRIP_HEADERS: &[&str] = &[
     EDGE_SOURCE_HEADER,
     EDGE_SOURCE_AUTH_HEADER,
     EDGE_LOCAL_PORT_HEADER,
+    EDGE_LOCAL_PROTO_HEADER,
 ];
 
 /// Browser fingerprinting headers stripped on Elektrine platform traffic before
@@ -150,6 +151,7 @@ const UNTRUSTED_ROUTING_HEADERS: &[&str] = &[
     EDGE_SOURCE_HEADER,
     EDGE_SOURCE_AUTH_HEADER,
     EDGE_LOCAL_PORT_HEADER,
+    EDGE_LOCAL_PROTO_HEADER,
 ];
 
 /// Universal RFC / edge-plumbing / syndication feed paths exempted from Atomine JS PoW across all origins.
@@ -1161,9 +1163,18 @@ async fn proxy_http_stream(
         )
         .await;
     }
+    let bare_path = head.path.split('?').next().unwrap_or("/");
+    let is_auth_or_write_entry = matches!(
+        bare_path,
+        "/login" | "/register" | "/lite/login" | "/lite/register" | "/password/reset" | "/search"
+    ) || bare_path.starts_with("/login/")
+        || bare_path.starts_with("/register/")
+        || bare_path.starts_with("/password/reset/");
     let seo_crawler_exempt = gate_active
         && !gate_exempt
         && !force_gate
+        && adaptive_diff.is_none()
+        && !is_auth_or_write_entry
         && is_seo_crawler_request(&head.method, &head.headers);
     if seo_crawler_exempt
         && !state.rate_limiter.check_and_increment(
@@ -1372,7 +1383,8 @@ async fn proxy_http_stream(
         &upstream_headers,
         &rewrites.request,
         origin.strip_client_ip,
-        origin.origin_type == "public",
+        matches!(origin.origin_type.as_str(), "public" | "platform"),
+        origin.origin_type == "platform",
         is_ws_upgrade,
         edge_source_auth
             .as_ref()

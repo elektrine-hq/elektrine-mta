@@ -16,6 +16,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
+use crate::boot_gate::MonarchBootGateState;
 use crate::frost::MonarchFrostState;
 use crate::oracle::{MonarchBlindOracleConfig, MonarchOracleState};
 
@@ -698,6 +699,7 @@ pub fn is_monarch_control_path(path: &str) -> bool {
             | "/api/v1/frost/dkg/round1"
             | "/api/v1/frost/dkg/round2"
             | "/api/v1/frost/dkg/finalize"
+            | "/api/v1/boot-gate/register"
     )
 }
 
@@ -759,6 +761,7 @@ pub struct MonarchServer {
     http_semaphore: Arc<Semaphore>,
     pub oracle: MonarchOracleState,
     pub frost: MonarchFrostState,
+    pub boot_gate: MonarchBootGateState,
 }
 
 impl MonarchServer {
@@ -853,6 +856,7 @@ impl MonarchServer {
             http_semaphore: Arc::new(Semaphore::new(MAX_HTTP_CONCURRENT_CONNECTIONS)),
             oracle: MonarchOracleState::new(&cfg),
             frost: MonarchFrostState::new(cfg.blind_rps, cfg.blind_burst),
+            boot_gate: MonarchBootGateState::from_env(),
         })
     }
 
@@ -915,11 +919,15 @@ impl MonarchServer {
         if self.verify_api_key(candidate_api_key) {
             return Some((&self.hmac_verifier, false));
         }
-        if path == "/status"
+        if matches!(path, "/status" | "/api/v1/frost/commit" | "/api/v1/frost/sign")
             && let Some(ref admin_verifier) = self.admin_hmac_verifier
             && self.verify_admin_api_key(candidate_api_key)
         {
-            return Some((admin_verifier, false));
+            let allow_control = peer_kind == ControlPeerKind::LoopbackOrUnix
+                || (peer_kind == ControlPeerKind::NetbirdMesh
+                    && self.allow_wg_mesh_admin
+                    && self.admin_key_distinct_from_oracle);
+            return Some((admin_verifier, allow_control));
         }
         None
     }
@@ -1145,6 +1153,7 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 });
                 srv.oracle.populate_status_fields(&mut status_obj);
                 srv.frost.populate_status_fields(&mut status_obj);
+                srv.boot_gate.populate_status_fields(&mut status_obj);
                 write_json_response(&mut write_half, 200, &status_obj, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/eval") => {
@@ -1180,11 +1189,15 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/frost/commit") => {
-                let (status, resp_json) = srv.frost.handle_commit(&mut body);
+                let (status, resp_json) = srv.frost.handle_commit(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/frost/sign") => {
-                let (status, resp_json) = srv.frost.handle_sign(&mut body);
+                let (status, resp_json) = srv.frost.handle_sign_with_boot_gate(
+                    &mut body,
+                    peer_is_control,
+                    Some(&srv.boot_gate),
+                );
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/frost/unseal") => {
@@ -1207,6 +1220,22 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 let (status, resp_json) = srv.frost.handle_dkg_finalize(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
+            ("POST", "/api/v1/boot-gate/register") => {
+                let (status, resp_json) = srv.boot_gate.handle_register(&mut body, peer_is_control);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/boot-gate/unseal") => {
+                let (status, resp_json) = srv.boot_gate.handle_unseal(&mut body);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/boot-gate/heartbeat") => {
+                let (status, resp_json) = srv.boot_gate.handle_heartbeat(&mut body);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("GET", "/api/v1/boot-gate/status") => {
+                let (status, resp_json) = srv.boot_gate.handle_status();
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
             (
                 _,
                 "/api/v1/blind/eval"
@@ -1223,7 +1252,11 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 | "/api/v1/frost/seal"
                 | "/api/v1/frost/dkg/round1"
                 | "/api/v1/frost/dkg/round2"
-                | "/api/v1/frost/dkg/finalize",
+                | "/api/v1/frost/dkg/finalize"
+                | "/api/v1/boot-gate/register"
+                | "/api/v1/boot-gate/unseal"
+                | "/api/v1/boot-gate/heartbeat"
+                | "/api/v1/boot-gate/status",
             ) => {
                 zeroize_with_fence(&mut *body);
                 write_json_response(

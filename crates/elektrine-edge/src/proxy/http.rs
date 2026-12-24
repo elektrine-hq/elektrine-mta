@@ -72,6 +72,7 @@ pub(super) fn build_upstream_request_head(
     request_rewrites: &[(String, String)],
     strip_client_ip: bool,
     mark_edge_proxy: bool,
+    strip_fingerprint_headers: bool,
     is_ws_upgrade: bool,
     edge_source: Option<(&str, &str)>,
     origin_auth: Option<&str>,
@@ -100,7 +101,7 @@ pub(super) fn build_upstream_request_head(
         headers,
         request_rewrites,
         strip_client_ip,
-        mark_edge_proxy,
+        strip_fingerprint_headers,
         is_ws_upgrade,
     ) {
         out.push_str(&format!("{k}: {v}\r\n"));
