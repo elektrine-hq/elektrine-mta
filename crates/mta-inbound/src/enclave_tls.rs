@@ -1,7 +1,7 @@
 //! Enclave-exclusive MX TLS identity and DANE `TLSA 3 1 1` SPKI binding.
 //!
-//! Generates an ECDSA P-256 TLS private key strictly inside TEE RAM (never
-//! shared with any host wildcard certificate), optionally seals the PKCS#8
+//! Generates an ECDSA P-384 (CNSA 2.0) TLS private key strictly inside TEE RAM
+//! (never shared with any host wildcard certificate), optionally seals the PKCS#8
 //! private key with XChaCha20-Poly1305 so the pinned DANE `TLSA 3 1 1` key
 //! survives UKI reboots, and mints a standards-compliant X.509 v3 certificate
 //! for `mx_hostname` with `subjectAltName = DNS:<mx_hostname>`.
@@ -19,7 +19,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use data_encoding::{BASE64, HEXLOWER};
 use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use ring::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
@@ -27,7 +27,8 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-const SEAL_MAGIC: &[u8; 8] = b"ELKMTX01";
+const LEGACY_SEAL_MAGIC_P256: &[u8; 8] = b"ELKMTX01";
+const SEAL_MAGIC: &[u8; 8] = b"ELKMTX02";
 const CERT_VALIDITY_SECS: u64 = 365 * 24 * 60 * 60;
 
 pub struct EnclaveTlsMaterial {
@@ -131,9 +132,13 @@ impl ResolvesServerCert for DynamicEnclaveCertResolver {
     }
 }
 
-/// Generates (or unseals from `seal_path`) an enclave-exclusive ECDSA P-256
+/// Generates (or unseals from `seal_path`) an enclave-exclusive ECDSA P-384
 /// private key inside TEE RAM and builds a DANE-EE (`TLSA 3 1 1`) X.509 v3
 /// certificate for `mx_hostname`.
+///
+/// Legacy `ELKMTX01` (ECDSA P-256) sealed blobs are authenticated against
+/// `seal_key` first (still failing closed on wrong key) and then transparently
+/// rotated in place to a fresh sealed `ELKMTX02` ECDSA P-384 key.
 ///
 /// If `optional_ca_chain` is provided and its leaf SPKI matches the enclave
 /// keypair, that CA-signed chain is served while keeping the enclave-exclusive
@@ -154,33 +159,54 @@ pub fn load_or_generate_enclave_tls(
         (Some(path), Some(key)) if path.exists() => {
             let blob = fs::read(path)
                 .map_err(|e| format!("failed to read sealed enclave MX TLS key: {e}"))?;
-            unseal_pkcs8(&blob, key)?
+            if blob.len() >= LEGACY_SEAL_MAGIC_P256.len()
+                && &blob[..LEGACY_SEAL_MAGIC_P256.len()] == LEGACY_SEAL_MAGIC_P256
+            {
+                let _ = unseal_pkcs8_with_magic(&blob, key, LEGACY_SEAL_MAGIC_P256)?;
+                eprintln!(
+                    "INFO: rotating legacy ECDSA P-256 enclave MX TLS key to ECDSA P-384 ({})",
+                    path.display()
+                );
+                let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &rng)
+                    .map_err(|_| "failed to generate enclave P-384 MX TLS key".to_string())?;
+                let bytes = Zeroizing::new(doc.as_ref().to_vec());
+                let sealed = seal_pkcs8(&bytes, key)?;
+                if let Err(err) = write_atomic(path, &sealed) {
+                    eprintln!(
+                        "WARN: keeping enclave P-384 MX TLS key in RAM only (failed to seal to {}): {err}",
+                        path.display()
+                    );
+                }
+                bytes
+            } else {
+                unseal_pkcs8(&blob, key)?
+            }
         }
         (Some(path), Some(key)) => {
-            let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
-                .map_err(|_| "failed to generate enclave P-256 MX TLS key".to_string())?;
+            let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &rng)
+                .map_err(|_| "failed to generate enclave P-384 MX TLS key".to_string())?;
             let bytes = Zeroizing::new(doc.as_ref().to_vec());
             let sealed = seal_pkcs8(&bytes, key)?;
             if let Err(err) = write_atomic(path, &sealed) {
                 eprintln!(
-                    "WARN: keeping enclave P-256 MX TLS key in RAM only (failed to seal to {}): {err}",
+                    "WARN: keeping enclave P-384 MX TLS key in RAM only (failed to seal to {}): {err}",
                     path.display()
                 );
             }
             bytes
         }
         _ => {
-            let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
-                .map_err(|_| "failed to generate enclave P-256 MX TLS key".to_string())?;
+            let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &rng)
+                .map_err(|_| "failed to generate enclave P-384 MX TLS key".to_string())?;
             Zeroizing::new(doc.as_ref().to_vec())
         }
     };
 
     let keypair =
-        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8_der.as_slice(), &rng)
-            .map_err(|_| "invalid enclave P-256 PKCS#8 private key".to_string())?;
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, pkcs8_der.as_slice(), &rng)
+            .map_err(|_| "invalid enclave P-384 PKCS#8 private key".to_string())?;
 
-    let spki_der = build_p256_spki_der(keypair.public_key().as_ref())?;
+    let spki_der = build_p384_spki_der(keypair.public_key().as_ref())?;
     let spki_sha256_hex = HEXLOWER.encode(&Sha256::digest(&spki_der));
     let csr_der = build_pkcs10_csr_der(&clean_host, &keypair, &spki_der, &rng)?;
     let csr_pem = encode_csr_pem(&csr_der);
@@ -320,14 +346,14 @@ fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
     der_tlv(0x03, &body)
 }
 
-fn build_p256_spki_der(uncompressed_pub: &[u8]) -> Result<Vec<u8>, String> {
-    if uncompressed_pub.len() != 65 || uncompressed_pub[0] != 0x04 {
-        return Err("expected 65-byte uncompressed P-256 public key".to_string());
+fn build_p384_spki_der(uncompressed_pub: &[u8]) -> Result<Vec<u8>, String> {
+    if uncompressed_pub.len() != 97 || uncompressed_pub[0] != 0x04 {
+        return Err("expected 97-byte uncompressed P-384 public key".to_string());
     }
-    // id-ecPublicKey (1.2.840.10045.2.1) + secp256r1 (1.2.840.10045.3.1.7)
+    // id-ecPublicKey (1.2.840.10045.2.1) + secp384r1 (1.3.132.0.34)
     let alg = der_seq(&[
         der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]),
-        der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]),
+        der_oid(&[0x2B, 0x81, 0x04, 0x00, 0x22]),
     ]);
     Ok(der_seq(&[alg, der_bit_string(uncompressed_pub)]))
 }
@@ -347,8 +373,8 @@ fn build_self_signed_x509_v3(
     serial[0] = (serial[0] & 0x7F) | 0x01;
     let serial_der = der_tlv(0x02, &serial);
 
-    // ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
-    let sig_alg = der_seq(&[der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])]);
+    // ecdsa-with-SHA384 (1.2.840.10045.4.3.3)
+    let sig_alg = der_seq(&[der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03])]);
 
     // Subject / Issuer: CN=<hostname>
     let cn_atv = der_seq(&[
@@ -417,7 +443,7 @@ fn build_self_signed_x509_v3(
 
 /// Builds a standards-compliant RFC 2986 PKCS#10 Certificate Signing Request
 /// (`CN=<hostname>`, `subjectAltName=DNS:<hostname>`) signed by the enclave's
-/// ECDSA P-256 private key. Only this public CSR ever leaves TEE RAM for ACME
+/// ECDSA P-384 private key. Only this public CSR ever leaves TEE RAM for ACME
 /// DNS-01 certificate issuance (`acme.sh --signcsr`).
 fn build_pkcs10_csr_der(
     hostname: &str,
@@ -445,8 +471,8 @@ fn build_pkcs10_csr_der(
     let attributes = der_tlv(0xA0, &ext_req_attr);
 
     let cri = der_seq(&[version, subject, spki_der.to_vec(), attributes]);
-    // ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
-    let sig_alg = der_seq(&[der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])]);
+    // ecdsa-with-SHA384 (1.2.840.10045.4.3.3)
+    let sig_alg = der_seq(&[der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03])]);
     let sig = keypair
         .sign(rng, &cri)
         .map_err(|_| "failed to sign enclave PKCS#10 CSR".to_string())?;
@@ -499,6 +525,10 @@ fn format_generalized_time(unix_secs: u64) -> String {
 }
 
 fn seal_pkcs8(pkcs8: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
+    seal_pkcs8_with_magic(pkcs8, key, SEAL_MAGIC)
+}
+
+fn seal_pkcs8_with_magic(pkcs8: &[u8], key: &[u8; 32], magic: &[u8; 8]) -> Result<Vec<u8>, String> {
     let mut nonce_bytes = [0u8; 24];
     getrandom::fill(&mut nonce_bytes).map_err(|_| "nonce rng failed".to_string())?;
     let nonce = XNonce::from(nonce_bytes);
@@ -508,34 +538,42 @@ fn seal_pkcs8(pkcs8: &[u8], key: &[u8; 32]) -> Result<Vec<u8>, String> {
             &nonce,
             Payload {
                 msg: pkcs8,
-                aad: SEAL_MAGIC,
+                aad: magic,
             },
         )
         .map_err(|_| "enclave MX TLS seal encrypt failed".to_string())?;
 
-    let mut out = Vec::with_capacity(SEAL_MAGIC.len() + 24 + ct.len());
-    out.extend_from_slice(SEAL_MAGIC);
+    let mut out = Vec::with_capacity(magic.len() + 24 + ct.len());
+    out.extend_from_slice(magic);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ct);
     Ok(out)
 }
 
 fn unseal_pkcs8(blob: &[u8], key: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, String> {
-    if blob.len() < SEAL_MAGIC.len() + 24 + 16 || &blob[..SEAL_MAGIC.len()] != SEAL_MAGIC {
+    unseal_pkcs8_with_magic(blob, key, SEAL_MAGIC)
+}
+
+fn unseal_pkcs8_with_magic(
+    blob: &[u8],
+    key: &[u8; 32],
+    magic: &[u8; 8],
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if blob.len() < magic.len() + 24 + 16 || &blob[..magic.len()] != magic {
         return Err("invalid sealed enclave MX TLS key header".to_string());
     }
-    let nonce_arr: [u8; 24] = blob[SEAL_MAGIC.len()..SEAL_MAGIC.len() + 24]
+    let nonce_arr: [u8; 24] = blob[magic.len()..magic.len() + 24]
         .try_into()
         .map_err(|_| "invalid nonce length".to_string())?;
     let nonce = XNonce::from(nonce_arr);
-    let ct = &blob[SEAL_MAGIC.len() + 24..];
+    let ct = &blob[magic.len() + 24..];
     let cipher = XChaCha20Poly1305::new(key.into());
     cipher
         .decrypt(
             &nonce,
             Payload {
                 msg: ct,
-                aad: SEAL_MAGIC,
+                aad: magic,
             },
         )
         .map(Zeroizing::new)
@@ -668,6 +706,11 @@ mod tests {
             let txt = String::from_utf8_lossy(&out.stdout);
             assert!(txt.contains("CN=mx.elektrine.com") || txt.contains("CN = mx.elektrine.com"));
             assert!(txt.contains("DNS:mx.elektrine.com"));
+            assert!(txt.contains("secp384r1"), "expected P-384 CSR, got:\n{txt}");
+            assert!(
+                txt.contains("ecdsa-with-SHA384"),
+                "expected SHA-384 CSR signature, got:\n{txt}"
+            );
         }
 
         // Installing a matching chain (2 certs) hot-swaps active cert count and writes PEM to disk.
@@ -691,6 +734,21 @@ mod tests {
         let wrong =
             load_or_generate_enclave_tls("mx.elektrine.com", Some(&tmp), Some(&[0x11u8; 32]), None);
         assert!(wrong.is_err());
+
+        // Legacy ELKMTX01 (P-256) blob fails closed on wrong key, and rotates in place to ELKMTX02 (P-384) on valid key
+        let legacy_blob = seal_pkcs8_with_magic(b"legacy-p256-pkcs8", &key, LEGACY_SEAL_MAGIC_P256).unwrap();
+        write_atomic(&tmp, &legacy_blob).unwrap();
+        assert!(
+            load_or_generate_enclave_tls("mx.elektrine.com", Some(&tmp), Some(&[0x22u8; 32]), None)
+                .is_err()
+        );
+        let migrated =
+            load_or_generate_enclave_tls("mx.elektrine.com", Some(&tmp), Some(&key), None).unwrap();
+        assert_eq!(migrated.spki_sha256_hex.len(), 64);
+        assert_eq!(&fs::read(&tmp).unwrap()[..8], SEAL_MAGIC);
+        let persisted =
+            load_or_generate_enclave_tls("mx.elektrine.com", Some(&tmp), Some(&key), None).unwrap();
+        assert_eq!(persisted.spki_sha256_hex, migrated.spki_sha256_hex);
 
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_file(&cert_out);

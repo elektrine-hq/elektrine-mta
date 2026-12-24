@@ -1,5 +1,6 @@
 pub mod attestation;
 pub mod phoenix_api;
+pub mod pq_tls;
 pub mod tls_dane;
 
 pub use monarch::{

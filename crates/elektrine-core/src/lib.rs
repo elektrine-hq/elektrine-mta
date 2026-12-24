@@ -20,6 +20,7 @@ pub mod frost_ed25519;
 pub mod hybrid;
 pub mod kt_vrf;
 pub mod mail_format;
+pub mod mlkem768;
 pub mod ohttp;
 pub mod opaque;
 pub mod pq_x3dh_email;

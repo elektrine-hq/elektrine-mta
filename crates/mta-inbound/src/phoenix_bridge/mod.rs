@@ -201,7 +201,7 @@ impl PhoenixBridgeConfig {
     ) -> Result<Self, AirlockError> {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::pq_tls::default_pq_provider());
         let client_cfg = RustlsClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|e| AirlockError::TlsConfig(e.to_string()))?
@@ -369,7 +369,7 @@ pub fn build_mx_tls_acceptor(
     cert_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
 ) -> Result<TlsAcceptor, AirlockError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::pq_tls::default_pq_provider());
     let mut server_cfg = RustlsServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| AirlockError::TlsConfig(e.to_string()))?
@@ -385,7 +385,7 @@ pub fn build_mx_tls_acceptor(
 pub fn build_mx_tls_acceptor_with_resolver(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
 ) -> Result<TlsAcceptor, AirlockError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::pq_tls::default_pq_provider());
     let mut server_cfg = RustlsServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| AirlockError::TlsConfig(e.to_string()))?
