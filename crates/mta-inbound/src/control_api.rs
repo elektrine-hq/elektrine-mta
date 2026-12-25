@@ -33,6 +33,7 @@ pub struct ControlApiState {
     pub tls_key_enclave_generated: bool,
     pub tls_csr_pem: Option<String>,
     pub cert_resolver: Option<Arc<DynamicEnclaveCertResolver>>,
+    pub split_mx_config: Option<crate::split_mx::SplitMxConfig>,
     pub bayes: Option<Arc<BayesianModel>>,
 }
 
@@ -153,10 +154,56 @@ async fn handle_conn(
         .and_then(|h| std::str::from_utf8(h.value).ok())
         .unwrap_or("");
 
-    let (status, resp) = dispatch_request(&state, method, path, auth_header, body);
+    let (status, resp) = if method == "GET" && path == "/api/v1/split-mx/csr" {
+        handle_split_mx_csr(&state, auth_header).await
+    } else {
+        dispatch_request(&state, method, path, auth_header, body)
+    };
     timeout(request_timeout, write_json(&mut stream, status, &resp))
         .await
         .unwrap_or(Ok(()))
+}
+
+async fn handle_split_mx_csr(state: &ControlApiState, auth_header: &str) -> (u16, serde_json::Value) {
+    if !is_authorized(&state.api_key, auth_header) {
+        return (401, json!({"ok": false, "error": "unauthorized"}));
+    }
+    let Some(ref split_cfg) = state.split_mx_config else {
+        return (503, json!({"ok": false, "error": "split_mx_not_enabled"}));
+    };
+    if split_cfg.role != crate::split_mx::SplitMxRole::Primary {
+        return (400, json!({"ok": false, "error": "split_mx_not_primary"}));
+    }
+    let Some(ref identity) = split_cfg.threshold_tls else {
+        return (503, json!({"ok": false, "error": "split_mx_threshold_tls_not_configured"}));
+    };
+    let spki = match identity.spki_sha256_hex() {
+        Ok(s) => s,
+        Err(e) => return (500, json!({"ok": false, "error": e})),
+    };
+    let mut client =
+        match crate::split_mx::SplitMxPeerClient::connect(&split_cfg.peer_addr, &split_cfg.hmac_key)
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => return (502, json!({"ok": false, "error": format!("peer connect failed: {e}")})),
+        };
+    let csr_res = client.sign_pkcs10_csr(identity, &state.hostname).await;
+    client.close().await;
+    match csr_res {
+        Ok(csr_pem) => (
+            200,
+            json!({
+                "ok": true,
+                "hostname": state.hostname,
+                "tls_spki_sha256": spki,
+                "tlsa_record": format!("3 1 1 {spki}"),
+                "threshold_tls": true,
+                "csr_pem": csr_pem
+            }),
+        ),
+        Err(e) => (502, json!({"ok": false, "error": format!("2PC CSR sign failed: {e}")})),
+    }
 }
 
 pub fn dispatch_request(
@@ -180,36 +227,114 @@ pub fn dispatch_request(
                 "bayes": state.bayes.as_ref().map(|b| b.stats())
             }),
         ),
-        ("GET", "/api/v1/tlsa") => (
-            200,
-            json!({
-                "ok": true,
-                "hostname": state.hostname,
-                "tls_spki_sha256": state.tls_spki_sha256,
-                "tlsa_record": format!("3 1 1 {}", state.tls_spki_sha256),
-                "enclave_generated": state.tls_key_enclave_generated,
-                "csr_pem": state.tls_csr_pem
-            }),
-        ),
-        ("POST", "/api/v1/tls/cert") => {
-            let Some(resolver) = &state.cert_resolver else {
-                return (503, json!({"ok": false, "error": "enclave_tls_not_enabled"}));
+        ("GET", "/api/v1/tlsa") => {
+            let split_spki = state
+                .split_mx_config
+                .as_ref()
+                .and_then(|cfg| cfg.threshold_tls.as_ref())
+                .and_then(|id| id.spki_sha256_hex().ok());
+            let split_cert_installed = state
+                .split_mx_config
+                .as_ref()
+                .and_then(|cfg| cfg.active_threshold_cert_bundle())
+                .is_some();
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "hostname": state.hostname,
+                    "tls_spki_sha256": state.tls_spki_sha256,
+                    "tlsa_record": format!("3 1 1 {}", state.tls_spki_sha256),
+                    "enclave_generated": state.tls_key_enclave_generated,
+                    "csr_pem": state.tls_csr_pem,
+                    "split_mx_enabled": state.split_mx_config.is_some(),
+                    "split_mx_tls_spki_sha256": split_spki,
+                    "split_mx_cert_installed": split_cert_installed
+                }),
+            )
+        }
+        ("POST", "/api/v1/split-mx/cert") => {
+            let Some(store) = state
+                .split_mx_config
+                .as_ref()
+                .and_then(|cfg| cfg.threshold_cert_store.as_ref())
+            else {
+                return (503, json!({"ok": false, "error": "split_mx_threshold_tls_not_enabled"}));
             };
             let parsed: InstallCertRequest = match serde_json::from_slice(body) {
                 Ok(v) => v,
                 Err(_) => return (400, json!({"ok": false, "error": "invalid_json"})),
             };
-            match resolver.install_ca_chain_pem(&parsed.fullchain_pem) {
+            match store.install_ca_chain_pem(&parsed.fullchain_pem) {
                 Ok(count) => (
                     200,
                     json!({
                         "ok": true,
                         "certs_installed": count,
-                        "tls_spki_sha256": resolver.spki_sha256_hex()
+                        "tls_spki_sha256": store.spki_sha256_hex(),
+                        "threshold_tls": true
                     }),
                 ),
                 Err(e) => (422, json!({"ok": false, "error": e})),
             }
+        }
+        ("POST", "/api/v1/tls/cert") => {
+            let parsed: InstallCertRequest = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(_) => return (400, json!({"ok": false, "error": "invalid_json"})),
+            };
+            if let Some(resolver) = &state.cert_resolver {
+                match resolver.install_ca_chain_pem(&parsed.fullchain_pem) {
+                    Ok(count) => {
+                        return (
+                            200,
+                            json!({
+                                "ok": true,
+                                "certs_installed": count,
+                                "tls_spki_sha256": resolver.spki_sha256_hex()
+                            }),
+                        );
+                    }
+                    Err(enclave_err) => {
+                        if let Some(store) = state
+                            .split_mx_config
+                            .as_ref()
+                            .and_then(|cfg| cfg.threshold_cert_store.as_ref())
+                            && let Ok(count) = store.install_ca_chain_pem(&parsed.fullchain_pem)
+                        {
+                            return (
+                                200,
+                                json!({
+                                    "ok": true,
+                                    "certs_installed": count,
+                                    "tls_spki_sha256": store.spki_sha256_hex(),
+                                    "threshold_tls": true
+                                }),
+                            );
+                        }
+                        return (422, json!({"ok": false, "error": enclave_err}));
+                    }
+                }
+            }
+            if let Some(store) = state
+                .split_mx_config
+                .as_ref()
+                .and_then(|cfg| cfg.threshold_cert_store.as_ref())
+            {
+                return match store.install_ca_chain_pem(&parsed.fullchain_pem) {
+                    Ok(count) => (
+                        200,
+                        json!({
+                            "ok": true,
+                            "certs_installed": count,
+                            "tls_spki_sha256": store.spki_sha256_hex(),
+                            "threshold_tls": true
+                        }),
+                    ),
+                    Err(e) => (422, json!({"ok": false, "error": e})),
+                };
+            }
+            (503, json!({"ok": false, "error": "enclave_tls_not_enabled"}))
         }
         ("GET", "/api/v1/bayes/stats") => match &state.bayes {
             Some(model) => (200, json!({"ok": true, "stats": model.stats()})),
@@ -316,6 +441,7 @@ mod tests {
             tls_key_enclave_generated: true,
             tls_csr_pem: Some(csr.clone()),
             cert_resolver: Some(resolver),
+            split_mx_config: None,
             bayes: Some(Arc::clone(&model)),
         };
 
@@ -375,6 +501,7 @@ mod tests {
             tls_key_enclave_generated: true,
             tls_csr_pem: None,
             cert_resolver: None,
+            split_mx_config: None,
             bayes: None,
         });
 

@@ -13,5 +13,6 @@ pub mod sni_router;
 pub mod source_token;
 pub mod ssrf;
 pub mod tcp_proxy;
+pub mod threshold_tls;
 pub mod unfurl;
 pub mod xdp;

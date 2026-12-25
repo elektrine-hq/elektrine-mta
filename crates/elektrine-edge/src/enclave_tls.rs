@@ -218,7 +218,7 @@ fn encode_pem(label: &str, der: &[u8]) -> String {
     out
 }
 
-fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -317,7 +317,7 @@ fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
     der_tlv(0x03, &body)
 }
 
-fn build_p256_spki_der(uncompressed_pub: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn build_p256_spki_der(uncompressed_pub: &[u8]) -> Result<Vec<u8>, String> {
     if uncompressed_pub.len() != 65 || uncompressed_pub[0] != 0x04 {
         return Err("expected 65-byte uncompressed P-256 public key".to_string());
     }
@@ -329,13 +329,11 @@ fn build_p256_spki_der(uncompressed_pub: &[u8]) -> Result<Vec<u8>, String> {
     Ok(der_seq(&[alg, der_bit_string(uncompressed_pub)]))
 }
 
-fn build_pkcs10_csr_der(
+pub(crate) fn build_pkcs10_csr_cri_der(
     cn: &str,
     san_dns_names: &[&str],
-    keypair: &EcdsaKeyPair,
     spki_der: &[u8],
-    rng: &SystemRandom,
-) -> Result<Vec<u8>, String> {
+) -> Vec<u8> {
     let version = der_tlv(0x02, &[0x00]);
     let cn_atv = der_seq(&[
         der_oid(&[0x55, 0x04, 0x03]),
@@ -358,7 +356,24 @@ fn build_pkcs10_csr_der(
     ]);
     let attributes = der_tlv(0xA0, &ext_req_attr);
 
-    let cri = der_seq(&[version, subject, spki_der.to_vec(), attributes]);
+    der_seq(&[version, subject, spki_der.to_vec(), attributes])
+}
+
+pub(crate) fn assemble_pkcs10_p256_csr_pem(cri_der: &[u8], sig_der: &[u8]) -> String {
+    // ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
+    let sig_alg = der_seq(&[der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])]);
+    let csr_der = der_seq(&[cri_der.to_vec(), sig_alg, der_bit_string(sig_der)]);
+    encode_pem("CERTIFICATE REQUEST", &csr_der)
+}
+
+fn build_pkcs10_csr_der(
+    cn: &str,
+    san_dns_names: &[&str],
+    keypair: &EcdsaKeyPair,
+    spki_der: &[u8],
+    rng: &SystemRandom,
+) -> Result<Vec<u8>, String> {
+    let cri = build_pkcs10_csr_cri_der(cn, san_dns_names, spki_der);
     // ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
     let sig_alg = der_seq(&[der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])]);
     let sig = keypair

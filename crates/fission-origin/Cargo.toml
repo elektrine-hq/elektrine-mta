@@ -1,0 +1,20 @@
+[package]
+name = "fission-origin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+data-encoding.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+httparse.workspace = true
+ring.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+zeroize.workspace = true

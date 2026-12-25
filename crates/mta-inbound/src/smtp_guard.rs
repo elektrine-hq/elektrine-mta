@@ -21,6 +21,11 @@ pub const SMTP_DATA_LINE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub const SMTP_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Split-MX 2PC-TLS 1.3 executes interactive GMW rounds across two geographically
+/// separated SEV-SNP hosts over WireGuard, so allow a larger handshake budget
+/// (still well below RFC 5321's 300s STARTTLS timeout).
+pub const SPLIT_MX_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
+
 const MAX_TRACKED_SUBNETS: usize = 65_536;
 
 #[derive(Debug, PartialEq, Eq)]

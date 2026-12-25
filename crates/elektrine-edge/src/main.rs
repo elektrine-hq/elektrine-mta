@@ -15,13 +15,19 @@ use elektrine_edge::ech::load_validated_ech_b64;
 use elektrine_edge::enclave_tls::EdgeEnclaveTls;
 use elektrine_edge::masque::{serve_masque_udp_listener, MasqueConfig};
 use elektrine_edge::proxy::{build_tls_connector, forward_http, serve, EdgeProxyState};
-use elektrine_edge::sni_router::{serve_quic_udp_router, serve_sni_router, SniRouterState};
+use elektrine_edge::sni_router::{
+    SniRouterState, ThresholdTlsRouter, serve_quic_udp_router, serve_sni_router,
+};
 use elektrine_edge::source_token::{
     ConnSourceMap, EdgeSourceHasher, DEFAULT_SOURCE_TOKEN_EPOCH_SECS,
 };
 use elektrine_edge::tcp_proxy::{
     bind_tcp_forward_listener, parse_tcp_forwards, serve_tcp_forward, TcpFloodGuard,
     TcpForwardState,
+};
+use elektrine_edge::threshold_tls::{
+    DynamicThresholdP256CertResolver, MonarchThresholdP256TlsConfig,
+    build_threshold_p256_tls_acceptor,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use zeroize::Zeroizing;
@@ -243,7 +249,14 @@ fn main() {
         eprintln!("WARN: {err}");
     }
     attach_startup_xdp_and_drop_caps();
+    // Ensure multi-threaded worker pool even on 1-vCPU confidential VMs so
+    // synchronous rustls Threshold-TLS callbacks using block_in_place never
+    // stall concurrent HTTPS/WebSocket/TCP-forward tasks.
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().max(8))
+        .unwrap_or(8);
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .build()
         .expect("failed to build Tokio runtime");
@@ -467,8 +480,44 @@ async fn async_main() {
                 "acme_ram".to_string()
             }
         });
+    let threshold_tls_resolver: Option<Arc<DynamicThresholdP256CertResolver>> =
+        if let Some(tcfg) =
+            MonarchThresholdP256TlsConfig::from_env(&site_name, &platform_cert_domain)
+        {
+            let cert_dir = platform_cert_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/run/elektrine-edge/certs"));
+            match DynamicThresholdP256CertResolver::new(
+                tcfg,
+                &cert_dir,
+                AtomineEdgeGate::unix_now(),
+            ) {
+                Ok(res) => {
+                    // Purge any legacy single-host enclave private key so zero TLS private
+                    // key material exists on this edge node.
+                    let _ = std::fs::remove_file(cert_dir.join("platform-enclave.key.pem"));
+                    let _ = std::fs::remove_file(cert_dir.join("key.pem"));
+                    eprintln!(
+                        "elektrine-edge platform TLS mode=threshold_p256 (domain={}, spki={}, zero local TLS private key)",
+                        res.platform_domain(),
+                        &res.spki_sha256_hex()[..16]
+                    );
+                    Some(Arc::new(res))
+                }
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: [elektrine-edge] failed initializing Monarch Threshold-TLS P-256: {err}"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
     let mut enclave_tls_state: Option<EdgeEnclaveTls> = None;
-    if let Some(ref cert_dir) = platform_cert_dir {
+    if threshold_tls_resolver.is_none()
+        && let Some(ref cert_dir) = platform_cert_dir
+    {
         if platform_cert_mode == "enclave_csr" {
             match EdgeEnclaveTls::load_or_generate(cert_dir, &platform_cert_domain) {
                 Ok(enclave_tls) => {
@@ -514,8 +563,10 @@ async fn async_main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_SOURCE_TOKEN_EPOCH_SECS);
-    let initial_tls_spki =
-        load_tls_spki_sha256(tls_cert_file.as_deref(), platform_cert_dir.as_deref());
+    let initial_tls_spki = threshold_tls_resolver
+        .as_ref()
+        .map(|r| r.spki_sha256_hex().to_string())
+        .or_else(|| load_tls_spki_sha256(tls_cert_file.as_deref(), platform_cert_dir.as_deref()));
 
     let shared_identity = Arc::new(RwLock::new(Arc::new(
         EdgeRuntimeIdentity::generate_with_tls_spki(
@@ -567,6 +618,9 @@ async fn async_main() {
         let ech_env_cloned = ech_env_fallback.clone();
         let platform_cert_dir_cloned = platform_cert_dir.clone();
         let tls_cert_file_cloned = tls_cert_file.clone();
+        let threshold_tls_spki_pinned = threshold_tls_resolver
+            .as_ref()
+            .map(|r| r.spki_sha256_hex().to_string());
         tokio::spawn(async move {
             let tls = build_tls_connector();
             let host_header = cp_url
@@ -589,10 +643,12 @@ async fn async_main() {
                     ech_file_cloned.as_deref(),
                     ech_env_cloned.as_deref(),
                 );
-                let latest_tls_spki = load_tls_spki_sha256(
-                    tls_cert_file_cloned.as_deref(),
-                    platform_cert_dir_cloned.as_deref(),
-                );
+                let latest_tls_spki = threshold_tls_spki_pinned.clone().or_else(|| {
+                    load_tls_spki_sha256(
+                        tls_cert_file_cloned.as_deref(),
+                        platform_cert_dir_cloned.as_deref(),
+                    )
+                });
                 let current_id = {
                     let mut guard = id_store.write().expect("identity lock poisoned");
                     if guard.ech_config_list_b64 != latest_ech
@@ -760,7 +816,132 @@ async fn async_main() {
             }
         });
 
-        if let (Some(enclave_tls), Some(cert_dir)) =
+        if let Some(resolver) = threshold_tls_resolver.clone() {
+            let cp_url = cp_url_for_csr.clone();
+            let token = token_for_csr.clone();
+            tokio::spawn(async move {
+                let tls = build_tls_connector();
+                let host_header = cp_url
+                    .split_once("://")
+                    .map(|(_, r)| r.split('/').next().unwrap_or("elektrine.com"))
+                    .unwrap_or("elektrine.com")
+                    .to_string();
+                let headers = [
+                    ("authorization".to_string(), format!("Bearer {}", *token)),
+                    ("content-type".to_string(), "application/json".to_string()),
+                ];
+                let mut cached_csr_body: Option<Vec<u8>> = None;
+                let mut retry_delay_secs: u64 = 5;
+                loop {
+                    let now_unix = AtomineEdgeGate::unix_now();
+                    if resolver.is_ready() && !resolver.needs_renewal(now_unix) {
+                        retry_delay_secs = 5;
+                        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+                        continue;
+                    }
+                    let req_body = match cached_csr_body.clone() {
+                        Some(b) => b,
+                        None => {
+                            let res_clone = Arc::clone(&resolver);
+                            match tokio::task::spawn_blocking(move || res_clone.build_csr_pem())
+                                .await
+                            {
+                                Ok(Ok(csr_pem)) => {
+                                    let body = serde_json::json!({ "csr_pem": csr_pem })
+                                        .to_string()
+                                        .into_bytes();
+                                    cached_csr_body = Some(body.clone());
+                                    body
+                                }
+                                Ok(Err(err)) => {
+                                    eprintln!(
+                                        "WARNING: [elektrine-edge] Monarch 2-of-3 P-256 CSR sign failed: {err} (retrying in {retry_delay_secs}s)"
+                                    );
+                                    tokio::time::sleep(Duration::from_secs(retry_delay_secs)).await;
+                                    retry_delay_secs = (retry_delay_secs.saturating_mul(2)).min(60);
+                                    continue;
+                                }
+                                Err(_) => {
+                                    tokio::time::sleep(Duration::from_secs(retry_delay_secs)).await;
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        forward_http(
+                            &tls,
+                            cp_url.trim_end_matches('/'),
+                            "POST",
+                            "/_edge/site/v1/acme/signcsr",
+                            &host_header,
+                            &headers,
+                            &req_body,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) if resp.status == 200 => {
+                            let parsed = serde_json::from_slice::<serde_json::Value>(&resp.body);
+                            let fullchain = parsed
+                                .as_ref()
+                                .ok()
+                                .and_then(|v| v.get("fullchain_pem"))
+                                .and_then(|v| v.as_str());
+                            if let Some(pem) = fullchain {
+                                match resolver
+                                    .install_signed_fullchain(pem, AtomineEdgeGate::unix_now())
+                                {
+                                    Ok(not_after) => {
+                                        eprintln!(
+                                            "[elektrine-edge] installed Monarch 2-of-3 Threshold-TLS P-256 cert (domain={}, spki={}, not_after={not_after})",
+                                            resolver.platform_domain(),
+                                            &resolver.spki_sha256_hex()[..16]
+                                        );
+                                        retry_delay_secs = 5;
+                                        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "ERROR: [elektrine-edge] rejected Threshold-TLS P-256 cert: {err}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Ok(resp)) if resp.status == 202 => {
+                            let wait_secs = serde_json::from_slice::<serde_json::Value>(&resp.body)
+                                .ok()
+                                .and_then(|v| v.get("retry_after_seconds").and_then(|n| n.as_u64()))
+                                .unwrap_or(10)
+                                .clamp(3, 30);
+                            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                            continue;
+                        }
+                        Ok(Ok(resp)) => {
+                            eprintln!(
+                                "WARNING: [elektrine-edge] Threshold-TLS signcsr returned HTTP {} (retrying in {retry_delay_secs}s)",
+                                resp.status
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            eprintln!(
+                                "WARNING: [elektrine-edge] Threshold-TLS signcsr failed: {err:?} (retrying in {retry_delay_secs}s)"
+                            );
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "WARNING: [elektrine-edge] Threshold-TLS signcsr timed out (retrying in {retry_delay_secs}s)"
+                            );
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(retry_delay_secs)).await;
+                    retry_delay_secs = (retry_delay_secs.saturating_mul(2)).min(60);
+                }
+            });
+        } else if let (Some(enclave_tls), Some(cert_dir)) =
             (enclave_tls_state.clone(), platform_cert_dir.clone())
         {
             let cp_url = cp_url_for_csr;
@@ -871,18 +1052,54 @@ async fn async_main() {
         }
     }
 
+    let proxy_state = EdgeProxyState::with_shared_identity(
+        shared_identity,
+        origins.clone(),
+        metrics.clone(),
+        default_ohttp_upstream.clone(),
+    )
+    .with_ohttp_gateway_url(ohttp_gateway_url)
+    .with_control_plane_url(control_plane_url)
+    .with_site_token(site_token)
+    .with_atomine_gate(atomine_gate_enabled, atomine_gate)
+    .with_adaptive_gate(adaptive_gate)
+    .with_exempt_rate_limit_per_min(exempt_rate_limit_per_min)
+    .with_source_tracking(source_hasher.clone(), conn_sources.clone())
+    .with_extra_tls_domains(extra_tls_domains)
+    .with_limits(max_connections, stream_idle_timeout)
+    .with_cache(cache_enabled, cache_max_bytes);
+
     let h3_enabled = env::var("EDGE_H3_ENABLED")
         .ok()
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
-        .unwrap_or(true);
+        .unwrap_or_else(|| threshold_tls_resolver.is_none());
     if let Some(sni_addr) = sni_listen_addr {
         let sni_listener = bind_tcp_listener_with_v4_fallback(&sni_addr)
             .await
             .expect("failed to bind EDGE_SNI_LISTEN_ADDR");
-        let sni_state = SniRouterState::new(origins.clone(), metrics.clone(), l7_tls_backend)
+        let mut sni_state = SniRouterState::new(origins.clone(), metrics.clone(), l7_tls_backend)
             .with_platform_origin_url(default_ohttp_upstream.as_deref())
             .with_source_tracking(source_hasher.clone(), conn_sources.clone())
             .with_limits(max_connections, stream_idle_timeout);
+        if let Some(resolver) = threshold_tls_resolver {
+            match build_threshold_p256_tls_acceptor(Arc::clone(&resolver)) {
+                Ok(acceptor) => {
+                    sni_state = sni_state.with_threshold_tls(ThresholdTlsRouter {
+                        resolver,
+                        acceptor,
+                        proxy_state: proxy_state.clone(),
+                    });
+                    eprintln!(
+                        "[elektrine-edge] SNI router armed with Monarch 2-of-3 Threshold-TLS P-256 termination"
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "ERROR: [elektrine-edge] failed building Threshold-TLS P-256 acceptor: {err}"
+                    );
+                }
+            }
+        }
         if h3_enabled {
             match bind_udp_socket_with_v4_fallback(&sni_addr).await {
                 Ok(quic_socket) => {
@@ -964,19 +1181,7 @@ async fn async_main() {
     let listener = TcpListener::bind(&listen_addr)
         .await
         .expect("failed to bind EDGE_LISTEN_ADDR");
-    let state =
-        EdgeProxyState::with_shared_identity(shared_identity, origins, metrics, default_ohttp_upstream)
-            .with_ohttp_gateway_url(ohttp_gateway_url)
-            .with_control_plane_url(control_plane_url)
-            .with_site_token(site_token)
-            .with_atomine_gate(atomine_gate_enabled, atomine_gate)
-            .with_adaptive_gate(adaptive_gate)
-            .with_exempt_rate_limit_per_min(exempt_rate_limit_per_min)
-            .with_source_tracking(source_hasher, conn_sources)
-            .with_extra_tls_domains(extra_tls_domains)
-            .with_limits(max_connections, stream_idle_timeout)
-            .with_cache(cache_enabled, cache_max_bytes);
-    if let Err(err) = serve(listener, state).await {
+    if let Err(err) = serve(listener, proxy_state).await {
         eprintln!("elektrine-edge exited with error: {err}");
         std::process::exit(1);
     }

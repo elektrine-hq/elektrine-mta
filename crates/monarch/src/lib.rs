@@ -4,6 +4,7 @@ pub mod frost;
 pub mod frost_client;
 pub mod http;
 pub mod oracle;
+pub mod p256_tls;
 pub mod ram;
 
 pub use boot_gate::MonarchBootGateState;
@@ -11,6 +12,10 @@ pub use boot_gate::MonarchBootGateState;
 pub use frost::{
     MonarchFrostCeremonyOutput, MonarchFrostState, ParsedFrostToken, format_frost_share_token,
     generate_frost_ceremony, parse_frost_share_token, refresh_frost_tokens,
+};
+pub use p256_tls::{
+    MonarchP256CeremonyOutput, MonarchP256State, ParsedP256Token, format_p256_share_token,
+    generate_p256_ceremony, parse_p256_share_token,
 };
 pub use frost_client::{FrostQuorumConfig, parse_verifying_shares_csv};
 pub use http::MonarchServer;

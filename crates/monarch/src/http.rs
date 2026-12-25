@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 use crate::boot_gate::MonarchBootGateState;
 use crate::frost::MonarchFrostState;
 use crate::oracle::{MonarchBlindOracleConfig, MonarchOracleState};
+use crate::p256_tls::MonarchP256State;
 
 pub const HTTP_PRE_AUTH_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HTTP_IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(65);
@@ -699,6 +700,8 @@ pub fn is_monarch_control_path(path: &str) -> bool {
             | "/api/v1/frost/dkg/round1"
             | "/api/v1/frost/dkg/round2"
             | "/api/v1/frost/dkg/finalize"
+            | "/api/v1/p256/unseal"
+            | "/api/v1/p256/seal"
             | "/api/v1/boot-gate/register"
     )
 }
@@ -761,6 +764,7 @@ pub struct MonarchServer {
     http_semaphore: Arc<Semaphore>,
     pub oracle: MonarchOracleState,
     pub frost: MonarchFrostState,
+    pub p256: MonarchP256State,
     pub boot_gate: MonarchBootGateState,
 }
 
@@ -856,6 +860,7 @@ impl MonarchServer {
             http_semaphore: Arc::new(Semaphore::new(MAX_HTTP_CONCURRENT_CONNECTIONS)),
             oracle: MonarchOracleState::new(&cfg),
             frost: MonarchFrostState::new(cfg.blind_rps, cfg.blind_burst),
+            p256: MonarchP256State::new(cfg.blind_rps, cfg.blind_burst),
             boot_gate: MonarchBootGateState::from_env(),
         })
     }
@@ -919,7 +924,18 @@ impl MonarchServer {
         if self.verify_api_key(candidate_api_key) {
             return Some((&self.hmac_verifier, false));
         }
-        if matches!(path, "/status" | "/api/v1/frost/commit" | "/api/v1/frost/sign")
+        if matches!(
+            path,
+            "/status"
+                | "/api/v1/frost/commit"
+                | "/api/v1/frost/sign"
+                | "/api/v1/p256/keys"
+                | "/api/v1/p256/sign/r1"
+                | "/api/v1/p256/sign/r2"
+                | "/api/v1/p256/sign/r3"
+                | "/api/v1/p256/sign/r4"
+                | "/api/v1/p256/sign/r5"
+        )
             && let Some(ref admin_verifier) = self.admin_hmac_verifier
             && self.verify_admin_api_key(candidate_api_key)
         {
@@ -1153,6 +1169,9 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 });
                 srv.oracle.populate_status_fields(&mut status_obj);
                 srv.frost.populate_status_fields(&mut status_obj);
+                if let Some(obj) = status_obj.as_object_mut() {
+                    obj.insert("p256_keys".to_string(), json!(srv.p256.loaded_key_summaries()));
+                }
                 srv.boot_gate.populate_status_fields(&mut status_obj);
                 write_json_response(&mut write_half, 200, &status_obj, keep_alive).await?;
             }
@@ -1220,6 +1239,38 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 let (status, resp_json) = srv.frost.handle_dkg_finalize(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
+            ("GET", "/api/v1/p256/keys") => {
+                let (status, resp_json) = srv.p256.handle_list_keys();
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/unseal") => {
+                let (status, resp_json) = srv.p256.handle_unseal(&mut body, peer_is_control);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/seal") => {
+                let (status, resp_json) = srv.p256.handle_seal(&mut body, peer_is_control);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/sign/r1") => {
+                let (status, resp_json) = srv.p256.handle_sign_r1(&mut body, Some(&srv.boot_gate));
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/sign/r2") => {
+                let (status, resp_json) = srv.p256.handle_sign_r2(&mut body, Some(&srv.boot_gate));
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/sign/r3") => {
+                let (status, resp_json) = srv.p256.handle_sign_r3(&mut body, Some(&srv.boot_gate));
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/sign/r4") => {
+                let (status, resp_json) = srv.p256.handle_sign_r4(&mut body);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/sign/r5") => {
+                let (status, resp_json) = srv.p256.handle_sign_r5(&mut body);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
             ("POST", "/api/v1/boot-gate/register") => {
                 let (status, resp_json) = srv.boot_gate.handle_register(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
@@ -1234,6 +1285,10 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             }
             ("GET", "/api/v1/boot-gate/status") => {
                 let (status, resp_json) = srv.boot_gate.handle_status();
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("GET", "/api/v1/boot-gate/log") => {
+                let (status, resp_json) = srv.boot_gate.handle_boot_log();
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             (
@@ -1253,10 +1308,19 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 | "/api/v1/frost/dkg/round1"
                 | "/api/v1/frost/dkg/round2"
                 | "/api/v1/frost/dkg/finalize"
+                | "/api/v1/p256/keys"
+                | "/api/v1/p256/unseal"
+                | "/api/v1/p256/seal"
+                | "/api/v1/p256/sign/r1"
+                | "/api/v1/p256/sign/r2"
+                | "/api/v1/p256/sign/r3"
+                | "/api/v1/p256/sign/r4"
+                | "/api/v1/p256/sign/r5"
                 | "/api/v1/boot-gate/register"
                 | "/api/v1/boot-gate/unseal"
                 | "/api/v1/boot-gate/heartbeat"
-                | "/api/v1/boot-gate/status",
+                | "/api/v1/boot-gate/status"
+                | "/api/v1/boot-gate/log",
             ) => {
                 zeroize_with_fence(&mut *body);
                 write_json_response(

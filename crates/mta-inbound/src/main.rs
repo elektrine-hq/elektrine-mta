@@ -233,8 +233,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false);
 
-    let (tls_acceptor, tls_spki_sha256, tls_key_enclave_generated, tls_csr_pem, cert_resolver) =
-        if enclave_tls_mode {
+    let (
+        tls_acceptor,
+        tls_spki_sha256,
+        tls_key_enclave_generated,
+        tls_csr_pem,
+        cert_resolver,
+        split_mx_cert_source,
+    ) = if enclave_tls_mode {
             let seal_path =
                 first_non_empty_env(&["ELEKTRINE_MX_TLS_SEAL_PATH"]).map(std::path::PathBuf::from);
             let cert_out_path = first_non_empty_env(&["ELEKTRINE_MX_TLS_CERT_OUT_PATH"])
@@ -287,12 +293,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| format!("failed to build enclave cert resolver: {e}"))?,
             );
             let acceptor = build_mx_tls_acceptor_with_resolver(resolver.clone())?;
+            let resolver_for_split = Arc::clone(&resolver);
+            let split_cert_src: mta_inbound::phoenix_bridge::SplitMxCertSource =
+                Arc::new(move || resolver_for_split.active_certified_key());
             (
                 acceptor,
                 mat.spki_sha256_hex,
                 mat.enclave_generated,
                 Some(mat.csr_pem),
                 Some(resolver),
+                split_cert_src,
             )
         } else {
             let cert_path = env::var("ELEKTRINE_TLS_CERT")
@@ -306,12 +316,21 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                     .collect::<Result<Vec<_>, _>>()?;
             let key_bytes = Zeroizing::new(fs::read(&key_path)?);
             let priv_key = PrivateKeyDer::from_pem_slice(&key_bytes)?;
+            let priv_key_for_split = PrivateKeyDer::from_pem_slice(&key_bytes)?;
+            let signing_key =
+                rustls::crypto::ring::sign::any_supported_type(&priv_key_for_split)?;
+            let static_certified = Arc::new(rustls::sign::CertifiedKey::new(
+                certs.clone(),
+                signing_key,
+            ));
+            let split_cert_src: mta_inbound::phoenix_bridge::SplitMxCertSource =
+                Arc::new(move || Arc::clone(&static_certified));
             let spki = certs
                 .first()
                 .and_then(|leaf| extract_der_spki_sha256_hex(leaf.as_ref()).ok())
                 .unwrap_or_default();
             let acceptor = build_mx_tls_acceptor(certs, priv_key)?;
-            (acceptor, spki, false, None, None)
+            (acceptor, spki, false, None, None, split_cert_src)
         };
 
     let resolved_phoenix_url = first_non_empty_env(&["PHOENIX_BASE_URL"]).or_else(|| {
@@ -330,6 +349,24 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         first_non_empty_env(&["PHOENIX_API_KEY", "MTA_INBOUND_API_KEY", "MTA_API_KEY"])
             .ok_or("PHOENIX_API_KEY / MTA_API_KEY must be set when PHOENIX_BASE_URL is enabled")?;
 
+    let split_mx_env = mta_inbound::split_mx::SplitMxConfig::from_env();
+    let attested_tls_spki = split_mx_env
+        .as_ref()
+        .filter(|cfg| cfg.role == mta_inbound::split_mx::SplitMxRole::Primary)
+        .and_then(|cfg| {
+            cfg.threshold_tls
+                .as_ref()
+                .and_then(|id| id.spki_sha256_hex().ok())
+        })
+        .unwrap_or_else(|| tls_spki_sha256.clone());
+    let attested_tls_enclave_generated = tls_key_enclave_generated
+        || split_mx_env
+            .as_ref()
+            .is_some_and(|cfg| {
+                cfg.role == mta_inbound::split_mx::SplitMxRole::Primary
+                    && cfg.threshold_tls.is_some()
+            });
+
     let mx_role = first_non_empty_env(&["ELEKTRINE_MX_ROLE"]).unwrap_or_default();
     let mx_country = first_non_empty_env(&["ELEKTRINE_MX_COUNTRY"]);
     let attestation_identity = Arc::new(
@@ -339,7 +376,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             mx_country,
             cfg!(target_os = "linux"),
         )?
-        .with_tls_identity(tls_spki_sha256.clone(), tls_key_enclave_generated),
+        .with_tls_identity(attested_tls_spki, attested_tls_enclave_generated),
     );
     let outbound_http_url = first_non_empty_env(&["ELEKTRINE_OUTBOUND_HTTP_URL"]);
     let outbound_api_key = first_non_empty_env(&[
@@ -378,6 +415,21 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
     let bayes_model_for_api = builtin_filter.as_ref().map(|f| f.bayes());
 
+    if let Some(bayes_for_flush) = bayes_model_for_api.clone() {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let model = Arc::clone(&bayes_for_flush);
+                let res = tokio::task::spawn_blocking(move || model.flush_if_dirty()).await;
+                if let Ok(Err(err)) = res {
+                    eprintln!("WARN: periodic sealed bayes flush failed: {err}");
+                }
+            }
+        });
+    }
+
     let mut cfg = PhoenixBridgeConfig::new(
         mx_hostname.clone(),
         phoenix_url,
@@ -390,6 +442,22 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     .with_attestation_identity(Arc::clone(&attestation_identity));
     if let Some(filter) = builtin_filter {
         cfg = cfg.with_builtin_filter(filter);
+    }
+    if let Some(ref split_cfg) = split_mx_env
+        && split_cfg.role == mta_inbound::split_mx::SplitMxRole::Primary
+    {
+        let cert_mode = if split_cfg.active_threshold_cert_bundle().is_some() {
+            "2-of-2 threshold CertVerify (cert loaded)"
+        } else if split_cfg.threshold_tls.is_some() {
+            "2-of-2 threshold CertVerify (awaiting ACME cert)"
+        } else {
+            "local enclave cert"
+        };
+        eprintln!(
+            "mta-inbound: Split-MX 2PC-TLS primary enabled (peer {}, {cert_mode})",
+            split_cfg.peer_addr
+        );
+        cfg = cfg.with_split_mx(split_cfg.clone(), split_mx_cert_source);
     }
     let bridge_cfg = Arc::new(cfg);
 
@@ -428,6 +496,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             tls_key_enclave_generated,
             tls_csr_pem,
             cert_resolver,
+            split_mx_config: split_mx_env.clone(),
             bayes: bayes_model_for_api,
         });
         tokio::spawn(async move {
@@ -466,6 +535,31 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 serve_phoenix_smtp_listener(l465, tls_465, ListenerMode::ImplicitTls465, cfg_465)
                     .await;
         });
+    }
+
+    if let Some(split_cfg) = split_mx_env {
+        if split_cfg.role == mta_inbound::split_mx::SplitMxRole::Secondary
+            && let Some(ref listen_addr) = split_cfg.listen_addr
+        {
+            let split_listener = TcpListener::bind(listen_addr)
+                .await
+                .map_err(|e| format!("failed to bind SPLIT_MX_LISTEN_ADDR {listen_addr}: {e}"))?;
+            let peer_srv = Arc::new(mta_inbound::split_mx::SplitMxPeerServer::new_with_threshold_tls(
+                split_cfg.hmac_key.to_vec(),
+                split_cfg.threshold_tls.clone(),
+            ));
+            let cert_mode = if split_cfg.threshold_tls.is_some() {
+                "2-of-2 threshold CertVerify"
+            } else {
+                "data-plane only"
+            };
+            eprintln!(
+                "mta-inbound: Split-MX 2PC secondary peer listening on {listen_addr} ({cert_mode})"
+            );
+            tokio::spawn(async move {
+                let _ = peer_srv.serve(split_listener).await;
+            });
+        }
     }
 
     serve_phoenix_smtp_listener(

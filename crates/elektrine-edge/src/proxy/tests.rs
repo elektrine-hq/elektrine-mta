@@ -2063,6 +2063,47 @@ fn authenticated_origin_pull_signs_header_and_strips_spoofed_client_header() {
     assert!(head.contains(&format!("X-Elektrine-Origin-Auth: {auth_val}\r\n")));
 }
 
+#[test]
+fn split_edge_headers_are_always_stripped_and_signed() {
+    let split_auth = sign_split_edge_auth_header(
+        "customer-origin-secret",
+        "ca-edge-01",
+        "POST",
+        "edge1.customer.test",
+        "/api/split-xor/v1/exchange",
+        1_700_000_000,
+    );
+    assert!(split_auth.starts_with("v1=1700000000."));
+    assert_eq!(split_auth.len(), "v1=1700000000.".len() + 64);
+
+    let headers = vec![
+        ("X-Elektrine-Split-Edge".to_string(), "spoofed-edge".to_string()),
+        ("X-Elektrine-Split-Edge-Auth".to_string(), "v1=1.forged".to_string()),
+        ("Accept".to_string(), "application/json".to_string()),
+    ];
+    let rewrites = vec![
+        (EDGE_SPLIT_TAG_HEADER.to_string(), "ca-edge-01".to_string()),
+        (EDGE_SPLIT_TAG_AUTH_HEADER.to_string(), split_auth.clone()),
+    ];
+    let head = build_upstream_request_head(
+        "POST",
+        "/api/split-xor/v1/exchange",
+        "edge1.customer.test",
+        &headers,
+        &rewrites,
+        false,
+        true,
+        false,
+        false,
+        None,
+        None,
+    );
+    assert!(!head.contains("spoofed-edge"));
+    assert!(!head.contains("forged"));
+    assert!(head.contains("x-elektrine-split-edge: ca-edge-01\r\n"));
+    assert!(head.contains(&format!("x-elektrine-split-edge-auth: {split_auth}\r\n")));
+}
+
 #[tokio::test]
 async fn failover_to_backup_origin_on_connect_error_and_503_and_emits_alt_svc() {
     // Guaranteed closed port for primary.

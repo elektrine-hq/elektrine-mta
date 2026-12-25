@@ -24,6 +24,8 @@ pub(super) fn scrub_upstream_request_headers(
             || lower == "x-forwarded-proto"
             || lower == "x-elektrine-edge-proxy"
             || lower == "x-elektrine-origin-auth"
+            || lower == EDGE_SPLIT_TAG_HEADER
+            || lower == EDGE_SPLIT_TAG_AUTH_HEADER
             || UNTRUSTED_ROUTING_HEADERS.contains(&lower.as_str())
             || conn_nominated.iter().any(|h| h == &lower)
             || request_rewrites.iter().any(|(rk, _)| rk == &lower)
@@ -361,8 +363,8 @@ pub(super) fn buf_contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> 
         .any(|w| w.iter().zip(needle_lower).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
-pub(super) async fn read_http_head(
-    stream: &mut TcpStream,
+pub(super) async fn read_http_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
     max_bytes: usize,
     read_timeout: Duration,
 ) -> Result<(ParsedHttpHead, Vec<u8>), ()> {
@@ -458,8 +460,8 @@ pub(super) async fn read_upstream_response_head(
     }
 }
 
-pub(super) async fn read_bounded_body(
-    stream: &mut TcpStream,
+pub(super) async fn read_bounded_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
     headers: &[(String, String)],
     leftover: Vec<u8>,
     max_bytes: usize,
@@ -546,8 +548,8 @@ pub(super) fn default_reason(status: u16) -> &'static str {
     }
 }
 
-pub(super) async fn write_http_response(
-    stream: &mut TcpStream,
+pub(super) async fn write_http_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -562,8 +564,8 @@ pub(super) async fn write_http_response(
     stream.flush().await.map_err(|_| ())
 }
 
-pub(super) async fn write_ohttp_cors_response(
-    stream: &mut TcpStream,
+pub(super) async fn write_ohttp_cors_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     content_type: &str,
     body: &[u8],
@@ -579,8 +581,8 @@ pub(super) async fn write_ohttp_cors_response(
     stream.flush().await.map_err(|_| ())
 }
 
-pub(super) async fn write_ohttp_preflight_response(
-    stream: &mut TcpStream,
+pub(super) async fn write_ohttp_preflight_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     allow_methods: &str,
 ) -> Result<(), ()> {
     let head = format!(

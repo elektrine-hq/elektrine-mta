@@ -7,8 +7,8 @@ use super::*;
 /// forwards the opaque encapsulated request bytes to `state.ohttp_gateway_url`
 /// over HTTPS (`state.tls_connector`), and returns the gateway's opaque
 /// `message/ohttp-res` bytes verbatim with CORS headers.
-pub(super) async fn handle_ohttp_relay_connection(
-    stream: &mut TcpStream,
+pub(super) async fn handle_ohttp_relay_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     state: &EdgeProxyState,
     head: &ParsedHttpHead,
     leftover: Vec<u8>,
@@ -246,6 +246,7 @@ pub(super) async fn handle_ohttp_request(
                                         host,
                                         port,
                                         host,
+                                        None,
                                         "POST",
                                         peer_path,
                                         peer_host,
@@ -530,6 +531,7 @@ pub(super) async fn handle_ohttp_request(
                     host,
                     port,
                     sni_host,
+                    origin.origin_tls_spki_sha256.as_deref(),
                     &inner.method,
                     &inner.path,
                     forward_host,
@@ -677,6 +679,7 @@ pub(super) async fn dial_public_and_forward_bhttp(
     host: &str,
     port: u16,
     sni_host: &str,
+    expected_spki_sha256: Option<&str>,
     method: &str,
     path: &str,
     authority: &str,
@@ -686,7 +689,16 @@ pub(super) async fn dial_public_and_forward_bhttp(
     if !is_safe_http1_request_line_parts(method, path, authority) {
         return Err(EdgeProxyError);
     }
-    let mut upstream = connect_public_upstream(state, tls, scheme, host, port, sni_host, None).await?;
+    let mut upstream = connect_public_upstream(
+        state,
+        tls,
+        scheme,
+        host,
+        port,
+        sni_host,
+        expected_spki_sha256,
+    )
+    .await?;
     let mut req_bytes =
         format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
     for (k, v) in headers {

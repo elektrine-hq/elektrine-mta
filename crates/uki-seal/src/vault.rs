@@ -25,9 +25,14 @@ pub const BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT: u8 = 1;
 /// ACME certificates and sealed NVMe app state survive UKI upgrades without
 /// letting an unbootstrapped image decrypt the vault.
 pub const BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP: u8 = 2;
+/// Binding mode 3: `VCEK(GUEST_POLICY | MEASUREMENT | TCB_VERSION)` (Half 1 from AMD PSP)
+/// mixed via keyed BLAKE3 with a 32-byte `monarch_half` (Half 2 held strictly in Monarch
+/// locked RAM and released only upon an operator-signed Boot Ticket + pinned CHIP_ID).
+pub const BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF: u8 = 3;
 pub const MIN_WRAP_SECRET_BYTES: usize = 16;
 const MAX_WRAP_ENV_FILE_BYTES: u64 = 512 * 1024;
 const UPGRADE_WRAP_KDF_CONTEXT: &[u8] = b"elektrine-uki-seal-v2:upgrade-wrap-key\0";
+const MONARCH_SPLIT_KDF_CONTEXT: &[u8] = b"elektrine-uki-seal-v3:monarch-split-key\0";
 /// Header flag byte (`header[11]`) indicating that the `ELKRAW01` monotonic
 /// slot sequence number is cryptographically bound into both the AEAD AAD
 /// (`header || "ELKSEQ01" || seq_le64`) and the authenticated `VaultPayload`.
@@ -279,6 +284,75 @@ pub fn derive_wrapped_hardware_sealing_key(
     })
 }
 
+/// Cryptographically combines AMD SEV-SNP Half 1 (`hw.key`, bound to VCEK + policy +
+/// measurement + TCB) with Monarch locked-RAM Half 2 (`monarch_half`, 32 bytes) via
+/// keyed BLAKE3 so an offline attacker or cold-boot interposer cannot decrypt `ELKRAW01`
+/// without Monarch authorizing the boot.
+pub fn derive_monarch_split_hardware_sealing_key(
+    hw: &HardwareSealingKey,
+    monarch_half: &[u8; 32],
+) -> Result<HardwareSealingKey, String> {
+    if monarch_half.iter().all(|&b| b == 0) {
+        return Err("refusing all-zero Monarch unseal half".to_string());
+    }
+    let mut hasher = blake3::Hasher::new_keyed(&hw.key);
+    hasher.update(MONARCH_SPLIT_KDF_CONTEXT);
+    hasher.update(monarch_half);
+    let out = hasher.finalize();
+    Ok(HardwareSealingKey {
+        key: Zeroizing::new(*out.as_bytes()),
+        measurement: hw.measurement,
+    })
+}
+
+/// Loads a 32-byte Monarch unseal half from a regular non-symlink file (accepts
+/// either 32 raw bytes or 64 ASCII hex characters).
+pub fn load_monarch_unseal_half_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat Monarch half file {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular or symlink Monarch half file {}",
+            path.display()
+        ));
+    }
+    if meta.len() > 256 {
+        return Err(format!(
+            "Monarch half file {} is unexpectedly large ({} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let raw = Zeroizing::new(
+        fs::read(path)
+            .map_err(|e| format!("failed to read Monarch half file {}: {e}", path.display()))?,
+    );
+    let mut out = Zeroizing::new([0u8; 32]);
+    if raw.len() == 32 {
+        out.copy_from_slice(&raw);
+    } else {
+        let trimmed = std::str::from_utf8(&raw)
+            .map_err(|_| "Monarch half file must be 32 raw bytes or 64 hex chars".to_string())?
+            .trim();
+        let decoded = Zeroizing::new(
+            data_encoding::HEXLOWER_PERMISSIVE
+                .decode(trimmed.as_bytes())
+                .map_err(|_| "invalid hex in Monarch half file".to_string())?,
+        );
+        if decoded.len() != 32 {
+            return Err(format!(
+                "Monarch half must be 32 bytes (got {} bytes)",
+                decoded.len()
+            ));
+        }
+        out.copy_from_slice(&decoded);
+    }
+    if out.iter().all(|&b| b == 0) {
+        return Err("refusing all-zero Monarch unseal half".to_string());
+    }
+    Ok(out)
+}
+
 /// Loads the domain-specific per-host upgrade-wrap secret directly from a
 /// sealed runtime env file (`EDGE_CADDY_CACHE_WRAP_KEY` for `caddy-cache`,
 /// `NODE_APPS_STATE_WRAP_KEY` for `node-apps-state`,
@@ -443,7 +517,8 @@ pub fn encrypt_payload_with_key_domain_seq_and_binding(
     binding_mode: u8,
 ) -> Result<Vec<u8>, String> {
     match binding_mode {
-        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT => {}
+        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT
+        | BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF => {}
         BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP => {
             if !domain.allows_upgrade_wrap_binding() {
                 return Err(format!(
@@ -587,7 +662,8 @@ pub fn decrypt_payload_with_key_domain_seq_and_binding(
     expected_binding_mode: u8,
 ) -> Result<VaultPayload, String> {
     match expected_binding_mode {
-        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT => {}
+        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT
+        | BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF => {}
         BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP => {
             if !expected_domain.allows_upgrade_wrap_binding() {
                 return Err(format!(
@@ -1758,5 +1834,77 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monarch_split_binding_requires_exact_half2_and_rejects_wrong_or_missing() {
+        let base_hw = HardwareSealingKey {
+            key: Zeroizing::new([0x11u8; 32]),
+            measurement: [0x22u8; 48],
+        };
+        let half2 = [0x42u8; 32];
+        let wrong_half2 = [0x43u8; 32];
+        let split_hw = derive_monarch_split_hardware_sealing_key(&base_hw, &half2).unwrap();
+        let wrong_split_hw =
+            derive_monarch_split_hardware_sealing_key(&base_hw, &wrong_half2).unwrap();
+        assert!(derive_monarch_split_hardware_sealing_key(&base_hw, &[0u8; 32]).is_err());
+
+        let payload = VaultPayload {
+            version: 1,
+            files: vec![VaultFile {
+                path: "etc/elektrine-edge/env".to_string(),
+                mode: 0o600,
+                data_b64: BASE64.encode(b"EDGE_SITE_NAME=nl-edge-01\n"),
+            }],
+            raw_seq: Some(1),
+        };
+        let sealed = encrypt_payload_with_key_domain_seq_and_binding(
+            &payload,
+            &split_hw,
+            VaultDomain::Secrets,
+            Some(1),
+            BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF,
+        )
+        .unwrap();
+
+        assert_eq!(
+            peek_vault_binding_mode(&sealed).unwrap(),
+            BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF
+        );
+        // Unsealing without Half 2 or with wrong Half 2 fails closed.
+        assert!(
+            decrypt_payload_with_key_domain_seq_and_binding(
+                &sealed,
+                &base_hw,
+                VaultDomain::Secrets,
+                Some(1),
+                true,
+                BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT,
+            )
+            .is_err()
+        );
+        assert!(
+            decrypt_payload_with_key_domain_seq_and_binding(
+                &sealed,
+                &wrong_split_hw,
+                VaultDomain::Secrets,
+                Some(1),
+                true,
+                BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF,
+            )
+            .is_err()
+        );
+        // Exact Half 1 + Half 2 unseals cleanly.
+        let opened = decrypt_payload_with_key_domain_seq_and_binding(
+            &sealed,
+            &split_hw,
+            VaultDomain::Secrets,
+            Some(1),
+            true,
+            BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF,
+        )
+        .unwrap();
+        assert_eq!(opened.files.len(), 1);
+        assert_eq!(opened.files[0].path, "etc/elektrine-edge/env");
     }
 }

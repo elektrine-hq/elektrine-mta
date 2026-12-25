@@ -1,0 +1,1744 @@
+//! Constant-round (2-RTT) Free-XOR + Half-Gates Yao Garbled Circuits
+//! (Zahur-Rosulek-Evans Eurocrypt 2015, fixed-key AES-128 CCR hash per
+//! Guo-Katz-Wang-Yu IEEE S&P 2020) for Split-MX 2PC-TLS 1.3.
+//!
+//! Replaces depth-bound GMW circuits (~13,200 RTTs for TLS 1.3 HKDF SHA-256)
+//! with 1-RTT garbled circuits (~18 MB total across handshake + app secrets,
+//! ~1-2s end-to-end over cross-continent WireGuard).
+//!
+//! Security model:
+//! - Garbler (`PartyId::B`, `mx-2`) generates a fresh random global offset
+//!   `Delta` (`Delta[0] & 1 == 1`) per circuit evaluation, never transmits
+//!   `Delta` or its own raw input shares, and masks every secret-shared output
+//!   with fresh random `out_mask_b` inside the circuit so Evaluator (`PartyId::A`,
+//!   `mx-1`) only learns `out ^ out_mask_b`.
+//! - Evaluator (`PartyId::A`, `mx-1`) obtains its input wire labels via
+//!   128-bit 1-out-of-2 IKNP OT (`split_mx_ot.rs`) and evaluates the garbled
+//!   table locally with hardware AES-NI / ARMv8 AES.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use aes_gcm::aes::Aes128;
+use aes_gcm::aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::split_mx_gmw::{SHA256_IV, build_tls13_hkdf_expand_payload};
+use crate::split_mx_ot::{Fe25519, IknpReceiverBatch, IknpSenderBatch};
+use crate::{CoreError, fill_random};
+
+/// Domain-separated fixed public AES-128 key for the circular correlation-robust
+/// Half-Gates hash `H(x, tweak) = AES_K(sigma(x) ^ tweak) ^ sigma(x)`.
+const GC_FIXED_AES_KEY: [u8; 16] = [
+    0x6b, 0x3f, 0x91, 0x44, 0xc8, 0x12, 0x7e, 0xa5,
+    0x20, 0xd4, 0x59, 0x8b, 0xe1, 0x07, 0x3c, 0xf6,
+];
+
+/// Wire label: 128-bit `[u8; 16]`.
+/// - For `Garbler`, holds the zero-label `W0` (`W1 = W0 ^ Delta`).
+/// - For `Evaluator`, holds the active label `W = W0 ^ (val * Delta)`.
+pub type Wire = [u8; 16];
+
+#[inline(always)]
+fn xor16(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let a0 = u64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+    let a1 = u64::from_le_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]);
+    let b0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let b1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    out[0..8].copy_from_slice(&(a0 ^ b0).to_le_bytes());
+    out[8..16].copy_from_slice(&(a1 ^ b1).to_le_bytes());
+    out
+}
+
+/// Linear orthomorphism `sigma(x_L, x_R) = (x_R, x_L ^ x_R)` per Guo-Katz-Wang-Yu 2020.
+#[inline(always)]
+fn sigma16(x: [u8; 16]) -> [u8; 16] {
+    let lo = u64::from_le_bytes([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]);
+    let hi = u64::from_le_bytes([x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15]]);
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&hi.to_le_bytes());
+    out[8..16].copy_from_slice(&(lo ^ hi).to_le_bytes());
+    out
+}
+
+/// Circular correlation-robust hash `H(x, tweak) = AES_K(sigma(x) ^ tweak) ^ sigma(x)`.
+#[inline(always)]
+fn ccr_hash(cipher: &Aes128, x: [u8; 16], tweak: u64) -> [u8; 16] {
+    let s = sigma16(x);
+    let mut blk = s;
+    let tb = tweak.to_le_bytes();
+    for i in 0..8 {
+        blk[i] ^= tb[i];
+    }
+    let mut arr = Array::from(blk);
+    cipher.encrypt_block(&mut arr);
+    let enc: [u8; 16] = arr.into();
+    xor16(enc, s)
+}
+
+#[inline(always)]
+fn select16(cond: u8, val: [u8; 16]) -> [u8; 16] {
+    let mask = 0u8.wrapping_sub(cond & 1);
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = val[i] & mask;
+    }
+    out
+}
+
+/// Trait implemented identically by `HalfGatesGarbler` and `HalfGatesEvaluator`,
+/// ensuring zero gate-order divergence between parties.
+pub trait GcBackend {
+    fn const_zero(&self) -> Wire;
+    fn const_one(&self) -> Wire;
+    fn xor(&mut self, a: Wire, b: Wire) -> Wire;
+    fn not(&mut self, a: Wire) -> Wire;
+    fn and(&mut self, a: Wire, b: Wire) -> Result<Wire, CoreError>;
+
+    #[inline(always)]
+    fn const_bit(&self, bit: u8) -> Wire {
+        if (bit & 1) != 0 {
+            self.const_one()
+        } else {
+            self.const_zero()
+        }
+    }
+}
+
+/// Garbler state (`PartyId::B`, `mx-2`).
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct HalfGatesGarbler {
+    #[zeroize(skip)]
+    cipher: Aes128,
+    delta: [u8; 16],
+    gate_id: u64,
+    #[zeroize(skip)]
+    table: Vec<u8>,
+}
+
+impl HalfGatesGarbler {
+    pub fn new(estimated_and_gates: usize) -> Result<Self, CoreError> {
+        let mut delta = [0u8; 16];
+        fill_random(&mut delta)?;
+        delta[0] |= 1; // point-and-permute LSB = 1
+        let cipher = Aes128::new_from_slice(&GC_FIXED_AES_KEY)
+            .map_err(|_| CoreError::FrostError("invalid GC AES key"))?;
+        Ok(Self {
+            cipher,
+            delta,
+            gate_id: 0,
+            table: Vec::with_capacity(estimated_and_gates * 32),
+        })
+    }
+
+    /// Allocates `n_bits` fresh random zero-labels `W0[0..n_bits]`.
+    pub fn alloc_input_zeros(&self, n_bits: usize) -> Result<Vec<Wire>, CoreError> {
+        let mut raw = Zeroizing::new(vec![0u8; n_bits * 16]);
+        fill_random(&mut raw)?;
+        let mut out = Vec::with_capacity(n_bits);
+        for chunk in raw.chunks_exact(16) {
+            let mut w = [0u8; 16];
+            w.copy_from_slice(chunk);
+            out.push(w);
+        }
+        Ok(out)
+    }
+
+    /// Encodes Garbler's own input bits as active labels `W0 ^ (bit * Delta)` to send to Evaluator.
+    pub fn encode_garbler_bits(&self, zeros: &[Wire], bits_lsb: &[u8]) -> Result<Vec<u8>, CoreError> {
+        if bits_lsb.len() * 8 < zeros.len() {
+            return Err(CoreError::FrostError("GC garbler input buffer too short"));
+        }
+        let mut out = Vec::with_capacity(zeros.len() * 16);
+        for (i, &w0) in zeros.iter().enumerate() {
+            let bit = (bits_lsb[i / 8] >> (i % 8)) & 1;
+            let active = xor16(w0, select16(bit, self.delta));
+            out.extend_from_slice(&active);
+        }
+        Ok(out)
+    }
+
+    /// Masks Evaluator's input label pairs `(W0, W0 ^ Delta)` with 1-out-of-2 IKNP OT pads.
+    /// Produces `32 * zeros.len()` bytes: for each bit `i`, `(W0 ^ pad0, W1 ^ pad1)`.
+    pub fn mask_eval_inputs_with_ot(
+        &self,
+        zeros: &[Wire],
+        ot_batch: &IknpSenderBatch,
+    ) -> Result<Vec<u8>, CoreError> {
+        if ot_batch.rows_q.len() < zeros.len() {
+            return Err(CoreError::FrostError("GC OT sender batch too short"));
+        }
+        let mut out = Vec::with_capacity(zeros.len() * 32);
+        for (i, &w0) in zeros.iter().enumerate() {
+            let w1 = xor16(w0, self.delta);
+            let (pad0, pad1) = ot_batch.hash_pair_16(i);
+            out.extend_from_slice(&xor16(w0, pad0));
+            out.extend_from_slice(&xor16(w1, pad1));
+        }
+        Ok(out)
+    }
+
+    /// Packs 1-bit output decoding info (`W0[0] & 1` LSB-first) for Evaluator.
+    pub fn encode_output_decoding(outputs: &[Wire]) -> Vec<u8> {
+        let mut dec = vec![0u8; outputs.len().div_ceil(8)];
+        for (i, w0) in outputs.iter().enumerate() {
+            if (w0[0] & 1) != 0 {
+                dec[i / 8] |= 1u8 << (i % 8);
+            }
+        }
+        dec
+    }
+
+    pub fn take_table(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.table)
+    }
+
+    pub fn and_gate_count(&self) -> u64 {
+        self.gate_id
+    }
+}
+
+impl GcBackend for HalfGatesGarbler {
+    #[inline(always)]
+    fn const_zero(&self) -> Wire {
+        [0u8; 16]
+    }
+
+    #[inline(always)]
+    fn const_one(&self) -> Wire {
+        self.delta
+    }
+
+    #[inline(always)]
+    fn xor(&mut self, a: Wire, b: Wire) -> Wire {
+        xor16(a, b)
+    }
+
+    #[inline(always)]
+    fn not(&mut self, a: Wire) -> Wire {
+        xor16(a, self.delta)
+    }
+
+    #[inline(always)]
+    fn and(&mut self, a0: Wire, b0: Wire) -> Result<Wire, CoreError> {
+        let g = self.gate_id;
+        self.gate_id = self
+            .gate_id
+            .checked_add(1)
+            .ok_or(CoreError::FrostError("GC gate counter overflow"))?;
+        let t_g_tweak = g << 1;
+        let t_e_tweak = t_g_tweak | 1;
+
+        let pa = a0[0] & 1;
+        let pb = b0[0] & 1;
+
+        let ha0 = ccr_hash(&self.cipher, a0, t_g_tweak);
+        let ha1 = ccr_hash(&self.cipher, xor16(a0, self.delta), t_g_tweak);
+        let tg = xor16(xor16(ha0, ha1), select16(pb, self.delta));
+        let wg0 = xor16(ha0, select16(pa, tg));
+
+        let hb0 = ccr_hash(&self.cipher, b0, t_e_tweak);
+        let hb1 = ccr_hash(&self.cipher, xor16(b0, self.delta), t_e_tweak);
+        let te = xor16(xor16(hb0, hb1), a0);
+        let we0 = xor16(hb0, select16(pb, xor16(te, a0)));
+
+        self.table.extend_from_slice(&tg);
+        self.table.extend_from_slice(&te);
+        Ok(xor16(wg0, we0))
+    }
+}
+
+/// Evaluator state (`PartyId::A`, `mx-1`).
+pub struct HalfGatesEvaluator<'a> {
+    cipher: Aes128,
+    gate_id: u64,
+    table: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> HalfGatesEvaluator<'a> {
+    pub fn new(table: &'a [u8]) -> Result<Self, CoreError> {
+        let cipher = Aes128::new_from_slice(&GC_FIXED_AES_KEY)
+            .map_err(|_| CoreError::FrostError("invalid GC AES key"))?;
+        Ok(Self {
+            cipher,
+            gate_id: 0,
+            table,
+            offset: 0,
+        })
+    }
+
+    pub fn parse_garbler_labels(raw: &[u8], n_bits: usize) -> Result<Vec<Wire>, CoreError> {
+        if raw.len() != n_bits * 16 {
+            return Err(CoreError::FrostError("GC garbler label length mismatch"));
+        }
+        let mut out = Vec::with_capacity(n_bits);
+        for chunk in raw.chunks_exact(16) {
+            let mut w = [0u8; 16];
+            w.copy_from_slice(chunk);
+            out.push(w);
+        }
+        Ok(out)
+    }
+
+    pub fn unmask_eval_inputs_with_ot(
+        masked_pairs: &[u8],
+        choice_bits_lsb: &[u8],
+        n_bits: usize,
+        ot_batch: &IknpReceiverBatch,
+    ) -> Result<Vec<Wire>, CoreError> {
+        if masked_pairs.len() != n_bits * 32 {
+            return Err(CoreError::FrostError("GC OT masked pairs length mismatch"));
+        }
+        if choice_bits_lsb.len() * 8 < n_bits || ot_batch.rows_t.len() < n_bits {
+            return Err(CoreError::FrostError("GC OT receiver batch too short"));
+        }
+        let mut out = Vec::with_capacity(n_bits);
+        for i in 0..n_bits {
+            let c = (choice_bits_lsb[i / 8] >> (i % 8)) & 1;
+            let pair_off = i * 32 + (c as usize) * 16;
+            let mut ct = [0u8; 16];
+            ct.copy_from_slice(&masked_pairs[pair_off..pair_off + 16]);
+            let pad = ot_batch.hash_chosen_16(i);
+            out.push(xor16(ct, pad));
+        }
+        Ok(out)
+    }
+
+    pub fn decode_outputs(outputs: &[Wire], decoding_bits: &[u8]) -> Result<Vec<u8>, CoreError> {
+        let expected_bytes = outputs.len().div_ceil(8);
+        if decoding_bits.len() != expected_bytes {
+            return Err(CoreError::FrostError("GC output decoding length mismatch"));
+        }
+        let mut out = vec![0u8; expected_bytes];
+        for (i, w) in outputs.iter().enumerate() {
+            let d = (decoding_bits[i / 8] >> (i % 8)) & 1;
+            let val = (w[0] & 1) ^ d;
+            if val != 0 {
+                out[i / 8] |= 1u8 << (i % 8);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn verify_consumed(&self) -> Result<(), CoreError> {
+        if self.offset != self.table.len() {
+            return Err(CoreError::FrostError("GC garbled table trailing bytes"));
+        }
+        Ok(())
+    }
+}
+
+impl<'a> GcBackend for HalfGatesEvaluator<'a> {
+    #[inline(always)]
+    fn const_zero(&self) -> Wire {
+        [0u8; 16]
+    }
+
+    #[inline(always)]
+    fn const_one(&self) -> Wire {
+        [0u8; 16]
+    }
+
+    #[inline(always)]
+    fn xor(&mut self, a: Wire, b: Wire) -> Wire {
+        xor16(a, b)
+    }
+
+    #[inline(always)]
+    fn not(&mut self, a: Wire) -> Wire {
+        a
+    }
+
+    #[inline(always)]
+    fn and(&mut self, a: Wire, b: Wire) -> Result<Wire, CoreError> {
+        if self.offset + 32 > self.table.len() {
+            return Err(CoreError::FrostError("GC garbled table truncated"));
+        }
+        let mut tg = [0u8; 16];
+        let mut te = [0u8; 16];
+        tg.copy_from_slice(&self.table[self.offset..self.offset + 16]);
+        te.copy_from_slice(&self.table[self.offset + 16..self.offset + 32]);
+        self.offset += 32;
+
+        let g = self.gate_id;
+        self.gate_id = self
+            .gate_id
+            .checked_add(1)
+            .ok_or(CoreError::FrostError("GC gate counter overflow"))?;
+        let t_g_tweak = g << 1;
+        let t_e_tweak = t_g_tweak | 1;
+
+        let sa = a[0] & 1;
+        let sb = b[0] & 1;
+
+        let wg = xor16(ccr_hash(&self.cipher, a, t_g_tweak), select16(sa, tg));
+        let we = xor16(
+            ccr_hash(&self.cipher, b, t_e_tweak),
+            select16(sb, xor16(te, a)),
+        );
+        Ok(xor16(wg, we))
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Bit/Byte/Word Wire Helpers (LSB-first within each byte and within each u32)
+// ----------------------------------------------------------------------------
+
+fn const_byte_wires<B: GcBackend>(b: &B, val: u8) -> [Wire; 8] {
+    let mut w = [[0u8; 16]; 8];
+    for i in 0..8 {
+        w[i] = b.const_bit((val >> i) & 1);
+    }
+    w
+}
+
+fn const_u32_wires<B: GcBackend>(b: &B, val: u32) -> [Wire; 32] {
+    let mut w = [[0u8; 16]; 32];
+    for i in 0..32 {
+        w[i] = b.const_bit(((val >> i) & 1) as u8);
+    }
+    w
+}
+
+/// Converts 4 bytes (big-endian byte order, each byte LSB-first) into one 32-bit word (LSB-first).
+fn be_bytes_to_u32_wires(bytes: &[[Wire; 8]; 4]) -> [Wire; 32] {
+    let mut w = [[0u8; 16]; 32];
+    // bytes[3] is bits 0..8, bytes[2] is 8..16, bytes[1] is 16..24, bytes[0] is 24..32
+    for bi in 0..4 {
+        let src = &bytes[3 - bi];
+        for bit in 0..8 {
+            w[bi * 8 + bit] = src[bit];
+        }
+    }
+    w
+}
+
+/// Converts one 32-bit word (LSB-first) into 4 bytes (big-endian byte order, each byte LSB-first).
+fn u32_wires_to_be_bytes(w: &[Wire; 32]) -> [[Wire; 8]; 4] {
+    let mut bytes = [[[0u8; 16]; 8]; 4];
+    for bi in 0..4 {
+        for bit in 0..8 {
+            bytes[3 - bi][bit] = w[bi * 8 + bit];
+        }
+    }
+    bytes
+}
+
+fn slice_to_bytes<const N: usize>(wires: &[Wire]) -> [[Wire; 8]; N] {
+    let mut out = [[[0u8; 16]; 8]; N];
+    for i in 0..N {
+        for bit in 0..8 {
+            out[i][bit] = wires[i * 8 + bit];
+        }
+    }
+    out
+}
+
+fn push_bytes<const N: usize>(dst: &mut Vec<Wire>, bytes: &[[Wire; 8]; N]) {
+    for byte in bytes {
+        dst.extend_from_slice(byte);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Primitive Circuits: Ripple Adder, 3:2 CSA, A2B mod (2^255 - 19)
+// ----------------------------------------------------------------------------
+
+/// 32-bit modular addition `a + b (mod 2^32)`: 31 AND gates.
+fn gc_add32<B: GcBackend>(b: &mut B, x: &[Wire; 32], y: &[Wire; 32]) -> Result<[Wire; 32], CoreError> {
+    let mut out = [[0u8; 16]; 32];
+    out[0] = b.xor(x[0], y[0]);
+    let mut carry = b.and(x[0], y[0])?;
+    for i in 1..31 {
+        let t1 = b.xor(x[i], y[i]);
+        let t2 = b.xor(x[i], carry);
+        out[i] = b.xor(t1, carry);
+        let a = b.and(t1, t2)?;
+        carry = b.xor(a, x[i]);
+    }
+    let t31 = b.xor(x[31], y[31]);
+    out[31] = b.xor(t31, carry);
+    Ok(out)
+}
+
+/// 32-bit 3:2 Carry-Save Adder: `x + y + z == sum + carry (mod 2^32)`: 31 AND gates.
+fn gc_csa32<B: GcBackend>(
+    b: &mut B,
+    x: &[Wire; 32],
+    y: &[Wire; 32],
+    z: &[Wire; 32],
+) -> Result<([Wire; 32], [Wire; 32]), CoreError> {
+    let mut sum = [[0u8; 16]; 32];
+    let mut carry = [[0u8; 16]; 32];
+    carry[0] = b.const_zero();
+    for i in 0..32 {
+        let xy = b.xor(x[i], y[i]);
+        sum[i] = b.xor(xy, z[i]);
+    }
+    for i in 0..31 {
+        let xz = b.xor(x[i], z[i]);
+        let yz = b.xor(y[i], z[i]);
+        let a = b.and(xz, yz)?;
+        carry[i + 1] = b.xor(a, z[i]);
+    }
+    Ok((sum, carry))
+}
+
+/// 256-bit ripple addition `(sum, carry_out)` for `u_a + u_b`.
+fn gc_add256<B: GcBackend>(
+    b: &mut B,
+    x: &[Wire; 256],
+    y: &[Wire; 256],
+    need_cout: bool,
+) -> Result<([Wire; 256], Wire), CoreError> {
+    let mut out = [[0u8; 16]; 256];
+    out[0] = b.xor(x[0], y[0]);
+    let mut carry = b.and(x[0], y[0])?;
+    for i in 1..255 {
+        let t1 = b.xor(x[i], y[i]);
+        let t2 = b.xor(x[i], carry);
+        out[i] = b.xor(t1, carry);
+        let a = b.and(t1, t2)?;
+        carry = b.xor(a, x[i]);
+    }
+    let t255 = b.xor(x[255], y[255]);
+    out[255] = b.xor(t255, carry);
+    let cout = if need_cout {
+        let t2 = b.xor(x[255], carry);
+        let a = b.and(t255, t2)?;
+        b.xor(a, x[255])
+    } else {
+        b.const_zero()
+    };
+    Ok((out, cout))
+}
+
+/// Computes `(u_a + u_b) mod (2^255 - 19)` in little-endian wire order (767 AND gates).
+/// Assumes `0 <= u_a, u_b < p = 2^255 - 19`.
+fn gc_a2b_mod_p25519<B: GcBackend>(
+    b: &mut B,
+    u_a: &[Wire; 256],
+    u_b: &[Wire; 256],
+) -> Result<[Wire; 256], CoreError> {
+    // 2^256 - (2^255 - 19) = 2^255 + 19
+    let mut two256_minus_p = [0u8; 32];
+    two256_minus_p[0] = 19;
+    two256_minus_p[31] = 0x80;
+    let mut c_wires = [[0u8; 16]; 256];
+    for i in 0..256 {
+        c_wires[i] = b.const_bit((two256_minus_p[i / 8] >> (i % 8)) & 1);
+    }
+
+    let (sum, _) = gc_add256(b, u_a, u_b, false)?;
+    let (diff, ge_p) = gc_add256(b, &sum, &c_wires, true)?;
+    let mut out = [[0u8; 16]; 256];
+    for i in 0..256 {
+        let delta = b.xor(sum[i], diff[i]);
+        let sel = b.and(ge_p, delta)?;
+        out[i] = b.xor(sum[i], sel);
+    }
+    Ok(out)
+}
+
+// ----------------------------------------------------------------------------
+// SHA-256 Compression, HMAC-SHA-256, and TLS 1.3 HKDF Circuits
+// ----------------------------------------------------------------------------
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn rotr32(w: &[Wire; 32], r: usize) -> [Wire; 32] {
+    let mut out = [[0u8; 16]; 32];
+    for i in 0..32 {
+        out[i] = w[(i + r) & 31];
+    }
+    out
+}
+
+fn shr32<B: GcBackend>(b: &B, w: &[Wire; 32], s: usize) -> [Wire; 32] {
+    let mut out = [[0u8; 16]; 32];
+    let z = b.const_zero();
+    for i in 0..32 {
+        out[i] = if i + s < 32 { w[i + s] } else { z };
+    }
+    out
+}
+
+fn xor32<B: GcBackend>(b: &mut B, x: &[Wire; 32], y: &[Wire; 32]) -> [Wire; 32] {
+    let mut out = [[0u8; 16]; 32];
+    for i in 0..32 {
+        out[i] = b.xor(x[i], y[i]);
+    }
+    out
+}
+
+fn sha256_sigma0_w<B: GcBackend>(b: &mut B, w: &[Wire; 32]) -> [Wire; 32] {
+    let r7 = rotr32(w, 7);
+    let r18 = rotr32(w, 18);
+    let s3 = shr32(b, w, 3);
+    let t = xor32(b, &r7, &r18);
+    xor32(b, &t, &s3)
+}
+
+fn sha256_sigma1_w<B: GcBackend>(b: &mut B, w: &[Wire; 32]) -> [Wire; 32] {
+    let r17 = rotr32(w, 17);
+    let r19 = rotr32(w, 19);
+    let s10 = shr32(b, w, 10);
+    let t = xor32(b, &r17, &r19);
+    xor32(b, &t, &s10)
+}
+
+fn sha256_big_sigma0<B: GcBackend>(b: &mut B, w: &[Wire; 32]) -> [Wire; 32] {
+    let r2 = rotr32(w, 2);
+    let r13 = rotr32(w, 13);
+    let r22 = rotr32(w, 22);
+    let t = xor32(b, &r2, &r13);
+    xor32(b, &t, &r22)
+}
+
+fn sha256_big_sigma1<B: GcBackend>(b: &mut B, w: &[Wire; 32]) -> [Wire; 32] {
+    let r6 = rotr32(w, 6);
+    let r11 = rotr32(w, 11);
+    let r25 = rotr32(w, 25);
+    let t = xor32(b, &r6, &r11);
+    xor32(b, &t, &r25)
+}
+
+/// Single-block SHA-256 compression (`h_in: [[Wire; 32]; 8]`, `block: [[Wire; 8]; 64]`):
+/// 22,696 AND gates.
+fn gc_sha256_compress<B: GcBackend>(
+    b: &mut B,
+    h_in: &[[Wire; 32]; 8],
+    block: &[[Wire; 8]; 64],
+) -> Result<[[Wire; 32]; 8], CoreError> {
+    let mut w = [[[0u8; 16]; 32]; 64];
+    for t in 0..16 {
+        let four = [
+            block[t * 4],
+            block[t * 4 + 1],
+            block[t * 4 + 2],
+            block[t * 4 + 3],
+        ];
+        w[t] = be_bytes_to_u32_wires(&four);
+    }
+    for t in 16..64 {
+        let s1 = sha256_sigma1_w(b, &w[t - 2]);
+        let s0 = sha256_sigma0_w(b, &w[t - 15]);
+        let (u1, v1) = gc_csa32(b, &s1, &w[t - 7], &s0)?;
+        let (u2, v2) = gc_csa32(b, &u1, &v1, &w[t - 16])?;
+        w[t] = gc_add32(b, &u2, &v2)?;
+    }
+
+    let mut st = *h_in;
+    for i in 0..64 {
+        let s1 = sha256_big_sigma1(b, &st[4]);
+        let s0 = sha256_big_sigma0(b, &st[0]);
+
+        // Ch(e, f, g) = ((f ^ g) & e) ^ g
+        let mut ch = [[0u8; 16]; 32];
+        for bit in 0..32 {
+            let fg = b.xor(st[5][bit], st[6][bit]);
+            let a = b.and(fg, st[4][bit])?;
+            ch[bit] = b.xor(a, st[6][bit]);
+        }
+
+        // Maj(a, b, c) = ((a ^ c) & (b ^ c)) ^ c
+        let mut maj = [[0u8; 16]; 32];
+        for bit in 0..32 {
+            let ac = b.xor(st[0][bit], st[2][bit]);
+            let bc = b.xor(st[1][bit], st[2][bit]);
+            let a = b.and(ac, bc)?;
+            maj[bit] = b.xor(a, st[2][bit]);
+        }
+
+        let ki = const_u32_wires(b, SHA256_K[i]);
+        let (u1, v1) = gc_csa32(b, &st[7], &s1, &ch)?;
+        let (u2, v2) = gc_csa32(b, &u1, &v1, &ki)?;
+        let (u3, v3) = gc_csa32(b, &u2, &v2, &w[i])?;
+        let t1 = gc_add32(b, &u3, &v3)?;
+        let t2 = gc_add32(b, &s0, &maj)?;
+
+        let new_e = gc_add32(b, &st[3], &t1)?;
+        let new_a = gc_add32(b, &t1, &t2)?;
+
+        st[7] = st[6];
+        st[6] = st[5];
+        st[5] = st[4];
+        st[4] = new_e;
+        st[3] = st[2];
+        st[2] = st[1];
+        st[1] = st[0];
+        st[0] = new_a;
+    }
+
+    let mut out = [[[0u8; 16]; 32]; 8];
+    for j in 0..8 {
+        out[j] = gc_add32(b, &h_in[j], &st[j])?;
+    }
+    Ok(out)
+}
+
+fn sha256_state_to_bytes(st: &[[Wire; 32]; 8]) -> [[Wire; 8]; 32] {
+    let mut out = [[[0u8; 16]; 8]; 32];
+    for j in 0..8 {
+        let four = u32_wires_to_be_bytes(&st[j]);
+        for k in 0..4 {
+            out[j * 4 + k] = four[k];
+        }
+    }
+    out
+}
+
+fn const_sha256_iv<B: GcBackend>(b: &B) -> [[Wire; 32]; 8] {
+    let mut out = [[[0u8; 16]; 32]; 8];
+    for j in 0..8 {
+        out[j] = const_u32_wires(b, SHA256_IV[j]);
+    }
+    out
+}
+
+fn const_sha256_state<B: GcBackend>(b: &B, state_bytes: &[u8; 32]) -> [[Wire; 32]; 8] {
+    let mut out = [[[0u8; 16]; 32]; 8];
+    for j in 0..8 {
+        let word = u32::from_be_bytes([
+            state_bytes[j * 4],
+            state_bytes[j * 4 + 1],
+            state_bytes[j * 4 + 2],
+            state_bytes[j * 4 + 3],
+        ]);
+        out[j] = const_u32_wires(b, word);
+    }
+    out
+}
+
+/// Builds the 64-byte padded second block of `HMAC(key32, msg)` where `msg.len() <= 55`.
+/// Total hashed length is `64 + msg.len()` bytes (`(64 + msg.len()) * 8` bits).
+fn build_hmac_second_block_wires<B: GcBackend>(b: &B, msg: &[[Wire; 8]]) -> Result<[[Wire; 8]; 64], CoreError> {
+    if msg.len() > 55 {
+        return Err(CoreError::FrostError("GC HMAC payload exceeds 55 bytes"));
+    }
+    let zero_byte = const_byte_wires(b, 0);
+    let mut blk = [zero_byte; 64];
+    for (i, byte) in msg.iter().enumerate() {
+        blk[i] = *byte;
+    }
+    blk[msg.len()] = const_byte_wires(b, 0x80);
+    let total_bits = ((64 + msg.len()) as u64) * 8;
+    let len_be = total_bits.to_be_bytes();
+    for i in 0..8 {
+        blk[56 + i] = const_byte_wires(b, len_be[i]);
+    }
+    Ok(blk)
+}
+
+/// Precomputes the `(ipad_state, opad_state)` SHA-256 chaining values for a 32-byte secret key.
+fn gc_hmac_key_states<B: GcBackend>(
+    b: &mut B,
+    key: &[[Wire; 8]; 32],
+) -> Result<([[Wire; 32]; 8], [[Wire; 32]; 8]), CoreError> {
+    let iv = const_sha256_iv(b);
+    let c36 = const_byte_wires(b, 0x36);
+    let c5c = const_byte_wires(b, 0x5c);
+    let mut ipad_blk = [c36; 64];
+    let mut opad_blk = [c5c; 64];
+    for i in 0..32 {
+        for bit in 0..8 {
+            ipad_blk[i][bit] = b.xor(key[i][bit], c36[bit]);
+            opad_blk[i][bit] = b.xor(key[i][bit], c5c[bit]);
+        }
+    }
+    let ipad_st = gc_sha256_compress(b, &iv, &ipad_blk)?;
+    let opad_st = gc_sha256_compress(b, &iv, &opad_blk)?;
+    Ok((ipad_st, opad_st))
+}
+
+/// Computes `HMAC-SHA256(key, msg)` using precomputed `(ipad_st, opad_st)`.
+fn gc_hmac_with_states<B: GcBackend>(
+    b: &mut B,
+    ipad_st: &[[Wire; 32]; 8],
+    opad_st: &[[Wire; 32]; 8],
+    msg: &[[Wire; 8]],
+) -> Result<[[Wire; 8]; 32], CoreError> {
+    let inner_blk = build_hmac_second_block_wires(b, msg)?;
+    let inner_st = gc_sha256_compress(b, ipad_st, &inner_blk)?;
+    let inner_bytes = sha256_state_to_bytes(&inner_st);
+    let outer_blk = build_hmac_second_block_wires(b, &inner_bytes)?;
+    let outer_st = gc_sha256_compress(b, opad_st, &outer_blk)?;
+    Ok(sha256_state_to_bytes(&outer_st))
+}
+
+fn sha256_compress_one_block_public(key32: &[u8; 32], pad_byte: u8) -> [u8; 32] {
+    let mut blk = [0u8; 64];
+    blk[..32].copy_from_slice(key32);
+    for byte in &mut blk {
+        *byte ^= pad_byte;
+    }
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([blk[i * 4], blk[i * 4 + 1], blk[i * 4 + 2], blk[i * 4 + 3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let mut st = SHA256_IV;
+    for i in 0..64 {
+        let s1 = st[4].rotate_right(6) ^ st[4].rotate_right(11) ^ st[4].rotate_right(25);
+        let ch = (st[4] & st[5]) ^ ((!st[4]) & st[6]);
+        let t1 = st[7]
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = st[0].rotate_right(2) ^ st[0].rotate_right(13) ^ st[0].rotate_right(22);
+        let maj = (st[0] & st[1]) ^ (st[0] & st[2]) ^ (st[1] & st[2]);
+        let t2 = s0.wrapping_add(maj);
+        st[7] = st[6];
+        st[6] = st[5];
+        st[5] = st[4];
+        st[4] = st[3].wrapping_add(t1);
+        st[3] = st[2];
+        st[2] = st[1];
+        st[1] = st[0];
+        st[0] = t1.wrapping_add(t2);
+    }
+    let mut out = [0u8; 32];
+    for j in 0..8 {
+        let word = SHA256_IV[j].wrapping_add(st[j]);
+        out[j * 4..(j + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn const_bytes_vec<B: GcBackend>(b: &B, data: &[u8]) -> Vec<[Wire; 8]> {
+    data.iter().map(|&v| const_byte_wires(b, v)).collect()
+}
+
+// ----------------------------------------------------------------------------
+// Optimal Boyar-Peralta (2010) 32-AND-Gate AES-128 S-Box + Key Schedule + Encrypt
+// ----------------------------------------------------------------------------
+
+/// Boyar-Peralta (2010) AES S-box: 32 AND gates.
+/// Input/output byte wires are LSB-first (`byte[0]` = LSB, `byte[7]` = MSB).
+pub fn gc_aes_sbox<B: GcBackend>(b: &mut B, input: &[Wire; 8]) -> Result<[Wire; 8], CoreError> {
+    // Boyar-Peralta uses x0 = MSB (bit 7) .. x7 = LSB (bit 0)
+    let x0 = input[7];
+    let x1 = input[6];
+    let x2 = input[5];
+    let x3 = input[4];
+    let x4 = input[3];
+    let x5 = input[2];
+    let x6 = input[1];
+    let x7 = input[0];
+
+    // Top linear layer (0 AND gates)
+    let y14 = b.xor(x3, x5);
+    let y13 = b.xor(x0, x6);
+    let y9 = b.xor(x0, x3);
+    let y8 = b.xor(x0, x5);
+    let t0 = b.xor(x1, x2);
+    let y1 = b.xor(t0, x7);
+    let y4 = b.xor(y1, x3);
+    let y12 = b.xor(y13, y14);
+    let y2 = b.xor(y1, x0);
+    let y5 = b.xor(y1, x6);
+    let y3 = b.xor(y5, y8);
+    let t1 = b.xor(x4, y12);
+    let y15 = b.xor(t1, x5);
+    let y20 = b.xor(t1, x1);
+    let y6 = b.xor(y15, x7);
+    let y10 = b.xor(y15, t0);
+    let y11 = b.xor(y20, y9);
+    let y7 = b.xor(x7, y11);
+    let y17 = b.xor(y10, y11);
+    let y19 = b.xor(y10, y8);
+    let y16 = b.xor(t0, y11);
+    let y21 = b.xor(y13, y16);
+    let y18 = b.xor(x0, y16);
+
+    // Middle non-linear layer (32 AND gates)
+    let t2 = b.and(y12, y15)?;
+    let t3 = b.and(y3, y6)?;
+    let t4 = b.xor(t3, t2);
+    let t5 = b.and(y4, x7)?;
+    let t6 = b.xor(t5, t2);
+    let t7 = b.and(y13, y16)?;
+    let t8 = b.and(y5, y1)?;
+    let t9 = b.xor(t8, t7);
+    let t10 = b.and(y2, y7)?;
+    let t11 = b.xor(t10, t7);
+    let t12 = b.and(y9, y11)?;
+    let t13 = b.and(y14, y17)?;
+    let t14 = b.xor(t13, t12);
+    let t15 = b.and(y8, y10)?;
+    let t16 = b.xor(t15, t12);
+    let t17 = b.xor(t4, t14);
+    let t18 = b.xor(t6, t16);
+    let t19 = b.xor(t9, t14);
+    let t20 = b.xor(t11, t16);
+    let t21 = b.xor(t17, y20);
+    let t22 = b.xor(t18, y19);
+    let t23 = b.xor(t19, y21);
+    let t24 = b.xor(t20, y18);
+    let t25 = b.xor(t21, t22);
+    let t26 = b.and(t21, t23)?;
+    let t27 = b.xor(t24, t26);
+    let t28 = b.and(t25, t27)?;
+    let t29 = b.xor(t28, t22);
+    let t30 = b.xor(t23, t24);
+    let t31 = b.xor(t22, t26);
+    let t32 = b.and(t31, t30)?;
+    let t33 = b.xor(t32, t24);
+    let t34 = b.xor(t23, t33);
+    let t35 = b.xor(t27, t33);
+    let t36 = b.and(t24, t35)?;
+    let t37 = b.xor(t36, t34);
+    let t38 = b.xor(t27, t36);
+    let t39 = b.and(t29, t38)?;
+    let t40 = b.xor(t25, t39);
+    let t41 = b.xor(t40, t37);
+    let t42 = b.xor(t29, t33);
+    let t43 = b.xor(t29, t40);
+    let t44 = b.xor(t33, t37);
+    let t45 = b.xor(t42, t41);
+
+    let z0 = b.and(t44, y15)?;
+    let z1 = b.and(t37, y6)?;
+    let z2 = b.and(t33, x7)?;
+    let z3 = b.and(t43, y16)?;
+    let z4 = b.and(t40, y1)?;
+    let z5 = b.and(t29, y7)?;
+    let z6 = b.and(t42, y11)?;
+    let z7 = b.and(t45, y17)?;
+    let z8 = b.and(t41, y10)?;
+    let z9 = b.and(t44, y12)?;
+    let z10 = b.and(t37, y3)?;
+    let z11 = b.and(t33, y4)?;
+    let z12 = b.and(t43, y13)?;
+    let z13 = b.and(t40, y5)?;
+    let z14 = b.and(t29, y2)?;
+    let z15 = b.and(t42, y9)?;
+    let z16 = b.and(t45, y14)?;
+    let z17 = b.and(t41, y8)?;
+
+    // Bottom linear layer (0 AND gates)
+    let t46 = b.xor(z15, z16);
+    let t47 = b.xor(z10, z11);
+    let t48 = b.xor(z5, z13);
+    let t49 = b.xor(z9, z10);
+    let t50 = b.xor(z2, z12);
+    let t51 = b.xor(z2, z5);
+    let t52 = b.xor(z7, z8);
+    let t53 = b.xor(z0, z3);
+    let t54 = b.xor(z6, z7);
+    let t55 = b.xor(z16, z17);
+    let t56 = b.xor(z12, t48);
+    let t57 = b.xor(t50, t53);
+    let t58 = b.xor(z4, t46);
+    let t59 = b.xor(z3, t54);
+    let t60 = b.xor(t46, t57);
+    let t61 = b.xor(z14, t57);
+    let t62 = b.xor(t52, t58);
+    let t63 = b.xor(t49, t58);
+    let t64 = b.xor(z4, t59);
+    let t65 = b.xor(t61, t62);
+    let t66 = b.xor(z1, t63);
+
+    let s0 = b.xor(t59, t63);
+    let s6_x = b.xor(t56, t62);
+    let s6 = b.not(s6_x);
+    let s7_x = b.xor(t48, t60);
+    let s7 = b.not(s7_x);
+    let t67 = b.xor(t64, t65);
+    let s3 = b.xor(t53, t66);
+    let s4 = b.xor(t51, t66);
+    let s5 = b.xor(t47, t65);
+    let s1_x = b.xor(t64, s3);
+    let s1 = b.not(s1_x);
+    let s2_x = b.xor(t55, t67);
+    let s2 = b.not(s2_x);
+
+    // Output LSB-first: out[7] = s0 (MSB) .. out[0] = s7 (LSB)
+    Ok([s7, s6, s5, s4, s3, s2, s1, s0])
+}
+
+fn xor_byte<B: GcBackend>(b: &mut B, x: &[Wire; 8], y: &[Wire; 8]) -> [Wire; 8] {
+    let mut out = [[0u8; 16]; 8];
+    for i in 0..8 {
+        out[i] = b.xor(x[i], y[i]);
+    }
+    out
+}
+
+/// AES-128 Key Expansion (16B key -> 11 x 16B round keys): 40 S-boxes = 1,280 AND gates.
+fn gc_aes128_key_schedule<B: GcBackend>(
+    b: &mut B,
+    key: &[[Wire; 8]; 16],
+) -> Result<[[[Wire; 8]; 16]; 11], CoreError> {
+    const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+    let mut rk = [[[[0u8; 16]; 8]; 16]; 11];
+    rk[0] = *key;
+    for r in 1..=10 {
+        let prev = rk[r - 1];
+        // RotWord + SubWord on prev[12..16]
+        let mut sub = [
+            gc_aes_sbox(b, &prev[13])?,
+            gc_aes_sbox(b, &prev[14])?,
+            gc_aes_sbox(b, &prev[15])?,
+            gc_aes_sbox(b, &prev[12])?,
+        ];
+        let rc = const_byte_wires(b, RCON[r - 1]);
+        sub[0] = xor_byte(b, &sub[0], &rc);
+        for j in 0..4 {
+            rk[r][j] = xor_byte(b, &prev[j], &sub[j]);
+        }
+        for i in 4..16 {
+            rk[r][i] = xor_byte(b, &prev[i], &rk[r][i - 4]);
+        }
+    }
+    Ok(rk)
+}
+
+/// Multiplication by `x` in `GF(2^8)` mod `x^8 + x^4 + x^3 + x + 1` (0 AND gates).
+fn gc_gf256_xtime<B: GcBackend>(b: &mut B, a: &[Wire; 8]) -> [Wire; 8] {
+    let hi = a[7];
+    [
+        hi,
+        b.xor(a[0], hi),
+        a[1],
+        b.xor(a[2], hi),
+        b.xor(a[3], hi),
+        a[4],
+        a[5],
+        a[6],
+    ]
+}
+
+fn gc_aes_mix_columns<B: GcBackend>(b: &mut B, st: &mut [[Wire; 8]; 16]) {
+    for col in 0..4 {
+        let i = col * 4;
+        let a0 = st[i];
+        let a1 = st[i + 1];
+        let a2 = st[i + 2];
+        let a3 = st[i + 3];
+        let t01 = xor_byte(b, &a0, &a1);
+        let t23 = xor_byte(b, &a2, &a3);
+        let t = xor_byte(b, &t01, &t23);
+
+        let x01 = gc_gf256_xtime(b, &t01);
+        let a12 = xor_byte(b, &a1, &a2);
+        let x12 = gc_gf256_xtime(b, &a12);
+        let x23 = gc_gf256_xtime(b, &t23);
+        let a30 = xor_byte(b, &a3, &a0);
+        let x30 = gc_gf256_xtime(b, &a30);
+
+        let r0 = xor_byte(b, &a0, &t);
+        st[i] = xor_byte(b, &r0, &x01);
+        let r1 = xor_byte(b, &a1, &t);
+        st[i + 1] = xor_byte(b, &r1, &x12);
+        let r2 = xor_byte(b, &a2, &t);
+        st[i + 2] = xor_byte(b, &r2, &x23);
+        let r3 = xor_byte(b, &a3, &t);
+        st[i + 3] = xor_byte(b, &r3, &x30);
+    }
+}
+
+/// AES-128 single-block encryption of a public 16B plaintext under secret-shared round keys:
+/// 160 S-boxes = 5,120 AND gates.
+fn gc_aes128_encrypt_block<B: GcBackend>(
+    b: &mut B,
+    rk: &[[[Wire; 8]; 16]; 11],
+    plaintext: &[u8; 16],
+) -> Result<[[Wire; 8]; 16], CoreError> {
+    let mut st = [[[0u8; 16]; 8]; 16];
+    for i in 0..16 {
+        let pt = const_byte_wires(b, plaintext[i]);
+        st[i] = xor_byte(b, &pt, &rk[0][i]);
+    }
+
+    for r in 1..=10 {
+        // SubBytes
+        let mut sub = [[[0u8; 16]; 8]; 16];
+        for i in 0..16 {
+            sub[i] = gc_aes_sbox(b, &st[i])?;
+        }
+        // ShiftRows
+        st = [
+            sub[0], sub[5], sub[10], sub[15],
+            sub[4], sub[9], sub[14], sub[3],
+            sub[8], sub[13], sub[2], sub[7],
+            sub[12], sub[1], sub[6], sub[11],
+        ];
+        if r < 10 {
+            gc_aes_mix_columns(b, &mut st);
+        }
+        for i in 0..16 {
+            st[i] = xor_byte(b, &st[i], &rk[r][i]);
+        }
+    }
+    Ok(st)
+}
+
+// ----------------------------------------------------------------------------
+// High-Level Split-MX Garbled Circuit Wire Bundles & Circuits
+// ----------------------------------------------------------------------------
+
+/// Wire bundle sent by Garbler (`PartyId::B`) to Evaluator (`PartyId::A`) in 1 message.
+#[derive(Clone, Debug)]
+pub struct GcPayload {
+    pub garbler_labels: Vec<u8>,
+    pub ot_masked_eval_labels: Vec<u8>,
+    pub garbled_table: Vec<u8>,
+    pub output_decoding: Vec<u8>,
+}
+
+/// Circuit 1: `DeriveHandshakeSecrets` (A2B mod 2^255-19 + HKDF-Extract + 3x Derive-Secret).
+/// - Evaluator inputs (`256` bits): `u_a` (32B LE)
+/// - Garbler inputs (`512` bits): `u_b` (32B LE) || `derived_1_mask_b` (32B)
+/// - Evaluator outputs (`768` bits): `client_hs_secret` (32B) || `server_hs_secret` (32B) || `derived_1_a` (32B)
+/// - Gate count: ~227,727 AND gates (~7.3 MB), 1 RTT.
+fn build_handshake_circuit<B: GcBackend>(
+    b: &mut B,
+    eval_in: &[Wire],
+    garb_in: &[Wire],
+    public_d0: &[u8; 32],
+    th_sh: &[u8; 32],
+) -> Result<Vec<Wire>, CoreError> {
+    if eval_in.len() != 256 || garb_in.len() != 512 {
+        return Err(CoreError::FrostError("GC handshake input wire count mismatch"));
+    }
+    let u_a: [Wire; 256] = eval_in[..256].try_into().unwrap();
+    let u_b: [Wire; 256] = garb_in[..256].try_into().unwrap();
+    let d1_mask_b = slice_to_bytes::<32>(&garb_in[256..512]);
+
+    // 1. z = (u_a + u_b) mod (2^255 - 19)
+    let z_bits = gc_a2b_mod_p25519(b, &u_a, &u_b)?;
+    let z_bytes = slice_to_bytes::<32>(&z_bits);
+
+    // 2. hs = HKDF-Extract(public_d0, z) (only 2 SHA-256 compressions!)
+    let d0_ipad = const_sha256_state(b, &sha256_compress_one_block_public(public_d0, 0x36));
+    let d0_opad = const_sha256_state(b, &sha256_compress_one_block_public(public_d0, 0x5c));
+    let hs = gc_hmac_with_states(b, &d0_ipad, &d0_opad, &z_bytes)?;
+
+    // 3. Precompute ipad(hs), opad(hs) ONCE (2 compressions), then 3 Derive-Secrets (6 compressions)
+    let (hs_ipad, hs_opad) = gc_hmac_key_states(b, &hs)?;
+
+    let empty_hash: [u8; 32] = Sha256::digest(b"").into();
+    let p_c_hs = const_bytes_vec(b, &build_tls13_hkdf_expand_payload(b"c hs traffic", th_sh, 32));
+    let p_s_hs = const_bytes_vec(b, &build_tls13_hkdf_expand_payload(b"s hs traffic", th_sh, 32));
+    let p_der = const_bytes_vec(b, &build_tls13_hkdf_expand_payload(b"derived", &empty_hash, 32));
+
+    let c_hs = gc_hmac_with_states(b, &hs_ipad, &hs_opad, &p_c_hs)?;
+    let s_hs = gc_hmac_with_states(b, &hs_ipad, &hs_opad, &p_s_hs)?;
+    let d1 = gc_hmac_with_states(b, &hs_ipad, &hs_opad, &p_der)?;
+
+    // Mask derived_1 with Garbler's private derived_1_mask_b so neither host learns derived_1!
+    let mut d1_a = [[[0u8; 16]; 8]; 32];
+    for i in 0..32 {
+        d1_a[i] = xor_byte(b, &d1[i], &d1_mask_b[i]);
+    }
+
+    let mut out = Vec::with_capacity(768);
+    push_bytes(&mut out, &c_hs);
+    push_bytes(&mut out, &s_hs);
+    push_bytes(&mut out, &d1_a);
+    Ok(out)
+}
+
+pub const GC_HANDSHAKE_EVAL_BITS: usize = 256;
+
+pub fn gc_handshake_garble(
+    u_b: Fe25519,
+    public_d0: &[u8; 32],
+    th_sh: &[u8; 32],
+    ot_batch: &IknpSenderBatch,
+) -> Result<(GcPayload, [u8; 32]), CoreError> {
+    let mut d1_mask_b = [0u8; 32];
+    fill_random(&mut d1_mask_b)?;
+
+    let mut g = HalfGatesGarbler::new(230_000)?;
+    let eval_zeros = g.alloc_input_zeros(256)?;
+    let garb_zeros = g.alloc_input_zeros(512)?;
+
+    let mut garb_bits = Zeroizing::new([0u8; 64]);
+    garb_bits[..32].copy_from_slice(&u_b.to_le_bytes());
+    garb_bits[32..64].copy_from_slice(&d1_mask_b);
+
+    let out_wires = build_handshake_circuit(&mut g, &eval_zeros, &garb_zeros, public_d0, th_sh)?;
+    let garbler_labels = g.encode_garbler_bits(&garb_zeros, &*garb_bits)?;
+    let ot_masked_eval_labels = g.mask_eval_inputs_with_ot(&eval_zeros, ot_batch)?;
+    let output_decoding = HalfGatesGarbler::encode_output_decoding(&out_wires);
+    let garbled_table = g.take_table();
+
+    Ok((
+        GcPayload {
+            garbler_labels,
+            ot_masked_eval_labels,
+            garbled_table,
+            output_decoding,
+        },
+        d1_mask_b,
+    ))
+}
+
+pub fn gc_handshake_eval(
+    u_a: Fe25519,
+    public_d0: &[u8; 32],
+    th_sh: &[u8; 32],
+    payload: &GcPayload,
+    ot_batch: &IknpReceiverBatch,
+) -> Result<([u8; 32], [u8; 32], [u8; 32]), CoreError> {
+    let u_a_bytes = Zeroizing::new(u_a.to_le_bytes());
+    let eval_in = HalfGatesEvaluator::unmask_eval_inputs_with_ot(
+        &payload.ot_masked_eval_labels,
+        &*u_a_bytes,
+        256,
+        ot_batch,
+    )?;
+    let garb_in = HalfGatesEvaluator::parse_garbler_labels(&payload.garbler_labels, 512)?;
+    let mut ev = HalfGatesEvaluator::new(&payload.garbled_table)?;
+    let out_wires = build_handshake_circuit(&mut ev, &eval_in, &garb_in, public_d0, th_sh)?;
+    ev.verify_consumed()?;
+    let decoded = HalfGatesEvaluator::decode_outputs(&out_wires, &payload.output_decoding)?;
+    let mut c_hs = [0u8; 32];
+    let mut s_hs = [0u8; 32];
+    let mut d1_a = [0u8; 32];
+    c_hs.copy_from_slice(&decoded[0..32]);
+    s_hs.copy_from_slice(&decoded[32..64]);
+    d1_a.copy_from_slice(&decoded[64..96]);
+    Ok((c_hs, s_hs, d1_a))
+}
+
+/// Circuit 2: `DeriveAppSecrets` (master_secret + s_ap + c_ap + client_app_key + iv + AES-128 Key Schedule).
+/// - Evaluator inputs (`256` bits): `derived_1_a` (32B)
+/// - Garbler inputs (`1760` bits): `derived_1_b` (32B) || `iv_mask_b` (12B) || `rk_mask_b` (176B)
+/// - Evaluator outputs (`1760` bits): `server_app_secret` (32B) || `iv_share_a` (12B) || `rk_a` (176B)
+/// - Gate count: ~364,416 AND gates (~11.6 MB), 1 RTT.
+fn build_app_secrets_circuit<B: GcBackend>(
+    b: &mut B,
+    eval_in: &[Wire],
+    garb_in: &[Wire],
+    th_sf: &[u8; 32],
+) -> Result<Vec<Wire>, CoreError> {
+    if eval_in.len() != 256 || garb_in.len() != 1760 {
+        return Err(CoreError::FrostError("GC app_secrets input wire count mismatch"));
+    }
+    let d1_a = slice_to_bytes::<32>(&eval_in[0..256]);
+    let d1_b = slice_to_bytes::<32>(&garb_in[0..256]);
+    let iv_mask_b = slice_to_bytes::<12>(&garb_in[256..352]);
+    let rk_mask_b = slice_to_bytes::<176>(&garb_in[352..1760]);
+
+    // 1. Reconstruct d1 = d1_a ^ d1_b (0 AND gates)
+    let mut d1 = [[[0u8; 16]; 8]; 32];
+    for i in 0..32 {
+        d1[i] = xor_byte(b, &d1_a[i], &d1_b[i]);
+    }
+
+    // 2. master_secret = HKDF-Extract(d1, 0^32) (4 compressions)
+    let (d1_ipad, d1_opad) = gc_hmac_key_states(b, &d1)?;
+    let zeros32 = const_bytes_vec(b, &[0u8; 32]);
+    let ms = gc_hmac_with_states(b, &d1_ipad, &d1_opad, &zeros32)?;
+
+    // 3. s_ap_traffic, c_ap_traffic = Derive-Secret(ms, label, th_sf) (2 + 4 = 6 compressions)
+    let (ms_ipad, ms_opad) = gc_hmac_key_states(b, &ms)?;
+    let p_s_ap = const_bytes_vec(b, &build_tls13_hkdf_expand_payload(b"s ap traffic", th_sf, 32));
+    let p_c_ap = const_bytes_vec(b, &build_tls13_hkdf_expand_payload(b"c ap traffic", th_sf, 32));
+    let s_ap = gc_hmac_with_states(b, &ms_ipad, &ms_opad, &p_s_ap)?;
+    let c_ap = gc_hmac_with_states(b, &ms_ipad, &ms_opad, &p_c_ap)?;
+
+    // 4. client_app_key (16B), client_app_iv (12B) (2 + 4 = 6 compressions)
+    let (cap_ipad, cap_opad) = gc_hmac_key_states(b, &c_ap)?;
+    let p_key = const_bytes_vec(b, &build_tls13_hkdf_expand_payload(b"key", b"", 16));
+    let p_iv = const_bytes_vec(b, &build_tls13_hkdf_expand_payload(b"iv", b"", 12));
+    let key_full = gc_hmac_with_states(b, &cap_ipad, &cap_opad, &p_key)?;
+    let iv_full = gc_hmac_with_states(b, &cap_ipad, &cap_opad, &p_iv)?;
+
+    let mut key16 = [[[0u8; 16]; 8]; 16];
+    key16.copy_from_slice(&key_full[..16]);
+    let rk = gc_aes128_key_schedule(b, &key16)?;
+
+    // Mask client_app_iv and all 11 AES round keys with Garbler's private masks
+    let mut iv_a = [[[0u8; 16]; 8]; 12];
+    for i in 0..12 {
+        iv_a[i] = xor_byte(b, &iv_full[i], &iv_mask_b[i]);
+    }
+    let mut rk_a = [[[0u8; 16]; 8]; 176];
+    for r in 0..11 {
+        for j in 0..16 {
+            let idx = r * 16 + j;
+            rk_a[idx] = xor_byte(b, &rk[r][j], &rk_mask_b[idx]);
+        }
+    }
+
+    let mut out = Vec::with_capacity(1760);
+    push_bytes(&mut out, &s_ap);
+    push_bytes(&mut out, &iv_a);
+    push_bytes(&mut out, &rk_a);
+    Ok(out)
+}
+
+pub const GC_APP_SECRETS_EVAL_BITS: usize = 256;
+
+pub fn gc_app_secrets_garble(
+    derived_1_b: &[u8; 32],
+    th_sf: &[u8; 32],
+    ot_batch: &IknpSenderBatch,
+) -> Result<(GcPayload, [u8; 12], [[u8; 16]; 11]), CoreError> {
+    let mut iv_mask_b = [0u8; 12];
+    fill_random(&mut iv_mask_b)?;
+    let mut rk_mask_flat = Zeroizing::new([0u8; 176]);
+    fill_random(&mut *rk_mask_flat)?;
+
+    let mut g = HalfGatesGarbler::new(366_000)?;
+    let eval_zeros = g.alloc_input_zeros(256)?;
+    let garb_zeros = g.alloc_input_zeros(1760)?;
+
+    let mut garb_bits = Zeroizing::new(vec![0u8; 220]);
+    garb_bits[0..32].copy_from_slice(derived_1_b);
+    garb_bits[32..44].copy_from_slice(&iv_mask_b);
+    garb_bits[44..220].copy_from_slice(&*rk_mask_flat);
+
+    let out_wires = build_app_secrets_circuit(&mut g, &eval_zeros, &garb_zeros, th_sf)?;
+    let garbler_labels = g.encode_garbler_bits(&garb_zeros, &garb_bits)?;
+    let ot_masked_eval_labels = g.mask_eval_inputs_with_ot(&eval_zeros, ot_batch)?;
+    let output_decoding = HalfGatesGarbler::encode_output_decoding(&out_wires);
+    let garbled_table = g.take_table();
+
+    let mut rk_b = [[0u8; 16]; 11];
+    for r in 0..11 {
+        rk_b[r].copy_from_slice(&rk_mask_flat[r * 16..(r + 1) * 16]);
+    }
+
+    Ok((
+        GcPayload {
+            garbler_labels,
+            ot_masked_eval_labels,
+            garbled_table,
+            output_decoding,
+        },
+        iv_mask_b,
+        rk_b,
+    ))
+}
+
+pub fn gc_app_secrets_eval(
+    derived_1_a: &[u8; 32],
+    th_sf: &[u8; 32],
+    payload: &GcPayload,
+    ot_batch: &IknpReceiverBatch,
+) -> Result<([u8; 32], [u8; 12], [[u8; 16]; 11]), CoreError> {
+    let eval_in = HalfGatesEvaluator::unmask_eval_inputs_with_ot(
+        &payload.ot_masked_eval_labels,
+        derived_1_a,
+        256,
+        ot_batch,
+    )?;
+    let garb_in = HalfGatesEvaluator::parse_garbler_labels(&payload.garbler_labels, 1760)?;
+    let mut ev = HalfGatesEvaluator::new(&payload.garbled_table)?;
+    let out_wires = build_app_secrets_circuit(&mut ev, &eval_in, &garb_in, th_sf)?;
+    ev.verify_consumed()?;
+    let decoded = HalfGatesEvaluator::decode_outputs(&out_wires, &payload.output_decoding)?;
+
+    let mut s_ap = [0u8; 32];
+    let mut iv_a = [0u8; 12];
+    let mut rk_a = [[0u8; 16]; 11];
+    s_ap.copy_from_slice(&decoded[0..32]);
+    iv_a.copy_from_slice(&decoded[32..44]);
+    for r in 0..11 {
+        rk_a[r].copy_from_slice(&decoded[44 + r * 16..44 + (r + 1) * 16]);
+    }
+    Ok((s_ap, iv_a, rk_a))
+}
+
+/// Circuit 3: `Aes128Blocks` (1-RTT batched AES-128 encryption for `N` public counter blocks).
+/// - Evaluator inputs (`1408` bits): `rk_a` (176B)
+/// - Garbler inputs (`1408 + 128*N` bits): `rk_b` (176B) || `out_masks_b` (`16*N` B)
+/// - Evaluator outputs (`128*N` bits): `out_a[k] = AES128(rk_a ^ rk_b, blocks[k]) ^ out_masks_b[k]`
+/// - Gate count: `5,120 * N` AND gates (`164 KB * N`), 1 RTT.
+fn build_aes128_blocks_circuit<B: GcBackend>(
+    b: &mut B,
+    eval_in: &[Wire],
+    garb_in: &[Wire],
+    pub_blocks: &[[u8; 16]],
+) -> Result<Vec<Wire>, CoreError> {
+    let n = pub_blocks.len();
+    if eval_in.len() != 1408 || garb_in.len() != 1408 + n * 128 {
+        return Err(CoreError::FrostError("GC aes128_blocks input wire count mismatch"));
+    }
+    let rk_a_flat = slice_to_bytes::<176>(&eval_in[0..1408]);
+    let rk_b_flat = slice_to_bytes::<176>(&garb_in[0..1408]);
+    let mut rk = [[[[0u8; 16]; 8]; 16]; 11];
+    for r in 0..11 {
+        for j in 0..16 {
+            rk[r][j] = xor_byte(b, &rk_a_flat[r * 16 + j], &rk_b_flat[r * 16 + j]);
+        }
+    }
+
+    let mut out = Vec::with_capacity(n * 128);
+    for (k, blk) in pub_blocks.iter().enumerate() {
+        let enc = gc_aes128_encrypt_block(b, &rk, blk)?;
+        let mask_b = slice_to_bytes::<16>(&garb_in[1408 + k * 128..1408 + (k + 1) * 128]);
+        let mut masked = [[[0u8; 16]; 8]; 16];
+        for i in 0..16 {
+            masked[i] = xor_byte(b, &enc[i], &mask_b[i]);
+        }
+        push_bytes(&mut out, &masked);
+    }
+    Ok(out)
+}
+
+pub const GC_AES_BLOCKS_EVAL_BITS: usize = 1408;
+
+pub fn gc_aes128_blocks_garble(
+    rk_b: &[[u8; 16]; 11],
+    pub_blocks: &[[u8; 16]],
+    ot_batch: &IknpSenderBatch,
+) -> Result<(GcPayload, Vec<[u8; 16]>), CoreError> {
+    let n = pub_blocks.len();
+    let mut masks_raw = Zeroizing::new(vec![0u8; n * 16]);
+    fill_random(&mut masks_raw)?;
+
+    let mut g = HalfGatesGarbler::new(n * 5_120)?;
+    let eval_zeros = g.alloc_input_zeros(1408)?;
+    let garb_zeros = g.alloc_input_zeros(1408 + n * 128)?;
+
+    let mut garb_bits = Zeroizing::new(vec![0u8; 176 + n * 16]);
+    for r in 0..11 {
+        garb_bits[r * 16..(r + 1) * 16].copy_from_slice(&rk_b[r]);
+    }
+    garb_bits[176..].copy_from_slice(&masks_raw);
+
+    let out_wires = build_aes128_blocks_circuit(&mut g, &eval_zeros, &garb_zeros, pub_blocks)?;
+    let garbler_labels = g.encode_garbler_bits(&garb_zeros, &garb_bits)?;
+    let ot_masked_eval_labels = g.mask_eval_inputs_with_ot(&eval_zeros, ot_batch)?;
+    let output_decoding = HalfGatesGarbler::encode_output_decoding(&out_wires);
+    let garbled_table = g.take_table();
+
+    let mut out_b = Vec::with_capacity(n);
+    for chunk in masks_raw.chunks_exact(16) {
+        let mut b16 = [0u8; 16];
+        b16.copy_from_slice(chunk);
+        out_b.push(b16);
+    }
+
+    Ok((
+        GcPayload {
+            garbler_labels,
+            ot_masked_eval_labels,
+            garbled_table,
+            output_decoding,
+        },
+        out_b,
+    ))
+}
+
+pub fn gc_aes128_blocks_eval(
+    rk_a: &[[u8; 16]; 11],
+    pub_blocks: &[[u8; 16]],
+    payload: &GcPayload,
+    ot_batch: &IknpReceiverBatch,
+) -> Result<Vec<[u8; 16]>, CoreError> {
+    let n = pub_blocks.len();
+    let mut rk_a_flat = Zeroizing::new([0u8; 176]);
+    for r in 0..11 {
+        rk_a_flat[r * 16..(r + 1) * 16].copy_from_slice(&rk_a[r]);
+    }
+    let eval_in = HalfGatesEvaluator::unmask_eval_inputs_with_ot(
+        &payload.ot_masked_eval_labels,
+        &*rk_a_flat,
+        1408,
+        ot_batch,
+    )?;
+    let garb_in =
+        HalfGatesEvaluator::parse_garbler_labels(&payload.garbler_labels, 1408 + n * 128)?;
+    let mut ev = HalfGatesEvaluator::new(&payload.garbled_table)?;
+    let out_wires = build_aes128_blocks_circuit(&mut ev, &eval_in, &garb_in, pub_blocks)?;
+    ev.verify_consumed()?;
+    let decoded = HalfGatesEvaluator::decode_outputs(&out_wires, &payload.output_decoding)?;
+
+    let mut out_a = Vec::with_capacity(n);
+    for chunk in decoded.chunks_exact(16) {
+        let mut b16 = [0u8; 16];
+        b16.copy_from_slice(chunk);
+        out_a.push(b16);
+    }
+    Ok(out_a)
+}
+
+/// Circuit 4: `EodDetector` (`(tail5_a ^ tail5_b) == b"\r\n.\r\n"`): 39 AND gates (1.2 KB), 1 RTT.
+fn build_eod_circuit<B: GcBackend>(
+    b: &mut B,
+    eval_in: &[Wire],
+    garb_in: &[Wire],
+) -> Result<Vec<Wire>, CoreError> {
+    const TARGET: [u8; 5] = *b"\r\n.\r\n";
+    if eval_in.len() != 40 || garb_in.len() != 41 {
+        return Err(CoreError::FrostError("GC eod input wire count mismatch"));
+    }
+    let mask_b = garb_in[40];
+    let mut eq_bits = [[0u8; 16]; 40];
+    for i in 0..40 {
+        let t_bit = (TARGET[i / 8] >> (i % 8)) & 1;
+        let diff = b.xor(eval_in[i], garb_in[i]);
+        let x = if t_bit != 0 {
+            b.xor(diff, b.const_one())
+        } else {
+            diff
+        };
+        eq_bits[i] = b.not(x);
+    }
+    let mut acc = eq_bits[0];
+    for i in 1..40 {
+        acc = b.and(acc, eq_bits[i])?;
+    }
+    let masked = b.xor(acc, mask_b);
+    Ok(vec![masked])
+}
+
+pub const GC_EOD_EVAL_BITS: usize = 40;
+
+pub fn gc_eod_garble(
+    tail5_b: &[u8; 5],
+    ot_batch: &IknpSenderBatch,
+) -> Result<(GcPayload, u8), CoreError> {
+    let mut rnd = [0u8; 1];
+    fill_random(&mut rnd)?;
+    let mask_b = rnd[0] & 1;
+
+    let mut g = HalfGatesGarbler::new(40)?;
+    let eval_zeros = g.alloc_input_zeros(40)?;
+    let garb_zeros = g.alloc_input_zeros(41)?;
+
+    let mut garb_bits = [0u8; 6];
+    garb_bits[..5].copy_from_slice(tail5_b);
+    garb_bits[5] = mask_b;
+
+    let out_wires = build_eod_circuit(&mut g, &eval_zeros, &garb_zeros)?;
+    let garbler_labels = g.encode_garbler_bits(&garb_zeros, &garb_bits)?;
+    let ot_masked_eval_labels = g.mask_eval_inputs_with_ot(&eval_zeros, ot_batch)?;
+    let output_decoding = HalfGatesGarbler::encode_output_decoding(&out_wires);
+    let garbled_table = g.take_table();
+
+    Ok((
+        GcPayload {
+            garbler_labels,
+            ot_masked_eval_labels,
+            garbled_table,
+            output_decoding,
+        },
+        mask_b,
+    ))
+}
+
+pub fn gc_eod_eval(
+    tail5_a: &[u8; 5],
+    payload: &GcPayload,
+    ot_batch: &IknpReceiverBatch,
+) -> Result<u8, CoreError> {
+    let eval_in = HalfGatesEvaluator::unmask_eval_inputs_with_ot(
+        &payload.ot_masked_eval_labels,
+        tail5_a,
+        40,
+        ot_batch,
+    )?;
+    let garb_in = HalfGatesEvaluator::parse_garbler_labels(&payload.garbler_labels, 41)?;
+    let mut ev = HalfGatesEvaluator::new(&payload.garbled_table)?;
+    let out_wires = build_eod_circuit(&mut ev, &eval_in, &garb_in)?;
+    ev.verify_consumed()?;
+    let decoded = HalfGatesEvaluator::decode_outputs(&out_wires, &payload.output_decoding)?;
+    Ok(decoded[0] & 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hmac_sha256_slices;
+    use crate::split_mx_ot::{BaseOtSender, IknpReceiver, IknpSender, base_ot_receiver_respond};
+
+    fn make_iknp_pair() -> (IknpSender, IknpReceiver) {
+        let (base_s, s_pub) = BaseOtSender::start().unwrap();
+        let mut choices = [0u8; 16];
+        fill_random(&mut choices).unwrap();
+        let (base_r_keys, r_pts) = base_ot_receiver_respond(&s_pub, choices).unwrap();
+        let base_s_keys = base_s.finish(&r_pts).unwrap();
+        (
+            IknpSender::from_base_receiver(base_r_keys),
+            IknpReceiver::from_base_sender(base_s_keys),
+        )
+    }
+
+    #[test]
+    fn half_gates_aes_sbox_matches_fips197_all_256_bytes() {
+        const SBOX: [u8; 256] = [
+            0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+            0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+            0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+            0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+            0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+            0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+            0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+            0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+            0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+            0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+            0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+            0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+            0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+            0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+            0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+            0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+        ];
+        for x in 0u8..=255 {
+            let mut g = HalfGatesGarbler::new(32).unwrap();
+            let in_z = g.alloc_input_zeros(8).unwrap();
+            let in_arr: [Wire; 8] = in_z.as_slice().try_into().unwrap();
+            let out_w = gc_aes_sbox(&mut g, &in_arr).unwrap();
+            assert_eq!(g.and_gate_count(), 32);
+            let labels = g.encode_garbler_bits(&in_z, &[x]).unwrap();
+            let dec = HalfGatesGarbler::encode_output_decoding(&out_w);
+            let tbl = g.take_table();
+
+            let ev_in = HalfGatesEvaluator::parse_garbler_labels(&labels, 8).unwrap();
+            let ev_arr: [Wire; 8] = ev_in.as_slice().try_into().unwrap();
+            let mut ev = HalfGatesEvaluator::new(&tbl).unwrap();
+            let ev_out = gc_aes_sbox(&mut ev, &ev_arr).unwrap();
+            ev.verify_consumed().unwrap();
+            let got = HalfGatesEvaluator::decode_outputs(&ev_out, &dec).unwrap()[0];
+            assert_eq!(got, SBOX[x as usize], "S-box mismatch at 0x{x:02x}");
+        }
+    }
+
+    #[test]
+    fn half_gates_handshake_and_app_secrets_and_aes_match_rfc8446() {
+        let (mut iknp_s, mut iknp_r) = make_iknp_pair();
+        let u_a = Fe25519::random().unwrap();
+        let u_b = Fe25519::random().unwrap();
+        let z_expected = u_a.add(u_b).to_le_bytes();
+
+        let early = hmac_sha256_slices(&[0u8; 32], &[&[0u8; 32]]);
+        let empty_hash: [u8; 32] = Sha256::digest(b"").into();
+        let d0 = hmac_sha256_slices(
+            &early,
+            &[&build_tls13_hkdf_expand_payload(b"derived", &empty_hash, 32)],
+        );
+        let th_sh = [0x42u8; 32];
+        let th_sf = [0x99u8; 32];
+
+        // Expected handshake secrets
+        let hs_exp = hmac_sha256_slices(&d0, &[&z_expected]);
+        let c_hs_exp = hmac_sha256_slices(
+            &hs_exp,
+            &[&build_tls13_hkdf_expand_payload(b"c hs traffic", &th_sh, 32)],
+        );
+        let s_hs_exp = hmac_sha256_slices(
+            &hs_exp,
+            &[&build_tls13_hkdf_expand_payload(b"s hs traffic", &th_sh, 32)],
+        );
+        let d1_exp = hmac_sha256_slices(
+            &hs_exp,
+            &[&build_tls13_hkdf_expand_payload(b"derived", &empty_hash, 32)],
+        );
+
+        // Run GC Handshake
+        let u_a_le = u_a.to_le_bytes();
+        let (mat1, rec1) = iknp_r.extend(&u_a_le, GC_HANDSHAKE_EVAL_BITS).unwrap();
+        let snd1 = iknp_s.process_matrix(&mat1).unwrap();
+        let (payload1, d1_b) = gc_handshake_garble(u_b, &d0, &th_sh, &snd1).unwrap();
+        let (c_hs, s_hs, d1_a) = gc_handshake_eval(u_a, &d0, &th_sh, &payload1, &rec1).unwrap();
+        assert_eq!(c_hs, c_hs_exp);
+        assert_eq!(s_hs, s_hs_exp);
+        let mut d1_recon = [0u8; 32];
+        for i in 0..32 {
+            d1_recon[i] = d1_a[i] ^ d1_b[i];
+        }
+        assert_eq!(d1_recon, d1_exp);
+
+        // Expected app secrets + AES-128 block
+        let ms_exp = hmac_sha256_slices(&d1_exp, &[&[0u8; 32]]);
+        let s_ap_exp = hmac_sha256_slices(
+            &ms_exp,
+            &[&build_tls13_hkdf_expand_payload(b"s ap traffic", &th_sf, 32)],
+        );
+        let c_ap_exp = hmac_sha256_slices(
+            &ms_exp,
+            &[&build_tls13_hkdf_expand_payload(b"c ap traffic", &th_sf, 32)],
+        );
+        let c_key_exp = hmac_sha256_slices(
+            &c_ap_exp,
+            &[&build_tls13_hkdf_expand_payload(b"key", b"", 16)],
+        );
+        let c_iv_exp = hmac_sha256_slices(
+            &c_ap_exp,
+            &[&build_tls13_hkdf_expand_payload(b"iv", b"", 12)],
+        );
+
+        // Run GC App Secrets
+        let (mat2, rec2) = iknp_r.extend(&d1_a, GC_APP_SECRETS_EVAL_BITS).unwrap();
+        let snd2 = iknp_s.process_matrix(&mat2).unwrap();
+        let (payload2, iv_b, rk_b) = gc_app_secrets_garble(&d1_b, &th_sf, &snd2).unwrap();
+        let (s_ap, iv_a, rk_a) = gc_app_secrets_eval(&d1_a, &th_sf, &payload2, &rec2).unwrap();
+        assert_eq!(s_ap, s_ap_exp);
+        let mut iv_recon = [0u8; 12];
+        for i in 0..12 {
+            iv_recon[i] = iv_a[i] ^ iv_b[i];
+        }
+        assert_eq!(iv_recon, c_iv_exp[..12]);
+
+        // Run GC AES-128 blocks and compare to RustCrypto Aes128!
+        let blocks = [[0u8; 16], [0x55u8; 16], [0xab; 16]];
+        let mut rk_a_flat = [0u8; 176];
+        for r in 0..11 {
+            rk_a_flat[r * 16..(r + 1) * 16].copy_from_slice(&rk_a[r]);
+        }
+        let (mat3, rec3) = iknp_r.extend(&rk_a_flat, GC_AES_BLOCKS_EVAL_BITS).unwrap();
+        let snd3 = iknp_s.process_matrix(&mat3).unwrap();
+        let (payload3, out_b) = gc_aes128_blocks_garble(&rk_b, &blocks, &snd3).unwrap();
+        let out_a = gc_aes128_blocks_eval(&rk_a, &blocks, &payload3, &rec3).unwrap();
+
+        let ref_cipher = Aes128::new_from_slice(&c_key_exp[..16]).unwrap();
+        for (k, blk) in blocks.iter().enumerate() {
+            let mut expected = Array::from(*blk);
+            ref_cipher.encrypt_block(&mut expected);
+            let exp_bytes: [u8; 16] = expected.into();
+            let mut got = [0u8; 16];
+            for i in 0..16 {
+                got[i] = out_a[k][i] ^ out_b[k][i];
+            }
+            assert_eq!(got, exp_bytes, "AES-128 block {k} mismatch");
+        }
+
+        // Run GC EOD detector (positive & negative)
+        let tail_match_b = [0x11, 0x22, 0x33, 0x44, 0x55];
+        let mut tail_match_a = [0u8; 5];
+        for i in 0..5 {
+            tail_match_a[i] = tail_match_b[i] ^ b"\r\n.\r\n"[i];
+        }
+        let (mat4, rec4) = iknp_r.extend(&tail_match_a, GC_EOD_EVAL_BITS).unwrap();
+        let snd4 = iknp_s.process_matrix(&mat4).unwrap();
+        let (p4, eod_b) = gc_eod_garble(&tail_match_b, &snd4).unwrap();
+        let eod_a = gc_eod_eval(&tail_match_a, &p4, &rec4).unwrap();
+        assert_eq!(eod_a ^ eod_b, 1);
+
+        let mut tail_miss_a = tail_match_a;
+        tail_miss_a[2] ^= 1;
+        let (mat5, rec5) = iknp_r.extend(&tail_miss_a, GC_EOD_EVAL_BITS).unwrap();
+        let snd5 = iknp_s.process_matrix(&mat5).unwrap();
+        let (p5, eod_b2) = gc_eod_garble(&tail_match_b, &snd5).unwrap();
+        let eod_a2 = gc_eod_eval(&tail_miss_a, &p5, &rec5).unwrap();
+        assert_eq!(eod_a2 ^ eod_b2, 0);
+    }
+}

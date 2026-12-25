@@ -180,8 +180,8 @@ pub(super) fn is_link_preview_bot_request(method: &str, headers: &[(String, Stri
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_link_preview_bot_request(
-    client: &mut TcpStream,
+pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
     state: &EdgeProxyState,
     origin: &OriginEntry,
     host: &str,

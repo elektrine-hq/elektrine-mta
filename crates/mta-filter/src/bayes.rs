@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use zeroize::Zeroizing;
 
@@ -77,8 +77,15 @@ struct BayesPersistedState {
 pub struct BayesianModel {
     state: RwLock<BayesPersistedState>,
     persist_lock: Mutex<()>,
+    dirty: AtomicBool,
     state_path: Option<PathBuf>,
     seal_key: Option<Zeroizing<[u8; 32]>>,
+}
+
+impl Drop for BayesianModel {
+    fn drop(&mut self) {
+        let _ = self.flush_if_dirty();
+    }
 }
 
 impl BayesianModel {
@@ -90,6 +97,7 @@ impl BayesianModel {
                 ..Default::default()
             }),
             persist_lock: Mutex::new(()),
+            dirty: AtomicBool::new(false),
             state_path: None,
             seal_key: None,
         }
@@ -114,6 +122,7 @@ impl BayesianModel {
         Ok(Self {
             state: RwLock::new(loaded),
             persist_lock: Mutex::new(()),
+            dirty: AtomicBool::new(false),
             state_path: Some(state_path),
             seal_key: Some(key),
         })
@@ -190,14 +199,33 @@ impl BayesianModel {
             }
         }
 
-        if let (Some(path), Some(key)) = (&self.state_path, &self.seal_key) {
-            let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let snapshot = self.state.read().unwrap().clone();
-            let sealed = seal_state(&snapshot, key)?;
-            write_atomic(path, &sealed)?;
+        if self.state_path.is_some() && self.seal_key.is_some() {
+            self.dirty.store(true, Ordering::Release);
         }
 
         Ok(self.stats())
+    }
+
+    /// Flushes the in-memory Bayesian state to its sealed file if any training
+    /// updates have occurred since the last flush. Called periodically in the
+    /// background and on drop so individual training requests never block on
+    /// synchronous disk fsyncs.
+    pub fn flush_if_dirty(&self) -> Result<bool, String> {
+        let (Some(path), Some(key)) = (&self.state_path, &self.seal_key) else {
+            return Ok(false);
+        };
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return Ok(false);
+        }
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = self.state.read().unwrap().clone();
+        match seal_state(&snapshot, key).and_then(|sealed| write_atomic(path, &sealed)) {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                self.dirty.store(true, Ordering::Release);
+                Err(err)
+            }
+        }
     }
 
     /// Convenience helper for local/testing plaintext training (extracts buckets
@@ -542,6 +570,7 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+        assert!(model.flush_if_dirty().unwrap());
         let reloaded = BayesianModel::open_sealed(tmp.clone(), key).unwrap();
         assert_eq!(reloaded.stats().spam_docs, 80);
         let _ = fs::remove_file(&tmp);

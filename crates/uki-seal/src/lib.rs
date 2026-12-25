@@ -1,3 +1,4 @@
+pub mod boot_gate;
 pub mod bootstrap;
 pub mod edge_helpers;
 pub mod http_client;

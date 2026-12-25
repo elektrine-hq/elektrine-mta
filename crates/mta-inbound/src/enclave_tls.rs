@@ -75,6 +75,13 @@ impl DynamicEnclaveCertResolver {
         &self.spki_sha256_hex
     }
 
+    pub fn active_certified_key(&self) -> Arc<CertifiedKey> {
+        self.active
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|e| Arc::clone(&*e.into_inner()))
+    }
+
     pub fn active_cert_count(&self) -> usize {
         self.active
             .read()
@@ -356,6 +363,136 @@ fn build_p384_spki_der(uncompressed_pub: &[u8]) -> Result<Vec<u8>, String> {
         der_oid(&[0x2B, 0x81, 0x04, 0x00, 0x22]),
     ]);
     Ok(der_seq(&[alg, der_bit_string(uncompressed_pub)]))
+}
+
+pub fn build_p256_spki_der(uncompressed_pub: &[u8; 65]) -> Result<Vec<u8>, String> {
+    if uncompressed_pub[0] != 0x04 {
+        return Err("expected 65-byte uncompressed P-256 public key".to_string());
+    }
+    // id-ecPublicKey (1.2.840.10045.2.1) + prime256v1 (1.2.840.10045.3.1.7)
+    let alg = der_seq(&[
+        der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]),
+        der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]),
+    ]);
+    Ok(der_seq(&[alg, der_bit_string(uncompressed_pub)]))
+}
+
+pub fn build_ed25519_spki_der(pubkey: &[u8; 32]) -> Vec<u8> {
+    // id-Ed25519 (1.3.101.112), no AlgorithmIdentifier parameters per RFC 8410
+    let alg = der_seq(&[der_oid(&[0x2B, 0x65, 0x70])]);
+    der_seq(&[alg, der_bit_string(pubkey)])
+}
+
+pub fn ecdsa_sha256_sig_alg_der() -> Vec<u8> {
+    // ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
+    der_seq(&[der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])])
+}
+
+pub fn ed25519_sig_alg_der() -> Vec<u8> {
+    // id-Ed25519 (1.3.101.112)
+    der_seq(&[der_oid(&[0x2B, 0x65, 0x70])])
+}
+
+/// Builds an unsigned X.509 v3 `TBSCertificate` so a 2-of-2 threshold key
+/// (`mx-1` + `mx-2`) can jointly sign the cert without reconstructing the private key.
+pub fn build_x509_v3_tbs_der(
+    hostname: &str,
+    spki_der: &[u8],
+    sig_alg_der: &[u8],
+) -> Result<Vec<u8>, String> {
+    let version = der_tlv(0xA0, &der_tlv(0x02, &[0x02]));
+    let mut serial = [0u8; 16];
+    getrandom::fill(&mut serial).map_err(|_| "serial rng failed".to_string())?;
+    serial[0] = (serial[0] & 0x7F) | 0x01;
+    let serial_der = der_tlv(0x02, &serial);
+
+    let cn_atv = der_seq(&[
+        der_oid(&[0x55, 0x04, 0x03]),
+        der_tlv(0x0C, hostname.as_bytes()),
+    ]);
+    let name = der_seq(&[der_tlv(0x31, &cn_atv)]);
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_760_000_000);
+    let not_before = format_generalized_time(now.saturating_sub(3600));
+    let not_after = format_generalized_time(now.saturating_add(CERT_VALIDITY_SECS));
+    let validity = der_seq(&[
+        der_tlv(0x18, not_before.as_bytes()),
+        der_tlv(0x18, not_after.as_bytes()),
+    ]);
+
+    let ext_bc = der_seq(&[
+        der_oid(&[0x55, 0x1D, 0x13]),
+        der_tlv(0x01, &[0xFF]),
+        der_tlv(0x04, &der_seq(&[])),
+    ]);
+    let ext_ku = der_seq(&[
+        der_oid(&[0x55, 0x1D, 0x0F]),
+        der_tlv(0x01, &[0xFF]),
+        der_tlv(0x04, &der_tlv(0x03, &[0x07, 0x80])),
+    ]);
+    let ext_eku = der_seq(&[
+        der_oid(&[0x55, 0x1D, 0x25]),
+        der_tlv(
+            0x04,
+            &der_seq(&[der_oid(&[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])]),
+        ),
+    ]);
+    let ext_san = der_seq(&[
+        der_oid(&[0x55, 0x1D, 0x11]),
+        der_tlv(0x04, &der_seq(&[der_tlv(0x82, hostname.as_bytes())])),
+    ]);
+    let extensions = der_tlv(0xA3, &der_seq(&[ext_bc, ext_ku, ext_eku, ext_san]));
+
+    Ok(der_seq(&[
+        version,
+        serial_der,
+        sig_alg_der.to_vec(),
+        name.clone(),
+        validity,
+        name,
+        spki_der.to_vec(),
+        extensions,
+    ]))
+}
+
+pub fn assemble_x509_v3_der(tbs_der: &[u8], sig_alg_der: &[u8], sig_bytes: &[u8]) -> Vec<u8> {
+    der_seq(&[
+        tbs_der.to_vec(),
+        sig_alg_der.to_vec(),
+        der_bit_string(sig_bytes),
+    ])
+}
+
+/// Builds an unsigned RFC 2986 `CertificationRequestInfo` for threshold ACME CSR signing.
+pub fn build_pkcs10_csr_cri_der(hostname: &str, spki_der: &[u8]) -> Vec<u8> {
+    let version = der_tlv(0x02, &[0x00]);
+    let cn_atv = der_seq(&[
+        der_oid(&[0x55, 0x04, 0x03]),
+        der_tlv(0x0C, hostname.as_bytes()),
+    ]);
+    let subject = der_seq(&[der_tlv(0x31, &cn_atv)]);
+    let ext_san = der_seq(&[
+        der_oid(&[0x55, 0x1D, 0x11]),
+        der_tlv(0x04, &der_seq(&[der_tlv(0x82, hostname.as_bytes())])),
+    ]);
+    let ext_req_attr = der_seq(&[
+        der_oid(&[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x0E]),
+        der_tlv(0x31, &der_seq(&[ext_san])),
+    ]);
+    let attributes = der_tlv(0xA0, &ext_req_attr);
+    der_seq(&[version, subject, spki_der.to_vec(), attributes])
+}
+
+pub fn assemble_pkcs10_csr_pem(cri_der: &[u8], sig_alg_der: &[u8], sig_bytes: &[u8]) -> String {
+    let csr_der = der_seq(&[
+        cri_der.to_vec(),
+        sig_alg_der.to_vec(),
+        der_bit_string(sig_bytes),
+    ]);
+    encode_csr_pem(&csr_der)
 }
 
 fn build_self_signed_x509_v3(
@@ -642,7 +779,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_atomic_with_mode(path, bytes, 0o600, "seal")
 }
 
-fn write_public_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_public_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_atomic_with_mode(path, bytes, 0o644, "cert")
 }
 

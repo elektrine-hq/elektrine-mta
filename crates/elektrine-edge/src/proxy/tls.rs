@@ -142,6 +142,25 @@ pub fn sign_origin_auth_header(
     format!("v1={now_secs}.{hex_sig}")
 }
 
+pub fn sign_split_edge_auth_header(
+    secret: &str,
+    edge_id: &str,
+    method: &str,
+    host: &str,
+    path: &str,
+    now_secs: u64,
+) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    let canonical = format!("split-edge\n{edge_id}\n{method}\n{host}\n{path}\n{now_secs}");
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes())
+        .expect("HMAC-SHA256 accepts any key length");
+    mac.update(canonical.as_bytes());
+    let hex_sig = data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes());
+    format!("v1={now_secs}.{hex_sig}")
+}
+
 pub(super) async fn connect_origin_upstream(
     state: &EdgeProxyState,
     origin: &OriginEntry,

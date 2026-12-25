@@ -1,18 +1,23 @@
 use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::time::{timeout, timeout_at};
+use tokio_rustls::TlsAcceptor;
 
 use crate::config_sync::{EdgeMetrics, OriginEntry, SharedOriginTable};
-use crate::proxy::{accept_next, copy_bidirectional_with_idle_timeout};
+use crate::proxy::{EdgeProxyState, accept_next, copy_bidirectional_with_idle_timeout, handle_stream};
 use crate::source_token::{ConnProto, ConnSourceGuard, ConnSourceMap, EdgeSourceHasher};
 use crate::ssrf;
+use crate::threshold_tls::DynamicThresholdP256CertResolver;
 
 const MAX_CLIENT_HELLO_BUF: usize = 16 * 1024;
 const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -27,6 +32,13 @@ const QUIC_DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 const QUIC_DEFAULT_MAX_SESSIONS_PER_IP: usize = 16;
 
 #[derive(Clone)]
+pub struct ThresholdTlsRouter {
+    pub resolver: Arc<DynamicThresholdP256CertResolver>,
+    pub acceptor: TlsAcceptor,
+    pub proxy_state: EdgeProxyState,
+}
+
+#[derive(Clone)]
 pub struct SniRouterState {
     pub origins: SharedOriginTable,
     pub metrics: Arc<EdgeMetrics>,
@@ -39,6 +51,7 @@ pub struct SniRouterState {
     pub stream_idle_timeout: Duration,
     pub source_hasher: Option<Arc<EdgeSourceHasher>>,
     pub conn_sources: Option<Arc<ConnSourceMap>>,
+    pub threshold_tls: Option<ThresholdTlsRouter>,
 }
 
 impl SniRouterState {
@@ -59,7 +72,13 @@ impl SniRouterState {
             stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             source_hasher: None,
             conn_sources: None,
+            threshold_tls: None,
         }
+    }
+
+    pub fn with_threshold_tls(mut self, router: ThresholdTlsRouter) -> Self {
+        self.threshold_tls = Some(router);
+        self
     }
 
     pub fn with_platform_origin_url(mut self, origin_url: Option<&str>) -> Self {
@@ -453,6 +472,57 @@ async fn connect_blind_l4_origin(
     Err(())
 }
 
+struct PrefixedTcpStream {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: TcpStream,
+}
+
+impl PrefixedTcpStream {
+    fn new(prefix: Vec<u8>, inner: TcpStream) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl AsyncRead for PrefixedTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let rem = &self.prefix[self.pos..];
+            let n = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..n]);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn handle_sni_connection(
     mut client: TcpStream,
     peer_ip: std::net::IpAddr,
@@ -464,6 +534,33 @@ async fn handle_sni_connection(
     let blind_origin = sni
         .as_deref()
         .and_then(|host| lookup_blind_l4_origin(&state.origins, host));
+
+    if blind_origin.is_none()
+        && let Some(ref threshold_tls) = state.threshold_tls
+        && let Some(host) = sni.as_deref()
+        && threshold_tls.resolver.matches_sni(host)
+    {
+        if !threshold_tls.resolver.is_ready() {
+            return Err(());
+        }
+        static THRESHOLD_HANDSHAKE_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
+            std::sync::OnceLock::new();
+        let sem = THRESHOLD_HANDSHAKE_SEM.get_or_init(|| tokio::sync::Semaphore::new(32));
+        let _hs_permit = timeout(Duration::from_secs(5), sem.acquire())
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        let prefixed = PrefixedTcpStream::new(initial, client);
+        let tls_stream = timeout(
+            Duration::from_secs(10),
+            threshold_tls.acceptor.accept(prefixed),
+        )
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+        drop(_hs_permit);
+        return handle_stream(tls_stream, peer_ip, threshold_tls.proxy_state.clone()).await;
+    }
 
     let mut _source_guard = None;
     let mut upstream = match blind_origin {

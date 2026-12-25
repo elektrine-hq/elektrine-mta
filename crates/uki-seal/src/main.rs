@@ -6,6 +6,7 @@ use data_encoding::HEXLOWER;
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
 
+use uki_seal::boot_gate::{run_boot_gate_heartbeat, run_boot_gate_unseal};
 use uki_seal::bootstrap::{
     BootstrapSecretBundle, create_signed_bootstrap_envelope, parse_ed25519_signing_key,
     run_bootstrap_listener,
@@ -30,8 +31,9 @@ use uki_seal::raw_store::{
 use uki_seal::sev_snp::{derive_hardware_sealing_key, derive_hardware_upgrade_wrap_key};
 use uki_seal::stage_tree::{StageTreeConfig, stage_tree};
 use uki_seal::vault::{
-    BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT, BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP, VaultDomain,
-    derive_wrapped_hardware_sealing_key, harden_process_memory,
+    BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT, BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF,
+    BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP, VaultDomain, derive_monarch_split_hardware_sealing_key,
+    derive_wrapped_hardware_sealing_key, harden_process_memory, load_monarch_unseal_half_file,
     load_optional_wrap_secret_from_env_file, load_wrap_secret_from_env_file,
 };
 
@@ -41,8 +43,10 @@ fn usage() -> &'static str {
   uki-seal raw-probe --device <dev>
   uki-seal raw-binding --device <dev> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>]
   uki-seal raw-init --device <dev> [--force]
-  uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>] [--seq-file <path>] [--wrap-key-env <env_file>]
-  uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>] [--min-seq <u64>] [--seq-file <path>] [--wrap-key-env <env_file>]
+  uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>] [--seq-file <path>] [--wrap-key-env <env_file>] [--monarch-half-file <path>]
+  uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>] [--min-seq <u64>] [--seq-file <path>] [--wrap-key-env <env_file>] [--monarch-half-file <path>]
+  uki-seal boot-gate-unseal --node-id <id> --monarch-urls <csv> --api-key <key> --out-half-file <path> --out-boot-key-file <path> [--ticket-file <path>] [--quorum <n>]
+  uki-seal boot-gate-heartbeat --node-id <id> --monarch-urls <csv> --api-key <key> --boot-key-file <path>
   uki-seal raw-meta-get --device <dev> [--out-network-dir <dir>]
   uki-seal raw-meta-set --device <dev> [--node-id <id>] [--network-dir <dir>]
   uki-seal bootstrap-listen --node-id <id> --bootstrap-pubkey <path> --out-vault <vault_path> --dest-dir <dir> [--listen [::]:8449] [--timeout-secs 300]
@@ -149,6 +153,9 @@ fn run() -> Result<(), (u8, String)> {
             let label = match mode {
                 BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT => "vcek-policy-measurement",
                 BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP => "vcek-policy-tcb-wrap",
+                BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF => {
+                    "vcek-policy-measurement-monarch-half"
+                }
                 other => return Err((1, format!("unsupported vault binding mode {other}"))),
             };
             println!("domain={} binding={label}", domain.as_str());
@@ -166,11 +173,25 @@ fn run() -> Result<(), (u8, String)> {
             let src_dir = take_flag(rest, "--src-dir").map_err(map_err)?;
             let seq_file = take_optional_flag(rest, "--seq-file").map_err(map_err)?;
             let wrap_key_env = take_optional_flag(rest, "--wrap-key-env").map_err(map_err)?;
+            let monarch_half_file =
+                take_optional_flag(rest, "--monarch-half-file").map_err(map_err)?;
             let domain = match take_optional_str_flag(rest, "--domain").map_err(map_err)? {
                 Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
                 None => VaultDomain::Secrets,
             };
-            let (mut hw, binding_mode, binding_label) = if let Some(ref env_path) = wrap_key_env {
+            let (mut hw, binding_mode, binding_label) = if let Some(ref half_path) = monarch_half_file
+            {
+                let mut base_hw = derive_hardware_sealing_key().map_err(map_err)?;
+                let monarch_half = load_monarch_unseal_half_file(half_path).map_err(map_err)?;
+                let split_hw = derive_monarch_split_hardware_sealing_key(&base_hw, &monarch_half);
+                base_hw.zeroize();
+                drop(monarch_half);
+                (
+                    split_hw.map_err(map_err)?,
+                    BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF,
+                    "vcek-policy-measurement-monarch-half",
+                )
+            } else if let Some(ref env_path) = wrap_key_env {
                 if !domain.allows_upgrade_wrap_binding() {
                     return Err((
                         1,
@@ -227,6 +248,8 @@ fn run() -> Result<(), (u8, String)> {
             let dest_dir = take_flag(rest, "--dest-dir").map_err(map_err)?;
             let seq_file = take_optional_flag(rest, "--seq-file").map_err(map_err)?;
             let wrap_key_env = take_optional_flag(rest, "--wrap-key-env").map_err(map_err)?;
+            let monarch_half_file =
+                take_optional_flag(rest, "--monarch-half-file").map_err(map_err)?;
             let min_seq = match take_optional_str_flag(rest, "--min-seq").map_err(map_err)? {
                 Some(raw) => Some(
                     raw.trim()
@@ -246,6 +269,27 @@ fn run() -> Result<(), (u8, String)> {
                     BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT,
                     "vcek-policy-measurement",
                 ),
+                BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF => {
+                    let half_path = monarch_half_file.as_ref().ok_or_else(|| {
+                        (
+                            1,
+                            format!(
+                                "raw vault slot for domain '{}' requires Monarch Half 2 (--monarch-half-file)",
+                                domain.as_str()
+                            ),
+                        )
+                    })?;
+                    let monarch_half = load_monarch_unseal_half_file(half_path).map_err(map_err)?;
+                    let mut base_hw = derive_hardware_sealing_key().map_err(map_err)?;
+                    let split_hw = derive_monarch_split_hardware_sealing_key(&base_hw, &monarch_half);
+                    base_hw.zeroize();
+                    drop(monarch_half);
+                    (
+                        split_hw.map_err(map_err)?,
+                        BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF,
+                        "vcek-policy-measurement-monarch-half",
+                    )
+                }
                 BINDING_SEV_SNP_VCEK_POLICY_TCB_WRAP => {
                     if !domain.allows_upgrade_wrap_binding() {
                         return Err((
@@ -299,6 +343,55 @@ fn run() -> Result<(), (u8, String)> {
                 "raw_unsealed_files={count} seq={seq} domain={} binding={binding_label} measurement_prefix={prefix}",
                 domain.as_str()
             );
+            Ok(())
+        }
+        "boot-gate-unseal" => {
+            let node_id = take_str_flag(rest, "--node-id").map_err(map_err)?;
+            let urls_csv = take_str_flag(rest, "--monarch-urls").map_err(map_err)?;
+            let api_key = take_str_flag(rest, "--api-key").map_err(map_err)?;
+            let out_half = take_flag(rest, "--out-half-file").map_err(map_err)?;
+            let out_boot_key = take_flag(rest, "--out-boot-key-file").map_err(map_err)?;
+            let ticket_file = take_optional_flag(rest, "--ticket-file").map_err(map_err)?;
+            let quorum: usize = match take_optional_str_flag(rest, "--quorum").map_err(map_err)? {
+                Some(raw) => raw
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|e| (1, format!("invalid --quorum '{raw}': {e}")))?,
+                None => 2,
+            };
+            let urls: Vec<String> = urls_csv
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let approved = run_boot_gate_unseal(
+                &node_id,
+                &urls,
+                &api_key,
+                ticket_file.as_deref(),
+                &out_half,
+                &out_boot_key,
+                quorum,
+                None,
+                None,
+            )
+            .map_err(map_err)?;
+            println!("boot_gate=approved quorum={approved} node_id={node_id}");
+            Ok(())
+        }
+        "boot-gate-heartbeat" => {
+            let node_id = take_str_flag(rest, "--node-id").map_err(map_err)?;
+            let urls_csv = take_str_flag(rest, "--monarch-urls").map_err(map_err)?;
+            let api_key = take_str_flag(rest, "--api-key").map_err(map_err)?;
+            let boot_key_file = take_flag(rest, "--boot-key-file").map_err(map_err)?;
+            let urls: Vec<String> = urls_csv
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let acks = run_boot_gate_heartbeat(&node_id, &urls, &api_key, &boot_key_file)
+                .map_err(map_err)?;
+            println!("boot_gate_heartbeat=ok acks={acks} node_id={node_id}");
             Ok(())
         }
         "raw-meta-get" => {

@@ -2287,7 +2287,9 @@ impl SocialPdsRuntime {
                 let cid = req.query_param("cid").unwrap_or_default();
                 let blobs = self.blobs.read().unwrap();
                 match blobs.get(&cid) {
-                    Some((mime, bytes)) => HttpResponse::text(200, mime, bytes.clone()),
+                    Some((mime, bytes)) => HttpResponse::text(200, mime, bytes.clone())
+                        .with_header("Content-Security-Policy", "default-src 'none'; sandbox")
+                        .with_header("Content-Disposition", "attachment"),
                     None => HttpResponse::json(404, &serde_json::json!({"error": "BlobNotFound"})),
                 }
             }

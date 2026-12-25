@@ -269,6 +269,69 @@ pub(crate) async fn handle_phoenix_smtp_session(
     if upgrade_to_tls {
         state.reset_envelope();
         zeroize_with_fence(&mut state.helo);
+
+        if mode == ListenerMode::InboundMx25
+            && let (Some(split_cfg), Some(cert_src)) =
+                (&cfg.split_mx_config, &cfg.split_mx_cert_source)
+            && split_cfg.role == crate::split_mx::SplitMxRole::Primary
+        {
+            let server_identity = if let Some(bundle) = split_cfg.active_threshold_cert_bundle() {
+                crate::split_mx_tls13::SplitMxServerIdentity::Threshold(bundle)
+            } else {
+                crate::split_mx_tls13::SplitMxServerIdentity::Local(cert_src())
+            };
+            match tokio::time::timeout(
+                crate::smtp_guard::SPLIT_MX_TLS_HANDSHAKE_TIMEOUT,
+                crate::split_mx_tls13::accept_split_mx_tls13(
+                    tcp_stream,
+                    server_identity,
+                    &split_cfg.peer_addr,
+                    &split_cfg.hmac_key,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(crate::split_mx_tls13::SplitTlsAcceptOutcome::Accepted(split_tls))) => {
+                    return run_split_mx_smtp_session(split_tls, remote_ip, &cfg, &mut state).await;
+                }
+                Ok(Ok(crate::split_mx_tls13::SplitTlsAcceptOutcome::Fallback {
+                    stream,
+                    peeked,
+                })) => {
+                    let prefixed = PrefixedTcpStream::new(peeked, stream);
+                    let tls_stream = tokio::time::timeout(
+                        SMTP_TLS_HANDSHAKE_TIMEOUT,
+                        tls_acceptor.accept(prefixed),
+                    )
+                    .await
+                    .map_err(|_| AirlockError::TlsConfig("TLS handshake timeout".into()))?
+                    .map_err(|e| AirlockError::TlsConfig(e.to_string()))?;
+                    let (r, mut w) = tokio::io::split(tls_stream);
+                    let mut reader = BufReader::new(r);
+                    return run_smtp_command_loop(
+                        &mut reader,
+                        &mut w,
+                        remote_ip,
+                        true,
+                        mode,
+                        &cfg,
+                        &mut state,
+                    )
+                    .await;
+                }
+                Ok(Err(e)) => {
+                    return Err(AirlockError::TlsConfig(format!(
+                        "Split-MX 2PC-TLS handshake failed: {e}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(AirlockError::TlsConfig(
+                        "Split-MX 2PC-TLS handshake timeout".into(),
+                    ));
+                }
+            }
+        }
+
         let tls_stream =
             tokio::time::timeout(SMTP_TLS_HANDSHAKE_TIMEOUT, tls_acceptor.accept(tcp_stream))
                 .await
@@ -280,6 +343,335 @@ pub(crate) async fn handle_phoenix_smtp_session(
     }
 
     Ok(())
+}
+
+struct PrefixedTcpStream {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: TcpStream,
+}
+
+impl PrefixedTcpStream {
+    fn new(prefix: Vec<u8>, inner: TcpStream) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl AsyncRead for PrefixedTcpStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let rem = &self.prefix[self.pos..];
+            let take = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..take]);
+            self.pos += take;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedTcpStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn run_split_mx_smtp_session(
+    mut tls: crate::split_mx_tls13::SplitMxTls13Session<TcpStream>,
+    _remote_ip: IpAddr,
+    cfg: &PhoenixBridgeConfig,
+    state: &mut SmtpTxState,
+) -> Result<(), AirlockError> {
+    let mut pending_buf: Vec<u8> = Vec::new();
+    let map_err = |e: String| AirlockError::Io(io::Error::other(e));
+
+    loop {
+        while !pending_buf.windows(2).any(|w| w == b"\r\n") {
+            let Some(chunk) = tls.read_envelope_app().await.map_err(map_err)? else {
+                tls.close().await;
+                return Ok(());
+            };
+            if pending_buf.len() + chunk.len() > MAX_SMTP_CMD_LINE_BYTES * 2 {
+                let _ = tls
+                    .write_server_app(b"500 5.5.1 Command line too long\r\n")
+                    .await;
+                tls.close().await;
+                return Ok(());
+            }
+            pending_buf.extend_from_slice(&chunk);
+        }
+
+        let crlf_pos = pending_buf
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .unwrap();
+        let line_bytes: Vec<u8> = pending_buf.drain(..crlf_pos + 2).collect();
+        let cmd = Zeroizing::new(String::from_utf8_lossy(&line_bytes).trim().to_string());
+        let upper = smtp_command_prefix(&cmd);
+        state.command_count = state.command_count.saturating_add(1);
+        if state.command_count > MAX_SMTP_COMMANDS_PER_SESSION {
+            let _ = tls
+                .write_server_app(b"421 4.7.0 Too many commands in session\r\n")
+                .await;
+            tls.close().await;
+            return Ok(());
+        }
+
+        if upper.starts_with("EHLO ") || upper.starts_with("HELO ") || upper == "EHLO" || upper == "HELO" {
+            let helo_arg = if cmd.len() > 5 { cmd[5..].trim() } else { "" };
+            if has_ascii_control_bytes(helo_arg) {
+                tls.write_server_app(b"501 5.5.4 Invalid EHLO/HELO argument\r\n")
+                    .await
+                    .map_err(map_err)?;
+                continue;
+            }
+            state.helo = helo_arg.to_string();
+            let resp = format!(
+                "250-{}\r\n250-SIZE {MAX_PHOENIX_DATA_BYTES}\r\n250-8BITMIME\r\n250 ENHANCEDSTATUSCODES\r\n",
+                cfg.mx_hostname
+            );
+            tls.write_server_app(resp.as_bytes())
+                .await
+                .map_err(map_err)?;
+        } else if upper == "QUIT" {
+            let _ = tls.write_server_app(b"221 2.0.0 Bye\r\n").await;
+            tls.close().await;
+            return Ok(());
+        } else if upper == "NOOP" {
+            tls.write_server_app(b"250 2.0.0 Ok\r\n")
+                .await
+                .map_err(map_err)?;
+        } else if upper == "RSET" {
+            state.reset_envelope();
+            tls.write_server_app(b"250 2.0.0 Ok\r\n")
+                .await
+                .map_err(map_err)?;
+        } else if upper == "MAIL FROM:" {
+            let addr = parse_smtp_path(&cmd[10..]);
+            if has_ascii_control_bytes(&addr) {
+                tls.write_server_app(b"501 5.1.7 Invalid MAIL FROM syntax\r\n")
+                    .await
+                    .map_err(map_err)?;
+                continue;
+            }
+            state.reset_envelope();
+            state.mail_from = Some(addr);
+            tls.write_server_app(b"250 2.1.0 Ok\r\n")
+                .await
+                .map_err(map_err)?;
+        } else if upper == "RCPT TO:" {
+            if state.mail_from.is_none() {
+                tls.write_server_app(b"503 5.5.1 Need MAIL FROM before RCPT TO\r\n")
+                    .await
+                    .map_err(map_err)?;
+                continue;
+            }
+            let rcpt = parse_smtp_path(&cmd[8..]);
+            if rcpt.is_empty() || !rcpt.contains('@') || has_ascii_control_bytes(&rcpt) {
+                tls.write_server_app(b"501 5.1.3 Invalid RCPT TO syntax\r\n")
+                    .await
+                    .map_err(map_err)?;
+                continue;
+            }
+            let norm = rcpt.to_ascii_lowercase();
+            if state.recipient_set.contains(&norm) {
+                tls.write_server_app(b"250 2.1.5 Ok\r\n")
+                    .await
+                    .map_err(map_err)?;
+                continue;
+            }
+            // Blind 2PC DATA seals to one recipient's PQ public key per transaction.
+            if !state.recipients.is_empty() {
+                tls.write_server_app(b"452 4.5.3 Split-MX requires one recipient per DATA transaction\r\n")
+                    .await
+                    .map_err(map_err)?;
+                continue;
+            }
+            match cfg.verify_recipient_with_seal(&rcpt).await {
+                Ok(ver) if ver.exists => {
+                    state
+                        .recipient_edge_seals
+                        .insert(norm.clone(), ver.edge_seal.clone());
+                    state.recipient_verifications.insert(norm.clone(), ver);
+                    state.recipient_set.insert(norm);
+                    state.recipients.push(rcpt);
+                    tls.write_server_app(b"250 2.1.5 Ok\r\n")
+                        .await
+                        .map_err(map_err)?;
+                }
+                Ok(_) => {
+                    tls.write_server_app(b"550 5.1.1 User Unknown\r\n")
+                        .await
+                        .map_err(map_err)?;
+                }
+                Err(_) => {
+                    tls.write_server_app(b"451 4.3.0 Temporary lookup failure\r\n")
+                        .await
+                        .map_err(map_err)?;
+                }
+            }
+        } else if upper == "DATA" {
+            if state.mail_from.is_none() || state.recipients.len() != 1 {
+                tls.write_server_app(b"503 5.5.1 Need MAIL FROM and RCPT TO before DATA\r\n")
+                    .await
+                    .map_err(map_err)?;
+                continue;
+            }
+            let rcpt = state.recipients[0].clone();
+            let norm_rcpt = rcpt.to_ascii_lowercase();
+            let ver = state.recipient_verifications.get(&norm_rcpt);
+            let maybe_seal = state
+                .recipient_edge_seals
+                .get(&norm_rcpt)
+                .and_then(|o| o.as_ref());
+
+            let Some(EdgeSealConfig::HybridPqV4 {
+                epoch,
+                x25519_pub,
+                mlkem768_ek,
+                kt_proof,
+                ..
+            }) = maybe_seal
+            else {
+                tls.write_server_app(b"451 4.3.0 Split-MX requires Hybrid PQ V4 mailbox key\r\n")
+                    .await
+                    .map_err(map_err)?;
+                state.reset_envelope();
+                continue;
+            };
+
+            let (sealed_a, sealed_b) = tls
+                .enter_blind_data(epoch.as_u8() as u32, x25519_pub, mlkem768_ek)
+                .await
+                .map_err(map_err)?;
+
+            tls.write_server_app(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                .await
+                .map_err(map_err)?;
+
+            let double_masked = tls
+                .read_blind_data_to_eod(MAX_PHOENIX_DATA_BYTES)
+                .await
+                .map_err(map_err)?;
+
+            let ct_b64 = BASE64.encode(&double_masked);
+            let msg_env = json!({
+                "version": 5,
+                "format": "split_mx_2pc_v1",
+                "kind": "message",
+                "sealed_eph_a": sealed_a.clone(),
+                "sealed_eph_b": sealed_b.clone(),
+                "ciphertext_b64": ct_b64.clone(),
+            });
+            let preview_env = json!({
+                "version": 5,
+                "format": "split_mx_2pc_v1",
+                "kind": "preview",
+                "sealed_eph_a": sealed_a,
+                "sealed_eph_b": sealed_b,
+                "ciphertext_b64": ct_b64,
+            });
+
+            let mail_from = state.mail_from.as_deref().unwrap_or("");
+            let delivery_token = ver.and_then(|v| v.delivery_token.clone());
+            let ts_bucket = ver.map(|v| v.timestamp_bucket_secs).unwrap_or(0);
+            let mut payload = JsonMap::new();
+            payload.insert("mta_edge_sealed".into(), JsonValue::Bool(true));
+            payload.insert("split_mx_2pc".into(), JsonValue::Bool(true));
+            if let Some(tok) = delivery_token {
+                payload.insert("delivery_token".into(), JsonValue::String(tok));
+                payload.insert("to".into(), JsonValue::String("Encrypted recipients".into()));
+            } else {
+                payload.insert("rcpt_to".into(), JsonValue::String(rcpt.clone()));
+                payload.insert("to".into(), JsonValue::String(rcpt.clone()));
+            }
+            payload.insert("from".into(), JsonValue::String("Encrypted sender".into()));
+            payload.insert("subject".into(), JsonValue::String("Encrypted message".into()));
+            payload.insert("spf".into(), JsonValue::String("none".into()));
+            payload.insert("dkim".into(), JsonValue::String("none".into()));
+            payload.insert("dmarc".into(), JsonValue::String("none".into()));
+            payload.insert("spam_score".into(), JsonValue::Null);
+            if let Some(ref att_id) = cfg.attestation_identity {
+                let kt_tree_size = kt_proof.as_ref().and_then(|v| {
+                    v.get("head")
+                        .and_then(|h| h.get("size"))
+                        .or_else(|| v.get("tree_size"))
+                        .and_then(|s| s.as_u64())
+                });
+                let meta = crate::attestation::SealReceiptMetadata {
+                    spf: Some("none".into()),
+                    dkim: Some("none".into()),
+                    dmarc: Some("none".into()),
+                    spam_score: None,
+                    kt_epoch: Some(epoch.as_u8()),
+                    kt_tree_size,
+                    sender_hash: att_id.daily_sender_hash(mail_from),
+                };
+                if let Some(receipt) =
+                    att_id.sign_seal_receipt_with_metadata(&msg_env, ts_bucket, &meta)
+                {
+                    payload.insert("seal_receipt".into(), receipt);
+                }
+            }
+            payload.insert("client_encrypted_payload".into(), msg_env);
+            payload.insert("client_encrypted_preview".into(), preview_env);
+            payload.insert("attachments".into(), json!({}));
+
+            let body_bytes = serde_json::to_vec(&payload)
+                .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?;
+            let outcome = cfg.post_inbound_webhook(&body_bytes).await;
+            state.reset_envelope();
+
+            match outcome {
+                Ok(WebhookDeliveryOutcome::Accepted250) => {
+                    let _ = tls.write_server_app(b"250 2.0.0 Queued\r\n").await;
+                }
+                Ok(WebhookDeliveryOutcome::PermReject550) => {
+                    let _ = tls
+                        .write_server_app(b"550 5.7.1 Message rejected by recipient policy\r\n")
+                        .await;
+                }
+                _ => {
+                    let _ = tls
+                        .write_server_app(b"451 4.3.0 Temporary processing error\r\n")
+                        .await;
+                }
+            }
+            // One-way ratchet is latched: end session cleanly after delivery.
+            tls.close().await;
+            return Ok(());
+        } else {
+            tls.write_server_app(b"502 5.5.1 Command not implemented\r\n")
+                .await
+                .map_err(map_err)?;
+        }
+    }
 }
 
 pub(crate) async fn run_smtp_command_loop<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(

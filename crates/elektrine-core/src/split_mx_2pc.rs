@@ -29,7 +29,7 @@ use curve25519_dalek::scalar::Scalar;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{CoreError, fill_random};
+use crate::{CoreError, SeededCoreRng, fill_random};
 
 /// RFC 8446 Section 4.4.3 context string for server TLS 1.3 `CertificateVerify`.
 pub const TLS13_SERVER_CERT_VERIFY_CONTEXT: &[u8] = b"TLS 1.3, server CertificateVerify\0";
@@ -218,7 +218,7 @@ fn gmw_gf256_mul(
 
 /// Linear squaring in GF(2^8) (zero communication / zero AND gates!).
 #[inline]
-fn gf256_square(x: u8) -> u8 {
+pub(crate) fn gf256_square(x: u8) -> u8 {
     // In characteristic 2, (sum b_i * alpha^i)^2 = sum b_i * alpha^(2i) mod P(alpha).
     const SQ_BASIS: [u8; 8] = [0x01, 0x04, 0x10, 0x40, 0x1b, 0x6c, 0xab, 0x9a];
     let mut out = 0u8;
@@ -231,7 +231,7 @@ fn gf256_square(x: u8) -> u8 {
 }
 
 #[inline]
-fn gf256_xtime(x: u8) -> u8 {
+pub(crate) fn gf256_xtime(x: u8) -> u8 {
     let hi = (x >> 7) & 1;
     (x << 1) ^ (0x1b * hi)
 }
@@ -239,7 +239,7 @@ fn gf256_xtime(x: u8) -> u8 {
 /// Linear AES S-box affine transform over GF(2) (applied locally to shares; constant
 /// `0x63` added only to Party A's share).
 #[inline]
-fn aes_affine_linear(x: u8) -> u8 {
+pub(crate) fn aes_affine_linear(x: u8) -> u8 {
     x ^ x.rotate_left(1) ^ x.rotate_left(2) ^ x.rotate_left(3) ^ x.rotate_left(4)
 }
 
@@ -279,7 +279,7 @@ fn gmw_aes_sbox(
     Ok((aes_affine_linear(inv_a) ^ 0x63, aes_affine_linear(inv_b)))
 }
 
-fn aes_shift_rows(s: &mut [u8; 16]) {
+pub(crate) fn aes_shift_rows(s: &mut [u8; 16]) {
     // Row 1: shift left by 1
     let t = s[1];
     s[1] = s[5];
@@ -297,7 +297,7 @@ fn aes_shift_rows(s: &mut [u8; 16]) {
     s[3] = t;
 }
 
-fn aes_mix_columns(s: &mut [u8; 16]) {
+pub(crate) fn aes_mix_columns(s: &mut [u8; 16]) {
     for col in 0..4 {
         let i = col * 4;
         let a0 = s[i];
@@ -484,6 +484,165 @@ pub fn derive_recipient_mask_stream(ephemeral_key: &[u8; 32], domain_label: &[u8
     out
 }
 
+/// NIST SP 800-38D GF(2^128) multiplication with reduction polynomial `x^128 + x^7 + x^2 + x + 1`
+/// (`R = 0xE1 || 0^120` in big-endian bit order).
+pub(crate) fn gf128_mul(x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
+    let x_u128 = u128::from_be_bytes(*x);
+    let mut v = u128::from_be_bytes(*y);
+    let mut z: u128 = 0;
+    const R_POLY: u128 = 0xE100_0000_0000_0000_0000_0000_0000_0000;
+
+    for i in 0..128 {
+        let bit = (x_u128 >> (127 - i)) & 1;
+        if bit == 1 {
+            z ^= v;
+        }
+        let lsb = v & 1;
+        v >>= 1;
+        if lsb == 1 {
+            v ^= R_POLY;
+        }
+    }
+    z.to_be_bytes()
+}
+
+fn xor16(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = a[i] ^ b[i];
+    }
+    out
+}
+
+/// 2-Party GF(2^128) Beaver multiplication of additive XOR shares `(x_a, x_b)` and `(y_a, y_b)`.
+fn gf128_mul_2pc(
+    x_a: &[u8; 16],
+    x_b: &[u8; 16],
+    y_a: &[u8; 16],
+    y_b: &[u8; 16],
+    rng: &mut SeededCoreRng,
+) -> ([u8; 16], [u8; 16]) {
+    use rand_core::TryRng;
+    let mut u_a = [0u8; 16];
+    let mut u_b = [0u8; 16];
+    let mut v_a = [0u8; 16];
+    let mut v_b = [0u8; 16];
+    let mut w_a = [0u8; 16];
+    let _ = rng.try_fill_bytes(&mut u_a);
+    let _ = rng.try_fill_bytes(&mut u_b);
+    let _ = rng.try_fill_bytes(&mut v_a);
+    let _ = rng.try_fill_bytes(&mut v_b);
+    let _ = rng.try_fill_bytes(&mut w_a);
+    let u = xor16(&u_a, &u_b);
+    let v = xor16(&v_a, &v_b);
+    let w = gf128_mul(&u, &v);
+    let w_b = xor16(&w, &w_a);
+
+    let d_a = xor16(x_a, &u_a);
+    let d_b = xor16(x_b, &u_b);
+    let e_a = xor16(y_a, &v_a);
+    let e_b = xor16(y_b, &v_b);
+    let d = xor16(&d_a, &d_b);
+    let e = xor16(&e_a, &e_b);
+
+    let mut z_a = xor16(&w_a, &gf128_mul(&d, &v_a));
+    z_a = xor16(&z_a, &gf128_mul(&e, &u_a));
+    z_a = xor16(&z_a, &gf128_mul(&d, &e));
+
+    let mut z_b = xor16(&w_b, &gf128_mul(&d, &v_b));
+    z_b = xor16(&z_b, &gf128_mul(&e, &u_b));
+    (z_a, z_b)
+}
+
+/// Computes and verifies the 16-byte TLS 1.3 AES-128-GCM GHASH authentication tag in 2PC
+/// across MX-1 and MX-2 without either party ever learning `K`, `H = AES_K(0)`, or `J0_enc`.
+pub fn split_mx_2pc_verify_aes128_gcm_tag(
+    key_share_a: &[u8; 16],
+    key_share_b: &[u8; 16],
+    iv_12: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+    expected_tag: &[u8; 16],
+) -> Result<(), CoreError> {
+    use subtle::ConstantTimeEq;
+
+    let mut rng = SeededCoreRng::new()?;
+    let (mut pool_a, mut pool_b) =
+        BeaverTriplePool::generate_pair(beaver_triples_needed_for_aes128_ctr(2))?;
+    let (rkeys_a, rkeys_b) =
+        gmw_aes128_expand_key(key_share_a, key_share_b, &mut pool_a, &mut pool_b)?;
+
+    let (h_a, h_b) =
+        gmw_aes128_encrypt_block(&rkeys_a, &rkeys_b, &[0u8; 16], &mut pool_a, &mut pool_b)?;
+
+    let mut j0_block = [0u8; 16];
+    j0_block[..12].copy_from_slice(iv_12);
+    j0_block[12..16].copy_from_slice(&1u32.to_be_bytes());
+    let (j_a, j_b) =
+        gmw_aes128_encrypt_block(&rkeys_a, &rkeys_b, &j0_block, &mut pool_a, &mut pool_b)?;
+
+    let mut ghash_blocks: Vec<[u8; 16]> = Vec::new();
+    for chunk in aad.chunks(16) {
+        let mut blk = [0u8; 16];
+        blk[..chunk.len()].copy_from_slice(chunk);
+        ghash_blocks.push(blk);
+    }
+    for chunk in ciphertext.chunks(16) {
+        let mut blk = [0u8; 16];
+        blk[..chunk.len()].copy_from_slice(chunk);
+        ghash_blocks.push(blk);
+    }
+    let mut len_blk = [0u8; 16];
+    len_blk[..8].copy_from_slice(&((aad.len() as u64).wrapping_mul(8)).to_be_bytes());
+    len_blk[8..16].copy_from_slice(&((ciphertext.len() as u64).wrapping_mul(8)).to_be_bytes());
+    ghash_blocks.push(len_blk);
+
+    let m = ghash_blocks.len();
+    let mut acc_a = j_a;
+    let mut acc_b = j_b;
+    let mut pow_a = h_a;
+    let mut pow_b = h_b;
+    for k in 1..=m {
+        if k > 1 {
+            (pow_a, pow_b) = gf128_mul_2pc(&pow_a, &pow_b, &h_a, &h_b, &mut rng);
+        }
+        let blk = &ghash_blocks[m - k];
+        acc_a = xor16(&acc_a, &gf128_mul(blk, &pow_a));
+        acc_b = xor16(&acc_b, &gf128_mul(blk, &pow_b));
+    }
+
+    let computed_tag = xor16(&acc_a, &acc_b);
+    if !bool::from(computed_tag.ct_eq(expected_tag)) {
+        return Err(CoreError::AeadOpenFailed);
+    }
+    Ok(())
+}
+
+/// Full authenticated 2PC TLS 1.3 `AES_128_GCM_SHA256` record decryption across MX-1 and MX-2:
+/// verifies the 16-byte GCM tag via 2PC GHASH first, then decrypts CTR blocks directly into
+/// recipient-masked shares without ever materializing plaintext or `K`.
+#[allow(clippy::too_many_arguments)]
+pub fn split_mx_2pc_decrypt_and_verify_tls13_aes128_gcm(
+    key_share_a: &[u8; 16],
+    key_share_b: &[u8; 16],
+    iv_12: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+    gcm_tag: &[u8; 16],
+    recipient_mask_a: &[u8],
+    recipient_mask_b: &[u8],
+) -> Result<SplitMxDecryptedShares, CoreError> {
+    split_mx_2pc_verify_aes128_gcm_tag(key_share_a, key_share_b, iv_12, aad, ciphertext, gcm_tag)?;
+    split_mx_2pc_decrypt_tls13_aes128_ctr(
+        key_share_a,
+        key_share_b,
+        iv_12,
+        ciphertext,
+        recipient_mask_a,
+        recipient_mask_b,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +730,69 @@ mod tests {
         let pre = build_tls13_server_cert_verify_preimage(&th32).unwrap();
         assert!(is_valid_tls13_server_cert_verify_preimage(&pre));
         assert!(!is_valid_tls13_server_cert_verify_preimage(b"arbitrary-non-tls-message"));
+    }
+
+    #[test]
+    fn split_mx_2pc_ghash_authenticates_valid_gcm_and_rejects_any_tampering() {
+        use aes_gcm::aead::Payload;
+
+        let key_share_a = [0x42u8; 16];
+        let key_share_b = [0x7Bu8; 16];
+        let mut full_key = [0u8; 16];
+        for i in 0..16 {
+            full_key[i] = key_share_a[i] ^ key_share_b[i];
+        }
+        let iv_12 = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC];
+        let aad = [0x17u8, 0x03, 0x03, 0x00, 0x45]; // TLS 1.3 record header AAD
+        let pt = b"DATA\r\nSubject: 2PC GHASH verified\r\n\r\nAuthenticated zero-plaintext body!";
+
+        let cipher = Aes128Gcm::new((&full_key).into());
+        let sealed = cipher
+            .encrypt((&iv_12).into(), Payload { msg: pt.as_ref(), aad: &aad })
+            .unwrap();
+        let ct = &sealed[..pt.len()];
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&sealed[pt.len()..]);
+
+        let mask_a = derive_recipient_mask_stream(&[0x01u8; 32], b"a", ct.len());
+        let mask_b = derive_recipient_mask_stream(&[0x02u8; 32], b"b", ct.len());
+
+        // Authentic TLS 1.3 AES-128-GCM record passes 2PC GHASH and decrypts cleanly.
+        let res = split_mx_2pc_decrypt_and_verify_tls13_aes128_gcm(
+            &key_share_a,
+            &key_share_b,
+            &iv_12,
+            &aad,
+            ct,
+            &tag,
+            &mask_a,
+            &mask_b,
+        )
+        .unwrap();
+        let mut recovered = Vec::with_capacity(ct.len());
+        for i in 0..ct.len() {
+            recovered.push(res.combined_reencrypted[i] ^ mask_a[i] ^ mask_b[i]);
+        }
+        assert_eq!(recovered.as_slice(), pt);
+
+        // 1-bit flip in tag, ciphertext, or AAD MUST fail closed with AeadOpenFailed!
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 0x01;
+        assert_eq!(
+            split_mx_2pc_verify_aes128_gcm_tag(&key_share_a, &key_share_b, &iv_12, &aad, ct, &bad_tag),
+            Err(CoreError::AeadOpenFailed)
+        );
+        let mut bad_ct = ct.to_vec();
+        bad_ct[5] ^= 0x80;
+        assert_eq!(
+            split_mx_2pc_verify_aes128_gcm_tag(&key_share_a, &key_share_b, &iv_12, &aad, &bad_ct, &tag),
+            Err(CoreError::AeadOpenFailed)
+        );
+        let mut bad_aad = aad;
+        bad_aad[4] ^= 0x01;
+        assert_eq!(
+            split_mx_2pc_verify_aes128_gcm_tag(&key_share_a, &key_share_b, &iv_12, &bad_aad, ct, &tag),
+            Err(CoreError::AeadOpenFailed)
+        );
     }
 }

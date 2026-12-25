@@ -473,11 +473,19 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Result<(), String> {
+    let safe_ct = if resp.content_type.contains('\r')
+        || resp.content_type.contains('\n')
+        || resp.content_type.trim().is_empty()
+    {
+        "application/octet-stream"
+    } else {
+        resp.content_type.as_str()
+    };
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n",
         resp.status,
         reason_phrase(resp.status),
-        resp.content_type,
+        safe_ct,
         resp.body.len()
     );
     for (k, v) in &resp.extra_headers {

@@ -5,6 +5,7 @@ members = [
     "crates/elektrine-dns-mirror",
     "crates/elektrine-edge",
     "crates/elektrine-node-apps",
+    "crates/fission-origin",
     "crates/monarch",
     "crates/mta-filter",
     "crates/mta-inbound",

@@ -150,6 +150,8 @@ impl KtMonotonicState {
     }
 }
 
+pub type SplitMxCertSource = Arc<dyn Fn() -> Arc<rustls::sign::CertifiedKey> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct PhoenixBridgeConfig {
     pub mx_hostname: String,
@@ -175,6 +177,8 @@ pub struct PhoenixBridgeConfig {
     pub require_edge_seal: bool,
     pub flood_guard: Arc<SmtpFloodGuard>,
     pub attestation_identity: Option<Arc<crate::attestation::AttestationIdentity>>,
+    pub split_mx_config: Option<crate::split_mx::SplitMxConfig>,
+    pub split_mx_cert_source: Option<SplitMxCertSource>,
 }
 
 pub(crate) fn parse_hex_64(hex_str: &str) -> Result<[u8; 64], ()> {
@@ -325,7 +329,19 @@ impl PhoenixBridgeConfig {
             require_edge_seal,
             flood_guard: Arc::new(SmtpFloodGuard::from_env()),
             attestation_identity: None,
+            split_mx_config: None,
+            split_mx_cert_source: None,
         })
+    }
+
+    pub fn with_split_mx(
+        mut self,
+        cfg: crate::split_mx::SplitMxConfig,
+        cert_source: SplitMxCertSource,
+    ) -> Self {
+        self.split_mx_config = Some(cfg);
+        self.split_mx_cert_source = Some(cert_source);
+        self
     }
 
     pub fn with_attestation_identity(

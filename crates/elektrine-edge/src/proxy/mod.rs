@@ -43,6 +43,8 @@ use crate::unfurl::{self, UnfurlConfig, UnfurlRequest, MAX_UNFURL_REQ_BYTES};
 const MAX_HTTP_HEAD_BYTES: usize = 32 * 1024;
 const MAX_CLIENT_HTTP_HEAD_BYTES: usize = 224 * 1024;
 const MAX_OHTTP_BODY_BYTES: usize = 512 * 1024;
+const EDGE_SPLIT_TAG_HEADER: &str = "x-elektrine-split-edge";
+const EDGE_SPLIT_TAG_AUTH_HEADER: &str = "x-elektrine-split-edge-auth";
 const MAX_FORM_BODY_BYTES: usize = 8 * 1024;
 const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UPSTREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -73,7 +75,10 @@ mod preview;
 mod tls;
 
 pub use http::{forward_http, forward_http_with_timeouts, strip_client_ip_headers};
-pub use tls::{build_insecure_tls_connector, build_tls_connector, sign_origin_auth_header};
+pub use tls::{
+    build_insecure_tls_connector, build_tls_connector, sign_origin_auth_header,
+    sign_split_edge_auth_header,
+};
 
 use http::*;
 use ohttp::*;
@@ -104,6 +109,7 @@ const IP_STRIP_HEADERS: &[&str] = &[
     EDGE_SOURCE_AUTH_HEADER,
     EDGE_LOCAL_PORT_HEADER,
     EDGE_LOCAL_PROTO_HEADER,
+    EDGE_SPLIT_TAG_HEADER,
 ];
 
 /// Browser fingerprinting headers stripped on Elektrine platform traffic before
@@ -152,6 +158,7 @@ const UNTRUSTED_ROUTING_HEADERS: &[&str] = &[
     EDGE_SOURCE_AUTH_HEADER,
     EDGE_LOCAL_PORT_HEADER,
     EDGE_LOCAL_PROTO_HEADER,
+    EDGE_SPLIT_TAG_HEADER,
 ];
 
 /// Universal RFC / edge-plumbing / syndication feed paths exempted from Atomine JS PoW across all origins.
@@ -565,7 +572,7 @@ pub async fn serve(listener: TcpListener, state: EdgeProxyState) -> std::io::Res
         let state_cloned = state.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_connection(stream, peer_addr.ip(), state_cloned).await;
+            let _ = handle_stream(stream, peer_addr.ip(), state_cloned).await;
         });
     }
 }
@@ -577,8 +584,8 @@ struct ParsedHttpHead {
     headers: Vec<(String, String)>,
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
+pub async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
     peer_ip: IpAddr,
     state: EdgeProxyState,
 ) -> Result<(), ()> {
@@ -587,7 +594,7 @@ async fn handle_connection(
 
     let bare_path = head.path.split('?').next().unwrap_or(head.path.as_str());
 
-    match (head.method.as_str(), bare_path) {
+    let res = match (head.method.as_str(), bare_path) {
         ("GET", "/status") => {
             let identity = state.current_identity();
             let uki_mount_status = elektrine_core::runtime_invariants::read_uki_mount_status();
@@ -704,11 +711,13 @@ async fn handle_connection(
             handle_atomine_verify(&mut stream, &state, &head, &body).await
         }
         _ => proxy_http_stream(&mut stream, peer_ip, &state, &head, leftover).await,
-    }
+    };
+    let _ = stream.shutdown().await;
+    res
 }
 
-async fn handle_masque_udp(
-    stream: &mut TcpStream,
+async fn handle_masque_udp<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     state: &EdgeProxyState,
     head: &ParsedHttpHead,
     leftover: Vec<u8>,
@@ -749,13 +758,13 @@ async fn handle_masque_udp(
     Ok(())
 }
 
-struct PrefixedStream<'a> {
+struct PrefixedStream<'a, S> {
     prefix: Vec<u8>,
     pos: usize,
-    inner: &'a mut TcpStream,
+    inner: &'a mut S,
 }
 
-impl AsyncRead for PrefixedStream<'_> {
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<'_, S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -772,7 +781,7 @@ impl AsyncRead for PrefixedStream<'_> {
     }
 }
 
-impl AsyncWrite for PrefixedStream<'_> {
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<'_, S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -839,8 +848,8 @@ fn is_tls_allow_permitted(peer_ip: IpAddr, headers: &[(String, String)]) -> bool
     peer_ip.is_loopback() && !is_proxied_external_request(headers)
 }
 
-async fn handle_tls_allow(
-    stream: &mut TcpStream,
+async fn handle_tls_allow<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     peer_ip: IpAddr,
     state: &EdgeProxyState,
     head: &ParsedHttpHead,
@@ -869,8 +878,8 @@ async fn handle_tls_allow(
     }
 }
 
-async fn handle_direct_unfurl_connection(
-    stream: &mut TcpStream,
+async fn handle_direct_unfurl_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     peer_ip: IpAddr,
     state: &EdgeProxyState,
     head: &ParsedHttpHead,
@@ -911,8 +920,8 @@ async fn handle_direct_unfurl_connection(
     write_http_response(stream, status, content_type, &resp_body).await
 }
 
-async fn handle_atomine_verify(
-    stream: &mut TcpStream,
+async fn handle_atomine_verify<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     state: &EdgeProxyState,
     head: &ParsedHttpHead,
     body: &[u8],
@@ -1015,8 +1024,8 @@ async fn handle_unfurl_request(
 }
 
 
-async fn proxy_http_stream(
-    client: &mut TcpStream,
+async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
     peer_ip: IpAddr,
     state: &EdgeProxyState,
     head: &ParsedHttpHead,
@@ -1376,12 +1385,41 @@ async fn proxy_http_stream(
         head.headers.clone()
     };
 
+    let mut effective_request_rewrites = rewrites.request.clone();
+    let req_path_only = head.path.split('?').next().unwrap_or(head.path.as_str());
+    let is_split_xor_path = matches!(
+        req_path_only,
+        "/api/split-xor/v1/exchange" | "/api/split-xor/v1/ws"
+    );
+    if matches!(origin.origin_type.as_str(), "platform" | "public") && is_split_xor_path {
+        let site_name = state
+            .identity
+            .read()
+            .map(|id| id.site_name.clone())
+            .unwrap_or_default();
+        if !site_name.is_empty() {
+            effective_request_rewrites.push((EDGE_SPLIT_TAG_HEADER.to_string(), site_name.clone()));
+            if let Some(sec) = origin.origin_auth_secret.as_deref() {
+                let split_auth = sign_split_edge_auth_header(
+                    sec,
+                    &site_name,
+                    &head.method,
+                    forward_host,
+                    &head.path,
+                    now,
+                );
+                effective_request_rewrites
+                    .push((EDGE_SPLIT_TAG_AUTH_HEADER.to_string(), split_auth));
+            }
+        }
+    }
+
     let out_head = build_upstream_request_head(
         &head.method,
         &head.path,
         forward_host,
         &upstream_headers,
-        &rewrites.request,
+        &effective_request_rewrites,
         origin.strip_client_ip,
         matches!(origin.origin_type.as_str(), "public" | "platform"),
         origin.origin_type == "platform",
@@ -1633,8 +1671,8 @@ async fn try_buffer_for_cache(
     }
 }
 
-async fn write_cached_response(
-    client: &mut TcpStream,
+async fn write_cached_response<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
     state: &EdgeProxyState,
     method: &str,
     hit: crate::cache::CachedResponse,
@@ -1659,8 +1697,8 @@ async fn write_cached_response(
     .await
 }
 
-async fn write_origin_error_response(
-    client: &mut TcpStream,
+async fn write_origin_error_response<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
     state: &EdgeProxyState,
     origin: &OriginEntry,
     status: u16,
@@ -1687,8 +1725,8 @@ async fn write_origin_error_response(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn write_proxied_head_and_body(
-    client: &mut TcpStream,
+async fn write_proxied_head_and_body<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
     state: &EdgeProxyState,
     status: u16,
     reason: &str,
@@ -1777,8 +1815,8 @@ fn host_in_zone(host: &str, zone_domain: &str) -> bool {
     !zone.is_empty() && (bare == zone || bare.ends_with(&format!(".{zone}")))
 }
 
-async fn proxy_websocket_handshake_and_tunnel(
-    client: &mut TcpStream,
+async fn proxy_websocket_handshake_and_tunnel<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
     mut upstream: UpstreamStream,
     state: &EdgeProxyState,
 ) -> Result<(), ()> {
@@ -2016,8 +2054,8 @@ fn inspect_body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()>
     }
 }
 
-async fn stream_request_body(
-    client: &mut TcpStream,
+async fn stream_request_body<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
     upstream: &mut UpstreamStream,
     leftover: Vec<u8>,
     framing: BodyFraming,

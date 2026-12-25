@@ -45,6 +45,7 @@ COPY crates/elektrine-core/Cargo.toml crates/elektrine-core/
 COPY crates/elektrine-dns-mirror/Cargo.toml crates/elektrine-dns-mirror/
 COPY crates/elektrine-edge/Cargo.toml crates/elektrine-edge/
 COPY crates/elektrine-node-apps/Cargo.toml crates/elektrine-node-apps/
+COPY crates/fission-origin/Cargo.toml crates/fission-origin/
 COPY crates/monarch/Cargo.toml crates/monarch/
 COPY crates/mta-filter/Cargo.toml crates/mta-filter/
 COPY crates/mta-inbound/Cargo.toml crates/mta-inbound/
@@ -55,6 +56,7 @@ RUN mkdir -p crates/elektrine-core/src \
              crates/elektrine-dns-mirror/src \
              crates/elektrine-edge/src \
              crates/elektrine-node-apps/src \
+             crates/fission-origin/src \
              crates/monarch/src \
              crates/mta-filter/src \
              crates/mta-inbound/src \
@@ -66,6 +68,7 @@ RUN mkdir -p crates/elektrine-core/src \
  && echo "fn main() {}" > crates/elektrine-edge/src/main.rs \
  && echo "pub fn dummy() {}" > crates/elektrine-node-apps/src/lib.rs \
  && echo "fn main() {}" > crates/elektrine-node-apps/src/main.rs \
+ && echo "fn main() {}" > crates/fission-origin/src/main.rs \
  && echo "pub fn dummy() {}" > crates/monarch/src/lib.rs \
  && echo "fn main() {}" > crates/monarch/src/main.rs \
  && echo "pub fn dummy() {}" > crates/mta-filter/src/lib.rs \
@@ -79,11 +82,12 @@ RUN mkdir -p crates/elektrine-core/src \
 FROM deps-stub AS builder
 
 RUN cargo build --locked --release --bin mta-inbound --bin mta-outbound --bin monarch \
- && cargo clean --release -p elektrine-core -p elektrine-dns-mirror -p elektrine-edge -p elektrine-node-apps -p monarch -p mta-filter -p mta-inbound -p mta-outbound -p uki-seal \
+ && cargo clean --release -p elektrine-core -p elektrine-dns-mirror -p elektrine-edge -p elektrine-node-apps -p fission-origin -p monarch -p mta-filter -p mta-inbound -p mta-outbound -p uki-seal \
  && rm -rf crates/elektrine-core/src \
            crates/elektrine-dns-mirror/src \
            crates/elektrine-edge/src \
            crates/elektrine-node-apps/src \
+           crates/fission-origin/src \
            crates/monarch/src \
            crates/mta-filter/src \
            crates/mta-inbound/src \
@@ -98,11 +102,12 @@ RUN find crates -type f -exec touch -d "@${SOURCE_DATE_EPOCH}" {} + \
 FROM deps-stub AS tester
 
 RUN cargo test --locked --workspace --no-run \
- && cargo clean -p elektrine-core -p elektrine-dns-mirror -p elektrine-edge -p elektrine-node-apps -p monarch -p mta-filter -p mta-inbound -p mta-outbound -p uki-seal \
+ && cargo clean -p elektrine-core -p elektrine-dns-mirror -p elektrine-edge -p elektrine-node-apps -p fission-origin -p monarch -p mta-filter -p mta-inbound -p mta-outbound -p uki-seal \
  && rm -rf crates/elektrine-core/src \
            crates/elektrine-dns-mirror/src \
            crates/elektrine-edge/src \
            crates/elektrine-node-apps/src \
+           crates/fission-origin/src \
            crates/monarch/src \
            crates/mta-filter/src \
            crates/mta-inbound/src \

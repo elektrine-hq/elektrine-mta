@@ -28,12 +28,48 @@ use elektrine_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub const MAX_BOOT_GATE_NODES: usize = 64;
 pub const MAX_BOOT_TICKET_TTL_SECS: u64 = 600;
 pub const MAX_USED_TICKET_NONCES: usize = 4_096;
+pub const MAX_BOOT_LOG_ENTRIES: usize = 512;
 pub const HEARTBEAT_MAX_SKEW_SECS: u64 = 120;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootGateEnforcementMode {
+    /// Logs unplanned reboots into the Boot Transparency Log and warns,
+    /// without halting or quarantining the node (safe default to prevent accidental lockouts).
+    Observe,
+    /// Strictly quarantines and halts any node that reboots without a valid single-use
+    /// operator-signed Boot Ticket or with a mismatched SEV-SNP CHIP_ID.
+    Enforce,
+}
+
+impl BootGateEnforcementMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
+/// Append-only, hash-chained Boot Transparency Log entry ("CT for server reboots").
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BootTransparencyEntry {
+    pub seq: u64,
+    pub event: String,
+    pub node_id: String,
+    pub measurement_hex: String,
+    pub chip_id_sha256_hex: String,
+    pub boot_pubkey_hex: String,
+    pub reason: String,
+    pub timestamp_unix: u64,
+    pub prev_hash_hex: String,
+    pub entry_hash_hex: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BootGateNodeRecord {
@@ -54,16 +90,23 @@ struct BootGateNodeRecord {
 struct PersistedBootGateState {
     nodes: BTreeMap<String, BootGateNodeRecord>,
     used_nonces: Vec<String>,
+    #[serde(default)]
+    boot_log: Vec<BootTransparencyEntry>,
+    #[serde(default)]
+    next_boot_log_seq: u64,
 }
 
 struct BootGateInner {
     nodes: BTreeMap<String, BootGateNodeRecord>,
     used_nonces: HashSet<String>,
+    boot_log: Vec<BootTransparencyEntry>,
+    next_boot_log_seq: u64,
 }
 
 pub struct MonarchBootGateState {
     operator_pubkey: Option<[u8; 32]>,
     state_file: Option<PathBuf>,
+    enforcement_mode: BootGateEnforcementMode,
     inner: Mutex<BootGateInner>,
 }
 
@@ -83,22 +126,45 @@ impl MonarchBootGateState {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        Self::new(operator_pubkey, state_file)
+        let mode = match std::env::var("MONARCH_BOOT_GATE_ENFORCEMENT_MODE")
+            .unwrap_or_else(|_| "observe".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "enforce" | "strict" => BootGateEnforcementMode::Enforce,
+            _ => BootGateEnforcementMode::Observe,
+        };
+        Self::new_with_mode(operator_pubkey, state_file, mode)
     }
 
     pub fn new(operator_pubkey: Option<[u8; 32]>, state_file: Option<PathBuf>) -> Self {
+        Self::new_with_mode(operator_pubkey, state_file, BootGateEnforcementMode::Enforce)
+    }
+
+    pub fn new_with_mode(
+        operator_pubkey: Option<[u8; 32]>,
+        state_file: Option<PathBuf>,
+        enforcement_mode: BootGateEnforcementMode,
+    ) -> Self {
         let persisted: PersistedBootGateState = state_file
             .as_ref()
             .and_then(|p| fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let used_nonces = persisted.used_nonces.into_iter().collect();
+        let next_boot_log_seq = persisted
+            .next_boot_log_seq
+            .max(persisted.boot_log.last().map(|e| e.seq).unwrap_or(0));
         Self {
             operator_pubkey,
             state_file,
+            enforcement_mode,
             inner: Mutex::new(BootGateInner {
                 nodes: persisted.nodes,
                 used_nonces,
+                boot_log: persisted.boot_log,
+                next_boot_log_seq,
             }),
         }
     }
@@ -108,6 +174,8 @@ impl MonarchBootGateState {
             let payload = PersistedBootGateState {
                 nodes: inner.nodes.clone(),
                 used_nonces: inner.used_nonces.iter().cloned().collect(),
+                boot_log: inner.boot_log.clone(),
+                next_boot_log_seq: inner.next_boot_log_seq,
             };
             if let Ok(bytes) = serde_json::to_vec(&payload) {
                 let tmp = path.with_extension("tmp");
@@ -116,6 +184,76 @@ impl MonarchBootGateState {
                 }
             }
         }
+    }
+
+    pub fn compute_boot_log_entry_hash(
+        seq: u64,
+        prev_hash_hex: &str,
+        event: &str,
+        node_id: &str,
+        measurement_hex: &str,
+        chip_id_sha256_hex: &str,
+        boot_pubkey_hex: &str,
+        reason: &str,
+        timestamp_unix: u64,
+    ) -> String {
+        let canonical = format!(
+            "elektrine-boot-log-v1\n{seq}\n{prev_hash_hex}\n{event}\n{node_id}\n{measurement_hex}\n{chip_id_sha256_hex}\n{boot_pubkey_hex}\n{reason}\n{timestamp_unix}\n"
+        );
+        HEXLOWER.encode(&Sha256::digest(canonical.as_bytes()))
+    }
+
+    fn append_boot_log(
+        inner: &mut BootGateInner,
+        event: &str,
+        node_id: &str,
+        measurement_hex: &str,
+        chip_id_bytes: &[u8; 64],
+        boot_pubkey_hex: &str,
+        reason: &str,
+        timestamp_unix: u64,
+    ) -> BootTransparencyEntry {
+        let prev_hash_hex = inner
+            .boot_log
+            .last()
+            .map(|e| e.entry_hash_hex.clone())
+            .unwrap_or_else(|| "0".repeat(64));
+        inner.next_boot_log_seq = inner.next_boot_log_seq.saturating_add(1);
+        let seq = inner.next_boot_log_seq;
+        let chip_id_sha256_hex = HEXLOWER.encode(&Sha256::digest(chip_id_bytes));
+        let clean_reason: String = reason
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | ' '))
+            .take(96)
+            .collect();
+        let entry_hash_hex = Self::compute_boot_log_entry_hash(
+            seq,
+            &prev_hash_hex,
+            event,
+            node_id,
+            measurement_hex,
+            &chip_id_sha256_hex,
+            boot_pubkey_hex,
+            &clean_reason,
+            timestamp_unix,
+        );
+        let entry = BootTransparencyEntry {
+            seq,
+            event: event.to_string(),
+            node_id: node_id.to_string(),
+            measurement_hex: measurement_hex.to_string(),
+            chip_id_sha256_hex,
+            boot_pubkey_hex: boot_pubkey_hex.to_string(),
+            reason: clean_reason,
+            timestamp_unix,
+            prev_hash_hex,
+            entry_hash_hex,
+        };
+        if inner.boot_log.len() >= MAX_BOOT_LOG_ENTRIES {
+            inner.boot_log.remove(0);
+        }
+        inner.boot_log.push(entry.clone());
+        entry
     }
 
     /// Canonical operator boot-ticket preimage signed by the offline Ed25519 operator key.
@@ -159,7 +297,15 @@ impl MonarchBootGateState {
                 "boot_gate_enabled".to_string(),
                 json!(self.operator_pubkey.is_some()),
             );
+            map.insert(
+                "boot_gate_enforcement_mode".to_string(),
+                json!(self.enforcement_mode.as_str()),
+            );
             map.insert("boot_gate_nodes".to_string(), json!(inner.nodes.len()));
+            map.insert(
+                "boot_gate_log_entries".to_string(),
+                json!(inner.boot_log.len()),
+            );
             map.insert(
                 "boot_gate_quarantined_nodes".to_string(),
                 json!(quarantined_nodes),
@@ -278,6 +424,8 @@ impl MonarchBootGateState {
             nonce_hex: String,
             expires_at: u64,
             signature_hex: String,
+            #[serde(default)]
+            reason: Option<String>,
         }
         #[derive(Deserialize)]
         struct BootUnsealReq {
@@ -321,130 +469,91 @@ impl MonarchBootGateState {
 
         let now = unix_now_secs();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = inner.nodes.get_mut(node_id) else {
+        let Some(_) = inner.nodes.get(node_id) else {
             return (
                 404,
                 json!({ "error": "node_id not registered in Monarch boot-gate", "action": "halt" }),
             );
         };
 
-        // 1. Check CHIP_ID pin first: hardware substitution always quarantines!
-        if let Some(ref pinned) = entry.pinned_chip_id_hex
-            && pinned != &chip_hex
-        {
-            entry.quarantined = true;
-            entry.quarantine_reason = Some("chip_id_mismatch".to_string());
-            entry.quarantined_at_unix = Some(now);
-            self.persist(&inner);
-            return (
-                403,
-                json!({
-                    "ok": false,
-                    "quarantined": true,
-                    "reason": "chip_id_mismatch",
-                    "action": "halt",
-                }),
-            );
-        }
-
-        // 2. Check expected measurement if pinned on node record.
-        if let Some(ref expected_m) = entry.expected_measurement_hex
-            && expected_m != &meas_hex
-        {
-            entry.quarantined = true;
-            entry.quarantine_reason = Some("measurement_mismatch".to_string());
-            entry.quarantined_at_unix = Some(now);
-            self.persist(&inner);
-            return (
-                403,
-                json!({
-                    "ok": false,
-                    "quarantined": true,
-                    "reason": "measurement_mismatch",
-                    "action": "halt",
-                }),
-            );
-        }
-
-        // 3. Require fresh, single-use, operator-signed Ed25519 Boot Ticket!
-        let Some(ticket) = req.ticket else {
-            entry.quarantined = true;
-            entry.quarantine_reason = Some("unexpected_reboot_without_boot_ticket".to_string());
-            entry.quarantined_at_unix = Some(now);
-            self.persist(&inner);
-            return (
-                403,
-                json!({
-                    "ok": false,
-                    "quarantined": true,
-                    "reason": "unexpected_reboot_without_boot_ticket",
-                    "action": "halt",
-                }),
-            );
+        // Evaluate all Boot-Gate invariants (CHIP_ID pin, measurement pin, fresh single-use
+        // operator-signed Ed25519 Boot Ticket) and collect any violation reason.
+        let mut ticket_reason = "planned_boot".to_string();
+        let mut ticket_nonce_to_burn: Option<String> = None;
+        let violation: Option<&'static str> = {
+            let entry = inner.nodes.get(node_id).unwrap();
+            if entry
+                .pinned_chip_id_hex
+                .as_ref()
+                .is_some_and(|pinned| pinned != &chip_hex)
+            {
+                Some("chip_id_mismatch")
+            } else if entry
+                .expected_measurement_hex
+                .as_ref()
+                .is_some_and(|expected_m| expected_m != &meas_hex)
+            {
+                Some("measurement_mismatch")
+            } else if let Some(ref ticket) = req.ticket {
+                if let Some(ref r) = ticket.reason
+                    && !r.trim().is_empty()
+                {
+                    ticket_reason = r.trim().to_string();
+                }
+                match (
+                    decode_fixed_hex::<16>(&ticket.nonce_hex),
+                    decode_fixed_hex::<64>(&ticket.signature_hex),
+                ) {
+                    (Err(_), _) => Some("invalid_boot_ticket_nonce"),
+                    (_, Err(_)) => Some("invalid_boot_ticket_signature_encoding"),
+                    (Ok(nonce_bytes), Ok(sig_bytes)) => {
+                        let nonce_hex = HEXLOWER.encode(&nonce_bytes);
+                        if ticket.expires_at < now
+                            || ticket.expires_at.saturating_sub(now) > MAX_BOOT_TICKET_TTL_SECS
+                        {
+                            Some("expired_or_excessive_boot_ticket_ttl")
+                        } else {
+                            let canonical = Self::canonical_boot_ticket_payload(
+                                node_id,
+                                &meas_hex,
+                                &chip_hex,
+                                &nonce_hex,
+                                ticket.expires_at,
+                            );
+                            if verify_ed25519_strict_bytes(&op_pk, canonical.as_bytes(), &sig_bytes)
+                                .is_err()
+                            {
+                                Some("invalid_boot_ticket_signature")
+                            } else if inner.used_nonces.contains(&nonce_hex) {
+                                Some("replayed_boot_ticket")
+                            } else {
+                                ticket_nonce_to_burn = Some(nonce_hex);
+                                None
+                            }
+                        }
+                    }
+                }
+            } else {
+                Some("unexpected_reboot_without_boot_ticket")
+            }
         };
 
-        let Ok(nonce_bytes) = decode_fixed_hex::<16>(&ticket.nonce_hex) else {
-            entry.quarantined = true;
-            entry.quarantine_reason = Some("invalid_boot_ticket_nonce".to_string());
-            entry.quarantined_at_unix = Some(now);
-            self.persist(&inner);
-            return (403, json!({ "ok": false, "quarantined": true, "action": "halt" }));
-        };
-        let nonce_hex = HEXLOWER.encode(&nonce_bytes);
-        let Ok(sig_bytes) = decode_fixed_hex::<64>(&ticket.signature_hex) else {
-            entry.quarantined = true;
-            entry.quarantine_reason = Some("invalid_boot_ticket_signature_encoding".to_string());
-            entry.quarantined_at_unix = Some(now);
-            self.persist(&inner);
-            return (403, json!({ "ok": false, "quarantined": true, "action": "halt" }));
-        };
-
-        if ticket.expires_at < now || ticket.expires_at.saturating_sub(now) > MAX_BOOT_TICKET_TTL_SECS
+        if let Some(reason) = violation
+            && self.enforcement_mode == BootGateEnforcementMode::Enforce
         {
-            entry.quarantined = true;
-            entry.quarantine_reason = Some("expired_or_excessive_boot_ticket_ttl".to_string());
-            entry.quarantined_at_unix = Some(now);
-            self.persist(&inner);
-            return (
-                403,
-                json!({
-                    "ok": false,
-                    "quarantined": true,
-                    "reason": "expired_or_excessive_boot_ticket_ttl",
-                    "action": "halt",
-                }),
+            let log_entry = Self::append_boot_log(
+                &mut inner,
+                "quarantined",
+                node_id,
+                &meas_hex,
+                &chip_bytes,
+                &boot_pk_hex,
+                reason,
+                now,
             );
-        }
-
-        let canonical = Self::canonical_boot_ticket_payload(
-            node_id,
-            &meas_hex,
-            &chip_hex,
-            &nonce_hex,
-            ticket.expires_at,
-        );
-        if verify_ed25519_strict_bytes(&op_pk, canonical.as_bytes(), &sig_bytes).is_err() {
-            entry.quarantined = true;
-            entry.quarantine_reason = Some("invalid_boot_ticket_signature".to_string());
-            entry.quarantined_at_unix = Some(now);
-            self.persist(&inner);
-            return (
-                403,
-                json!({
-                    "ok": false,
-                    "quarantined": true,
-                    "reason": "invalid_boot_ticket_signature",
-                    "action": "halt",
-                }),
-            );
-        }
-
-        // Reject ticket replay BEFORE releasing unseal half!
-        let nonce_already_used = inner.used_nonces.contains(&nonce_hex);
-        if nonce_already_used {
             let entry = inner.nodes.get_mut(node_id).unwrap();
             entry.quarantined = true;
-            entry.quarantine_reason = Some("replayed_boot_ticket".to_string());
+            entry.quarantine_reason = Some(reason.to_string());
             entry.quarantined_at_unix = Some(now);
             self.persist(&inner);
             return (
@@ -452,8 +561,11 @@ impl MonarchBootGateState {
                 json!({
                     "ok": false,
                     "quarantined": true,
-                    "reason": "replayed_boot_ticket",
+                    "reason": reason,
                     "action": "halt",
+                    "enforcement_mode": "enforce",
+                    "boot_log_seq": log_entry.seq,
+                    "boot_log_entry_hash_hex": log_entry.entry_hash_hex,
                 }),
             );
         }
@@ -485,10 +597,27 @@ impl MonarchBootGateState {
             return (400, json!({ "error": "invalid enclave x25519_pubkey_hex" }));
         };
 
-        if inner.used_nonces.len() >= MAX_USED_TICKET_NONCES {
-            inner.used_nonces.clear();
+        if let Some(nonce_hex) = ticket_nonce_to_burn {
+            if inner.used_nonces.len() >= MAX_USED_TICKET_NONCES {
+                inner.used_nonces.clear();
+            }
+            inner.used_nonces.insert(nonce_hex);
         }
-        inner.used_nonces.insert(nonce_hex);
+
+        let (log_event, log_reason) = match violation {
+            Some(warn_reason) => ("unplanned_reboot_observed", warn_reason.to_string()),
+            None => ("authorized_boot", ticket_reason),
+        };
+        let log_entry = Self::append_boot_log(
+            &mut inner,
+            log_event,
+            node_id,
+            &meas_hex,
+            &chip_bytes,
+            &boot_pk_hex,
+            &log_reason,
+            now,
+        );
 
         let entry = inner.nodes.get_mut(node_id).unwrap();
         if entry.pinned_chip_id_hex.is_none() {
@@ -497,9 +626,11 @@ impl MonarchBootGateState {
         entry.active_boot_pubkey_hex = Some(boot_pk_hex);
         entry.last_authorized_boot_unix = Some(now);
         entry.last_heartbeat_unix = Some(now);
-        entry.quarantined = false;
-        entry.quarantine_reason = None;
-        entry.quarantined_at_unix = None;
+        if violation.is_none() {
+            entry.quarantined = false;
+            entry.quarantine_reason = None;
+            entry.quarantined_at_unix = None;
+        }
         self.persist(&inner);
 
         (
@@ -508,6 +639,10 @@ impl MonarchBootGateState {
                 "ok": true,
                 "node_id": node_id,
                 "action": "unseal",
+                "enforcement_mode": self.enforcement_mode.as_str(),
+                "warning": violation,
+                "boot_log_seq": log_entry.seq,
+                "boot_log_entry_hash_hex": log_entry.entry_hash_hex,
                 "monarch_x25519_pubkey_hex": HEXLOWER.encode(&eph_kp.public_key_bytes()),
                 "nonce_hex": HEXLOWER.encode(&aead_nonce),
                 "sealed_unseal_half_hex": HEXLOWER.encode(&ciphertext),
@@ -618,7 +753,34 @@ impl MonarchBootGateState {
                 })
             })
             .collect();
-        (200, json!({ "ok": true, "nodes": nodes }))
+        (
+            200,
+            json!({
+                "ok": true,
+                "enforcement_mode": self.enforcement_mode.as_str(),
+                "nodes": nodes,
+            }),
+        )
+    }
+
+    /// Returns the append-only, hash-chained Boot Transparency Log (`GET /api/v1/boot-gate/log`).
+    pub fn handle_boot_log(&self) -> (u16, JsonValue) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let head_hash_hex = inner
+            .boot_log
+            .last()
+            .map(|e| e.entry_hash_hex.clone())
+            .unwrap_or_else(|| "0".repeat(64));
+        (
+            200,
+            json!({
+                "ok": true,
+                "enforcement_mode": self.enforcement_mode.as_str(),
+                "head_seq": inner.next_boot_log_seq,
+                "head_hash_hex": head_hash_hex,
+                "entries": inner.boot_log,
+            }),
+        )
     }
 }
 
@@ -774,5 +936,76 @@ mod tests {
         let (cst, cresp) = gate.handle_unseal(&mut chip_body);
         assert_eq!(cst, 403);
         assert_eq!(cresp["reason"], "chip_id_mismatch");
+
+        // 6. Boot Transparency Log recorded all 4 events in an intact SHA-256 hash chain!
+        let (lst, lresp) = gate.handle_boot_log();
+        assert_eq!(lst, 200);
+        let entries = lresp["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0]["event"], "authorized_boot");
+        assert_eq!(entries[1]["event"], "quarantined");
+        assert_eq!(entries[2]["event"], "quarantined");
+        assert_eq!(entries[3]["event"], "quarantined");
+        let mut expected_prev = "0".repeat(64);
+        for e in entries {
+            assert_eq!(e["prev_hash_hex"].as_str().unwrap(), expected_prev);
+            let recomputed = MonarchBootGateState::compute_boot_log_entry_hash(
+                e["seq"].as_u64().unwrap(),
+                e["prev_hash_hex"].as_str().unwrap(),
+                e["event"].as_str().unwrap(),
+                e["node_id"].as_str().unwrap(),
+                e["measurement_hex"].as_str().unwrap(),
+                e["chip_id_sha256_hex"].as_str().unwrap(),
+                e["boot_pubkey_hex"].as_str().unwrap(),
+                e["reason"].as_str().unwrap(),
+                e["timestamp_unix"].as_u64().unwrap(),
+            );
+            assert_eq!(e["entry_hash_hex"].as_str().unwrap(), recomputed);
+            expected_prev = recomputed;
+        }
+    }
+
+    #[test]
+    fn monarch_boot_gate_observe_mode_never_locks_out_accidental_reboot() {
+        let op = frost_keygen_dealer(1, 1).unwrap();
+        let gate = MonarchBootGateState::new_with_mode(
+            Some(op.group_public_key),
+            None,
+            BootGateEnforcementMode::Observe,
+        );
+        let unseal_half = [0x99u8; 32];
+        let chip_a = HEXLOWER.encode(&[0x33u8; 64]);
+        let meas = HEXLOWER.encode(&[0xBBu8; 48]);
+
+        let mut reg = serde_json::to_vec(&json!({
+            "node_id": "ca-edge-01",
+            "unseal_half_hex": HEXLOWER.encode(&unseal_half),
+            "pinned_chip_id_hex": chip_a,
+        }))
+        .unwrap();
+        assert_eq!(gate.handle_register(&mut reg, true).0, 200);
+
+        // Ticketless accidental reboot in Observe mode STILL returns 200 + Half 2, does NOT quarantine,
+        // and records an `unplanned_reboot_observed` entry in the Boot Transparency Log.
+        let enclave_x = FrostDkgTransportKeypair::generate().unwrap();
+        let mut bare = serde_json::to_vec(&json!({
+            "node_id": "ca-edge-01",
+            "measurement_hex": meas,
+            "chip_id_hex": chip_a,
+            "boot_pubkey_hex": HEXLOWER.encode(&[0x77u8; 32]),
+            "x25519_pubkey_hex": HEXLOWER.encode(&enclave_x.public_key_bytes()),
+        }))
+        .unwrap();
+        let (st, resp) = gate.handle_unseal(&mut bare);
+        assert_eq!(st, 200);
+        assert_eq!(resp["action"], "unseal");
+        assert_eq!(resp["enforcement_mode"], "observe");
+        assert_eq!(resp["warning"], "unexpected_reboot_without_boot_ticket");
+        assert!(!gate.is_node_quarantined("ca-edge-01"));
+
+        let (_, log_json) = gate.handle_boot_log();
+        let entries = log_json["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["event"], "unplanned_reboot_observed");
     }
 }

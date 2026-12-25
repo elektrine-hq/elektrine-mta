@@ -20,6 +20,7 @@ use crate::oracle::{
     compute_monarch_r255_rekey_delta, generate_monarch_ceremony, generate_monarch_r255_ceremony,
     reshare_monarch_tokens,
 };
+use crate::p256_tls::generate_p256_ceremony;
 
 const ENV_FILE_PATHS: &[&str] = &[
     "/etc/elektrine-oracle.env",
@@ -37,6 +38,7 @@ pub fn maybe_dispatch_cli(args: &[String]) -> Option<Result<(), Box<dyn std::err
         "frost-unseal" => Some(cmd_frost_unseal(&args[2..])),
         "frost-seal" => Some(cmd_frost_seal(&args[2..])),
         "frost-sign" => Some(cmd_frost_sign(&args[2..])),
+        "p256-keygen" => Some(cmd_p256_keygen(&args[2..])),
         "reshare" => Some(cmd_reshare(&args[2..])),
         "rekey-delta" => Some(cmd_rekey_delta(&args[2..])),
         "init" | "install" => Some(cmd_init()),
@@ -70,6 +72,26 @@ fn print_usage() {
            monarch seal                                   Wipe all key shares from RAM immediately without powering off\n  \
            monarch status                                 Show whether this node is SEALED or UNSEALED (active + previous + R255 slots)"
     );
+}
+
+fn cmd_p256_keygen(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let key_id = rest
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tls_p256");
+    let threshold: u16 = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(2);
+    let max_signers: u16 = rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(3);
+    let out = generate_p256_ceremony(key_id, threshold, max_signers)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    println!("# Monarch {}-of-{} Threshold ECDSA P-256 ceremony ({})", out.threshold, out.max_signers, out.key_id);
+    println!("GROUP_PUBKEY_HEX={}", out.group_pubkey_hex);
+    println!("SPKI_SHA256_HEX={}", out.spki_sha256_hex);
+    for (nid, tok) in &out.node_tokens {
+        println!("# Node {nid}");
+        println!("{}", tok.as_str());
+    }
+    Ok(())
 }
 
 fn cmd_keygen(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {

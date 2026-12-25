@@ -527,6 +527,16 @@ pub fn canonical_sealed_payload_digest_hex(payload: &JsonValue) -> Option<String
         hasher.update(ct.as_bytes());
         return Some(HEXLOWER.encode(&hasher.finalize()));
     }
+    if let Some(ct) = payload
+        .get("ciphertext_b64")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let mut hasher = Sha256::new();
+        hasher.update(b"split_mx_2pc:");
+        hasher.update(ct.as_bytes());
+        return Some(HEXLOWER.encode(&hasher.finalize()));
+    }
     None
 }
 
