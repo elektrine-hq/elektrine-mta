@@ -694,6 +694,36 @@ impl P256ThresholdNonce {
         };
         Ok((r.to_be_bytes(), inputs))
     }
+
+    /// Message-independent offline presignature MtA inputs (3 scalars, 768 OTs):
+    /// - Party A (`x_in`): `[phi_a, phi_a * d_a, phi_a]`
+    /// - Party B (`y_in`): `[phi_b, phi_b, phi_b * d_b]`
+    /// After OT-MtA (`a_i + b_i = x_i * y_i mod n`):
+    /// - `alpha_a = a_0`, `alpha_b = b_0` satisfy `alpha_a + alpha_b = k^-1`
+    /// - `beta_a = a_1 + a_2`, `beta_b = b_1 + b_2` satisfy `beta_a + beta_b = k^-1 * d`
+    /// Online 1-RTT signing for any `z = SHA256(msg)`: `s_i = alpha_i * z + r * beta_i mod n`.
+    pub fn prepare_presign_mta_inputs(
+        self,
+        key: &P256ThresholdKeyShare,
+        peer_r_point: &[u8; 65],
+    ) -> Result<([u8; 32], [P256Scalar; 3]), CoreError> {
+        let peer_pt = P256Point::from_uncompressed_bytes(peer_r_point)?;
+        let big_r = peer_pt.scalar_mul(self.k);
+        if big_r.is_identity() {
+            return Err(CoreError::FrostError("degenerate P-256 signing nonce point"));
+        }
+        let (rx_be, _) = big_r.to_affine_xy()?;
+        let r = P256Scalar::from_be_bytes_mod_n(&rx_be);
+        if r.is_zero() {
+            return Err(CoreError::FrostError("degenerate zero ECDSA r"));
+        }
+        let phi = self.k.invert();
+        let inputs = match key.party {
+            PartyId::A => [phi, phi.mul(key.secret_share), phi],
+            PartyId::B => [phi, phi, phi.mul(key.secret_share)],
+        };
+        Ok((r.to_be_bytes(), inputs))
+    }
 }
 
 /// Combines party A's local MtA sum `s_1` and party B's `s_2`, normalizes to low-`s`,

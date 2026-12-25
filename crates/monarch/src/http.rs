@@ -935,6 +935,11 @@ impl MonarchServer {
                 | "/api/v1/p256/sign/r3"
                 | "/api/v1/p256/sign/r4"
                 | "/api/v1/p256/sign/r5"
+                | "/api/v1/p256/presign/r2"
+                | "/api/v1/p256/presign/r3"
+                | "/api/v1/p256/presign/r4"
+                | "/api/v1/p256/presign/r5"
+                | "/api/v1/p256/presign/sign"
         )
             && let Some(ref admin_verifier) = self.admin_hmac_verifier
             && self.verify_admin_api_key(candidate_api_key)
@@ -1271,6 +1276,29 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 let (status, resp_json) = srv.p256.handle_sign_r5(&mut body);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
+            ("POST", "/api/v1/p256/presign/r2") => {
+                let (status, resp_json) =
+                    srv.p256.handle_presign_r2(&mut body, Some(&srv.boot_gate));
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/presign/r3") => {
+                let (status, resp_json) =
+                    srv.p256.handle_presign_r3(&mut body, Some(&srv.boot_gate));
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/presign/r4") => {
+                let (status, resp_json) = srv.p256.handle_presign_r4(&mut body);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/presign/r5") => {
+                let (status, resp_json) = srv.p256.handle_presign_r5(&mut body);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/presign/sign") => {
+                let (status, resp_json) =
+                    srv.p256.handle_presign_sign(&mut body, Some(&srv.boot_gate));
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
             ("POST", "/api/v1/boot-gate/register") => {
                 let (status, resp_json) = srv.boot_gate.handle_register(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
@@ -1316,6 +1344,11 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 | "/api/v1/p256/sign/r3"
                 | "/api/v1/p256/sign/r4"
                 | "/api/v1/p256/sign/r5"
+                | "/api/v1/p256/presign/r2"
+                | "/api/v1/p256/presign/r3"
+                | "/api/v1/p256/presign/r4"
+                | "/api/v1/p256/presign/r5"
+                | "/api/v1/p256/presign/sign"
                 | "/api/v1/boot-gate/register"
                 | "/api/v1/boot-gate/unseal"
                 | "/api/v1/boot-gate/heartbeat"

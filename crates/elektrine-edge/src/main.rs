@@ -1073,6 +1073,7 @@ async fn async_main() {
         .ok()
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
         .unwrap_or_else(|| threshold_tls_resolver.is_none());
+    let proxy_state = proxy_state.with_h3_enabled(h3_enabled);
     if let Some(sni_addr) = sni_listen_addr {
         let sni_listener = bind_tcp_listener_with_v4_fallback(&sni_addr)
             .await

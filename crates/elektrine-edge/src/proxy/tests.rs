@@ -2770,3 +2770,76 @@ async fn adaptive_under_attack_keeps_static_origin_fast_then_auto_engages_pow_on
         "spike must auto-engage Atomine PoW: {r2}"
     );
 }
+
+#[tokio::test]
+async fn keepalive_reuses_single_stream_and_emits_alt_svc_clear_when_h3_disabled() {
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut n = 0usize;
+        while let Ok((mut s, _)) = origin_listener.accept().await {
+            n += 1;
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let body = format!("RESP_{n}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut table = OriginTable::default();
+    let mut site = public_origin("fast.test", origin_addr.port());
+    site.atomine_gate = false;
+    table.insert_for_test(site);
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-ka", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)))
+    .with_h3_enabled(false);
+
+    let (mut client, server) = tokio::io::duplex(16 * 1024);
+    let server_task = tokio::spawn(async move {
+        handle_stream_keepalive(server, "127.0.0.1".parse().unwrap(), state).await
+    });
+
+    // Request 1 on persistent connection
+    client
+        .write_all(b"GET /one HTTP/1.1\r\nHost: fast.test\r\n\r\n")
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+    let mut buf1 = vec![0u8; 1024];
+    let mut got1 = Vec::new();
+    while !got1.windows(6).any(|w| w == b"RESP_1") {
+        let n = client.read(&mut buf1).await.unwrap();
+        assert!(n > 0, "unexpected EOF on req 1");
+        got1.extend_from_slice(&buf1[..n]);
+    }
+    let s1 = String::from_utf8_lossy(&got1);
+    assert!(s1.contains("Connection: keep-alive"), "req 1 must keep-alive: {s1}");
+    assert!(s1.contains("Alt-Svc: clear\r\n"), "h3=false must emit Alt-Svc: clear: {s1}");
+    assert!(!s1.contains("h3=\":443\""), "h3=false must not advertise h3: {s1}");
+
+    // Request 2 on the SAME stream with Connection: close
+    client
+        .write_all(b"GET /two HTTP/1.1\r\nHost: fast.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    client.flush().await.unwrap();
+    let mut got2 = Vec::new();
+    client.read_to_end(&mut got2).await.unwrap();
+    let s2 = String::from_utf8_lossy(&got2);
+    assert!(s2.contains("RESP_2"), "req 2 must succeed on same stream: {s2}");
+    assert!(s2.contains("Connection: close"), "req 2 must honor close: {s2}");
+    assert!(s2.contains("Alt-Svc: clear\r\n"), "req 2 must emit Alt-Svc: clear: {s2}");
+
+    assert!(server_task.await.unwrap().is_ok());
+}

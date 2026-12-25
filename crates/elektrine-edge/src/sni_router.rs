@@ -14,7 +14,7 @@ use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config_sync::{EdgeMetrics, OriginEntry, SharedOriginTable};
-use crate::proxy::{EdgeProxyState, accept_next, copy_bidirectional_with_idle_timeout, handle_stream};
+use crate::proxy::{EdgeProxyState, accept_next, copy_bidirectional_with_idle_timeout};
 use crate::source_token::{ConnProto, ConnSourceGuard, ConnSourceMap, EdgeSourceHasher};
 use crate::ssrf;
 use crate::threshold_tls::DynamicThresholdP256CertResolver;
@@ -559,7 +559,12 @@ async fn handle_sni_connection(
         .map_err(|_| ())?
         .map_err(|_| ())?;
         drop(_hs_permit);
-        return handle_stream(tls_stream, peer_ip, threshold_tls.proxy_state.clone()).await;
+        return crate::proxy::handle_stream_keepalive(
+            tls_stream,
+            peer_ip,
+            threshold_tls.proxy_state.clone(),
+        )
+        .await;
     }
 
     let mut _source_guard = None;

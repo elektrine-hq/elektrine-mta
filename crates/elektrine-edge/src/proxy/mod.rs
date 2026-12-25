@@ -293,6 +293,7 @@ pub struct EdgeProxyState {
     pub rate_limiter: Arc<EdgeRateLimiter>,
     pub cache: Arc<EdgeResponseCache>,
     pub cache_enabled: bool,
+    pub h3_enabled: bool,
     pub source_hasher: Arc<EdgeSourceHasher>,
     pub conn_sources: Arc<ConnSourceMap>,
     pub unfurl_config: UnfurlConfig,
@@ -351,6 +352,7 @@ impl EdgeProxyState {
             rate_limiter: Arc::new(EdgeRateLimiter::default()),
             cache: Arc::new(EdgeResponseCache::new(DEFAULT_CACHE_MAX_BYTES)),
             cache_enabled: true,
+            h3_enabled: true,
             source_hasher: Arc::new(EdgeSourceHasher::generate(None)),
             conn_sources: Arc::new(ConnSourceMap::default()),
             unfurl_config: UnfurlConfig::default(),
@@ -368,6 +370,11 @@ impl EdgeProxyState {
 
     pub fn with_exempt_rate_limit_per_min(mut self, limit: u64) -> Self {
         self.exempt_rate_limit_per_min = limit;
+        self
+    }
+
+    pub fn with_h3_enabled(mut self, enabled: bool) -> Self {
+        self.h3_enabled = enabled;
         self
     }
 
@@ -584,17 +591,89 @@ struct ParsedHttpHead {
     headers: Vec<(String, String)>,
 }
 
+const MAX_KEEPALIVE_REQUESTS: usize = 200;
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn client_wants_keep_alive(headers: &[(String, String)]) -> bool {
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("connection")
+            && v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     peer_ip: IpAddr,
     state: EdgeProxyState,
 ) -> Result<(), ()> {
-    let (head, leftover) =
-        read_http_head(&mut stream, MAX_CLIENT_HTTP_HEAD_BYTES, CLIENT_HEAD_TIMEOUT).await?;
+    let res = match read_http_head(&mut stream, MAX_CLIENT_HTTP_HEAD_BYTES, CLIENT_HEAD_TIMEOUT)
+        .await
+    {
+        Ok((head, leftover)) => {
+            handle_single_request(&mut stream, peer_ip, &state, &head, leftover, false)
+                .await
+                .map(|_| ())
+        }
+        Err(()) => Err(()),
+    };
+    let _ = stream.shutdown().await;
+    res
+}
 
+/// Persistent HTTP/1.1 keep-alive handler for direct TLS 1.3 clients (e.g.
+/// Monarch Threshold-TLS on port 443), avoiding a new TLS handshake per asset.
+pub async fn handle_stream_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    peer_ip: IpAddr,
+    state: EdgeProxyState,
+) -> Result<(), ()> {
+    let mut res = Ok(());
+    for req_idx in 0..MAX_KEEPALIVE_REQUESTS {
+        let head_timeout = if req_idx == 0 {
+            CLIENT_HEAD_TIMEOUT
+        } else {
+            KEEPALIVE_IDLE_TIMEOUT
+        };
+        let (head, leftover) =
+            match read_http_head(&mut stream, MAX_CLIENT_HTTP_HEAD_BYTES, head_timeout).await {
+                Ok(pair) => pair,
+                Err(()) => {
+                    if req_idx == 0 {
+                        res = Err(());
+                    }
+                    break;
+                }
+            };
+        let allow_ka =
+            req_idx + 1 < MAX_KEEPALIVE_REQUESTS && client_wants_keep_alive(&head.headers);
+        match handle_single_request(&mut stream, peer_ip, &state, &head, leftover, allow_ka).await {
+            Ok(true) => continue,
+            Ok(false) => break,
+            Err(()) => {
+                res = Err(());
+                break;
+            }
+        }
+    }
+    let _ = stream.shutdown().await;
+    res
+}
+
+async fn handle_single_request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    peer_ip: IpAddr,
+    state: &EdgeProxyState,
+    head: &ParsedHttpHead,
+    leftover: Vec<u8>,
+    allow_keep_alive: bool,
+) -> Result<bool, ()> {
     let bare_path = head.path.split('?').next().unwrap_or(head.path.as_str());
 
-    let res = match (head.method.as_str(), bare_path) {
+    match (head.method.as_str(), bare_path) {
         ("GET", "/status") => {
             let identity = state.current_identity();
             let uki_mount_status = elektrine_core::runtime_invariants::read_uki_mount_status();
@@ -609,111 +688,133 @@ pub async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
             });
             let bytes = serde_json::to_vec(&body).unwrap_or_default();
             state.metrics.record_response(200, bytes.len());
-            write_http_response(&mut stream, 200, "application/json", &bytes).await
+            write_http_response(stream, 200, "application/json", &bytes)
+                .await
+                .map(|_| false)
         }
         ("GET", "/.well-known/ohttp-gateway") => {
             let identity = state.current_identity();
             let bytes = identity.ohttp_key_config_list.clone();
             state.metrics.record_response(200, bytes.len());
             write_ohttp_cors_response(
-                &mut stream,
+                stream,
                 200,
                 "application/ohttp-keys",
                 &bytes,
                 "GET, OPTIONS",
             )
             .await
+            .map(|_| false)
         }
         ("OPTIONS", "/.well-known/ohttp-gateway") => {
             state.metrics.record_response(204, 0);
-            write_ohttp_preflight_response(&mut stream, "GET, OPTIONS").await
+            write_ohttp_preflight_response(stream, "GET, OPTIONS")
+                .await
+                .map(|_| false)
         }
         ("POST" | "CONNECT", p) if p.starts_with("/.well-known/masque/udp/") => {
-            handle_masque_udp(&mut stream, &state, &head, leftover).await
+            handle_masque_udp(stream, state, head, leftover)
+                .await
+                .map(|_| false)
         }
-        ("GET", "/_edge/tls/allow") => {
-            handle_tls_allow(&mut stream, peer_ip, &state, &head).await
-        }
+        ("GET", "/_edge/tls/allow") => handle_tls_allow(stream, peer_ip, state, head)
+            .await
+            .map(|_| false),
         ("POST", "/_edge/unfurl") => {
-            handle_direct_unfurl_connection(&mut stream, peer_ip, &state, &head, leftover).await
+            handle_direct_unfurl_connection(stream, peer_ip, state, head, leftover)
+                .await
+                .map(|_| false)
         }
         ("OPTIONS", "/ohttp/relay") => {
             state.metrics.record_response(204, 0);
-            write_ohttp_preflight_response(&mut stream, "POST, OPTIONS").await
+            write_ohttp_preflight_response(stream, "POST, OPTIONS")
+                .await
+                .map(|_| false)
         }
-        ("POST", "/ohttp/relay") => {
-            handle_ohttp_relay_connection(&mut stream, &state, &head, leftover).await
-        }
+        ("POST", "/ohttp/relay") => handle_ohttp_relay_connection(stream, state, head, leftover)
+            .await
+            .map(|_| false),
         (_, "/ohttp/relay") => {
             let body =
                 b"Elektrine Blind OHTTP Relay (RFC 9458): POST message/ohttp-req to this endpoint.\n";
             state.metrics.record_response(405, body.len());
             write_ohttp_cors_response(
-                &mut stream,
+                stream,
                 405,
                 "text/plain",
                 if head.method == "HEAD" { b"" } else { body },
                 "POST, OPTIONS",
             )
             .await
+            .map(|_| false)
         }
         ("OPTIONS", "/ohttp") => {
             state.metrics.record_response(204, 0);
-            write_ohttp_preflight_response(&mut stream, "POST, OPTIONS").await
+            write_ohttp_preflight_response(stream, "POST, OPTIONS")
+                .await
+                .map(|_| false)
         }
         ("POST", "/ohttp") => {
-            let body = read_bounded_body(&mut stream, &head.headers, leftover, MAX_OHTTP_BODY_BYTES)
+            let body = read_bounded_body(stream, &head.headers, leftover, MAX_OHTTP_BODY_BYTES)
                 .await?;
-            let (source_token, _) = resolve_source_token(peer_ip, &head.headers, &state);
+            let (source_token, _) = resolve_source_token(peer_ip, &head.headers, state);
             let (status, content_type, resp_body) =
-                handle_ohttp_request(&state, &source_token, &body).await;
+                handle_ohttp_request(state, &source_token, &body).await;
             write_ohttp_cors_response(
-                &mut stream,
+                stream,
                 status,
                 content_type,
                 &resp_body,
                 "POST, OPTIONS",
             )
             .await
+            .map(|_| false)
         }
         (_, "/ohttp") => {
             let body =
                 b"Elektrine OHTTP Gateway (RFC 9458): POST message/ohttp-req to this endpoint.\n";
             state.metrics.record_response(405, body.len());
             write_ohttp_cors_response(
-                &mut stream,
+                stream,
                 405,
                 "text/plain",
                 if head.method == "HEAD" { b"" } else { body },
                 "POST, OPTIONS",
             )
             .await
+            .map(|_| false)
         }
         ("GET" | "HEAD", p) if embedded_asset(p).is_some() => {
             if let Some((content_type, bytes)) = embedded_asset(p) {
                 state.metrics.record_response(200, bytes.len());
+                let keep = allow_keep_alive && leftover.is_empty();
+                let conn_hdr = if keep {
+                    "Connection: keep-alive\r\nKeep-Alive: timeout=30, max=200"
+                } else {
+                    "Connection: close"
+                };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: public, max-age=31536000, immutable\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: public, max-age=31536000, immutable\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n{conn_hdr}\r\n\r\n",
                     bytes.len()
                 );
                 stream.write_all(resp.as_bytes()).await.map_err(|_| ())?;
                 if head.method != "HEAD" {
                     stream.write_all(bytes).await.map_err(|_| ())?;
                 }
-                stream.flush().await.map_err(|_| ())
+                stream.flush().await.map_err(|_| ()).map(|_| keep)
             } else {
-                Ok(())
+                Ok(false)
             }
         }
         ("POST", p) if p == ATOMINE_VERIFY_PATH => {
             let body =
-                read_bounded_body(&mut stream, &head.headers, leftover, MAX_FORM_BODY_BYTES).await?;
-            handle_atomine_verify(&mut stream, &state, &head, &body).await
+                read_bounded_body(stream, &head.headers, leftover, MAX_FORM_BODY_BYTES).await?;
+            handle_atomine_verify(stream, state, head, &body)
+                .await
+                .map(|_| false)
         }
-        _ => proxy_http_stream(&mut stream, peer_ip, &state, &head, leftover).await,
-    };
-    let _ = stream.shutdown().await;
-    res
+        _ => proxy_http_stream(stream, peer_ip, state, head, leftover, allow_keep_alive).await,
+    }
 }
 
 async fn handle_masque_udp<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1030,10 +1131,13 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     state: &EdgeProxyState,
     head: &ParsedHttpHead,
     leftover: Vec<u8>,
-) -> Result<(), ()> {
+    allow_keep_alive: bool,
+) -> Result<bool, ()> {
     if first_header(&head.headers, "x-elektrine-edge-proxy").is_some() {
         state.metrics.record_response(508, 14);
-        return write_http_response(client, 508, "text/plain", b"Loop Detected\n").await;
+        return write_http_response(client, 508, "text/plain", b"Loop Detected\n")
+            .await
+            .map(|_| false);
     }
 
     let host = first_header(&head.headers, "host").unwrap_or("");
@@ -1041,21 +1145,29 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(Some(pair)) => pair,
         Ok(None) => {
             state.metrics.record_response(404, 15);
-            return write_http_response(client, 404, "text/plain", b"Unknown host\n").await;
+            return write_http_response(client, 404, "text/plain", b"Unknown host\n")
+                .await
+                .map(|_| false);
         }
         Err(()) => {
             state.metrics.record_response(500, 0);
-            return write_http_response(client, 500, "text/plain", b"Internal Error\n").await;
+            return write_http_response(client, 500, "text/plain", b"Internal Error\n")
+                .await
+                .map(|_| false);
         }
     };
 
     if origin.mode == "blind_l4" {
         state.metrics.record_response(421, 20);
-        return write_http_response(client, 421, "text/plain", b"Misdirected Request\n").await;
+        return write_http_response(client, 421, "text/plain", b"Misdirected Request\n")
+            .await
+            .map(|_| false);
     }
     if origin.mode == "ohttp_relay" {
         state.metrics.record_response(403, 21);
-        return write_http_response(client, 403, "text/plain", b"OHTTP Relay Required\n").await;
+        return write_http_response(client, 403, "text/plain", b"OHTTP Relay Required\n")
+            .await
+            .map(|_| false);
     }
 
     let ua = first_header(&head.headers, "user-agent").unwrap_or("");
@@ -1081,7 +1193,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         "HTTP/1.1 {status} {reason}\r\nLocation: {location}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     );
                     client.write_all(resp.as_bytes()).await.map_err(|_| ())?;
-                    return client.flush().await.map_err(|_| ());
+                    return client.flush().await.map_err(|_| ()).map(|_| false);
                 }
                 RuleOutcome::Deny { status, message } => {
                     return write_origin_error_response(
@@ -1092,7 +1204,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         message.as_bytes(),
                         None,
                     )
-                    .await;
+                    .await
+                    .map(|_| false);
                 }
                 RuleOutcome::RateLimited { retry_after_secs } => {
                     return write_origin_error_response(
@@ -1103,7 +1216,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         b"Too Many Requests\n",
                         Some(retry_after_secs),
                     )
-                    .await;
+                    .await
+                    .map(|_| false);
                 }
                 RuleOutcome::Allow {
                     rewrites,
@@ -1170,7 +1284,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             b"Too Many Requests\n",
             Some(60),
         )
-        .await;
+        .await
+        .map(|_| false);
     }
     let bare_path = head.path.split('?').next().unwrap_or("/");
     let is_auth_or_write_entry = matches!(
@@ -1203,7 +1318,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             b"Too Many Requests\n",
             Some(60),
         )
-        .await;
+        .await
+        .map(|_| false);
     }
     if gate_active
         && !gate_exempt
@@ -1222,7 +1338,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             per_visitor_source,
             now,
         )
-        .await;
+        .await
+        .map(|_| false);
     }
     if gate_active && !gate_exempt && !seo_crawler_exempt {
         match evaluate_atomine_gate(state, host, ua, &head.headers, now) {
@@ -1254,7 +1371,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     "application/json",
                     resp_body.as_bytes(),
                 )
-                .await;
+                .await
+                .map(|_| false);
             }
             AtomineGateVerdict::RlnRejected { reason } => {
                 state
@@ -1273,7 +1391,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     "application/json",
                     resp_body.as_bytes(),
                 )
-                .await;
+                .await
+                .map(|_| false);
             }
             AtomineGateVerdict::Challenge {
                 pp_first_b64,
@@ -1306,15 +1425,26 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         ),
                         None => String::new(),
                     };
+                    let keep = allow_keep_alive && leftover.is_empty();
+                    let conn_hdr = if keep {
+                        "Connection: keep-alive\r\nKeep-Alive: timeout=30, max=200"
+                    } else {
+                        "Connection: close"
+                    };
+                    let alt_svc_hdr = if state.h3_enabled {
+                        ""
+                    } else {
+                        "Alt-Svc: clear\r\n"
+                    };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{www_auth_hdr}Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{www_auth_hdr}{alt_svc_hdr}Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'\r\nCache-Control: no-store\r\nContent-Length: {}\r\n{conn_hdr}\r\n\r\n",
                         html.len()
                     );
                     client.write_all(resp.as_bytes()).await.map_err(|_| ())?;
                     if head.method != "HEAD" {
                         client.write_all(&html).await.map_err(|_| ())?;
                     }
-                    return client.flush().await.map_err(|_| ());
+                    return client.flush().await.map_err(|_| ()).map(|_| keep);
                 }
                 state
                     .metrics
@@ -1322,7 +1452,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 state.metrics.record_response(403, 20);
                 return write_http_response(client, 403, "text/plain", b"Verification Failed\n")
-                    .await;
+                    .await
+                    .map(|_| false);
             }
         }
     }
@@ -1339,7 +1470,18 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             origin.cache_epoch,
         );
         if let Some(hit) = state.cache.get(&key) {
-            return write_cached_response(client, state, &head.method, hit, &rewrites, "HIT").await;
+            let keep = allow_keep_alive && leftover.is_empty();
+            return write_cached_response_with_keep_alive(
+                client,
+                state,
+                &head.method,
+                hit,
+                &rewrites,
+                "HIT",
+                keep,
+            )
+            .await
+            .map(|_| keep);
         }
         Some((key, policy.ttl_seconds))
     } else {
@@ -1350,7 +1492,9 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         Ok(f) => f,
         Err(()) => {
             state.metrics.record_response(400, 12);
-            return write_http_response(client, 400, "text/plain", b"Bad Request\n").await;
+            return write_http_response(client, 400, "text/plain", b"Bad Request\n")
+                .await
+                .map(|_| false);
         }
     };
 
@@ -1436,17 +1580,34 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         && matches!(head.method.as_str(), "GET" | "HEAD" | "OPTIONS")
         && request_framing == BodyFraming::None;
 
+    let req_body_clean_for_ka = match request_framing {
+        BodyFraming::None => leftover.is_empty(),
+        BodyFraming::ContentLength(len) => leftover.len() <= len,
+        BodyFraming::Chunked => false,
+    };
+    let can_keep_alive_req = allow_keep_alive && !is_ws_upgrade && req_body_clean_for_ka;
+
     let mut upstream = match connect_origin_upstream(state, &origin, host, 0).await {
         Ok(s) => s,
         Err(_) => {
             if let Some((ref key, _)) = cache_lookup_key
                 && let Some(stale) = state.cache.get_stale(key)
             {
-                return write_cached_response(client, state, &head.method, stale, &rewrites, "STALE")
-                    .await;
+                return write_cached_response_with_keep_alive(
+                    client,
+                    state,
+                    &head.method,
+                    stale,
+                    &rewrites,
+                    "STALE",
+                    can_keep_alive_req,
+                )
+                .await
+                .map(|_| can_keep_alive_req);
             }
             return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
-                .await;
+                .await
+                .map(|_| false);
         }
     };
 
@@ -1454,23 +1615,37 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         if let Some((ref key, _)) = cache_lookup_key
             && let Some(stale) = state.cache.get_stale(key)
         {
-            return write_cached_response(client, state, &head.method, stale, &rewrites, "STALE")
-                .await;
+            return write_cached_response_with_keep_alive(
+                client,
+                state,
+                &head.method,
+                stale,
+                &rewrites,
+                "STALE",
+                can_keep_alive_req,
+            )
+            .await
+            .map(|_| can_keep_alive_req);
         }
         return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
-            .await;
+            .await
+            .map(|_| false);
     }
 
     if is_ws_upgrade {
         if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
             return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
-                .await;
+                .await
+                .map(|_| false);
         }
         if upstream.flush().await.is_err() {
             return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
-                .await;
+                .await
+                .map(|_| false);
         }
-        return proxy_websocket_handshake_and_tunnel(client, upstream, state).await;
+        return proxy_websocket_handshake_and_tunnel(client, upstream, state)
+            .await
+            .map(|_| false);
     }
 
     if stream_request_body(
@@ -1484,11 +1659,13 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     .is_err()
     {
         return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
-            .await;
+            .await
+            .map(|_| false);
     }
     if upstream.flush().await.is_err() {
         return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
-            .await;
+            .await
+            .map(|_| false);
     }
 
     let mut upstream_head =
@@ -1531,19 +1708,38 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         if let Some((ref key, _)) = cache_lookup_key
             && let Some(stale) = state.cache.get_stale(key)
         {
-            return write_cached_response(client, state, &head.method, stale, &rewrites, "STALE")
-                .await;
+            return write_cached_response_with_keep_alive(
+                client,
+                state,
+                &head.method,
+                stale,
+                &rewrites,
+                "STALE",
+                can_keep_alive_req,
+            )
+            .await
+            .map(|_| can_keep_alive_req);
         }
         return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
-            .await;
+            .await
+            .map(|_| false);
     };
 
     if matches!(status, 502..=504) {
         if let Some((ref key, _)) = cache_lookup_key
             && let Some(stale) = state.cache.get_stale(key)
         {
-            return write_cached_response(client, state, &head.method, stale, &rewrites, "STALE")
-                .await;
+            return write_cached_response_with_keep_alive(
+                client,
+                state,
+                &head.method,
+                stale,
+                &rewrites,
+                "STALE",
+                can_keep_alive_req,
+            )
+            .await
+            .map(|_| can_keep_alive_req);
         }
         if origin.custom_error_pages.contains_key(&status.to_string()) {
             return write_origin_error_response(
@@ -1554,7 +1750,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 format!("{reason}\n").as_bytes(),
                 None,
             )
-            .await;
+            .await
+            .map(|_| false);
         }
     }
 
@@ -1587,7 +1784,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         ttl_seconds,
                         origin.stale_if_error_seconds,
                     );
-                    return write_proxied_head_and_body(
+                    return write_proxied_head_and_body_with_keep_alive(
                         client,
                         state,
                         status,
@@ -1596,8 +1793,10 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         &rewrites.response,
                         Some("MISS"),
                         &full_body,
+                        can_keep_alive_req,
                     )
-                    .await;
+                    .await
+                    .map(|_| can_keep_alive_req);
                 }
                 CacheBufferOutcome::Overflow(buffered) => {
                     initial_body = buffered;
@@ -1606,12 +1805,23 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
+    let expected_cl = first_header(&resp_headers, "content-length")
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let has_chunked_te = resp_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
+    let resp_keep_alive =
+        can_keep_alive_req && (bodyless || expected_cl.is_some() || has_chunked_te);
+
     let resp_head_bytes = build_response_head_bytes(
         status,
         &reason,
         &resp_headers,
         &rewrites.response,
         cache_miss_hdr.then_some("MISS"),
+        resp_keep_alive,
+        state.h3_enabled,
+        None,
     );
 
     if client.write_all(&resp_head_bytes).await.is_err() {
@@ -1619,6 +1829,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     let mut forwarded_bytes = 0usize;
+    let mut copy_ok = true;
     if !bodyless {
         if !initial_body.is_empty() {
             forwarded_bytes = forwarded_bytes.saturating_add(initial_body.len());
@@ -1629,15 +1840,23 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 return Err(());
             }
         }
-        if let Ok(copied) =
-            copy_with_idle_timeout(&mut upstream, client, state.stream_idle_timeout).await
-        {
-            forwarded_bytes = forwarded_bytes.saturating_add(usize::try_from(copied).unwrap_or(0));
+        match copy_with_idle_timeout(&mut upstream, client, state.stream_idle_timeout).await {
+            Ok(copied) => {
+                forwarded_bytes =
+                    forwarded_bytes.saturating_add(usize::try_from(copied).unwrap_or(0));
+            }
+            Err(_) => {
+                copy_ok = false;
+            }
         }
     }
 
     state.metrics.record_response(status, forwarded_bytes);
-    client.flush().await.map_err(|_| ())
+    client.flush().await.map_err(|_| ())?;
+    let keep_after = resp_keep_alive
+        && copy_ok
+        && (bodyless || has_chunked_te || expected_cl == Some(forwarded_bytes));
+    Ok(keep_after)
 }
 
 enum CacheBufferOutcome {
@@ -1671,6 +1890,7 @@ async fn try_buffer_for_cache(
     }
 }
 
+#[allow(dead_code)]
 async fn write_cached_response<S: AsyncRead + AsyncWrite + Unpin>(
     client: &mut S,
     state: &EdgeProxyState,
@@ -1679,12 +1899,25 @@ async fn write_cached_response<S: AsyncRead + AsyncWrite + Unpin>(
     rewrites: &HeaderRewrites,
     cache_tag: &str,
 ) -> Result<(), ()> {
+    write_cached_response_with_keep_alive(client, state, method, hit, rewrites, cache_tag, false)
+        .await
+}
+
+async fn write_cached_response_with_keep_alive<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
+    state: &EdgeProxyState,
+    method: &str,
+    hit: crate::cache::CachedResponse,
+    rewrites: &HeaderRewrites,
+    cache_tag: &str,
+    keep_alive: bool,
+) -> Result<(), ()> {
     let body = if method == "HEAD" {
         &[][..]
     } else {
         &hit.body[..]
     };
-    write_proxied_head_and_body(
+    write_proxied_head_and_body_with_keep_alive(
         client,
         state,
         hit.status,
@@ -1693,6 +1926,7 @@ async fn write_cached_response<S: AsyncRead + AsyncWrite + Unpin>(
         &rewrites.response,
         Some(cache_tag),
         body,
+        keep_alive,
     )
     .await
 }
@@ -1724,7 +1958,7 @@ async fn write_origin_error_response<S: AsyncRead + AsyncWrite + Unpin>(
     client.flush().await.map_err(|_| ())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 async fn write_proxied_head_and_body<S: AsyncRead + AsyncWrite + Unpin>(
     client: &mut S,
     state: &EdgeProxyState,
@@ -1735,7 +1969,42 @@ async fn write_proxied_head_and_body<S: AsyncRead + AsyncWrite + Unpin>(
     cache_tag: Option<&str>,
     body: &[u8],
 ) -> Result<(), ()> {
-    let head = build_response_head_bytes(status, reason, headers, response_rewrites, cache_tag);
+    write_proxied_head_and_body_with_keep_alive(
+        client,
+        state,
+        status,
+        reason,
+        headers,
+        response_rewrites,
+        cache_tag,
+        body,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_proxied_head_and_body_with_keep_alive<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut S,
+    state: &EdgeProxyState,
+    status: u16,
+    reason: &str,
+    headers: &[(String, String)],
+    response_rewrites: &[(String, String)],
+    cache_tag: Option<&str>,
+    body: &[u8],
+    keep_alive: bool,
+) -> Result<(), ()> {
+    let head = build_response_head_bytes(
+        status,
+        reason,
+        headers,
+        response_rewrites,
+        cache_tag,
+        keep_alive,
+        state.h3_enabled,
+        Some(body.len()),
+    );
     client.write_all(&head).await.map_err(|_| ())?;
     if !body.is_empty() {
         timeout(state.stream_idle_timeout, client.write_all(body))
@@ -1747,16 +2016,21 @@ async fn write_proxied_head_and_body<S: AsyncRead + AsyncWrite + Unpin>(
     client.flush().await.map_err(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_response_head_bytes(
     status: u16,
     reason: &str,
     resp_headers: &[(String, String)],
     response_rewrites: &[(String, String)],
     cache_tag: Option<&str>,
+    keep_alive: bool,
+    h3_enabled: bool,
+    explicit_content_length: Option<usize>,
 ) -> Vec<u8> {
     let mut head_bytes = Vec::with_capacity(1024);
     head_bytes.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
     let conn_nominated = connection_nominated_headers(resp_headers);
+    let mut has_cl = false;
     for (k, v) in resp_headers {
         let lower = k.to_ascii_lowercase();
         if HOP_BY_HOP_HEADERS.contains(&lower.as_str())
@@ -1768,10 +2042,21 @@ fn build_response_head_bytes(
         {
             continue;
         }
+        if lower == "content-length" {
+            has_cl = true;
+        }
         head_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
     for (k, v) in response_rewrites {
+        if k.eq_ignore_ascii_case("content-length") {
+            has_cl = true;
+        }
         head_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    if !has_cl
+        && let Some(cl) = explicit_content_length
+    {
+        head_bytes.extend_from_slice(format!("Content-Length: {cl}\r\n").as_bytes());
     }
     if let Some(tag) = cache_tag {
         head_bytes.extend_from_slice(format!("X-Elektrine-Cache: {tag}\r\n").as_bytes());
@@ -1786,9 +2071,19 @@ fn build_response_head_bytes(
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("alt-svc"));
     if !has_alt_svc {
-        head_bytes.extend_from_slice(b"Alt-Svc: h3=\":443\"; ma=86400\r\n");
+        if h3_enabled {
+            head_bytes.extend_from_slice(b"Alt-Svc: h3=\":443\"; ma=86400\r\n");
+        } else {
+            head_bytes.extend_from_slice(b"Alt-Svc: clear\r\n");
+        }
     }
-    head_bytes.extend_from_slice(b"Connection: close\r\n\r\n");
+    if keep_alive {
+        head_bytes.extend_from_slice(
+            b"Connection: keep-alive\r\nKeep-Alive: timeout=30, max=200\r\n\r\n",
+        );
+    } else {
+        head_bytes.extend_from_slice(b"Connection: close\r\n\r\n");
+    }
     head_bytes
 }
 

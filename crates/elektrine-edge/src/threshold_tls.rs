@@ -12,14 +12,15 @@
 //! - If Monarch quarantines this edge node (unexpected reboot or `CHIP_ID` swap),
 //!   Monarch returns HTTP 403 and the TLS 1.3 handshake fails closed immediately.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
 use elektrine_core::{
@@ -45,6 +46,9 @@ use crate::enclave_tls::{
 
 const THRESHOLD_TLS_RPC_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_MONARCH_RESP_BYTES: usize = 256 * 1024;
+const PRESIG_POOL_TARGET: usize = 24;
+const PRESIG_POOL_LOW_WATERMARK: usize = 16;
+const PRESIG_MAX_AGE: Duration = Duration::from_secs(90);
 
 #[derive(Clone)]
 pub struct MonarchThresholdTlsConfig {
@@ -253,6 +257,32 @@ fn run_blocking_monarch<T, F: FnOnce() -> T>(f: F) -> T {
         tokio::task::block_in_place(f)
     } else {
         f()
+    }
+}
+
+#[derive(Default)]
+struct MonarchConnPool {
+    conns: Mutex<HashMap<String, Arc<Mutex<MonarchKeepAliveConn>>>>,
+}
+
+impl std::fmt::Debug for MonarchConnPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MonarchConnPool").finish_non_exhaustive()
+    }
+}
+
+impl MonarchConnPool {
+    fn get_or_init(&self, base_url: &str) -> Result<Arc<Mutex<MonarchKeepAliveConn>>, String> {
+        let mut guard = self
+            .conns
+            .lock()
+            .map_err(|_| "Monarch connection pool lock poisoned".to_string())?;
+        if let Some(existing) = guard.get(base_url) {
+            return Ok(Arc::clone(existing));
+        }
+        let conn = Arc::new(Mutex::new(MonarchKeepAliveConn::new(base_url)?));
+        guard.insert(base_url.to_string(), Arc::clone(&conn));
+        Ok(conn)
     }
 }
 
@@ -559,17 +589,95 @@ impl MonarchThresholdP256TlsConfig {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ReadyP256Presig {
+    url_a: String,
+    url_b: String,
+    presig_id_a: String,
+    presig_id_b: String,
+    r_be: [u8; 32],
+    created_at: Instant,
+}
+
+#[derive(Default)]
+struct MonarchP256PresigPool {
+    ready: Mutex<VecDeque<ReadyP256Presig>>,
+    shutdown: AtomicBool,
+}
+
+impl std::fmt::Debug for MonarchP256PresigPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MonarchP256PresigPool").finish_non_exhaustive()
+    }
+}
+
+impl MonarchP256PresigPool {
+    fn pop_fresh(&self) -> Option<ReadyP256Presig> {
+        let mut q = self.ready.lock().ok()?;
+        while let Some(item) = q.pop_front() {
+            if item.created_at.elapsed() < PRESIG_MAX_AGE {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    fn push(&self, item: ReadyP256Presig) {
+        if let Ok(mut q) = self.ready.lock() {
+            while let Some(front) = q.front() {
+                if front.created_at.elapsed() >= PRESIG_MAX_AGE {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if q.len() < PRESIG_POOL_TARGET * 2 {
+                q.push_back(item);
+            }
+        }
+    }
+
+    fn fresh_len(&self) -> usize {
+        if let Ok(mut q) = self.ready.lock() {
+            while let Some(front) = q.front() {
+                if front.created_at.elapsed() >= PRESIG_MAX_AGE {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            q.len()
+        } else {
+            0
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct MonarchThresholdP256TlsSigningKey {
     cfg: Arc<MonarchThresholdP256TlsConfig>,
+    conn_pool: Arc<MonarchConnPool>,
+    presig_pool: Arc<MonarchP256PresigPool>,
     spki_der: Vec<u8>,
+}
+
+impl Drop for MonarchThresholdP256TlsSigningKey {
+    fn drop(&mut self) {
+        self.presig_pool.shutdown.store(true, Ordering::Relaxed);
+    }
 }
 
 impl MonarchThresholdP256TlsSigningKey {
     pub fn new(cfg: MonarchThresholdP256TlsConfig) -> Result<Self, String> {
         let spki_der = cfg.spki_der()?;
+        let cfg = Arc::new(cfg);
+        let conn_pool = Arc::new(MonarchConnPool::default());
+        let presig_pool = Arc::new(MonarchP256PresigPool::default());
+        spawn_presig_refill_worker(Arc::clone(&cfg), Arc::clone(&presig_pool));
         Ok(Self {
-            cfg: Arc::new(cfg),
+            cfg,
+            conn_pool,
+            presig_pool,
             spki_der,
         })
     }
@@ -579,7 +687,7 @@ impl MonarchThresholdP256TlsSigningKey {
     }
 
     pub fn sign_pkcs10_csr_cri(&self, cri_der: &[u8]) -> Result<Vec<u8>, String> {
-        p256_quorum_sign(&self.cfg, cri_der, Some("csr"))
+        p256_quorum_sign(&self.cfg, &self.conn_pool, cri_der, Some("csr"))
     }
 }
 
@@ -588,6 +696,8 @@ impl SigningKey for MonarchThresholdP256TlsSigningKey {
         if offered.contains(&SignatureScheme::ECDSA_NISTP256_SHA256) {
             Some(Box::new(MonarchThresholdP256TlsSigner {
                 cfg: Arc::clone(&self.cfg),
+                conn_pool: Arc::clone(&self.conn_pool),
+                presig_pool: Arc::clone(&self.presig_pool),
             }))
         } else {
             None
@@ -606,6 +716,8 @@ impl SigningKey for MonarchThresholdP256TlsSigningKey {
 #[derive(Debug)]
 struct MonarchThresholdP256TlsSigner {
     cfg: Arc<MonarchThresholdP256TlsConfig>,
+    conn_pool: Arc<MonarchConnPool>,
+    presig_pool: Arc<MonarchP256PresigPool>,
 }
 
 impl Signer for MonarchThresholdP256TlsSigner {
@@ -616,8 +728,23 @@ impl Signer for MonarchThresholdP256TlsSigner {
                     .to_string(),
             ));
         }
-        run_blocking_monarch(|| p256_quorum_sign(&self.cfg, message, Some("tls13_cert_verify")))
-            .map_err(|e| RustlsError::General(format!("Monarch Threshold-TLS P-256 failed: {e}")))
+        run_blocking_monarch(|| {
+            if let Some(presig) = self.presig_pool.pop_fresh() {
+                match p256_presign_finish_online(
+                    &self.cfg,
+                    &self.conn_pool,
+                    &presig,
+                    message,
+                    Some("tls13_cert_verify"),
+                ) {
+                    Ok(sig) => return Ok(sig),
+                    Err((true, quarantined_err)) => return Err(quarantined_err),
+                    Err((false, _err)) => {}
+                }
+            }
+            p256_quorum_sign(&self.cfg, &self.conn_pool, message, Some("tls13_cert_verify"))
+        })
+        .map_err(|e| RustlsError::General(format!("Monarch Threshold-TLS P-256 failed: {e}")))
     }
 
     fn scheme(&self) -> SignatureScheme {
@@ -625,8 +752,259 @@ impl Signer for MonarchThresholdP256TlsSigner {
     }
 }
 
+fn spawn_presig_refill_worker(
+    cfg: Arc<MonarchThresholdP256TlsConfig>,
+    presig_pool: Arc<MonarchP256PresigPool>,
+) {
+    if cfg.monarch_urls.len() < 2 {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("monarch-p256-presig".to_string())
+        .spawn(move || {
+            let refill_conns = MonarchConnPool::default();
+            let mut backoff_ms = 250u64;
+            while !presig_pool.shutdown.load(Ordering::Relaxed) {
+                let current = presig_pool.fresh_len();
+                if current >= PRESIG_POOL_LOW_WATERMARK {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                let mut produced = false;
+                let n = cfg.monarch_urls.len();
+                'pairs: for i in 0..n {
+                    for j in (i + 1)..n {
+                        if presig_pool.shutdown.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Ok(presig) = p256_generate_presig_pair(
+                            &cfg,
+                            &refill_conns,
+                            &cfg.monarch_urls[i],
+                            &cfg.monarch_urls[j],
+                        ) {
+                            presig_pool.push(presig);
+                            produced = true;
+                            backoff_ms = 250;
+                            break 'pairs;
+                        }
+                    }
+                }
+                if !produced {
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(5_000);
+                } else if presig_pool.fresh_len() >= PRESIG_POOL_TARGET {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        });
+}
+
+fn p256_generate_presig_pair(
+    cfg: &MonarchThresholdP256TlsConfig,
+    pool: &MonarchConnPool,
+    url_a: &str,
+    url_b: &str,
+) -> Result<ReadyP256Presig, String> {
+    let conn_a_arc = pool.get_or_init(url_a)?;
+    let conn_b_arc = pool.get_or_init(url_b)?;
+    let post_pooled = |arc: &Arc<Mutex<MonarchKeepAliveConn>>,
+                       path: &str,
+                       body: &[u8]|
+     -> Result<(u16, JsonValue), String> {
+        let mut guard = arc
+            .lock()
+            .map_err(|_| "Monarch keep-alive conn lock poisoned".to_string())?;
+        guard.post_json(path, &cfg.api_key, body, true)
+    };
+
+    let r1_body = serde_json::to_vec(&json!({
+        "key_id": cfg.key_id,
+        "requester_node_id": cfg.node_id,
+    }))
+    .map_err(|e| e.to_string())?;
+    let (s1, r1) = post_pooled(&conn_b_arc, "/api/v1/p256/sign/r1", &r1_body)?;
+    if s1 != 200 {
+        return Err(format!("presign r1 HTTP {s1}"));
+    }
+    let node_b = r1.get("node_id").and_then(|v| v.as_u64()).ok_or("r1 missing node_id")? as u16;
+    let sess_b1 = r1.get("session_id").and_then(|v| v.as_str()).ok_or("r1 missing session_id")?;
+    let r_point_b = r1.get("r_point_b64").and_then(|v| v.as_str()).ok_or("r1 missing r_point_b64")?;
+    let base_ot_sender = r1
+        .get("base_ot_sender_b64")
+        .and_then(|v| v.as_str())
+        .ok_or("r1 missing base_ot_sender_b64")?;
+
+    let r2_body = serde_json::to_vec(&json!({
+        "key_id": cfg.key_id,
+        "peer_node_id": node_b,
+        "peer_r_point_b64": r_point_b,
+        "base_ot_sender_b64": base_ot_sender,
+        "requester_node_id": cfg.node_id,
+    }))
+    .map_err(|e| e.to_string())?;
+    let (s2, r2) = post_pooled(&conn_a_arc, "/api/v1/p256/presign/r2", &r2_body)?;
+    if s2 != 200 {
+        return Err(format!("presign r2 HTTP {s2}"));
+    }
+    let node_a = r2.get("node_id").and_then(|v| v.as_u64()).ok_or("r2 missing node_id")? as u16;
+    let sess_a2 = r2.get("session_id").and_then(|v| v.as_str()).ok_or("r2 missing session_id")?;
+    let r_point_a = r2.get("r_point_b64").and_then(|v| v.as_str()).ok_or("r2 missing r_point_b64")?;
+    let base_ot_reply = r2
+        .get("base_ot_reply_b64")
+        .and_then(|v| v.as_str())
+        .ok_or("r2 missing base_ot_reply_b64")?;
+
+    let r3_body = serde_json::to_vec(&json!({
+        "session_id": sess_b1,
+        "key_id": cfg.key_id,
+        "peer_node_id": node_a,
+        "peer_r_point_b64": r_point_a,
+        "base_ot_reply_b64": base_ot_reply,
+        "requester_node_id": cfg.node_id,
+    }))
+    .map_err(|e| e.to_string())?;
+    let (s3, r3) = post_pooled(&conn_b_arc, "/api/v1/p256/presign/r3", &r3_body)?;
+    if s3 != 200 {
+        return Err(format!("presign r3 HTTP {s3}"));
+    }
+    let sess_b3 = r3.get("session_id").and_then(|v| v.as_str()).ok_or("r3 missing session_id")?;
+    let iknp_matrix = r3
+        .get("iknp_matrix_b64")
+        .and_then(|v| v.as_str())
+        .ok_or("r3 missing iknp_matrix_b64")?;
+
+    let r4_body = serde_json::to_vec(&json!({
+        "session_id": sess_a2,
+        "iknp_matrix_b64": iknp_matrix,
+    }))
+    .map_err(|e| e.to_string())?;
+    let (s4, r4) = post_pooled(&conn_a_arc, "/api/v1/p256/presign/r4", &r4_body)?;
+    if s4 != 200 {
+        return Err(format!("presign r4 HTTP {s4}"));
+    }
+    let presig_id_a = r4
+        .get("presig_id")
+        .and_then(|v| v.as_str())
+        .ok_or("r4 missing presig_id")?
+        .to_string();
+    let r_hex_a = r4.get("r_hex").and_then(|v| v.as_str()).ok_or("r4 missing r_hex")?;
+    let mta_cts = r4
+        .get("mta_cts_b64")
+        .and_then(|v| v.as_str())
+        .ok_or("r4 missing mta_cts_b64")?;
+
+    let r5_body = serde_json::to_vec(&json!({
+        "session_id": sess_b3,
+        "mta_cts_b64": mta_cts,
+    }))
+    .map_err(|e| e.to_string())?;
+    let (s5, r5) = post_pooled(&conn_b_arc, "/api/v1/p256/presign/r5", &r5_body)?;
+    if s5 != 200 {
+        return Err(format!("presign r5 HTTP {s5}"));
+    }
+    let presig_id_b = r5
+        .get("presig_id")
+        .and_then(|v| v.as_str())
+        .ok_or("r5 missing presig_id")?
+        .to_string();
+    let r_hex_b = r5.get("r_hex").and_then(|v| v.as_str()).ok_or("r5 missing r_hex")?;
+    if !r_hex_a.eq_ignore_ascii_case(r_hex_b) {
+        return Err("presign r_hex mismatch".to_string());
+    }
+    let r_be = decode_32_hex(r_hex_a)?;
+    Ok(ReadyP256Presig {
+        url_a: url_a.to_string(),
+        url_b: url_b.to_string(),
+        presig_id_a,
+        presig_id_b,
+        r_be,
+        created_at: Instant::now(),
+    })
+}
+
+fn p256_presign_finish_online(
+    cfg: &MonarchThresholdP256TlsConfig,
+    pool: &MonarchConnPool,
+    presig: &ReadyP256Presig,
+    message: &[u8],
+    purpose: Option<&str>,
+) -> Result<Vec<u8>, (bool, String)> {
+    let conn_a = pool.get_or_init(&presig.url_a).map_err(|e| (false, e))?;
+    let conn_b = pool.get_or_init(&presig.url_b).map_err(|e| (false, e))?;
+    let msg_b64 = BASE64.encode(message);
+
+    let body_a = serde_json::to_vec(&json!({
+        "presig_id": presig.presig_id_a,
+        "key_id": cfg.key_id,
+        "message_b64": msg_b64,
+        "purpose": purpose,
+        "requester_node_id": cfg.node_id,
+    }))
+    .map_err(|e| (false, e.to_string()))?;
+    let body_b = serde_json::to_vec(&json!({
+        "presig_id": presig.presig_id_b,
+        "key_id": cfg.key_id,
+        "message_b64": msg_b64,
+        "purpose": purpose,
+        "requester_node_id": cfg.node_id,
+    }))
+    .map_err(|e| (false, e.to_string()))?;
+
+    let api_key = cfg.api_key.as_str();
+    let (res_a, res_b) = std::thread::scope(|s| {
+        let ha = s.spawn(|| -> Result<(u16, JsonValue), String> {
+            let mut g = conn_a
+                .lock()
+                .map_err(|_| "Monarch conn_a lock poisoned".to_string())?;
+            g.post_json("/api/v1/p256/presign/sign", api_key, &body_a, true)
+        });
+        let hb = s.spawn(|| -> Result<(u16, JsonValue), String> {
+            let mut g = conn_b
+                .lock()
+                .map_err(|_| "Monarch conn_b lock poisoned".to_string())?;
+            g.post_json("/api/v1/p256/presign/sign", api_key, &body_b, true)
+        });
+        let ra = ha.join().unwrap_or_else(|_| Err("presign thread a panicked".to_string()));
+        let rb = hb.join().unwrap_or_else(|_| Err("presign thread b panicked".to_string()));
+        (ra, rb)
+    });
+
+    let (sa, va) = res_a.map_err(|e| (false, e))?;
+    let (sb, vb) = res_b.map_err(|e| (false, e))?;
+    if sa == 403 {
+        return Err((true, format!("Monarch Boot-Gate denied node {}: {va}", cfg.node_id)));
+    }
+    if sb == 403 {
+        return Err((true, format!("Monarch Boot-Gate denied node {}: {vb}", cfg.node_id)));
+    }
+    if sa != 200 || sb != 200 {
+        return Err((false, format!("Monarch presign/sign HTTP {sa}/{sb}")));
+    }
+    let s1_hex = va
+        .get("s_share_hex")
+        .and_then(|v| v.as_str())
+        .ok_or((false, "presign/sign A missing s_share_hex".into()))?;
+    let s2_hex = vb
+        .get("s_share_hex")
+        .and_then(|v| v.as_str())
+        .ok_or((false, "presign/sign B missing s_share_hex".into()))?;
+    let s1_be = decode_32_hex(s1_hex).map_err(|e| (false, e))?;
+    let s2_be = decode_32_hex(s2_hex).map_err(|e| (false, e))?;
+    let msg_hash: [u8; 32] = Sha256::digest(message).into();
+    finalize_p256_threshold_signature(
+        &cfg.group_public_key,
+        &msg_hash,
+        &presig.r_be,
+        P256Scalar::from_be_bytes_mod_n(&s1_be),
+        P256Scalar::from_be_bytes_mod_n(&s2_be),
+    )
+    .map_err(|e| (false, format!("P-256 presignature verification failed: {e}")))
+}
+
 fn p256_quorum_sign(
     cfg: &MonarchThresholdP256TlsConfig,
+    pool: &MonarchConnPool,
     message: &[u8],
     purpose: Option<&str>,
 ) -> Result<Vec<u8>, String> {
@@ -637,8 +1015,14 @@ fn p256_quorum_sign(
     let mut last_err = String::from("no Monarch pair attempted");
     for i in 0..n {
         for j in (i + 1)..n {
-            match p256_sign_pair(cfg, &cfg.monarch_urls[i], &cfg.monarch_urls[j], message, purpose)
-            {
+            match p256_sign_pair(
+                cfg,
+                pool,
+                &cfg.monarch_urls[i],
+                &cfg.monarch_urls[j],
+                message,
+                purpose,
+            ) {
                 Ok(sig) => return Ok(sig),
                 Err((true, quarantined_err)) => return Err(quarantined_err),
                 Err((false, err)) => {
@@ -652,23 +1036,33 @@ fn p256_quorum_sign(
 
 fn p256_sign_pair(
     cfg: &MonarchThresholdP256TlsConfig,
+    pool: &MonarchConnPool,
     url_a: &str,
     url_b: &str,
     message: &[u8],
     purpose: Option<&str>,
 ) -> Result<Vec<u8>, (bool, String)> {
     let msg_b64 = BASE64.encode(message);
-    let mut conn_a = MonarchKeepAliveConn::new(url_a).map_err(|e| (false, e))?;
-    let mut conn_b = MonarchKeepAliveConn::new(url_b).map_err(|e| (false, e))?;
+    let conn_a_arc = pool.get_or_init(url_a).map_err(|e| (false, e))?;
+    let conn_b_arc = pool.get_or_init(url_b).map_err(|e| (false, e))?;
+    let post_pooled = |arc: &Arc<Mutex<MonarchKeepAliveConn>>,
+                       path: &str,
+                       body: &[u8]|
+     -> Result<(u16, JsonValue), (bool, String)> {
+        let mut guard = arc
+            .lock()
+            .map_err(|_| (false, "Monarch keep-alive conn lock poisoned".to_string()))?;
+        guard
+            .post_json(path, &cfg.api_key, body, true)
+            .map_err(|e| (false, e))
+    };
 
     let r1_body = serde_json::to_vec(&json!({
         "key_id": cfg.key_id,
         "requester_node_id": cfg.node_id,
     }))
     .map_err(|e| (false, e.to_string()))?;
-    let (s1, r1) = conn_b
-        .post_json("/api/v1/p256/sign/r1", &cfg.api_key, &r1_body, true)
-        .map_err(|e| (false, e))?;
+    let (s1, r1) = post_pooled(&conn_b_arc, "/api/v1/p256/sign/r1", &r1_body)?;
     if s1 == 403 {
         return Err((true, format!("Monarch Boot-Gate denied node {}: {r1}", cfg.node_id)));
     }
@@ -690,9 +1084,7 @@ fn p256_sign_pair(
         "requester_node_id": cfg.node_id,
     }))
     .map_err(|e| (false, e.to_string()))?;
-    let (s2, r2) = conn_a
-        .post_json("/api/v1/p256/sign/r2", &cfg.api_key, &r2_body, true)
-        .map_err(|e| (false, e))?;
+    let (s2, r2) = post_pooled(&conn_a_arc, "/api/v1/p256/sign/r2", &r2_body)?;
     if s2 == 403 {
         return Err((true, format!("Monarch Boot-Gate denied node {}: {r2}", cfg.node_id)));
     }
@@ -715,9 +1107,7 @@ fn p256_sign_pair(
         "requester_node_id": cfg.node_id,
     }))
     .map_err(|e| (false, e.to_string()))?;
-    let (s3, r3) = conn_b
-        .post_json("/api/v1/p256/sign/r3", &cfg.api_key, &r3_body, true)
-        .map_err(|e| (false, e))?;
+    let (s3, r3) = post_pooled(&conn_b_arc, "/api/v1/p256/sign/r3", &r3_body)?;
     if s3 == 403 {
         return Err((true, format!("Monarch Boot-Gate denied node {}: {r3}", cfg.node_id)));
     }
@@ -732,9 +1122,7 @@ fn p256_sign_pair(
         "iknp_matrix_b64": iknp_matrix,
     }))
     .map_err(|e| (false, e.to_string()))?;
-    let (s4, r4) = conn_a
-        .post_json("/api/v1/p256/sign/r4", &cfg.api_key, &r4_body, false)
-        .map_err(|e| (false, e))?;
+    let (s4, r4) = post_pooled(&conn_a_arc, "/api/v1/p256/sign/r4", &r4_body)?;
     if s4 != 200 {
         return Err((false, format!("Monarch {url_a} r4 HTTP {s4}: {r4}")));
     }
@@ -747,9 +1135,7 @@ fn p256_sign_pair(
         "mta_cts_b64": mta_cts,
     }))
     .map_err(|e| (false, e.to_string()))?;
-    let (s5, r5) = conn_b
-        .post_json("/api/v1/p256/sign/r5", &cfg.api_key, &r5_body, false)
-        .map_err(|e| (false, e))?;
+    let (s5, r5) = post_pooled(&conn_b_arc, "/api/v1/p256/sign/r5", &r5_body)?;
     if s5 != 200 {
         return Err((false, format!("Monarch {url_b} r5 HTTP {s5}: {r5}")));
     }

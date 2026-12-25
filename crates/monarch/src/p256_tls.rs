@@ -27,16 +27,19 @@ use elektrine_core::{
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::frost::valid_frost_key_id;
 use crate::oracle::{BlindTokenBucket, DEFAULT_BLIND_ORACLE_BURST, DEFAULT_BLIND_ORACLE_RPS};
 
 pub const MAX_P256_KEYS: usize = 16;
 pub const MAX_PENDING_P256_SESSIONS: usize = 1_024;
+pub const MAX_PENDING_P256_PRESIGS: usize = 1_024;
 pub const P256_SESSION_TTL: Duration = Duration::from_secs(15);
+pub const P256_PRESIG_TTL: Duration = Duration::from_secs(120);
 pub const MAX_P256_MESSAGE_BYTES: usize = 16 * 1024;
 const P256_MTA_TOTAL_OTS: usize = 512;
+const P256_PRESIG_MTA_TOTAL_OTS: usize = 768;
 
 pub struct ParsedP256Token {
     pub key_id: String,
@@ -191,11 +194,41 @@ struct PendingR3B {
     created_at: Instant,
 }
 
+struct PendingPresignR2A {
+    key_id: String,
+    r_be: [u8; 32],
+    x_in: [P256Scalar; 3],
+    iknp_s: IknpSender,
+    created_at: Instant,
+}
+
+struct PendingPresignR3B {
+    key_id: String,
+    r_be: [u8; 32],
+    y_in: [P256Scalar; 3],
+    r_batch: IknpReceiverBatch,
+    created_at: Instant,
+}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct StoredP256Presig {
+    #[zeroize(skip)]
+    key_id: String,
+    r_be: [u8; 32],
+    alpha: P256Scalar,
+    beta: P256Scalar,
+    #[zeroize(skip)]
+    created_at: Instant,
+}
+
 pub struct MonarchP256State {
     keys: RwLock<HashMap<String, Arc<P256ShamirKeyShare>>>,
     r1_b: Mutex<HashMap<[u8; 16], PendingR1B>>,
     r2_a: Mutex<HashMap<[u8; 16], PendingR2A>>,
     r3_b: Mutex<HashMap<[u8; 16], PendingR3B>>,
+    presign_r2_a: Mutex<HashMap<[u8; 16], PendingPresignR2A>>,
+    presign_r3_b: Mutex<HashMap<[u8; 16], PendingPresignR3B>>,
+    presigs: Mutex<HashMap<[u8; 16], StoredP256Presig>>,
     rate_limiter: BlindTokenBucket,
 }
 
@@ -212,6 +245,9 @@ impl MonarchP256State {
             r1_b: Mutex::new(HashMap::new()),
             r2_a: Mutex::new(HashMap::new()),
             r3_b: Mutex::new(HashMap::new()),
+            presign_r2_a: Mutex::new(HashMap::new()),
+            presign_r3_b: Mutex::new(HashMap::new()),
+            presigs: Mutex::new(HashMap::new()),
             rate_limiter: BlindTokenBucket::new(rps, burst),
         }
     }
@@ -749,6 +785,459 @@ impl MonarchP256State {
             }),
         )
     }
+
+    // ------------------------------------------------------------------------
+    // Offline-Online P-256 Presignatures (1-RTT Online Signing!)
+    // ------------------------------------------------------------------------
+
+    pub fn handle_presign_r2(
+        &self,
+        body: &mut Vec<u8>,
+        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
+    ) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct Req {
+            key_id: String,
+            peer_node_id: u16,
+            peer_r_point_b64: String,
+            base_ot_sender_b64: String,
+            #[serde(default)]
+            requester_node_id: Option<String>,
+        }
+        let parsed: Result<Req, _> = serde_json::from_slice(body);
+        zeroize_with_fence(body);
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => return (400, json!({ "error": "invalid JSON body for p256 presign/r2" })),
+        };
+        if !self.rate_limiter.try_acquire(1) {
+            return (429, json!({ "error": "rate limit exceeded" }));
+        }
+        if let Some(resp) = check_boot_gate(boot_gate, req.requester_node_id.as_deref()) {
+            return resp;
+        }
+        let key_id = req.key_id.trim().to_string();
+        let key = {
+            let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&key_id).cloned()
+        };
+        let Some(key) = key else {
+            return (503, json!({ "error": "p256 key is sealed or unknown" }));
+        };
+        let peer_r: [u8; 65] = match decode_b64_fixed(&req.peer_r_point_b64) {
+            Ok(p) => p,
+            Err(e) => return (400, json!({ "error": e })),
+        };
+        let s_pub: [u8; 32] = match decode_b64_fixed(&req.base_ot_sender_b64) {
+            Ok(p) => p,
+            Err(e) => return (400, json!({ "error": e })),
+        };
+        let add_key = match key.to_additive_2of2(PartyId::A, req.peer_node_id) {
+            Ok(k) => k,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
+        };
+        let nonce = match P256ThresholdNonce::generate() {
+            Ok(n) => n,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        let r_point_a = nonce.pub_point;
+        let (r_be, x_in) = match nonce.prepare_presign_mta_inputs(&add_key, &peer_r) {
+            Ok(v) => v,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        let mut delta = [0u8; 16];
+        if getrandom::fill(&mut delta).is_err() {
+            return (500, json!({ "error": "entropy unavailable" }));
+        }
+        let (base_r_keys, r_pts) = match base_ot_receiver_respond(&s_pub, delta) {
+            Ok(v) => v,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
+        };
+        let iknp_s = IknpSender::from_base_receiver(base_r_keys);
+        let mut reply_flat = Vec::with_capacity(IKNP_KAPPA * 32);
+        for pt in &r_pts {
+            reply_flat.extend_from_slice(pt);
+        }
+        let mut session_id = [0u8; 16];
+        if getrandom::fill(&mut session_id).is_err() {
+            return (500, json!({ "error": "entropy unavailable" }));
+        }
+        let now = Instant::now();
+        let mut map = self.presign_r2_a.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| now.duration_since(v.created_at) < P256_SESSION_TTL);
+        if map.len() >= MAX_PENDING_P256_SESSIONS {
+            return (503, json!({ "error": "p256 presign r2 table full" }));
+        }
+        map.insert(
+            session_id,
+            PendingPresignR2A {
+                key_id,
+                r_be,
+                x_in,
+                iknp_s,
+                created_at: now,
+            },
+        );
+        (
+            200,
+            json!({
+                "ok": true,
+                "node_id": key.node_id,
+                "session_id": HEXLOWER.encode(&session_id),
+                "r_point_b64": BASE64.encode(&r_point_a),
+                "base_ot_reply_b64": BASE64.encode(&reply_flat),
+            }),
+        )
+    }
+
+    pub fn handle_presign_r3(
+        &self,
+        body: &mut Vec<u8>,
+        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
+    ) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct Req {
+            session_id: String,
+            key_id: String,
+            peer_node_id: u16,
+            peer_r_point_b64: String,
+            base_ot_reply_b64: String,
+            #[serde(default)]
+            requester_node_id: Option<String>,
+        }
+        let parsed: Result<Req, _> = serde_json::from_slice(body);
+        zeroize_with_fence(body);
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => return (400, json!({ "error": "invalid JSON body for p256 presign/r3" })),
+        };
+        if !self.rate_limiter.try_acquire(1) {
+            return (429, json!({ "error": "rate limit exceeded" }));
+        }
+        if let Some(resp) = check_boot_gate(boot_gate, req.requester_node_id.as_deref()) {
+            return resp;
+        }
+        let session_id = match decode_hex_16(&req.session_id) {
+            Ok(id) => id,
+            Err(e) => return (400, json!({ "error": e })),
+        };
+        let pending = {
+            let mut map = self.r1_b.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&session_id)
+        };
+        let Some(pending) = pending else {
+            return (400, json!({ "error": "unknown or expired p256 r1 session" }));
+        };
+        if pending.created_at.elapsed() >= P256_SESSION_TTL || pending.key_id != req.key_id.trim() {
+            return (400, json!({ "error": "expired or mismatched p256 r1 session" }));
+        }
+        let key = {
+            let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&pending.key_id).cloned()
+        };
+        let Some(key) = key else {
+            return (503, json!({ "error": "p256 key is sealed or unknown" }));
+        };
+        let peer_r: [u8; 65] = match decode_b64_fixed(&req.peer_r_point_b64) {
+            Ok(p) => p,
+            Err(e) => return (400, json!({ "error": e })),
+        };
+        let reply_raw = match decode_b64_bounded(&req.base_ot_reply_b64, IKNP_KAPPA * 32 + 4) {
+            Ok(b) if b.len() == IKNP_KAPPA * 32 => b,
+            _ => return (400, json!({ "error": "invalid base_ot_reply_b64 length" })),
+        };
+        let mut r_pts = [[0u8; 32]; IKNP_KAPPA];
+        for (i, slot) in r_pts.iter_mut().enumerate() {
+            slot.copy_from_slice(&reply_raw[i * 32..(i + 1) * 32]);
+        }
+        let add_key = match key.to_additive_2of2(PartyId::B, req.peer_node_id) {
+            Ok(k) => k,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
+        };
+        let (r_be, y_in) = match pending.nonce.prepare_presign_mta_inputs(&add_key, &peer_r) {
+            Ok(v) => v,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        let base_s_keys = match pending.base_ot.finish(&r_pts) {
+            Ok(k) => k,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        let mut iknp_r = IknpReceiver::from_base_sender(base_s_keys);
+        let choices = mta_p256_pack_choice_bits(&y_in);
+        let (mat, r_batch) = match iknp_r.extend(&choices, P256_PRESIG_MTA_TOTAL_OTS) {
+            Ok(v) => v,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        let mut next_session_id = [0u8; 16];
+        if getrandom::fill(&mut next_session_id).is_err() {
+            return (500, json!({ "error": "entropy unavailable" }));
+        }
+        let now = Instant::now();
+        let mut map = self.presign_r3_b.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| now.duration_since(v.created_at) < P256_SESSION_TTL);
+        if map.len() >= MAX_PENDING_P256_SESSIONS {
+            return (503, json!({ "error": "p256 presign r3 table full" }));
+        }
+        map.insert(
+            next_session_id,
+            PendingPresignR3B {
+                key_id: pending.key_id,
+                r_be,
+                y_in,
+                r_batch,
+                created_at: now,
+            },
+        );
+        let mut mat_bytes = Vec::with_capacity(12 + mat.u_columns.len());
+        mat_bytes.extend_from_slice(&mat.batch_id.to_le_bytes());
+        mat_bytes.extend_from_slice(&(mat.num_ots as u32).to_le_bytes());
+        mat_bytes.extend_from_slice(&mat.u_columns);
+        (
+            200,
+            json!({
+                "ok": true,
+                "session_id": HEXLOWER.encode(&next_session_id),
+                "iknp_matrix_b64": BASE64.encode(&mat_bytes),
+            }),
+        )
+    }
+
+    pub fn handle_presign_r4(&self, body: &mut Vec<u8>) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct Req {
+            session_id: String,
+            iknp_matrix_b64: String,
+        }
+        let parsed: Result<Req, _> = serde_json::from_slice(body);
+        zeroize_with_fence(body);
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => return (400, json!({ "error": "invalid JSON body for p256 presign/r4" })),
+        };
+        if !self.rate_limiter.try_acquire(1) {
+            return (429, json!({ "error": "rate limit exceeded" }));
+        }
+        let session_id = match decode_hex_16(&req.session_id) {
+            Ok(id) => id,
+            Err(e) => return (400, json!({ "error": e })),
+        };
+        let mut pending = match self
+            .presign_r2_a
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id)
+        {
+            Some(p) if p.created_at.elapsed() < P256_SESSION_TTL => p,
+            _ => return (400, json!({ "error": "unknown or expired p256 presign r2 session" })),
+        };
+        let mat_raw = match decode_b64_bounded(&req.iknp_matrix_b64, 48 * 1024) {
+            Ok(b) if b.len() >= 12 => b,
+            _ => return (400, json!({ "error": "invalid IKNP matrix" })),
+        };
+        let batch_id = u64::from_le_bytes(mat_raw[0..8].try_into().unwrap());
+        let num_ots = u32::from_le_bytes(mat_raw[8..12].try_into().unwrap()) as usize;
+        if num_ots != P256_PRESIG_MTA_TOTAL_OTS {
+            return (400, json!({ "error": "invalid presign IKNP matrix num_ots" }));
+        }
+        let mat = IknpExtMatrix {
+            batch_id,
+            num_ots,
+            u_columns: mat_raw[12..].to_vec(),
+        };
+        let s_batch = match pending.iknp_s.process_matrix(&mat) {
+            Ok(b) => b,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        let (a_shares, cts) = match ot_mta_p256_sender(&pending.x_in, &s_batch) {
+            Ok(v) => v,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        let alpha_a = a_shares[0];
+        let beta_a = a_shares[1].add(a_shares[2]);
+        let mut presig_id = [0u8; 16];
+        if getrandom::fill(&mut presig_id).is_err() {
+            return (500, json!({ "error": "entropy unavailable" }));
+        }
+        let now = Instant::now();
+        {
+            let mut map = self.presigs.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, v| now.duration_since(v.created_at) < P256_PRESIG_TTL);
+            if map.len() >= MAX_PENDING_P256_PRESIGS {
+                return (503, json!({ "error": "p256 presignature table full" }));
+            }
+            map.insert(
+                presig_id,
+                StoredP256Presig {
+                    key_id: pending.key_id,
+                    r_be: pending.r_be,
+                    alpha: alpha_a,
+                    beta: beta_a,
+                    created_at: now,
+                },
+            );
+        }
+        let mut cts_flat = Vec::with_capacity(cts.len() * 32);
+        for c in &cts {
+            cts_flat.extend_from_slice(c);
+        }
+        (
+            200,
+            json!({
+                "ok": true,
+                "presig_id": HEXLOWER.encode(&presig_id),
+                "r_hex": HEXLOWER.encode(&pending.r_be),
+                "mta_cts_b64": BASE64.encode(&cts_flat),
+            }),
+        )
+    }
+
+    pub fn handle_presign_r5(&self, body: &mut Vec<u8>) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct Req {
+            session_id: String,
+            mta_cts_b64: String,
+        }
+        let parsed: Result<Req, _> = serde_json::from_slice(body);
+        zeroize_with_fence(body);
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => return (400, json!({ "error": "invalid JSON body for p256 presign/r5" })),
+        };
+        if !self.rate_limiter.try_acquire(1) {
+            return (429, json!({ "error": "rate limit exceeded" }));
+        }
+        let session_id = match decode_hex_16(&req.session_id) {
+            Ok(id) => id,
+            Err(e) => return (400, json!({ "error": e })),
+        };
+        let pending = match self
+            .presign_r3_b
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id)
+        {
+            Some(p) if p.created_at.elapsed() < P256_SESSION_TTL => p,
+            _ => return (400, json!({ "error": "unknown or expired p256 presign r3 session" })),
+        };
+        let cts_raw = match decode_b64_bounded(&req.mta_cts_b64, P256_PRESIG_MTA_TOTAL_OTS * 32 + 4) {
+            Ok(b) if b.len() == P256_PRESIG_MTA_TOTAL_OTS * 32 => b,
+            _ => return (400, json!({ "error": "invalid presign mta_cts_b64 length" })),
+        };
+        let mut cts = Vec::with_capacity(P256_PRESIG_MTA_TOTAL_OTS);
+        for chunk in cts_raw.chunks_exact(32) {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(chunk);
+            cts.push(arr);
+        }
+        let b_shares = match ot_mta_p256_receiver(&pending.y_in, &cts, &pending.r_batch) {
+            Ok(v) => v,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        let alpha_b = b_shares[0];
+        let beta_b = b_shares[1].add(b_shares[2]);
+        let mut presig_id = [0u8; 16];
+        if getrandom::fill(&mut presig_id).is_err() {
+            return (500, json!({ "error": "entropy unavailable" }));
+        }
+        let now = Instant::now();
+        {
+            let mut map = self.presigs.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, v| now.duration_since(v.created_at) < P256_PRESIG_TTL);
+            if map.len() >= MAX_PENDING_P256_PRESIGS {
+                return (503, json!({ "error": "p256 presignature table full" }));
+            }
+            map.insert(
+                presig_id,
+                StoredP256Presig {
+                    key_id: pending.key_id,
+                    r_be: pending.r_be,
+                    alpha: alpha_b,
+                    beta: beta_b,
+                    created_at: now,
+                },
+            );
+        }
+        (
+            200,
+            json!({
+                "ok": true,
+                "presig_id": HEXLOWER.encode(&presig_id),
+                "r_hex": HEXLOWER.encode(&pending.r_be),
+            }),
+        )
+    }
+
+    pub fn handle_presign_sign(
+        &self,
+        body: &mut Vec<u8>,
+        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
+    ) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct Req {
+            presig_id: String,
+            key_id: String,
+            message_b64: String,
+            #[serde(default)]
+            purpose: Option<String>,
+            #[serde(default)]
+            requester_node_id: Option<String>,
+        }
+        let parsed: Result<Req, _> = serde_json::from_slice(body);
+        zeroize_with_fence(body);
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => return (400, json!({ "error": "invalid JSON body for p256 presign/sign" })),
+        };
+        if !self.rate_limiter.try_acquire(1) {
+            return (429, json!({ "error": "rate limit exceeded" }));
+        }
+        if let Some(resp) = check_boot_gate(boot_gate, req.requester_node_id.as_deref()) {
+            return resp;
+        }
+        let presig_id = match decode_hex_16(&req.presig_id) {
+            Ok(id) => id,
+            Err(e) => return (400, json!({ "error": e })),
+        };
+        let key_id = req.key_id.trim();
+        let key = {
+            let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(key_id).cloned()
+        };
+        let Some(key) = key else {
+            return (503, json!({ "error": "p256 key is sealed or unknown" }));
+        };
+        let message = match decode_b64_bounded(&req.message_b64, MAX_P256_MESSAGE_BYTES) {
+            Ok(m) => m,
+            Err(e) => return (400, json!({ "error": e })),
+        };
+        if let Err(e) =
+            validate_p256_preimage(&message, req.purpose.as_deref(), key.group_pubkey())
+        {
+            return (403, json!({ "error": e }));
+        }
+        let presig = {
+            let mut map = self.presigs.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&presig_id)
+        };
+        let Some(presig) = presig else {
+            return (400, json!({ "error": "unknown or expired p256 presig_id" }));
+        };
+        if presig.created_at.elapsed() >= P256_PRESIG_TTL || presig.key_id != key_id {
+            return (400, json!({ "error": "expired or mismatched p256 presig_id" }));
+        }
+        let msg_hash: [u8; 32] = Sha256::digest(&message).into();
+        let z = P256Scalar::from_be_bytes_mod_n(&msg_hash);
+        let r = P256Scalar::from_be_bytes_mod_n(&presig.r_be);
+        let s_share = presig.alpha.mul(z).add(r.mul(presig.beta));
+        (
+            200,
+            json!({
+                "ok": true,
+                "r_hex": HEXLOWER.encode(&presig.r_be),
+                "s_share_hex": HEXLOWER.encode(&s_share.to_be_bytes()),
+            }),
+        )
+    }
 }
 
 fn check_boot_gate(
@@ -947,5 +1436,117 @@ mod tests {
                 finalize_p256_threshold_signature(&group_pk, &msg_hash, &r_be, s1, s2).unwrap();
             assert_eq!(der_sig[0], 0x30);
         }
+    }
+
+    #[test]
+    fn presign_2of3_offline_then_online_1rtt_and_single_use_burn() {
+        let ceremony = generate_p256_ceremony("tls_p256_presig", 2, 3).unwrap();
+        let group_pk: [u8; 65] = HEXLOWER_PERMISSIVE
+            .decode(ceremony.group_pubkey_hex.as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let n1 = MonarchP256State::default();
+        let n2 = MonarchP256State::default();
+        n1.unseal_token(&ceremony.node_tokens[0].1).unwrap();
+        n2.unseal_token(&ceremony.node_tokens[1].1).unwrap();
+
+        let mut b1 = serde_json::to_vec(&json!({ "key_id": "tls_p256_presig" })).unwrap();
+        let (s1, r1) = n2.handle_sign_r1(&mut b1, None);
+        assert_eq!(s1, 200);
+        let mut b2 = serde_json::to_vec(&json!({
+            "key_id": "tls_p256_presig",
+            "peer_node_id": r1["node_id"],
+            "peer_r_point_b64": r1["r_point_b64"],
+            "base_ot_sender_b64": r1["base_ot_sender_b64"],
+        }))
+        .unwrap();
+        let (s2, r2) = n1.handle_presign_r2(&mut b2, None);
+        assert_eq!(s2, 200);
+        let mut b3 = serde_json::to_vec(&json!({
+            "session_id": r1["session_id"],
+            "key_id": "tls_p256_presig",
+            "peer_node_id": r2["node_id"],
+            "peer_r_point_b64": r2["r_point_b64"],
+            "base_ot_reply_b64": r2["base_ot_reply_b64"],
+        }))
+        .unwrap();
+        let (s3, r3) = n2.handle_presign_r3(&mut b3, None);
+        assert_eq!(s3, 200);
+        let mut b4 = serde_json::to_vec(&json!({
+            "session_id": r2["session_id"],
+            "iknp_matrix_b64": r3["iknp_matrix_b64"],
+        }))
+        .unwrap();
+        let (s4, r4) = n1.handle_presign_r4(&mut b4);
+        assert_eq!(s4, 200);
+        let mut b5 = serde_json::to_vec(&json!({
+            "session_id": r3["session_id"],
+            "mta_cts_b64": r4["mta_cts_b64"],
+        }))
+        .unwrap();
+        let (s5, r5) = n2.handle_presign_r5(&mut b5);
+        assert_eq!(s5, 200);
+        assert_eq!(r4["r_hex"], r5["r_hex"]);
+
+        let mut msg = vec![0x20u8; 64];
+        msg.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+        msg.extend_from_slice(&[0x5au8; 32]);
+        let msg_hash: [u8; 32] = Sha256::digest(&msg).into();
+
+        let mut sa_body = serde_json::to_vec(&json!({
+            "presig_id": r4["presig_id"],
+            "key_id": "tls_p256_presig",
+            "message_b64": BASE64.encode(&msg),
+            "purpose": "tls13_cert_verify",
+        }))
+        .unwrap();
+        let (ssa, rsa) = n1.handle_presign_sign(&mut sa_body, None);
+        assert_eq!(ssa, 200);
+
+        let mut sb_body = serde_json::to_vec(&json!({
+            "presig_id": r5["presig_id"],
+            "key_id": "tls_p256_presig",
+            "message_b64": BASE64.encode(&msg),
+            "purpose": "tls13_cert_verify",
+        }))
+        .unwrap();
+        let (ssb, rsb) = n2.handle_presign_sign(&mut sb_body, None);
+        assert_eq!(ssb, 200);
+
+        let r_be: [u8; 32] = HEXLOWER_PERMISSIVE
+            .decode(r4["r_hex"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let s1_be: [u8; 32] = HEXLOWER_PERMISSIVE
+            .decode(rsa["s_share_hex"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let s2_be: [u8; 32] = HEXLOWER_PERMISSIVE
+            .decode(rsb["s_share_hex"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let der = finalize_p256_threshold_signature(
+            &group_pk,
+            &msg_hash,
+            &r_be,
+            P256Scalar::from_be_bytes_mod_n(&s1_be),
+            P256Scalar::from_be_bytes_mod_n(&s2_be),
+        )
+        .unwrap();
+        assert_eq!(der[0], 0x30);
+
+        let mut replay = serde_json::to_vec(&json!({
+            "presig_id": r4["presig_id"],
+            "key_id": "tls_p256_presig",
+            "message_b64": BASE64.encode(&msg),
+            "purpose": "tls13_cert_verify",
+        }))
+        .unwrap();
+        let (s_rep, _) = n1.handle_presign_sign(&mut replay, None);
+        assert_eq!(s_rep, 400);
     }
 }
