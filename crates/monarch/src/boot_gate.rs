@@ -795,6 +795,9 @@ impl MonarchBootGateState {
         let now = unix_now_secs();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = inner.nodes.get(clean) else {
+            if !self.enforces_registered_nodes_locked(&inner) {
+                return Ok(());
+            }
             return Err((
                 403,
                 json!({
