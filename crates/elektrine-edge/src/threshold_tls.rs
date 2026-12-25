@@ -45,7 +45,9 @@ use crate::enclave_tls::{
     build_pkcs10_csr_cri_der, parse_leaf_not_after_unix,
 };
 
+const THRESHOLD_TLS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const THRESHOLD_TLS_RPC_TIMEOUT: Duration = Duration::from_secs(4);
+const MONARCH_NODE_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_MONARCH_RESP_BYTES: usize = 256 * 1024;
 const PRESIG_POOL_TARGET: usize = 64;
 const PRESIG_POOL_LOW_WATERMARK: usize = 48;
@@ -64,10 +66,13 @@ fn run_blocking_monarch<T, F: FnOnce() -> T>(f: F) -> T {
 }
 
 /// Per-URL persistent HTTP/1.1 keep-alive connection pool to Monarch nodes so
-/// concurrent TLS handshakes reuse WireGuard TCP connections without serializing.
+/// concurrent TLS handshakes reuse WireGuard TCP connections without serializing,
+/// with automatic per-node health cooldown so one unreachable Monarch node never
+/// stalls 2-of-3 quorum failover.
 #[derive(Default)]
 struct MonarchConnPool {
     idle: Mutex<HashMap<String, Vec<MonarchKeepAliveConn>>>,
+    unhealthy_until: Mutex<HashMap<String, Instant>>,
 }
 
 impl std::fmt::Debug for MonarchConnPool {
@@ -77,6 +82,48 @@ impl std::fmt::Debug for MonarchConnPool {
 }
 
 impl MonarchConnPool {
+    fn is_unhealthy(&self, base_url: &str) -> bool {
+        let now = Instant::now();
+        if let Ok(mut guard) = self.unhealthy_until.lock() {
+            if let Some(&deadline) = guard.get(base_url) {
+                if now < deadline {
+                    return true;
+                }
+                guard.remove(base_url);
+            }
+        }
+        false
+    }
+
+    fn mark_unhealthy(&self, base_url: &str) {
+        if let Ok(mut guard) = self.unhealthy_until.lock() {
+            guard.insert(base_url.to_string(), Instant::now() + MONARCH_NODE_COOLDOWN);
+        }
+        if let Ok(mut idle) = self.idle.lock() {
+            idle.remove(base_url);
+        }
+    }
+
+    fn mark_healthy(&self, base_url: &str) {
+        if let Ok(mut guard) = self.unhealthy_until.lock() {
+            guard.remove(base_url);
+        }
+    }
+
+    fn ordered_pairs(&self, urls: &[String]) -> Vec<(usize, usize)> {
+        let n = urls.len();
+        let mut pairs = Vec::with_capacity(n.saturating_mul(n.saturating_sub(1)) / 2);
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let bad = usize::from(self.is_unhealthy(&urls[i]))
+                    + usize::from(self.is_unhealthy(&urls[j]));
+                pairs.push((bad, i, j));
+            }
+        }
+        pairs.sort_unstable();
+        pairs.into_iter().map(|(_, i, j)| (i, j)).collect()
+    }
+
     fn checkout(&self, base_url: &str) -> Result<MonarchKeepAliveConn, String> {
         if let Ok(mut guard) = self.idle.lock()
             && let Some(list) = guard.get_mut(base_url)
@@ -109,8 +156,24 @@ impl MonarchConnPool {
     ) -> Result<(u16, JsonValue), String> {
         let mut conn = self.checkout(base_url)?;
         let res = conn.post_json(path, api_key, body, keep_alive);
-        if res.is_ok() && keep_alive {
-            self.checkin(base_url, conn);
+        match &res {
+            Ok((status, _)) if *status == 200 => {
+                self.mark_healthy(base_url);
+                if keep_alive {
+                    self.checkin(base_url, conn);
+                }
+            }
+            Ok((status, _)) if *status >= 500 => {
+                self.mark_unhealthy(base_url);
+            }
+            Ok(_) => {
+                if keep_alive {
+                    self.checkin(base_url, conn);
+                }
+            }
+            Err(_) => {
+                self.mark_unhealthy(base_url);
+            }
         }
         res
     }
@@ -153,7 +216,7 @@ impl MonarchKeepAliveConn {
 
     fn connect(&mut self) -> Result<&mut TcpStream, String> {
         if self.stream.is_none() {
-            let stream = TcpStream::connect_timeout(&self.addr, THRESHOLD_TLS_RPC_TIMEOUT)
+            let stream = TcpStream::connect_timeout(&self.addr, THRESHOLD_TLS_CONNECT_TIMEOUT)
                 .map_err(|e| format!("connect {} failed: {e}", self.addr))?;
             let _ = stream.set_read_timeout(Some(THRESHOLD_TLS_RPC_TIMEOUT));
             let _ = stream.set_write_timeout(Some(THRESHOLD_TLS_RPC_TIMEOUT));
@@ -607,7 +670,11 @@ impl MonarchThresholdP256TlsSigningKey {
         let cfg = Arc::new(cfg);
         let conn_pool = Arc::new(MonarchConnPool::default());
         let presig_pool = Arc::new(MonarchP256PresigPool::default());
-        spawn_presig_refill_worker(Arc::clone(&cfg), Arc::clone(&presig_pool));
+        spawn_presig_refill_worker(
+            Arc::clone(&cfg),
+            Arc::clone(&conn_pool),
+            Arc::clone(&presig_pool),
+        );
         Ok(Self {
             cfg,
             conn_pool,
@@ -702,6 +769,7 @@ impl Signer for MonarchThresholdP256TlsSigner {
 
 fn spawn_presig_refill_worker(
     cfg: Arc<MonarchThresholdP256TlsConfig>,
+    conn_pool: Arc<MonarchConnPool>,
     presig_pool: Arc<MonarchP256PresigPool>,
 ) {
     if cfg.monarch_urls.len() < 2 {
@@ -709,11 +777,11 @@ fn spawn_presig_refill_worker(
     }
     for worker_idx in 0..PRESIG_REFILL_WORKERS {
         let cfg = Arc::clone(&cfg);
+        let conn_pool = Arc::clone(&conn_pool);
         let presig_pool = Arc::clone(&presig_pool);
         let _ = std::thread::Builder::new()
             .name(format!("monarch-p256-presig-{worker_idx}"))
             .spawn(move || {
-                let refill_conns = MonarchConnPool::default();
                 let mut backoff_ms = 200u64;
                 while !presig_pool.shutdown.load(Ordering::Relaxed) {
                     let current = presig_pool.fresh_len();
@@ -722,23 +790,20 @@ fn spawn_presig_refill_worker(
                         continue;
                     }
                     let mut produced = false;
-                    let n = cfg.monarch_urls.len();
-                    'pairs: for i in 0..n {
-                        for j in (i + 1)..n {
-                            if presig_pool.shutdown.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            if let Ok(presig) = p256_generate_presig_pair(
-                                &cfg,
-                                &refill_conns,
-                                &cfg.monarch_urls[i],
-                                &cfg.monarch_urls[j],
-                            ) {
-                                presig_pool.push(presig);
-                                produced = true;
-                                backoff_ms = 200;
-                                break 'pairs;
-                            }
+                    for (i, j) in conn_pool.ordered_pairs(&cfg.monarch_urls) {
+                        if presig_pool.shutdown.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Ok(presig) = p256_generate_presig_pair(
+                            &cfg,
+                            &conn_pool,
+                            &cfg.monarch_urls[i],
+                            &cfg.monarch_urls[j],
+                        ) {
+                            presig_pool.push(presig);
+                            produced = true;
+                            backoff_ms = 200;
+                            break;
                         }
                     }
                     if !produced {
@@ -982,23 +1047,21 @@ fn p256_quorum_sign(
         return Err("need at least 2 Monarch URLs for 2-of-N P-256 signing".to_string());
     }
     let mut last_err = String::from("no Monarch pair attempted");
-    for i in 0..n {
-        for j in (i + 1)..n {
-            match p256_sign_pair(
-                cfg,
-                pool,
-                &cfg.monarch_urls[i],
-                &cfg.api_key,
-                &cfg.monarch_urls[j],
-                &cfg.api_key,
-                message,
-                purpose,
-            ) {
-                Ok(sig) => return Ok(sig),
-                Err((true, quarantined_err)) => return Err(quarantined_err),
-                Err((false, err)) => {
-                    last_err = err;
-                }
+    for (i, j) in pool.ordered_pairs(&cfg.monarch_urls) {
+        match p256_sign_pair(
+            cfg,
+            pool,
+            &cfg.monarch_urls[i],
+            &cfg.api_key,
+            &cfg.monarch_urls[j],
+            &cfg.api_key,
+            message,
+            purpose,
+        ) {
+            Ok(sig) => return Ok(sig),
+            Err((true, quarantined_err)) => return Err(quarantined_err),
+            Err((false, err)) => {
+                last_err = err;
             }
         }
     }
@@ -1701,5 +1764,24 @@ mod tests {
         // 4. Boot-Gate quarantine (HTTP 403) fails closed immediately without failing over!
         q2.store(true, Ordering::Relaxed);
         assert!(signer.sign(&preimage).is_err());
+    }
+
+    #[test]
+    fn monarch_conn_pool_deprioritizes_unhealthy_node_for_quorum_pairs() {
+        let pool = MonarchConnPool::default();
+        let urls = vec![
+            "http://100.127.250.5:18081".to_string(),
+            "http://100.127.250.2:18081".to_string(),
+            "http://100.127.250.7:18081".to_string(),
+        ];
+        assert_eq!(pool.ordered_pairs(&urls), vec![(0, 1), (0, 2), (1, 2)]);
+
+        pool.mark_unhealthy(&urls[0]);
+        assert!(pool.is_unhealthy(&urls[0]));
+        assert_eq!(pool.ordered_pairs(&urls), vec![(1, 2), (0, 1), (0, 2)]);
+
+        pool.mark_healthy(&urls[0]);
+        assert!(!pool.is_unhealthy(&urls[0]));
+        assert_eq!(pool.ordered_pairs(&urls), vec![(0, 1), (0, 2), (1, 2)]);
     }
 }
