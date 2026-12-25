@@ -2783,7 +2783,7 @@ async fn keepalive_reuses_single_stream_and_emits_alt_svc_clear_when_h3_disabled
             let _ = s.read(&mut buf).await;
             let body = format!("RESP_{n}");
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAlt-Svc: h3=\":443\"; ma=2592000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = s.write_all(resp.as_bytes()).await;

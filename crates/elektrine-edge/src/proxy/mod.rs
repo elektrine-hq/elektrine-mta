@@ -2038,6 +2038,7 @@ fn build_response_head_bytes(
             || k.contains(['\r', '\n'])
             || v.contains(['\r', '\n'])
             || (lower == "x-elektrine-cache" && cache_tag.is_some())
+            || (!h3_enabled && lower == "alt-svc")
             || response_rewrites.iter().any(|(rk, _)| rk == &lower)
         {
             continue;
@@ -2064,9 +2065,10 @@ fn build_response_head_bytes(
             head_bytes.extend_from_slice(b"Warning: 110 - \"Response is Stale\"\r\n");
         }
     }
-    let has_alt_svc = resp_headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("alt-svc"))
+    let has_alt_svc = (h3_enabled
+        && resp_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("alt-svc")))
         || response_rewrites
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("alt-svc"));
