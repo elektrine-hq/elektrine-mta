@@ -15,17 +15,44 @@ static ACTIVE_SECRETMEM_BYTES: std::sync::atomic::AtomicUsize =
 static SECRETMEM_FALLBACK_WARNED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
 pub(crate) fn parse_require_secretmem_env(val: Option<&str>) -> bool {
-    val.is_some_and(|v| {
-        matches!(
+    resolve_require_secretmem_policy(val, None, false)
+}
+
+pub(crate) fn resolve_require_secretmem_policy(
+    require_env: Option<&str>,
+    allow_fallback_env: Option<&str>,
+    is_linux_prod: bool,
+) -> bool {
+    if let Some(v) = require_env {
+        let norm = v.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(norm.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    if let Some(v) = allow_fallback_env
+        && matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         )
-    })
+    {
+        return false;
+    }
+    is_linux_prod
 }
 
 fn require_secretmem_from_env() -> bool {
-    parse_require_secretmem_env(std::env::var("ELEKTRINE_REQUIRE_SECRETMEM").ok().as_deref())
+    resolve_require_secretmem_policy(
+        std::env::var("ELEKTRINE_REQUIRE_SECRETMEM").ok().as_deref(),
+        std::env::var("ELEKTRINE_ALLOW_SECRETMEM_FALLBACK")
+            .ok()
+            .as_deref(),
+        cfg!(all(target_os = "linux", not(test))),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -367,6 +394,16 @@ mod tests {
         assert!(parse_require_secretmem_env(Some("1")));
         assert!(parse_require_secretmem_env(Some("true")));
         assert!(parse_require_secretmem_env(Some("YES")));
+
+        // On Linux production / UKI, secretmem MUST default to fail-closed (true)
+        // unless explicitly opted out via ELEKTRINE_ALLOW_SECRETMEM_FALLBACK=1 or
+        // ELEKTRINE_REQUIRE_SECRETMEM=0.
+        assert!(resolve_require_secretmem_policy(None, None, true));
+        assert!(resolve_require_secretmem_policy(Some(""), None, true));
+        assert!(!resolve_require_secretmem_policy(None, Some("1"), true));
+        assert!(!resolve_require_secretmem_policy(Some("0"), None, true));
+        assert!(resolve_require_secretmem_policy(Some("1"), Some("1"), true));
+        assert!(!resolve_require_secretmem_policy(None, None, false));
 
         #[cfg(not(target_os = "linux"))]
         {

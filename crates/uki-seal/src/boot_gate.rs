@@ -76,7 +76,10 @@ pub fn build_monarch_hmac_headers(
         ("X-API-Key".to_string(), api_key.to_string()),
         ("X-Elektrine-Timestamp".to_string(), ts),
         ("X-Elektrine-Nonce".to_string(), nonce),
-        ("X-Elektrine-Signature".to_string(), format!("sha256={sig_hex}")),
+        (
+            "X-Elektrine-Signature".to_string(),
+            format!("sha256={sig_hex}"),
+        ),
     ])
 }
 
@@ -88,7 +91,10 @@ fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
-        return Err(format!("refusing to write through symlink {}", path.display()));
+        return Err(format!(
+            "refusing to write through symlink {}",
+            path.display()
+        ));
     }
     let mut f = OpenOptions::new()
         .write(true)
@@ -140,37 +146,6 @@ pub fn run_boot_gate_unseal(
     }
     let min_quorum = min_quorum.max(1);
 
-    let (measurement_hex, chip_id_hex) = match (override_measurement_hex, override_chip_id_hex) {
-        (Some(m), Some(c)) => {
-            let m_bytes = decode_fixed_hex::<48>(m)?;
-            let c_bytes = decode_fixed_hex::<64>(c)?;
-            (HEXLOWER.encode(&m_bytes), HEXLOWER.encode(&c_bytes))
-        }
-        _ => {
-            let mut report_data = [0u8; 64];
-            getrandom::fill(&mut report_data).map_err(|e| format!("CSPRNG failed: {e}"))?;
-            let (report_bytes, meas) = fetch_attestation_report(&report_data)?;
-            let chip_id = extract_chip_id_from_sev_report(&report_bytes)?;
-            (HEXLOWER.encode(&meas), HEXLOWER.encode(&chip_id))
-        }
-    };
-
-    let ticket: Option<BootTicketInput> = match ticket_file {
-        Some(path) if path.exists() => {
-            let meta = fs::symlink_metadata(path)
-                .map_err(|e| format!("failed to stat ticket file {}: {e}", path.display()))?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(format!("refusing non-regular ticket file {}", path.display()));
-            }
-            let raw = fs::read_to_string(path)
-                .map_err(|e| format!("failed to read ticket file {}: {e}", path.display()))?;
-            let parsed: BootTicketInput = serde_json::from_str(&raw)
-                .map_err(|e| format!("invalid boot ticket JSON: {e}"))?;
-            Some(parsed)
-        }
-        _ => None,
-    };
-
     // Ephemeral RAM-only boot identity Ed25519 keypair + X25519 transport keypair.
     let mut boot_seed = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *boot_seed).map_err(|e| format!("CSPRNG failed: {e}"))?;
@@ -181,6 +156,55 @@ pub fn run_boot_gate_unseal(
         .map_err(|e| format!("failed to generate ephemeral X25519 keypair: {e}"))?;
     let x25519_pubkey_hex = HEXLOWER.encode(&x25519_kp.public_key_bytes());
 
+    let (measurement_hex, chip_id_hex, sev_snp_report_b64) =
+        match (override_measurement_hex, override_chip_id_hex) {
+            (Some(m), Some(c)) => {
+                let m_bytes = decode_fixed_hex::<48>(m)?;
+                let c_bytes = decode_fixed_hex::<64>(c)?;
+                (HEXLOWER.encode(&m_bytes), HEXLOWER.encode(&c_bytes), None)
+            }
+            _ => {
+                let mut hasher = sha2::Sha512::new();
+                use sha2::Digest as _;
+                hasher.update(b"elektrine-boot-gate-v1\0");
+                hasher.update(node_id.trim().as_bytes());
+                hasher.update(b"\0");
+                hasher.update(boot_pubkey_hex.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(x25519_pubkey_hex.as_bytes());
+                let digest = hasher.finalize();
+                let mut report_data = [0u8; 64];
+                report_data.copy_from_slice(&digest);
+                let (report_bytes, meas) = fetch_attestation_report(&report_data)?;
+                let chip_id = extract_chip_id_from_sev_report(&report_bytes)?;
+                let report_b64 = data_encoding::BASE64.encode(&report_bytes);
+                (
+                    HEXLOWER.encode(&meas),
+                    HEXLOWER.encode(&chip_id),
+                    Some(report_b64),
+                )
+            }
+        };
+
+    let ticket: Option<BootTicketInput> = match ticket_file {
+        Some(path) if path.exists() => {
+            let meta = fs::symlink_metadata(path)
+                .map_err(|e| format!("failed to stat ticket file {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing non-regular ticket file {}",
+                    path.display()
+                ));
+            }
+            let raw = fs::read_to_string(path)
+                .map_err(|e| format!("failed to read ticket file {}: {e}", path.display()))?;
+            let parsed: BootTicketInput =
+                serde_json::from_str(&raw).map_err(|e| format!("invalid boot ticket JSON: {e}"))?;
+            Some(parsed)
+        }
+        _ => None,
+    };
+
     let mut payload = json!({
         "node_id": node_id.trim(),
         "measurement_hex": measurement_hex,
@@ -188,6 +212,53 @@ pub fn run_boot_gate_unseal(
         "boot_pubkey_hex": boot_pubkey_hex,
         "x25519_pubkey_hex": x25519_pubkey_hex,
     });
+    if let Ok(node_api_key) = std::env::var("MONARCH_BOOT_GATE_NODE_API_KEY") {
+        let trimmed = Zeroizing::new(node_api_key.trim().to_string());
+        if !trimmed.is_empty() {
+            payload["node_api_key"] = json!(&*trimmed);
+        }
+    }
+    if let Some(ref report_b64) = sev_snp_report_b64 {
+        payload["sev_snp_report_b64"] = json!(report_b64);
+        let read_optional_cert =
+            |env_name: &str, default_path: &str, max_len: u64| -> Option<Vec<u8>> {
+                let p = std::env::var(env_name)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| default_path.to_string());
+                let meta = fs::symlink_metadata(&p).ok()?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return None;
+                }
+                if meta.len() <= 64 || meta.len() > max_len {
+                    return None;
+                }
+                fs::read(&p).ok()
+            };
+        if let Some(der) =
+            read_optional_cert("SEV_SNP_VCEK_CERT_PATH", "/run/elektrine/vcek.der", 16_384)
+        {
+            payload["vcek_cert_der_b64"] = json!(data_encoding::BASE64.encode(&der));
+        }
+        if let Some(der) =
+            read_optional_cert("SEV_SNP_ASK_CERT_PATH", "/run/elektrine/ask.der", 16_384)
+        {
+            payload["ask_cert_der_b64"] = json!(data_encoding::BASE64.encode(&der));
+        }
+        if let Some(der) =
+            read_optional_cert("SEV_SNP_ARK_CERT_PATH", "/run/elektrine/ark.der", 16_384)
+        {
+            payload["ark_cert_der_b64"] = json!(data_encoding::BASE64.encode(&der));
+        }
+        if let Some(pem_bytes) = read_optional_cert(
+            "SEV_SNP_CERT_CHAIN_PATH",
+            "/run/elektrine/cert_chain.pem",
+            32_768,
+        ) && let Ok(pem_str) = String::from_utf8(pem_bytes)
+        {
+            payload["cert_chain_pem"] = json!(pem_str);
+        }
+    }
     if let Some(ref t) = ticket {
         payload["ticket"] = json!({
             "nonce_hex": t.nonce_hex,
@@ -195,7 +266,9 @@ pub fn run_boot_gate_unseal(
             "signature_hex": t.signature_hex,
         });
     }
-    let body = serde_json::to_vec(&payload).map_err(|e| format!("JSON encode error: {e}"))?;
+    let mut body = Zeroizing::new(
+        serde_json::to_vec(&payload).map_err(|e| format!("JSON encode error: {e}"))?,
+    );
 
     let mut approved = 0usize;
     let mut recovered_half: Option<Zeroizing<[u8; 32]>> = None;
@@ -280,6 +353,7 @@ pub fn run_boot_gate_unseal(
         ));
     }
 
+    zeroize_with_fence(&mut *body);
     let mut half = recovered_half.ok_or_else(|| "no unseal half recovered".to_string())?;
     write_secret_file_0600(out_half_file, &*half)?;
     write_secret_file_0600(out_boot_key_file, &*boot_seed)?;
@@ -318,18 +392,31 @@ pub fn run_boot_gate_heartbeat(
     let boot_pubkey_hex = HEXLOWER.encode(signing_key.verifying_key().as_bytes());
     let now = unix_now_secs();
     let epoch_beacon = format!("epoch-{}", now / 60);
-    let canonical = format!("elektrine-boot-hb-v1:{}:{}:{}", node_id.trim(), now, epoch_beacon);
+    let canonical = format!(
+        "elektrine-boot-hb-v1:{}:{}:{}",
+        node_id.trim(),
+        now,
+        epoch_beacon
+    );
     let sig = signing_key.sign(canonical.as_bytes());
     zeroize_with_fence(&mut *seed_arr);
 
-    let payload = json!({
+    let mut payload = json!({
         "node_id": node_id.trim(),
         "timestamp": now,
         "epoch_beacon": epoch_beacon,
         "boot_pubkey_hex": boot_pubkey_hex,
         "signature_hex": HEXLOWER.encode(&sig.to_bytes()),
     });
-    let body = serde_json::to_vec(&payload).map_err(|e| format!("JSON encode error: {e}"))?;
+    if let Ok(node_api_key) = std::env::var("MONARCH_BOOT_GATE_NODE_API_KEY") {
+        let trimmed = Zeroizing::new(node_api_key.trim().to_string());
+        if !trimmed.is_empty() {
+            payload["node_api_key"] = json!(&*trimmed);
+        }
+    }
+    let mut body = Zeroizing::new(
+        serde_json::to_vec(&payload).map_err(|e| format!("JSON encode error: {e}"))?,
+    );
 
     let mut acks = 0usize;
     let mut last_err = String::new();
@@ -353,8 +440,11 @@ pub fn run_boot_gate_heartbeat(
             Err(e) => last_err = e,
         }
     }
+    zeroize_with_fence(&mut *body);
     if acks == 0 {
-        return Err(format!("no Monarch node accepted boot-gate heartbeat: {last_err}"));
+        return Err(format!(
+            "no Monarch node accepted boot-gate heartbeat: {last_err}"
+        ));
     }
     Ok(acks)
 }
@@ -396,7 +486,8 @@ mod tests {
                             })
                             .unwrap_or(0);
                         if raw.len() >= sep + 4 + cl {
-                            let body = String::from_utf8_lossy(&raw[sep + 4..sep + 4 + cl]).to_string();
+                            let body =
+                                String::from_utf8_lossy(&raw[sep + 4..sep + 4 + cl]).to_string();
                             return (head, body);
                         }
                     }
@@ -408,7 +499,8 @@ mod tests {
             let (mut s1, _) = listener.accept().unwrap();
             let (_head1, body_str) = read_full_http(&mut s1);
             let req: serde_json::Value = serde_json::from_str(&body_str).unwrap();
-            let enclave_x = decode_fixed_hex::<32>(req["x25519_pubkey_hex"].as_str().unwrap()).unwrap();
+            let enclave_x =
+                decode_fixed_hex::<32>(req["x25519_pubkey_hex"].as_str().unwrap()).unwrap();
             let monarch_kp = FrostDkgTransportKeypair::generate().unwrap();
             let (nonce, ct) = frost_dkg_seal_share(
                 &monarch_kp,

@@ -21,6 +21,7 @@ pub const ATTESTATION_VERSION: &str = "mta-ram-attest-v1";
 pub const SEAL_RECEIPT_VERSION: &str = "mta-seal-receipt-v1";
 pub const RECEIVE_RECEIPT_VERSION: &str = "mta-receive-receipt-v1";
 pub const INBOUND_SEV_SNP_REPORT_DATA_VERSION: &str = "v2";
+pub const INBOUND_SEV_SNP_REPORT_DATA_VERSION_V3: &str = "v3";
 pub const ATTESTATION_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 const SENDER_HASH_SALT_ROTATION_SECS: u64 = 86_400;
 
@@ -31,9 +32,7 @@ struct DailySenderSalt {
 
 impl DailySenderSalt {
     fn current_epoch_day(now: SystemTime) -> u64 {
-        now.duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
+        now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
             / SENDER_HASH_SALT_ROTATION_SECS
     }
 
@@ -158,9 +157,8 @@ impl AttestationIdentity {
             &boot_id,
         );
         let cached_sev_snp_report = capture_sev_snp_report(user_data);
-        let daily_sender_salt = DailySenderSalt::new_for_day(
-            DailySenderSalt::current_epoch_day(SystemTime::now()),
-        )?;
+        let daily_sender_salt =
+            DailySenderSalt::new_for_day(DailySenderSalt::current_epoch_day(SystemTime::now()))?;
 
         Ok(Self {
             signing_seed: Arc::new(seed),
@@ -184,11 +182,7 @@ impl AttestationIdentity {
     /// Binds this MX's active TLS SubjectPublicKeyInfo SHA-256 (`TLSA 3 1 1`)
     /// and whether the private key was generated exclusively inside the TEE
     /// into the signed `mta-ram-attest-v1` attestation manifest.
-    pub fn with_tls_identity(
-        mut self,
-        spki_sha256_hex: String,
-        enclave_generated: bool,
-    ) -> Self {
+    pub fn with_tls_identity(mut self, spki_sha256_hex: String, enclave_generated: bool) -> Self {
         let clean = spki_sha256_hex.trim().to_ascii_lowercase();
         if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
             self.tls_spki_sha256 = Some(clean);
@@ -375,11 +369,65 @@ impl AttestationIdentity {
     }
 
     pub fn build_signed_payload(&self) -> JsonValue {
+        self.build_signed_payload_with_challenge(None)
+    }
+
+    /// Captures a fresh, challenge-bound `/dev/sev-guest` attestation report.
+    /// Rejects empty/malformed challenges and NEVER falls back to an unchallenged
+    /// cached boot report.
+    pub fn capture_challenged_sev_snp_report(
+        &self,
+        challenge_nonce: &str,
+    ) -> Result<String, AirlockError> {
+        let clean = validate_challenge_nonce(challenge_nonce)?;
+        let user_data = sev_snp_report_user_data_v3(
+            &self.public_key_b64,
+            &self.hostname,
+            &self.role,
+            &self.boot_id,
+            clean,
+        );
+        capture_live_sev_snp_report(user_data).ok_or_else(|| {
+            AirlockError::TlsConfig(
+                "fresh challenge-bound /dev/sev-guest report unavailable".to_string(),
+            )
+        })
+    }
+
+    pub fn build_signed_payload_with_challenge(&self, challenge_nonce: Option<&str>) -> JsonValue {
         let attested_at = format_utc_iso8601(SystemTime::now());
         let swap_bytes = read_swap_bytes();
         let readonly_root = read_readonly_root();
         let rlimit_core_zero = check_rlimit_core_zero();
-        let sev_snp_report = read_sev_snp_report().or_else(|| self.cached_sev_snp_report.clone());
+        // Probe live VmLck on Linux rather than blindly trusting a static boot-time bool.
+        let mlockall_live = if cfg!(target_os = "linux") {
+            self.mlockall_active && probe_mlockall_active()
+        } else {
+            self.mlockall_active
+        };
+        let (sev_snp_report, sev_snp_version, sev_snp_challenge) =
+            if let Some(raw_nonce) = challenge_nonce {
+                if let Ok(clean) = validate_challenge_nonce(raw_nonce) {
+                    let ud = sev_snp_report_user_data_v3(
+                        &self.public_key_b64,
+                        &self.hostname,
+                        &self.role,
+                        &self.boot_id,
+                        clean,
+                    );
+                    (
+                        capture_live_sev_snp_report(ud),
+                        Some(INBOUND_SEV_SNP_REPORT_DATA_VERSION_V3),
+                        Some(clean.to_string()),
+                    )
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                let rep = read_sev_snp_report().or_else(|| self.cached_sev_snp_report.clone());
+                let ver = rep.as_ref().map(|_| INBOUND_SEV_SNP_REPORT_DATA_VERSION);
+                (rep, ver, None)
+            };
         let runtime_invariants = collect_live_runtime_invariants();
 
         self.sign_measurements(LiveMeasurements {
@@ -387,7 +435,10 @@ impl AttestationIdentity {
             swap_bytes,
             readonly_root,
             rlimit_core_zero,
+            mlockall_active_override: Some(mlockall_live),
             sev_snp_report,
+            sev_snp_report_data_version: sev_snp_version,
+            sev_snp_challenge_nonce: sev_snp_challenge,
             runtime_invariants,
         })
     }
@@ -396,6 +447,9 @@ impl AttestationIdentity {
         let invariants_digest = live.runtime_invariants.invariants_digest_hex.clone();
         let ram_only =
             live.readonly_root && live.swap_bytes == 0 && live.runtime_invariants.all_passed;
+        let effective_mlockall = live
+            .mlockall_active_override
+            .unwrap_or(self.mlockall_active);
 
         let mut canonical_fields = BTreeMap::new();
         canonical_fields.insert("attested_at".to_string(), live.attested_at.clone());
@@ -413,7 +467,7 @@ impl AttestationIdentity {
         );
         canonical_fields.insert(
             "mlockall_active".to_string(),
-            self.mlockall_active.to_string(),
+            effective_mlockall.to_string(),
         );
         canonical_fields.insert("ram_only".to_string(), ram_only.to_string());
         canonical_fields.insert("readonly_root".to_string(), live.readonly_root.to_string());
@@ -427,11 +481,14 @@ impl AttestationIdentity {
             invariants_digest.clone(),
         );
         if let Some(ref report) = live.sev_snp_report {
+            let ver = live
+                .sev_snp_report_data_version
+                .unwrap_or(INBOUND_SEV_SNP_REPORT_DATA_VERSION);
+            if let Some(ref nonce) = live.sev_snp_challenge_nonce {
+                canonical_fields.insert("sev_snp_challenge_nonce".to_string(), nonce.clone());
+            }
             canonical_fields.insert("sev_snp_report".to_string(), report.clone());
-            canonical_fields.insert(
-                "sev_snp_report_data_version".to_string(),
-                INBOUND_SEV_SNP_REPORT_DATA_VERSION.to_string(),
-            );
+            canonical_fields.insert("sev_snp_report_data_version".to_string(), ver.to_string());
         }
         canonical_fields.insert("swap_bytes".to_string(), live.swap_bytes.to_string());
         if let Some(ref spki) = self.tls_spki_sha256 {
@@ -455,7 +512,7 @@ impl AttestationIdentity {
         }
         measurements.insert("ram_only".into(), json!(ram_only));
         measurements.insert("readonly_root".into(), json!(live.readonly_root));
-        measurements.insert("mlockall_active".into(), json!(self.mlockall_active));
+        measurements.insert("mlockall_active".into(), json!(effective_mlockall));
         measurements.insert("rlimit_core_zero".into(), json!(live.rlimit_core_zero));
         measurements.insert(
             "memfd_secret_active".into(),
@@ -467,16 +524,16 @@ impl AttestationIdentity {
         measurements.insert("binary_sha256".into(), json!(self.binary_sha256));
         measurements.insert("booted_at".into(), json!(self.booted_at));
         measurements.insert("attested_at".into(), json!(live.attested_at));
-        measurements.insert(
-            "runtime_invariants_digest".into(),
-            json!(invariants_digest),
-        );
+        measurements.insert("runtime_invariants_digest".into(), json!(invariants_digest));
         if let Some(report) = live.sev_snp_report {
+            let ver = live
+                .sev_snp_report_data_version
+                .unwrap_or(INBOUND_SEV_SNP_REPORT_DATA_VERSION);
+            if let Some(nonce) = live.sev_snp_challenge_nonce {
+                measurements.insert("sev_snp_challenge_nonce".into(), json!(nonce));
+            }
             measurements.insert("sev_snp_report".into(), json!(report));
-            measurements.insert(
-                "sev_snp_report_data_version".into(),
-                json!(INBOUND_SEV_SNP_REPORT_DATA_VERSION),
-            );
+            measurements.insert("sev_snp_report_data_version".into(), json!(ver));
         }
         if let Some(ref spki) = self.tls_spki_sha256 {
             measurements.insert("tls_spki_sha256".into(), json!(spki));
@@ -502,7 +559,10 @@ struct LiveMeasurements {
     swap_bytes: u64,
     readonly_root: bool,
     rlimit_core_zero: bool,
+    mlockall_active_override: Option<bool>,
     sev_snp_report: Option<String>,
+    sev_snp_report_data_version: Option<&'static str>,
+    sev_snp_challenge_nonce: Option<String>,
     runtime_invariants: RuntimeInvariants,
 }
 
@@ -672,9 +732,36 @@ fn normalize_country(country: Option<String>) -> Option<String> {
 }
 
 fn probe_memfd_secret() -> bool {
-    SecretRamBuffer::allocate(4096)
+    SecretRamBuffer::allocate_with_policy(4096, false)
         .map(|buf| buf.uses_memfd_secret())
         .unwrap_or(false)
+}
+
+/// Parses `VmLck: <N> kB` from Linux `/proc/self/status`.
+pub fn parse_proc_status_vmlck_kb(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("VmLck:") {
+            let num = rest.split_whitespace().next()?;
+            return num.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Probes whether this process actually has locked RAM pages (`VmLck > 0` in
+/// `/proc/self/status` on Linux) rather than hardcoding `cfg!(target_os = "linux")`.
+pub fn probe_mlockall_active() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|raw| parse_proc_status_vmlck_kb(&raw))
+            .is_some_and(|kb| kb > 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 fn read_boot_id() -> String {
@@ -835,6 +922,55 @@ pub fn sev_snp_report_user_data_v2(
     hasher.update(b"\0");
     hasher.update(boot_id.as_bytes());
     hasher.finalize().into()
+}
+
+pub fn sev_snp_report_user_data_v3(
+    public_key_b64: &str,
+    hostname: &str,
+    role: &str,
+    boot_id: &str,
+    challenge_nonce: &str,
+) -> [u8; 64] {
+    let mut hasher = Sha512::new();
+    hasher.update(b"mta-inbound-sev-snp-v3\0");
+    hasher.update(public_key_b64.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(hostname.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(role.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(boot_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(challenge_nonce.as_bytes());
+    hasher.finalize().into()
+}
+
+fn validate_challenge_nonce(raw: &str) -> Result<&str, AirlockError> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 16
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(AirlockError::TlsConfig(
+            "invalid SEV-SNP attestation challenge nonce".to_string(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn capture_live_sev_snp_report(user_data: [u8; 64]) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        open_and_ioctl_sev_guest(user_data)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = user_data;
+        None
+    }
 }
 
 pub fn encode_sev_guest_response(raw_resp: &[u8]) -> Option<String> {
@@ -1054,12 +1190,18 @@ mod tests {
             swap_bytes: 0,
             readonly_root: true,
             rlimit_core_zero: true,
+            mlockall_active_override: None,
             sev_snp_report: None,
+            sev_snp_report_data_version: None,
+            sev_snp_challenge_nonce: None,
             runtime_invariants: inv.clone(),
         });
 
         assert_eq!(payload["version"], ATTESTATION_VERSION);
-        assert_eq!(payload["runtime_invariants_digest"], inv.invariants_digest_hex);
+        assert_eq!(
+            payload["runtime_invariants_digest"],
+            inv.invariants_digest_hex
+        );
         let parsed_inv: RuntimeInvariants =
             serde_json::from_value(payload["runtime_invariants"].clone()).unwrap();
         assert!(parsed_inv.verify_digest());
@@ -1151,7 +1293,10 @@ mod tests {
             swap_bytes: 0,
             readonly_root: true,
             rlimit_core_zero: true,
+            mlockall_active_override: None,
             sev_snp_report: None,
+            sev_snp_report_data_version: None,
+            sev_snp_challenge_nonce: None,
             runtime_invariants: inv.clone(),
         };
         let p1 = id1.sign_measurements(LiveMeasurements {
@@ -1159,7 +1304,10 @@ mod tests {
             swap_bytes: live.swap_bytes,
             readonly_root: live.readonly_root,
             rlimit_core_zero: live.rlimit_core_zero,
+            mlockall_active_override: None,
             sev_snp_report: None,
+            sev_snp_report_data_version: None,
+            sev_snp_challenge_nonce: None,
             runtime_invariants: inv,
         });
         let p2 = id2.sign_measurements(live);
@@ -1329,7 +1477,10 @@ mod tests {
             swap_bytes: 0,
             readonly_root: true,
             rlimit_core_zero: true,
+            mlockall_active_override: None,
             sev_snp_report: None,
+            sev_snp_report_data_version: None,
+            sev_snp_challenge_nonce: None,
             runtime_invariants: clean_inv.clone(),
         });
         assert_eq!(ok_payload["measurements"]["ram_only"], json!(true));
@@ -1339,20 +1490,32 @@ mod tests {
             swap_bytes: 0,
             readonly_root: false,
             rlimit_core_zero: true,
+            mlockall_active_override: None,
             sev_snp_report: None,
+            sev_snp_report_data_version: None,
+            sev_snp_challenge_nonce: None,
             runtime_invariants: clean_inv.clone(),
         });
-        assert_eq!(writable_root_payload["measurements"]["ram_only"], json!(false));
+        assert_eq!(
+            writable_root_payload["measurements"]["ram_only"],
+            json!(false)
+        );
 
         let nonzero_swap_payload = identity.sign_measurements(LiveMeasurements {
             attested_at: "2026-12-08T00:00:00Z".to_string(),
             swap_bytes: 4096,
             readonly_root: true,
             rlimit_core_zero: true,
+            mlockall_active_override: None,
             sev_snp_report: None,
+            sev_snp_report_data_version: None,
+            sev_snp_challenge_nonce: None,
             runtime_invariants: clean_inv,
         });
-        assert_eq!(nonzero_swap_payload["measurements"]["ram_only"], json!(false));
+        assert_eq!(
+            nonzero_swap_payload["measurements"]["ram_only"],
+            json!(false)
+        );
 
         let dirty_inv = RuntimeInvariants::from_inputs(
             "/dev/vda1 / ext4 rw 0 0\n",
@@ -1366,10 +1529,70 @@ mod tests {
             swap_bytes: 0,
             readonly_root: true,
             rlimit_core_zero: true,
+            mlockall_active_override: None,
             sev_snp_report: None,
+            sev_snp_report_data_version: None,
+            sev_snp_challenge_nonce: None,
             runtime_invariants: dirty_inv,
         });
         assert_eq!(dirty_inv_payload["measurements"]["ram_only"], json!(false));
+    }
+
+    #[test]
+    fn probe_vmlck_and_challenged_sev_snp_binding_behave_honestly() {
+        assert_eq!(
+            parse_proc_status_vmlck_kb("Name:\tmta\nVmLck:\t       0 kB\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_proc_status_vmlck_kb("Name:\tmta\nVmLck:\t   16384 kB\n"),
+            Some(16384)
+        );
+        assert_eq!(
+            parse_proc_status_vmlck_kb("Name:\tmta\nVmRSS:\t1000 kB\n"),
+            None
+        );
+
+        let u1 = sev_snp_report_user_data_v3(
+            "pubA",
+            "mx.elektrine.com",
+            "primary",
+            "boot-1",
+            "challenge-nonce-1111111111",
+        );
+        let u2 = sev_snp_report_user_data_v3(
+            "pubA",
+            "mx.elektrine.com",
+            "primary",
+            "boot-1",
+            "challenge-nonce-2222222222",
+        );
+        let v2 = sev_snp_report_user_data_v2("pubA", "mx.elektrine.com", "primary", "boot-1");
+        assert_ne!(u1, u2);
+        assert_ne!(u1, v2);
+
+        let identity = AttestationIdentity::capture(
+            "mx.elektrine.com".to_string(),
+            "primary".to_string(),
+            Some("BG".to_string()),
+            false,
+        )
+        .unwrap();
+        // Empty / short / malformed challenge nonces must be rejected
+        assert!(identity.capture_challenged_sev_snp_report("").is_err());
+        assert!(identity.capture_challenged_sev_snp_report("short").is_err());
+        assert!(
+            identity
+                .capture_challenged_sev_snp_report("bad nonce with spaces!!")
+                .is_err()
+        );
+        // Without /dev/sev-guest hardware, challenged capture must fail closed (never reuse static cache)
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            identity
+                .capture_challenged_sev_snp_report("valid_challenge_nonce_123456")
+                .is_err()
+        );
     }
 
     #[test]
@@ -1451,20 +1674,22 @@ mod tests {
         // Tampering with an attested verdict or KT epoch breaks verification.
         let mut tampered_dkim = fields.clone();
         tampered_dkim.insert("dkim".to_string(), "fail".to_string());
-        assert!(vk
-            .verify(
+        assert!(
+            vk.verify(
                 build_seal_receipt_canonical_payload(&tampered_dkim).as_bytes(),
                 &sig
             )
-            .is_err());
+            .is_err()
+        );
 
         let mut tampered_epoch = fields;
         tampered_epoch.insert("kt_epoch".to_string(), "4".to_string());
-        assert!(vk
-            .verify(
+        assert!(
+            vk.verify(
                 build_seal_receipt_canonical_payload(&tampered_epoch).as_bytes(),
                 &sig
             )
-            .is_err());
+            .is_err()
+        );
     }
 }

@@ -1207,3 +1207,99 @@ async fn social_pds_persists_live_theme_and_blobs_across_sealed_nvme_restart() {
     assert_eq!(get_blob.body, b"\x89PNG\r\n\x1a\npersist-blob");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn social_pds_blocks_cross_host_and_ssrf_actor_inboxes() {
+    let rt = test_pds();
+
+    // 1. Direct SSRF / private / loopback / metadata / non-HTTPS actor URIs return None (never fallback!).
+    for bad_actor in [
+        "http://mastodon.social/users/alice",
+        "https://127.0.0.1/users/alice",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/users/alice",
+        "https://[::1]/users/alice",
+        "https://localhost/users/alice",
+        "https://internal.local/users/alice",
+        "https://mastodon.social:8080/users/alice",
+    ] {
+        assert_eq!(
+            rt.resolve_remote_actor_inbox(bad_actor, true).await,
+            None,
+            "SSRF/non-HTTPS actor URI {bad_actor} must return None"
+        );
+    }
+
+    // 2. Malicious remote actor document pointing `inbox` at a different host MUST fail closed.
+    let cross_host_inbox_doc = serde_json::json!({
+        "id": "https://attacker.example/users/evil",
+        "inbox": "https://victim.example/admin/webhook",
+        "endpoints": {
+            "sharedInbox": "https://attacker.example/inbox"
+        }
+    });
+    assert!(
+        SocialPdsRuntime::extract_validated_actor_inboxes(
+            "https://attacker.example/users/evil",
+            &cross_host_inbox_doc
+        )
+        .is_err(),
+        "cross-host inbox must be rejected"
+    );
+
+    // 3. Cross-host `sharedInbox` must be dropped while keeping valid same-host `inbox`.
+    let cross_host_shared_doc = serde_json::json!({
+        "id": "https://attacker.example/users/evil",
+        "inbox": "https://attacker.example/users/evil/inbox",
+        "endpoints": {
+            "sharedInbox": "https://victim.example/shared-inbox"
+        }
+    });
+    let (inbox, shared) = SocialPdsRuntime::extract_validated_actor_inboxes(
+        "https://attacker.example/users/evil",
+        &cross_host_shared_doc,
+    )
+    .unwrap();
+    assert_eq!(inbox, "https://attacker.example/users/evil/inbox");
+    assert_eq!(shared, None);
+
+    // 4. Private/metadata IP literal in `inbox` or non-HTTPS `inbox` MUST fail closed.
+    let metadata_doc = serde_json::json!({
+        "id": "https://attacker.example/users/evil",
+        "inbox": "https://169.254.169.254/latest/meta-data/"
+    });
+    assert!(
+        SocialPdsRuntime::extract_validated_actor_inboxes(
+            "https://attacker.example/users/evil",
+            &metadata_doc
+        )
+        .is_err()
+    );
+    let http_doc = serde_json::json!({
+        "id": "https://attacker.example/users/evil",
+        "inbox": "http://attacker.example/users/evil/inbox"
+    });
+    assert!(
+        SocialPdsRuntime::extract_validated_actor_inboxes(
+            "https://attacker.example/users/evil",
+            &http_doc
+        )
+        .is_err()
+    );
+
+    // 5. Valid same-host inbox and sharedInbox succeed.
+    let valid_doc = serde_json::json!({
+        "id": "https://peer.example/users/alice",
+        "inbox": "https://peer.example/users/alice/inbox",
+        "endpoints": {
+            "sharedInbox": "https://peer.example/inbox"
+        }
+    });
+    let (ok_inbox, ok_shared) = SocialPdsRuntime::extract_validated_actor_inboxes(
+        "https://peer.example/users/alice",
+        &valid_doc,
+    )
+    .unwrap();
+    assert_eq!(ok_inbox, "https://peer.example/users/alice/inbox");
+    assert_eq!(ok_shared.as_deref(), Some("https://peer.example/inbox"));
+}

@@ -189,8 +189,9 @@ impl ArblargRuntime {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(24)
             .clamp(1, 8760);
-        let sev_snp_attested = std::path::Path::new("/dev/sev-guest").exists()
-            || env_bool("NODE_SEV_SNP_ATTESTED", false);
+        let sev_snp_attested = crate::sev_snp::is_sev_snp_hardware_attested(&format!(
+            "elektrine-arblarg-v1:{domain}"
+        ));
 
         let env_theme = ThemeConfig::from_env();
 
@@ -340,20 +341,65 @@ impl ArblargRuntime {
         actor.trim().trim_start_matches('@').to_ascii_lowercase()
     }
 
+    /// Extracts the explicit domain from a federated actor identifier.
+    /// Accepts `user@domain`, `@user@domain`, or `https://domain/...`.
+    /// Domainless actor strings (such as `"alice"` or `"@alice"`) return `None`.
+    fn extract_federated_actor_domain(actor: &str) -> Option<String> {
+        let trimmed = actor.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return None;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("HTTPS://"))
+        {
+            let without_frag = rest.split('#').next().unwrap_or(rest);
+            let (authority, path_rest) = without_frag.split_once('/')?;
+            if path_rest.is_empty() || authority.is_empty() || authority.contains('@') {
+                return None;
+            }
+            let host = authority
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if is_valid_rfc1035_hostname(&host) {
+                return Some(host);
+            }
+            return None;
+        }
+        if trimmed.contains("://") {
+            return None;
+        }
+        let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        let (local, domain_raw) = stripped.split_once('@')?;
+        if local.is_empty() || domain_raw.contains('@') {
+            return None;
+        }
+        let domain = domain_raw.trim_end_matches('.').to_ascii_lowercase();
+        if is_valid_rfc1035_hostname(&domain) {
+            Some(domain)
+        } else {
+            None
+        }
+    }
+
     fn authorize_federated_event(
         &self,
         peer_domain: &str,
         room_id: &str,
         actor: &str,
     ) -> Result<(), (u16, &'static str)> {
-        let norm_actor = Self::normalize_actor_id(actor);
-        if let Some((_, actor_domain)) = norm_actor.split_once('@')
-            && !actor_domain.eq_ignore_ascii_case(peer_domain)
-        {
+        let norm_peer = peer_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let Some(actor_domain) = Self::extract_federated_actor_domain(actor) else {
+            return Err((403, "actor_domain_required"));
+        };
+        if !actor_domain.eq_ignore_ascii_case(&norm_peer) {
             return Err((403, "actor_domain_mismatch"));
         }
+        let norm_actor = Self::normalize_actor_id(actor);
         let st = self.state.read().unwrap();
-        let norm_peer = peer_domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if st.blocked_domains.contains(&norm_peer) {
             return Err((403, "blocked_domain"));
         }
@@ -976,7 +1022,7 @@ impl ArblargRuntime {
                     let actor = parsed["payload"]["actor"]
                         .as_str()
                         .or_else(|| parsed["actor"].as_str())
-                        .unwrap_or("remote@peer")
+                        .unwrap_or("")
                         .to_string();
                     let event_type = parsed["event_type"]
                         .as_str()
@@ -1051,7 +1097,7 @@ impl ArblargRuntime {
                             let actor = item["payload"]["actor"]
                                 .as_str()
                                 .or_else(|| item["actor"].as_str())
-                                .unwrap_or("remote@peer")
+                                .unwrap_or("")
                                 .to_string();
                             let event_type = item["event_type"]
                                 .as_str()
@@ -3382,5 +3428,71 @@ mod tests {
         .unwrap();
         assert_eq!(rt2.state.read().unwrap().theme.title, "Live Updated Title");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn federated_event_auth_rejects_domainless_actor_ids_even_when_in_allowlist_or_moderators() {
+        let rt = test_runtime(RetentionMode::RamOnly);
+        {
+            let mut st = rt.state.write().unwrap();
+            st.moderators.insert("alice".to_string());
+            st.channels.push(ArblargChannel {
+                id: "secret-room".to_string(),
+                name: "secret-room".to_string(),
+                topic: "Private".to_string(),
+                private: true,
+                allowed_actors: BTreeSet::from([
+                    "alice".to_string(),
+                    "bob@peer.example".to_string(),
+                    "https://peer.example/users/carol".to_string(),
+                ]),
+            });
+        }
+
+        // Domainless actor IDs MUST be rejected on BOTH private and public channels.
+        for bad_actor in [
+            "alice",
+            "@alice",
+            "",
+            "alice@",
+            "@peer.example",
+            "http://peer.example/users/alice",
+            "https://peer.example/",
+        ] {
+            assert_eq!(
+                rt.authorize_federated_event("peer.example", "secret-room", bad_actor),
+                Err((403, "actor_domain_required")),
+                "domainless/invalid actor '{bad_actor}' must be rejected on private channel"
+            );
+            assert_eq!(
+                rt.authorize_federated_event("peer.example", "general", bad_actor),
+                Err((403, "actor_domain_required")),
+                "domainless/invalid actor '{bad_actor}' must be rejected on public channel"
+            );
+        }
+
+        // Cross-domain HTTPS actor URI must be rejected with actor_domain_mismatch.
+        assert_eq!(
+            rt.authorize_federated_event(
+                "evil.example",
+                "secret-room",
+                "https://peer.example/users/carol"
+            ),
+            Err((403, "actor_domain_mismatch"))
+        );
+
+        // Explicit matching user@domain and https://domain/... actor IDs succeed when allowlisted.
+        assert_eq!(
+            rt.authorize_federated_event("peer.example", "secret-room", "@bob@peer.example"),
+            Ok(())
+        );
+        assert_eq!(
+            rt.authorize_federated_event(
+                "peer.example",
+                "secret-room",
+                "https://peer.example/users/carol"
+            ),
+            Ok(())
+        );
     }
 }

@@ -1,18 +1,19 @@
-//! Monarch Threshold-TLS (`rustls::sign::SigningKey` + `Signer`) for `elektrine-edge`.
+//! Monarch 2-of-N Threshold ECDSA P-256 (`rustls::sign::SigningKey` + `Signer`)
+//! for `elektrine-edge`.
 //!
 //! Eliminates single-host TLS private key custody on Confidential Edge nodes:
-//! - The edge node holds ONLY the public leaf certificate chain (Ed25519 leaf key)
+//! - The edge node holds ONLY the public leaf certificate chain (P-256 leaf key)
 //!   and NEVER possesses the TLS private key in RAM or disk.
 //! - On every TLS 1.3 handshake `CertificateVerify`, `rustls` invokes
-//!   `MonarchThresholdTlsSigner::sign(message)` with the RFC 8446 server
+//!   `MonarchThresholdP256TlsSigner::sign(message)` with the RFC 8446 server
 //!   `CertificateVerify` preimage.
-//! - This signer executes a 2-round RFC 9591 FROST(Ed25519, SHA-512) signing
-//!   quorum (`POST /api/v1/frost/commit` + `POST /api/v1/frost/sign`) across
-//!   Monarch nodes with `key_id: "tls_cert"` and `requester_node_id: self.node_id`.
+//! - This signer executes the 5-round interactive 2-of-N P-256 threshold ECDSA
+//!   signing protocol across pooled keep-alive WireGuard connections to Monarch
+//!   nodes with `requester_node_id: self.node_id`.
 //! - If Monarch quarantines this edge node (unexpected reboot or `CHIP_ID` swap),
 //!   Monarch returns HTTP 403 and the TLS 1.3 handshake fails closed immediately.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{BufReader, Read, Write};
@@ -23,9 +24,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
+use ed25519_dalek::{Signer as Ed25519Signer, SigningKey as Ed25519SigningKey};
 use elektrine_core::{
-    FROST_ELEMENT_LEN, FrostSignatureShare, FrostSigningCommitment, P256Scalar,
-    finalize_p256_threshold_signature, frost_aggregate, hmac_sha256_slices,
+    P256Scalar, finalize_p256_threshold_signature, hmac_sha256_slices,
     is_valid_tls13_server_cert_verify_preimage,
 };
 use rustls::pki_types::pem::PemObject;
@@ -52,206 +53,6 @@ const PRESIG_REFILL_WORKERS: usize = 4;
 const MAX_IDLE_CONNS_PER_URL: usize = 16;
 const PRESIG_MAX_AGE: Duration = Duration::from_secs(90);
 
-#[derive(Clone)]
-pub struct MonarchThresholdTlsConfig {
-    pub node_id: String,
-    pub key_id: String,
-    pub threshold: u16,
-    pub monarch_urls: Vec<String>,
-    pub api_key: Zeroizing<String>,
-    pub group_public_key: [u8; FROST_ELEMENT_LEN],
-    pub verifying_shares: BTreeMap<u16, [u8; FROST_ELEMENT_LEN]>,
-}
-
-impl std::fmt::Debug for MonarchThresholdTlsConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MonarchThresholdTlsConfig")
-            .field("node_id", &self.node_id)
-            .field("key_id", &self.key_id)
-            .field("threshold", &self.threshold)
-            .field("monarch_urls", &self.monarch_urls)
-            .field("api_key", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[derive(Debug)]
-pub struct MonarchThresholdTlsSigningKey {
-    cfg: Arc<MonarchThresholdTlsConfig>,
-}
-
-impl MonarchThresholdTlsSigningKey {
-    pub fn new(cfg: MonarchThresholdTlsConfig) -> Self {
-        Self { cfg: Arc::new(cfg) }
-    }
-
-    /// Encodes the Ed25519 group public key as an RFC 8410 DER SubjectPublicKeyInfo.
-    pub fn ed25519_spki_der(&self) -> Vec<u8> {
-        let mut der = Vec::with_capacity(44);
-        // SEQUENCE(42) { SEQUENCE(5) { OID 1.3.101.112 }, BIT STRING(33, unused=0) { pubkey(32) } }
-        der.extend_from_slice(&[
-            0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00,
-        ]);
-        der.extend_from_slice(&self.cfg.group_public_key);
-        der
-    }
-}
-
-impl SigningKey for MonarchThresholdTlsSigningKey {
-    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
-        if offered.contains(&SignatureScheme::ED25519) {
-            Some(Box::new(MonarchThresholdTlsSigner {
-                cfg: Arc::clone(&self.cfg),
-            }))
-        } else {
-            None
-        }
-    }
-
-    fn algorithm(&self) -> SignatureAlgorithm {
-        SignatureAlgorithm::ED25519
-    }
-
-    fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
-        Some(SubjectPublicKeyInfoDer::from(self.ed25519_spki_der()))
-    }
-}
-
-#[derive(Debug)]
-struct MonarchThresholdTlsSigner {
-    cfg: Arc<MonarchThresholdTlsConfig>,
-}
-
-impl Signer for MonarchThresholdTlsSigner {
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, RustlsError> {
-        if !is_valid_tls13_server_cert_verify_preimage(message) {
-            return Err(RustlsError::General(
-                "refusing Threshold-TLS sign: message is not a valid RFC 8446 server CertificateVerify preimage"
-                    .to_string(),
-            ));
-        }
-
-        let sig = run_blocking_monarch(|| frost_quorum_sign_tls_cert(&self.cfg, message))
-            .map_err(|e| RustlsError::General(format!("Monarch Threshold-TLS signing failed: {e}")))?;
-        Ok(sig.to_vec())
-    }
-
-    fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::ED25519
-    }
-}
-
-fn frost_quorum_sign_tls_cert(
-    cfg: &MonarchThresholdTlsConfig,
-    message: &[u8],
-) -> Result<[u8; 64], String> {
-    let t = cfg.threshold as usize;
-    if t == 0 || cfg.monarch_urls.len() < t {
-        return Err("insufficient Monarch URLs for Threshold-TLS quorum".to_string());
-    }
-
-    // Round 1: collect ephemeral commitments from `t` healthy Monarch nodes.
-    let commit_body = serde_json::to_vec(&json!({ "key_id": cfg.key_id }))
-        .map_err(|e| format!("JSON encode error: {e}"))?;
-    let mut picked: Vec<(String, u16, String, FrostSigningCommitment)> = Vec::with_capacity(t);
-    let mut last_err = String::new();
-
-    for url in &cfg.monarch_urls {
-        if picked.len() >= t {
-            break;
-        }
-        match monarch_http_post_json(url, "/api/v1/frost/commit", &cfg.api_key, &commit_body) {
-            Ok((200, v)) => {
-                let node_id = v["node_id"].as_u64().ok_or("missing node_id")? as u16;
-                let nonce_id = v["nonce_id"]
-                    .as_str()
-                    .ok_or("missing nonce_id")?
-                    .to_string();
-                let hiding = decode_32_hex(v["hiding_hex"].as_str().ok_or("missing hiding_hex")?)?;
-                let binding =
-                    decode_32_hex(v["binding_hex"].as_str().ok_or("missing binding_hex")?)?;
-                picked.push((
-                    url.clone(),
-                    node_id,
-                    nonce_id,
-                    FrostSigningCommitment {
-                        node_id,
-                        hiding,
-                        binding,
-                    },
-                ));
-            }
-            Ok((status, v)) => {
-                last_err = format!("Monarch commit HTTP {status}: {v}");
-            }
-            Err(e) => last_err = e,
-        }
-    }
-    if picked.len() < t {
-        return Err(format!(
-            "Threshold-TLS Round 1 failed ({}/{t} commitments): {last_err}",
-            picked.len()
-        ));
-    }
-
-    picked.sort_by_key(|(_, nid, _, _)| *nid);
-    let commitments: Vec<FrostSigningCommitment> =
-        picked.iter().map(|(_, _, _, c)| c.clone()).collect();
-    let commitments_wire: Vec<JsonValue> = commitments
-        .iter()
-        .map(|c| {
-            json!({
-                "node_id": c.node_id,
-                "hiding_hex": HEXLOWER.encode(&c.hiding),
-                "binding_hex": HEXLOWER.encode(&c.binding),
-            })
-        })
-        .collect();
-    let msg_b64 = BASE64.encode(message);
-
-    // Round 2: collect partial signature shares (Monarch enforces RFC 8446 preimage + boot-gate status).
-    let mut sig_shares: Vec<FrostSignatureShare> = Vec::with_capacity(t);
-    for (url, node_id, nonce_id, _) in &picked {
-        let sign_body = serde_json::to_vec(&json!({
-            "key_id": cfg.key_id,
-            "nonce_id": nonce_id,
-            "message_b64": msg_b64,
-            "commitments": commitments_wire,
-            "requester_node_id": cfg.node_id,
-        }))
-        .map_err(|e| format!("JSON encode error: {e}"))?;
-
-        let (status, resp) =
-            monarch_http_post_json(url, "/api/v1/frost/sign", &cfg.api_key, &sign_body)?;
-        if status == 403 {
-            return Err(format!(
-                "Monarch denied Threshold-TLS signing (quarantined or unauthorized): {resp}"
-            ));
-        }
-        if status != 200 {
-            return Err(format!("Monarch sign HTTP {status}: {resp}"));
-        }
-        let share_bytes = decode_32_hex(
-            resp["sig_share_hex"]
-                .as_str()
-                .ok_or("missing sig_share_hex")?,
-        )?;
-        sig_shares.push(FrostSignatureShare {
-            node_id: *node_id,
-            share: share_bytes,
-        });
-    }
-
-    frost_aggregate(
-        &cfg.group_public_key,
-        &cfg.verifying_shares,
-        &commitments,
-        message,
-        &sig_shares,
-    )
-    .map_err(|e| format!("FROST aggregate verification failed: {e}"))
-}
-
 fn run_blocking_monarch<T, F: FnOnce() -> T>(f: F) -> T {
     if tokio::runtime::Handle::try_current()
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
@@ -262,6 +63,8 @@ fn run_blocking_monarch<T, F: FnOnce() -> T>(f: F) -> T {
     }
 }
 
+/// Per-URL persistent HTTP/1.1 keep-alive connection pool to Monarch nodes so
+/// concurrent TLS handshakes reuse WireGuard TCP connections without serializing.
 #[derive(Default)]
 struct MonarchConnPool {
     idle: Mutex<HashMap<String, Vec<MonarchKeepAliveConn>>>,
@@ -498,16 +301,6 @@ impl MonarchKeepAliveConn {
     }
 }
 
-fn monarch_http_post_json(
-    base_url: &str,
-    path: &str,
-    api_key: &str,
-    body: &[u8],
-) -> Result<(u16, JsonValue), String> {
-    let mut conn = MonarchKeepAliveConn::new(base_url)?;
-    conn.post_json(path, api_key, body, false)
-}
-
 fn decode_32_hex(s: &str) -> Result<[u8; 32], String> {
     let v = HEXLOWER_PERMISSIVE
         .decode(s.trim().as_bytes())
@@ -534,6 +327,13 @@ pub struct MonarchThresholdP256TlsConfig {
     pub monarch_urls: Vec<String>,
     pub api_key: Zeroizing<String>,
     pub group_public_key: [u8; 65],
+    /// Disabled by default on internet-facing edge nodes because Monarch
+    /// restricts `purpose = "csr"` to admin control peers.
+    pub allow_edge_csr_signing: bool,
+    /// Optional ephemeral Ed25519 Boot-Gate signing seed loaded from tmpfs
+    /// (`/run/elektrine/boot-gate-key.bin` or `EDGE_BOOT_GATE_KEY_FILE`) used
+    /// to authenticate `requester_node_id` on every Threshold-TLS RPC.
+    pub boot_signing_seed: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl std::fmt::Debug for MonarchThresholdP256TlsConfig {
@@ -543,9 +343,109 @@ impl std::fmt::Debug for MonarchThresholdP256TlsConfig {
             .field("key_id", &self.key_id)
             .field("platform_domain", &self.platform_domain)
             .field("monarch_urls", &self.monarch_urls)
+            .field("allow_edge_csr_signing", &self.allow_edge_csr_signing)
+            .field("has_boot_signing_seed", &self.boot_signing_seed.is_some())
             .field("api_key", &"[REDACTED]")
             .finish()
     }
+}
+
+fn load_boot_signing_seed_from_env() -> Option<Zeroizing<[u8; 32]>> {
+    let path = env::var("EDGE_BOOT_GATE_KEY_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/run/elektrine/boot-gate-key.bin".to_string());
+    let raw = fs::read(&path).ok()?;
+    if raw.len() == 32 {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&raw);
+        return Some(Zeroizing::new(arr));
+    }
+    if let Ok(s) = std::str::from_utf8(&raw) {
+        let trimmed = s.trim();
+        if let Ok(decoded) = HEXLOWER_PERMISSIVE.decode(trimmed.as_bytes())
+            && decoded.len() == 32
+        {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&decoded);
+            return Some(Zeroizing::new(arr));
+        }
+    }
+    None
+}
+
+fn attach_requester_auth(
+    cfg: &MonarchThresholdP256TlsConfig,
+    payload: &mut JsonValue,
+    purpose: &str,
+    context_digest_hex: &str,
+) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    obj.insert("requester_node_id".to_string(), json!(cfg.node_id));
+    let Some(seed) = cfg.boot_signing_seed.as_ref() else {
+        return;
+    };
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let canonical = format!(
+        "elektrine-boot-gate-req-v1:{}:{}:{}:{}",
+        purpose.trim(),
+        cfg.node_id.trim(),
+        ts,
+        context_digest_hex.trim().to_ascii_lowercase(),
+    );
+    let sk = Ed25519SigningKey::from_bytes(seed);
+    let sig = sk.sign(canonical.as_bytes());
+    obj.insert("requester_ts".to_string(), json!(ts));
+    obj.insert(
+        "requester_sig_hex".to_string(),
+        json!(HEXLOWER.encode(&sig.to_bytes())),
+    );
+}
+
+fn p256_r1_ctx_hex(key_id: &str) -> String {
+    HEXLOWER.encode(&Sha256::digest(key_id.as_bytes()))
+}
+
+fn p256_r2_ctx_hex(key_id: &str, peer_r_point_b64: &str, message: &[u8]) -> String {
+    let peer_r = BASE64.decode(peer_r_point_b64.as_bytes()).unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(key_id.as_bytes());
+    h.update(b"\0");
+    h.update(&peer_r);
+    h.update(b"\0");
+    h.update(message);
+    HEXLOWER.encode(&h.finalize())
+}
+
+fn p256_r3_ctx_hex(key_id: &str, session_id_hex: &str, message: &[u8]) -> String {
+    let sid = HEXLOWER_PERMISSIVE
+        .decode(session_id_hex.as_bytes())
+        .unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(key_id.as_bytes());
+    h.update(b"\0");
+    h.update(&sid);
+    h.update(b"\0");
+    h.update(message);
+    HEXLOWER.encode(&h.finalize())
+}
+
+fn p256_sess_ctx_hex(session_id_hex: &str, payload_b64: &str) -> String {
+    let sid = HEXLOWER_PERMISSIVE
+        .decode(session_id_hex.as_bytes())
+        .unwrap_or_default();
+    let raw = BASE64.decode(payload_b64.as_bytes()).unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(&sid);
+    h.update(b"\0");
+    h.update(&raw);
+    HEXLOWER.encode(&h.finalize())
 }
 
 impl MonarchThresholdP256TlsConfig {
@@ -594,16 +494,23 @@ impl MonarchThresholdP256TlsConfig {
             }
         };
         let domain = platform_domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        if domain.is_empty() {
+        let node_id = site_name.trim().to_string();
+        if domain.is_empty() || node_id.is_empty() {
             return None;
         }
+        let allow_edge_csr_signing = env::var("EDGE_THRESHOLD_TLS_ALLOW_CSR_SIGNING")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         Some(Self {
-            node_id: site_name.trim().to_string(),
+            node_id,
             key_id,
             platform_domain: domain,
             monarch_urls: urls,
             api_key,
             group_public_key,
+            allow_edge_csr_signing,
+            boot_signing_seed: load_boot_signing_seed_from_env(),
         })
     }
 
@@ -714,6 +621,12 @@ impl MonarchThresholdP256TlsSigningKey {
     }
 
     pub fn sign_pkcs10_csr_cri(&self, cri_der: &[u8]) -> Result<Vec<u8>, String> {
+        if !self.cfg.allow_edge_csr_signing {
+            return Err(
+                "edge CSR signing is disabled on internet-facing edge nodes (Monarch restricts purpose=csr to admin control peers; renew the shared threshold fullchain on the control plane and distribute via config sync, or set EDGE_THRESHOLD_TLS_ALLOW_CSR_SIGNING=true on an authorized control peer)"
+                    .to_string(),
+            );
+        }
         p256_quorum_sign(&self.cfg, &self.conn_pool, cri_der, Some("csr"))
     }
 }
@@ -756,6 +669,7 @@ impl Signer for MonarchThresholdP256TlsSigner {
             ));
         }
         run_blocking_monarch(|| {
+            // Fast path: 1-RTT parallel online signing from presignature pool!
             if let Some(presig) = self.presig_pool.pop_fresh() {
                 match p256_presign_finish_online(
                     &self.cfg,
@@ -766,10 +680,17 @@ impl Signer for MonarchThresholdP256TlsSigner {
                 ) {
                     Ok(sig) => return Ok(sig),
                     Err((true, quarantined_err)) => return Err(quarantined_err),
-                    Err((false, _err)) => {}
+                    Err((false, _err)) => {
+                        // Fall through cleanly to full 5-round online quorum signing.
+                    }
                 }
             }
-            p256_quorum_sign(&self.cfg, &self.conn_pool, message, Some("tls13_cert_verify"))
+            p256_quorum_sign(
+                &self.cfg,
+                &self.conn_pool,
+                message,
+                Some("tls13_cert_verify"),
+            )
         })
         .map_err(|e| RustlsError::General(format!("Monarch Threshold-TLS P-256 failed: {e}")))
     }
@@ -841,11 +762,11 @@ fn p256_generate_presig_pair(
         pool.post_json(url, path, &cfg.api_key, body, true)
     };
 
-    let r1_body = serde_json::to_vec(&json!({
+    let mut r1_json = json!({
         "key_id": cfg.key_id,
-        "requester_node_id": cfg.node_id,
-    }))
-    .map_err(|e| e.to_string())?;
+    });
+    attach_requester_auth(cfg, &mut r1_json, "p256_r1", &p256_r1_ctx_hex(&cfg.key_id));
+    let r1_body = serde_json::to_vec(&r1_json).map_err(|e| e.to_string())?;
     let (s1, r1) = post_pooled(url_b, "/api/v1/p256/sign/r1", &r1_body)?;
     if s1 != 200 {
         return Err(format!("presign r1 HTTP {s1}"));
@@ -858,14 +779,19 @@ fn p256_generate_presig_pair(
         .and_then(|v| v.as_str())
         .ok_or("r1 missing base_ot_sender_b64")?;
 
-    let r2_body = serde_json::to_vec(&json!({
+    let mut r2_json = json!({
         "key_id": cfg.key_id,
         "peer_node_id": node_b,
         "peer_r_point_b64": r_point_b,
         "base_ot_sender_b64": base_ot_sender,
-        "requester_node_id": cfg.node_id,
-    }))
-    .map_err(|e| e.to_string())?;
+    });
+    attach_requester_auth(
+        cfg,
+        &mut r2_json,
+        "p256_presign_r2",
+        &p256_r2_ctx_hex(&cfg.key_id, r_point_b, b"presign"),
+    );
+    let r2_body = serde_json::to_vec(&r2_json).map_err(|e| e.to_string())?;
     let (s2, r2) = post_pooled(url_a, "/api/v1/p256/presign/r2", &r2_body)?;
     if s2 != 200 {
         return Err(format!("presign r2 HTTP {s2}"));
@@ -878,15 +804,20 @@ fn p256_generate_presig_pair(
         .and_then(|v| v.as_str())
         .ok_or("r2 missing base_ot_reply_b64")?;
 
-    let r3_body = serde_json::to_vec(&json!({
+    let mut r3_json = json!({
         "session_id": sess_b1,
         "key_id": cfg.key_id,
         "peer_node_id": node_a,
         "peer_r_point_b64": r_point_a,
         "base_ot_reply_b64": base_ot_reply,
-        "requester_node_id": cfg.node_id,
-    }))
-    .map_err(|e| e.to_string())?;
+    });
+    attach_requester_auth(
+        cfg,
+        &mut r3_json,
+        "p256_presign_r3",
+        &p256_r3_ctx_hex(&cfg.key_id, sess_b1, b"presign"),
+    );
+    let r3_body = serde_json::to_vec(&r3_json).map_err(|e| e.to_string())?;
     let (s3, r3) = post_pooled(url_b, "/api/v1/p256/presign/r3", &r3_body)?;
     if s3 != 200 {
         return Err(format!("presign r3 HTTP {s3}"));
@@ -897,11 +828,17 @@ fn p256_generate_presig_pair(
         .and_then(|v| v.as_str())
         .ok_or("r3 missing iknp_matrix_b64")?;
 
-    let r4_body = serde_json::to_vec(&json!({
+    let mut r4_json = json!({
         "session_id": sess_a2,
         "iknp_matrix_b64": iknp_matrix,
-    }))
-    .map_err(|e| e.to_string())?;
+    });
+    attach_requester_auth(
+        cfg,
+        &mut r4_json,
+        "p256_presign_r4",
+        &p256_sess_ctx_hex(sess_a2, iknp_matrix),
+    );
+    let r4_body = serde_json::to_vec(&r4_json).map_err(|e| e.to_string())?;
     let (s4, r4) = post_pooled(url_a, "/api/v1/p256/presign/r4", &r4_body)?;
     if s4 != 200 {
         return Err(format!("presign r4 HTTP {s4}"));
@@ -917,11 +854,17 @@ fn p256_generate_presig_pair(
         .and_then(|v| v.as_str())
         .ok_or("r4 missing mta_cts_b64")?;
 
-    let r5_body = serde_json::to_vec(&json!({
+    let mut r5_json = json!({
         "session_id": sess_b3,
         "mta_cts_b64": mta_cts,
-    }))
-    .map_err(|e| e.to_string())?;
+    });
+    attach_requester_auth(
+        cfg,
+        &mut r5_json,
+        "p256_presign_r5",
+        &p256_sess_ctx_hex(sess_b3, mta_cts),
+    );
+    let r5_body = serde_json::to_vec(&r5_json).map_err(|e| e.to_string())?;
     let (s5, r5) = post_pooled(url_b, "/api/v1/p256/presign/r5", &r5_body)?;
     if s5 != 200 {
         return Err(format!("presign r5 HTTP {s5}"));
@@ -946,6 +889,7 @@ fn p256_generate_presig_pair(
     })
 }
 
+/// 1-RTT parallel online signing using a precomputed `(presig_id_a, presig_id_b)` pair.
 fn p256_presign_finish_online(
     cfg: &MonarchThresholdP256TlsConfig,
     pool: &MonarchConnPool,
@@ -955,22 +899,32 @@ fn p256_presign_finish_online(
 ) -> Result<Vec<u8>, (bool, String)> {
     let msg_b64 = BASE64.encode(message);
 
-    let body_a = serde_json::to_vec(&json!({
+    let mut body_a_json = json!({
         "presig_id": presig.presig_id_a,
         "key_id": cfg.key_id,
         "message_b64": msg_b64,
         "purpose": purpose,
-        "requester_node_id": cfg.node_id,
-    }))
-    .map_err(|e| (false, e.to_string()))?;
-    let body_b = serde_json::to_vec(&json!({
+    });
+    attach_requester_auth(
+        cfg,
+        &mut body_a_json,
+        "p256_presign_sign",
+        &p256_r3_ctx_hex(&cfg.key_id, &presig.presig_id_a, message),
+    );
+    let body_a = serde_json::to_vec(&body_a_json).map_err(|e| (false, e.to_string()))?;
+    let mut body_b_json = json!({
         "presig_id": presig.presig_id_b,
         "key_id": cfg.key_id,
         "message_b64": msg_b64,
         "purpose": purpose,
-        "requester_node_id": cfg.node_id,
-    }))
-    .map_err(|e| (false, e.to_string()))?;
+    });
+    attach_requester_auth(
+        cfg,
+        &mut body_b_json,
+        "p256_presign_sign",
+        &p256_r3_ctx_hex(&cfg.key_id, &presig.presig_id_b, message),
+    );
+    let body_b = serde_json::to_vec(&body_b_json).map_err(|e| (false, e.to_string()))?;
 
     let api_key = cfg.api_key.as_str();
     let (res_a, res_b) = std::thread::scope(|s| {
@@ -1063,11 +1017,11 @@ fn p256_sign_pair(
             .map_err(|e| (false, e))
     };
 
-    let r1_body = serde_json::to_vec(&json!({
+    let mut r1_json = json!({
         "key_id": cfg.key_id,
-        "requester_node_id": cfg.node_id,
-    }))
-    .map_err(|e| (false, e.to_string()))?;
+    });
+    attach_requester_auth(cfg, &mut r1_json, "p256_r1", &p256_r1_ctx_hex(&cfg.key_id));
+    let r1_body = serde_json::to_vec(&r1_json).map_err(|e| (false, e.to_string()))?;
     let (s1, r1) = post_pooled(url_b, "/api/v1/p256/sign/r1", &r1_body)?;
     if s1 == 403 {
         return Err((true, format!("Monarch Boot-Gate denied node {}: {r1}", cfg.node_id)));
@@ -1080,16 +1034,21 @@ fn p256_sign_pair(
     let r_point_b = r1.get("r_point_b64").and_then(|v| v.as_str()).ok_or((false, "r1 missing r_point_b64".into()))?;
     let base_ot_sender = r1.get("base_ot_sender_b64").and_then(|v| v.as_str()).ok_or((false, "r1 missing base_ot_sender_b64".into()))?;
 
-    let r2_body = serde_json::to_vec(&json!({
+    let mut r2_json = json!({
         "key_id": cfg.key_id,
         "peer_node_id": node_b,
         "peer_r_point_b64": r_point_b,
         "base_ot_sender_b64": base_ot_sender,
         "message_b64": msg_b64,
         "purpose": purpose,
-        "requester_node_id": cfg.node_id,
-    }))
-    .map_err(|e| (false, e.to_string()))?;
+    });
+    attach_requester_auth(
+        cfg,
+        &mut r2_json,
+        "p256_r2",
+        &p256_r2_ctx_hex(&cfg.key_id, r_point_b, message),
+    );
+    let r2_body = serde_json::to_vec(&r2_json).map_err(|e| (false, e.to_string()))?;
     let (s2, r2) = post_pooled(url_a, "/api/v1/p256/sign/r2", &r2_body)?;
     if s2 == 403 {
         return Err((true, format!("Monarch Boot-Gate denied node {}: {r2}", cfg.node_id)));
@@ -1102,7 +1061,7 @@ fn p256_sign_pair(
     let r_point_a = r2.get("r_point_b64").and_then(|v| v.as_str()).ok_or((false, "r2 missing r_point_b64".into()))?;
     let base_ot_reply = r2.get("base_ot_reply_b64").and_then(|v| v.as_str()).ok_or((false, "r2 missing base_ot_reply_b64".into()))?;
 
-    let r3_body = serde_json::to_vec(&json!({
+    let mut r3_json = json!({
         "session_id": sess_b1,
         "key_id": cfg.key_id,
         "peer_node_id": node_a,
@@ -1110,9 +1069,14 @@ fn p256_sign_pair(
         "base_ot_reply_b64": base_ot_reply,
         "message_b64": msg_b64,
         "purpose": purpose,
-        "requester_node_id": cfg.node_id,
-    }))
-    .map_err(|e| (false, e.to_string()))?;
+    });
+    attach_requester_auth(
+        cfg,
+        &mut r3_json,
+        "p256_r3",
+        &p256_r3_ctx_hex(&cfg.key_id, sess_b1, message),
+    );
+    let r3_body = serde_json::to_vec(&r3_json).map_err(|e| (false, e.to_string()))?;
     let (s3, r3) = post_pooled(url_b, "/api/v1/p256/sign/r3", &r3_body)?;
     if s3 == 403 {
         return Err((true, format!("Monarch Boot-Gate denied node {}: {r3}", cfg.node_id)));
@@ -1123,12 +1087,21 @@ fn p256_sign_pair(
     let sess_b3 = r3.get("session_id").and_then(|v| v.as_str()).ok_or((false, "r3 missing session_id".into()))?;
     let iknp_matrix = r3.get("iknp_matrix_b64").and_then(|v| v.as_str()).ok_or((false, "r3 missing iknp_matrix_b64".into()))?;
 
-    let r4_body = serde_json::to_vec(&json!({
+    let mut r4_json = json!({
         "session_id": sess_a2,
         "iknp_matrix_b64": iknp_matrix,
-    }))
-    .map_err(|e| (false, e.to_string()))?;
+    });
+    attach_requester_auth(
+        cfg,
+        &mut r4_json,
+        "p256_r4",
+        &p256_sess_ctx_hex(sess_a2, iknp_matrix),
+    );
+    let r4_body = serde_json::to_vec(&r4_json).map_err(|e| (false, e.to_string()))?;
     let (s4, r4) = post_pooled(url_a, "/api/v1/p256/sign/r4", &r4_body)?;
+    if s4 == 403 {
+        return Err((true, format!("Monarch Boot-Gate denied node {}: {r4}", cfg.node_id)));
+    }
     if s4 != 200 {
         return Err((false, format!("Monarch {url_a} r4 HTTP {s4}: {r4}")));
     }
@@ -1136,12 +1109,21 @@ fn p256_sign_pair(
     let s1_hex = r4.get("s_share_hex").and_then(|v| v.as_str()).ok_or((false, "r4 missing s_share_hex".into()))?;
     let mta_cts = r4.get("mta_cts_b64").and_then(|v| v.as_str()).ok_or((false, "r4 missing mta_cts_b64".into()))?;
 
-    let r5_body = serde_json::to_vec(&json!({
+    let mut r5_json = json!({
         "session_id": sess_b3,
         "mta_cts_b64": mta_cts,
-    }))
-    .map_err(|e| (false, e.to_string()))?;
+    });
+    attach_requester_auth(
+        cfg,
+        &mut r5_json,
+        "p256_r5",
+        &p256_sess_ctx_hex(sess_b3, mta_cts),
+    );
+    let r5_body = serde_json::to_vec(&r5_json).map_err(|e| (false, e.to_string()))?;
     let (s5, r5) = post_pooled(url_b, "/api/v1/p256/sign/r5", &r5_body)?;
+    if s5 == 403 {
+        return Err((true, format!("Monarch Boot-Gate denied node {}: {r5}", cfg.node_id)));
+    }
     if s5 != 200 {
         return Err((false, format!("Monarch {url_b} r5 HTTP {s5}: {r5}")));
     }
@@ -1318,167 +1300,9 @@ pub fn build_threshold_p256_tls_acceptor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use elektrine_core::{frost_commit, frost_keygen_dealer, frost_sign_share};
+    use std::collections::BTreeMap;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    fn spawn_mock_monarch_node(
-        share: elektrine_core::FrostKeyShare,
-        quarantined: Arc<AtomicBool>,
-    ) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let mut nonces: BTreeMap<String, elektrine_core::FrostSigningNonces> = BTreeMap::new();
-            while let Ok((mut stream, _)) = listener.accept() {
-                let mut raw = Vec::new();
-                let mut tmp = [0u8; 4096];
-                let mut expected_total: Option<usize> = None;
-                loop {
-                    let Ok(n) = stream.read(&mut tmp) else {
-                        break;
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&tmp[..n]);
-                    if expected_total.is_none() {
-                        if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let head_str = String::from_utf8_lossy(&raw[..sep]);
-                            let content_len = head_str
-                                .lines()
-                                .find_map(|l| {
-                                    let (k, v) = l.split_once(':')?;
-                                    if k.eq_ignore_ascii_case("content-length") {
-                                        v.trim().parse::<usize>().ok()
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .unwrap_or(0);
-                            expected_total = Some(sep + 4 + content_len);
-                        }
-                    }
-                    if let Some(total) = expected_total {
-                        if raw.len() >= total {
-                            break;
-                        }
-                    }
-                }
-                if raw.is_empty() {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&raw);
-                let Some((head, body)) = text.split_once("\r\n\r\n") else {
-                    continue;
-                };
-                let path = head.lines().next().unwrap().split_whitespace().nth(1).unwrap();
-                let (status, resp_json) = if path == "/api/v1/frost/commit" {
-                    let (nonce, com) = frost_commit(&share).unwrap();
-                    let nid = HEXLOWER.encode(&[share.node_id as u8; 16]);
-                    nonces.insert(nid.clone(), nonce);
-                    (
-                        200u16,
-                        json!({
-                            "ok": true,
-                            "node_id": com.node_id,
-                            "nonce_id": nid,
-                            "hiding_hex": HEXLOWER.encode(&com.hiding),
-                            "binding_hex": HEXLOWER.encode(&com.binding),
-                        }),
-                    )
-                } else if path == "/api/v1/frost/sign" {
-                    if quarantined.load(Ordering::Relaxed) {
-                        (403u16, json!({ "error": "quarantined" }))
-                    } else {
-                        let req: JsonValue = serde_json::from_str(body).unwrap();
-                        let nid = req["nonce_id"].as_str().unwrap();
-                        let msg = BASE64.decode(req["message_b64"].as_str().unwrap().as_bytes()).unwrap();
-                        assert!(is_valid_tls13_server_cert_verify_preimage(&msg));
-                        let coms: Vec<FrostSigningCommitment> = req["commitments"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|c| FrostSigningCommitment {
-                                node_id: c["node_id"].as_u64().unwrap() as u16,
-                                hiding: decode_32_hex(c["hiding_hex"].as_str().unwrap()).unwrap(),
-                                binding: decode_32_hex(c["binding_hex"].as_str().unwrap()).unwrap(),
-                            })
-                            .collect();
-                        let nonce = nonces.remove(nid).unwrap();
-                        let sig_sh = frost_sign_share(&share, nonce, &coms, &msg).unwrap();
-                        (
-                            200u16,
-                            json!({
-                                "ok": true,
-                                "node_id": sig_sh.node_id,
-                                "sig_share_hex": HEXLOWER.encode(&sig_sh.share),
-                            }),
-                        )
-                    }
-                } else {
-                    (404, json!({ "error": "not found" }))
-                };
-                let body_str = serde_json::to_string(&resp_json).unwrap();
-                let resp = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body_str.len(),
-                    body_str
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        });
-        format!("http://{addr}")
-    }
-
-    #[test]
-    fn monarch_threshold_tls_signer_produces_valid_ed25519_sig_and_fails_closed_when_quarantined() {
-        let ceremony = frost_keygen_dealer(2, 3).unwrap();
-        let group_pk = ceremony.group_public_key;
-        let vs = ceremony.verifying_shares.clone();
-        let mut shares = ceremony.key_shares.into_iter();
-        let sh1 = shares.next().unwrap();
-        let sh2 = shares.next().unwrap();
-        let q1 = Arc::new(AtomicBool::new(false));
-        let q2 = Arc::new(AtomicBool::new(false));
-        let u1 = spawn_mock_monarch_node(sh1, Arc::clone(&q1));
-        let u2 = spawn_mock_monarch_node(sh2, Arc::clone(&q2));
-
-        let key = MonarchThresholdTlsSigningKey::new(MonarchThresholdTlsConfig {
-            node_id: "nl-edge-01".to_string(),
-            key_id: "tls_cert".to_string(),
-            threshold: 2,
-            monarch_urls: vec![u1, u2],
-            api_key: Zeroizing::new("test-oracle-key".to_string()),
-            group_public_key: group_pk,
-            verifying_shares: vs,
-        });
-
-        let signer = key
-            .choose_scheme(&[SignatureScheme::ED25519])
-            .expect("supports ED25519");
-
-        // 1. Valid RFC 8446 server CertificateVerify preimage succeeds without edge holding privkey!
-        let preimage = elektrine_core::build_tls13_server_cert_verify_preimage(&[0xABu8; 32]).unwrap();
-        let sig = signer.sign(&preimage).expect("Monarch 2-of-3 Threshold-TLS sign");
-        assert_eq!(sig.len(), 64);
-        let sig_arr: [u8; 64] = sig.try_into().unwrap();
-        assert!(
-            elektrine_core::verify_ed25519_strict_bytes(
-                &ceremony.group_public_key,
-                &preimage,
-                &sig_arr
-            )
-            .is_ok()
-        );
-
-        // 2. Non-TLS arbitrary message is rejected locally before even contacting Monarch.
-        assert!(signer.sign(b"not a tls13 cert verify").is_err());
-
-        // 3. Quarantining the edge node on Monarch immediately breaks TLS handshakes (fail closed).
-        q1.store(true, Ordering::Relaxed);
-        assert!(signer.sign(&preimage).is_err());
-    }
 
     fn spawn_mock_p256_monarch_node(
         share: elektrine_core::P256ShamirKeyShare,
@@ -1730,6 +1554,8 @@ mod tests {
             monarch_urls: vec![u1, u2, u3],
             api_key: Zeroizing::new("test-oracle-key".to_string()),
             group_public_key: group_pk,
+            allow_edge_csr_signing: false,
+            boot_signing_seed: Some(Zeroizing::new([0x42u8; 32])),
         };
         let key = MonarchThresholdP256TlsSigningKey::new(cfg.clone()).unwrap();
         let signer = key
@@ -1742,7 +1568,7 @@ mod tests {
         let sig1 = signer.sign(&preimage).expect("2-of-3 P-256 sign (1+2)");
         assert_eq!(sig1[0], 0x30);
 
-        // 2. Take node 1 offline: seamlessly fails over to nodes 2+3!
+        // 2. Take node 1 offline: fails over cleanly to nodes 2+3!
         off1.store(true, Ordering::Relaxed);
         let sig2 = signer
             .sign(&preimage)
@@ -1750,13 +1576,24 @@ mod tests {
         assert_eq!(sig2[0], 0x30);
         off1.store(false, Ordering::Relaxed);
 
-        // 3. Build multi-SAN PKCS#10 CSR via 2-of-3 quorum and verify with OpenSSL!
+        // 3. Edge CSR signing is gated off by default with an actionable error.
         let tmp_dir = std::env::temp_dir().join(format!(
             "elektrine-threshold-p256-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
-        let resolver = DynamicThresholdP256CertResolver::new(cfg, &tmp_dir, 1_700_000_000).unwrap();
+        let gated_resolver =
+            DynamicThresholdP256CertResolver::new(cfg.clone(), &tmp_dir, 1_700_000_000).unwrap();
+        let csr_err = gated_resolver
+            .build_csr_pem()
+            .expect_err("internet-facing edge CSR signing must fail closed by default");
+        assert!(csr_err.contains("EDGE_THRESHOLD_TLS_ALLOW_CSR_SIGNING"));
+
+        // 4. With explicit control-peer opt-in, build multi-SAN PKCS#10 CSR via 2-of-3 quorum.
+        let mut admin_cfg = cfg;
+        admin_cfg.allow_edge_csr_signing = true;
+        let resolver =
+            DynamicThresholdP256CertResolver::new(admin_cfg, &tmp_dir, 1_700_000_000).unwrap();
         assert!(resolver.matches_sni("elektrine.com"));
         assert!(resolver.matches_sni("edge-ca.elektrine.com"));
         assert!(!resolver.matches_sni("evil.example"));

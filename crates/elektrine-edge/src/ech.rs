@@ -123,6 +123,21 @@ pub fn load_validated_ech_b64(file_path: Option<&str>, env_fallback: Option<&str
     }
 }
 
+/// Loads a validated ECHConfigList only when ECH termination is actually active.
+/// When Monarch Threshold-TLS terminates platform TLS directly without ECH
+/// decryption support, this unconditionally returns `None` so the edge node
+/// never attests `ech_present: true` or publishes ECH DNS records falsely.
+pub fn load_active_ech_b64(
+    file_path: Option<&str>,
+    env_fallback: Option<&str>,
+    threshold_tls_active: bool,
+) -> Option<String> {
+    if threshold_tls_active {
+        return None;
+    }
+    load_validated_ech_b64(file_path, env_fallback)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,5 +183,7 @@ mod tests {
         let b64 = BASE64.encode(&valid);
         assert_eq!(load_validated_ech_b64(None, Some(&b64)).as_deref(), Some(b64.as_str()));
         assert_eq!(load_validated_ech_b64(None, Some("AAAA")), None);
+        assert_eq!(load_active_ech_b64(None, Some(&b64), false).as_deref(), Some(b64.as_str()));
+        assert_eq!(load_active_ech_b64(None, Some(&b64), true), None);
     }
 }

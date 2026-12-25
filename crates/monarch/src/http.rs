@@ -110,6 +110,13 @@ pub fn compute_http_hmac_sha256_hex(
     HEXLOWER.encode(&hmac_sha256_bytes(secret, canonical.as_bytes()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonceInsertOutcome {
+    Accepted,
+    Replayed,
+    Saturated,
+}
+
 struct HmacNonceCache {
     seen: HashMap<String, i64>,
     order: VecDeque<(String, i64)>,
@@ -139,22 +146,19 @@ impl HmacNonceCache {
         }
     }
 
-    fn check_and_insert(&mut self, nonce: &str, ts: i64, now_secs: i64) -> bool {
+    fn check_and_insert(&mut self, nonce: &str, ts: i64, now_secs: i64) -> NonceInsertOutcome {
         self.prune_expired(now_secs);
         if self.seen.contains_key(nonce) {
-            return false;
+            return NonceInsertOutcome::Replayed;
         }
-        while self.seen.len() >= MAX_HMAC_NONCE_CACHE_ENTRIES {
-            let Some((old_nonce, old_ts)) = self.order.pop_front() else {
-                break;
-            };
-            if self.seen.get(&old_nonce).copied() == Some(old_ts) {
-                self.seen.remove(&old_nonce);
-            }
+        // Fail closed when the cache is full of unexpired nonces rather than evicting
+        // an unexpired entry and allowing a replay attack.
+        if self.seen.len() >= MAX_HMAC_NONCE_CACHE_ENTRIES {
+            return NonceInsertOutcome::Saturated;
         }
         self.seen.insert(nonce.to_string(), ts);
         self.order.push_back((nonce.to_string(), ts));
-        true
+        NonceInsertOutcome::Accepted
     }
 }
 
@@ -299,10 +303,11 @@ impl HmacReplayVerifier {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let mut cache = self.nonce_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if !cache.check_and_insert(nonce, ts, now_secs) {
-            return Err("replayed X-Elektrine-Nonce");
+        match cache.check_and_insert(nonce, ts, now_secs) {
+            NonceInsertOutcome::Accepted => Ok(()),
+            NonceInsertOutcome::Replayed => Err("replayed X-Elektrine-Nonce"),
+            NonceInsertOutcome::Saturated => Err("nonce cache saturated"),
         }
-        Ok(())
     }
 }
 
@@ -706,6 +711,24 @@ pub fn is_monarch_control_path(path: &str) -> bool {
     )
 }
 
+pub fn is_monarch_signing_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/frost/commit"
+            | "/api/v1/frost/sign"
+            | "/api/v1/p256/sign/r1"
+            | "/api/v1/p256/sign/r2"
+            | "/api/v1/p256/sign/r3"
+            | "/api/v1/p256/sign/r4"
+            | "/api/v1/p256/sign/r5"
+            | "/api/v1/p256/presign/r2"
+            | "/api/v1/p256/presign/r3"
+            | "/api/v1/p256/presign/r4"
+            | "/api/v1/p256/presign/r5"
+            | "/api/v1/p256/presign/sign"
+    )
+}
+
 /// Returns `true` iff `ip` is in RFC 6598 CGNAT (`100.64.0.0/10`, used by WireGuard/NetBird meshes),
 /// including IPv4-mapped IPv6 addresses (`::ffff:100.64.0.0/10`). Public and LAN IPs return `false`.
 pub fn peer_is_mesh_cgnat(ip: std::net::IpAddr) -> bool {
@@ -751,11 +774,13 @@ pub fn load_monarch_admin_allow_mesh_from_env() -> bool {
 pub struct MonarchServer {
     api_key_sha256: [u8; 32],
     hmac_verifier: HmacReplayVerifier,
+    oracle_signing_hmac_verifier: HmacReplayVerifier,
     admin_api_key_sha256: Option<[u8; 32]>,
     admin_hmac_verifier: Option<HmacReplayVerifier>,
     admin_mesh_hmac_verifier: Option<HmacReplayVerifier>,
     admin_key_distinct_from_oracle: bool,
     disable_tcp_loopback_control: bool,
+    allow_dev_loopback_control: bool,
     allow_wg_mesh_admin: bool,
     started_at_iso: String,
     started_instant: Instant,
@@ -778,13 +803,20 @@ impl MonarchServer {
                 .as_deref(),
             false,
         );
+        let allow_dev_loopback_control = parse_bool_env(
+            std::env::var("MONARCH_ALLOW_DEV_LOOPBACK_CONTROL")
+                .ok()
+                .as_deref(),
+            false,
+        );
         let allow_wg_mesh_admin = load_monarch_admin_allow_mesh_from_env();
-        Self::new_with_full_options(
+        Self::new_with_all_options(
             api_key,
             cfg,
             hmac_verifier,
             admin_key,
             disable_tcp_loopback_control,
+            allow_dev_loopback_control,
             allow_wg_mesh_admin,
         )
     }
@@ -822,8 +854,32 @@ impl MonarchServer {
         disable_tcp_loopback_control: bool,
         allow_wg_mesh_admin: bool,
     ) -> Arc<Self> {
+        Self::new_with_all_options(
+            api_key,
+            cfg,
+            hmac_verifier,
+            admin_api_key,
+            disable_tcp_loopback_control,
+            false,
+            allow_wg_mesh_admin,
+        )
+    }
+
+    pub fn new_with_all_options(
+        api_key: Zeroizing<String>,
+        cfg: MonarchBlindOracleConfig,
+        hmac_verifier: HmacReplayVerifier,
+        admin_api_key: Option<Zeroizing<String>>,
+        disable_tcp_loopback_control: bool,
+        allow_dev_loopback_control: bool,
+        allow_wg_mesh_admin: bool,
+    ) -> Arc<Self> {
         let api_key_sha256: [u8; 32] = Sha256::digest(api_key.trim().as_bytes()).into();
-        let require_hmac = hmac_verifier.require_hmac;
+        // FROST and P-256 signing paths ALWAYS enforce mandatory HMAC-SHA256 + replay protection.
+        let oracle_signing_hmac_verifier = HmacReplayVerifier::new(
+            Zeroizing::new(hmac_verifier.secret.as_slice().to_vec()),
+            true,
+        );
         let (
             admin_api_key_sha256,
             admin_hmac_verifier,
@@ -833,11 +889,9 @@ impl MonarchServer {
             Some(ak) if !ak.trim().is_empty() => {
                 let hash: [u8; 32] = Sha256::digest(ak.trim().as_bytes()).into();
                 let distinct = !bool::from(hash.ct_eq(&api_key_sha256));
-                let verifier = HmacReplayVerifier::new(
-                    Zeroizing::new(ak.trim().as_bytes().to_vec()),
-                    require_hmac,
-                );
-                // Mesh admin control ALWAYS enforces HMAC-SHA256 + single-use nonce replay protection.
+                // Admin control and signing ALWAYS enforce mandatory HMAC-SHA256 + replay protection.
+                let verifier =
+                    HmacReplayVerifier::new(Zeroizing::new(ak.trim().as_bytes().to_vec()), true);
                 let mesh_verifier =
                     HmacReplayVerifier::new(Zeroizing::new(ak.trim().as_bytes().to_vec()), true);
                 (Some(hash), Some(verifier), Some(mesh_verifier), distinct)
@@ -847,11 +901,13 @@ impl MonarchServer {
         Arc::new(Self {
             api_key_sha256,
             hmac_verifier,
+            oracle_signing_hmac_verifier,
             admin_api_key_sha256,
             admin_hmac_verifier,
             admin_mesh_hmac_verifier,
             admin_key_distinct_from_oracle,
             disable_tcp_loopback_control,
+            allow_dev_loopback_control,
             allow_wg_mesh_admin,
             started_at_iso: format_iso8601_utc_now(),
             started_instant: Instant::now(),
@@ -916,39 +972,61 @@ impl MonarchServer {
                 }
                 return None;
             }
+            // Never grant control privileges to MONARCH_ORACLE_API_KEY when MONARCH_ADMIN_API_KEY
+            // is unset, unless explicitly opted in via MONARCH_ALLOW_DEV_LOOPBACK_CONTROL=1.
+            if self.allow_dev_loopback_control
+                && allow_control
+                && self.verify_api_key(candidate_api_key)
+            {
+                return Some((&self.hmac_verifier, true));
+            }
+            return None;
+        }
+        // FROST and P-256 threshold signing endpoints fail closed unless
+        // `admin_hmac_verifier` is configured, and ALWAYS require mandatory HMAC-SHA256
+        // + single-use nonce replay protection (both for admin and oracle callers).
+        if is_monarch_signing_path(path) {
+            let admin_verifier = self.admin_hmac_verifier.as_ref()?;
+            if self.verify_admin_api_key(candidate_api_key) {
+                return match peer_kind {
+                    ControlPeerKind::LoopbackOrUnix => Some((admin_verifier, true)),
+                    ControlPeerKind::NetbirdMesh => {
+                        if self.allow_wg_mesh_admin && self.admin_key_distinct_from_oracle {
+                            self.admin_mesh_hmac_verifier
+                                .as_ref()
+                                .map(|mesh_v| (mesh_v, true))
+                        } else {
+                            None
+                        }
+                    }
+                    ControlPeerKind::Remote => None,
+                };
+            }
             if self.verify_api_key(candidate_api_key) {
-                return Some((&self.hmac_verifier, allow_control));
+                return Some((&self.oracle_signing_hmac_verifier, false));
             }
             return None;
         }
         if self.verify_api_key(candidate_api_key) {
             return Some((&self.hmac_verifier, false));
         }
-        if matches!(
-            path,
-            "/status"
-                | "/api/v1/frost/commit"
-                | "/api/v1/frost/sign"
-                | "/api/v1/p256/keys"
-                | "/api/v1/p256/sign/r1"
-                | "/api/v1/p256/sign/r2"
-                | "/api/v1/p256/sign/r3"
-                | "/api/v1/p256/sign/r4"
-                | "/api/v1/p256/sign/r5"
-                | "/api/v1/p256/presign/r2"
-                | "/api/v1/p256/presign/r3"
-                | "/api/v1/p256/presign/r4"
-                | "/api/v1/p256/presign/r5"
-                | "/api/v1/p256/presign/sign"
-        )
+        if matches!(path, "/status" | "/api/v1/p256/keys")
             && let Some(ref admin_verifier) = self.admin_hmac_verifier
             && self.verify_admin_api_key(candidate_api_key)
         {
-            let allow_control = peer_kind == ControlPeerKind::LoopbackOrUnix
-                || (peer_kind == ControlPeerKind::NetbirdMesh
-                    && self.allow_wg_mesh_admin
-                    && self.admin_key_distinct_from_oracle);
-            return Some((admin_verifier, allow_control));
+            return match peer_kind {
+                ControlPeerKind::LoopbackOrUnix => Some((admin_verifier, true)),
+                ControlPeerKind::NetbirdMesh => {
+                    if self.allow_wg_mesh_admin && self.admin_key_distinct_from_oracle {
+                        self.admin_mesh_hmac_verifier
+                            .as_ref()
+                            .map(|mesh_v| (mesh_v, true))
+                    } else {
+                        None
+                    }
+                }
+                ControlPeerKind::Remote => Some((admin_verifier, false)),
+            };
         }
         None
     }
@@ -1149,16 +1227,26 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             None => return Ok(()),
         };
 
-        if hmac_verifier.verify_and_record(&head, &body).is_err() {
+        if let Err(err) = hmac_verifier.verify_and_record(&head, &body) {
             zeroize_with_fence(&mut *body);
-            srv.auth_failures_total.fetch_add(1, Ordering::Relaxed);
-            write_json_response(
-                &mut write_half,
-                401,
-                &json!({"success": false, "error": "unauthorized"}),
-                false,
-            )
-            .await?;
+            if err == "nonce cache saturated" {
+                write_json_response(
+                    &mut write_half,
+                    429,
+                    &json!({"success": false, "error": "too many requests"}),
+                    false,
+                )
+                .await?;
+            } else {
+                srv.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+                write_json_response(
+                    &mut write_half,
+                    401,
+                    &json!({"success": false, "error": "unauthorized"}),
+                    false,
+                )
+                .await?;
+            }
             return Ok(());
         }
 
@@ -1175,7 +1263,10 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 srv.oracle.populate_status_fields(&mut status_obj);
                 srv.frost.populate_status_fields(&mut status_obj);
                 if let Some(obj) = status_obj.as_object_mut() {
-                    obj.insert("p256_keys".to_string(), json!(srv.p256.loaded_key_summaries()));
+                    obj.insert(
+                        "p256_keys".to_string(),
+                        json!(srv.p256.loaded_key_summaries()),
+                    );
                 }
                 srv.boot_gate.populate_status_fields(&mut status_obj);
                 write_json_response(&mut write_half, 200, &status_obj, keep_alive).await?;
@@ -1257,46 +1348,63 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/sign/r1") => {
-                let (status, resp_json) = srv.p256.handle_sign_r1(&mut body, Some(&srv.boot_gate));
+                let (status, resp_json) =
+                    srv.p256
+                        .handle_sign_r1(&mut body, Some(&srv.boot_gate), peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/sign/r2") => {
-                let (status, resp_json) = srv.p256.handle_sign_r2(&mut body, Some(&srv.boot_gate));
+                let (status, resp_json) =
+                    srv.p256
+                        .handle_sign_r2(&mut body, Some(&srv.boot_gate), peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/sign/r3") => {
-                let (status, resp_json) = srv.p256.handle_sign_r3(&mut body, Some(&srv.boot_gate));
+                let (status, resp_json) =
+                    srv.p256
+                        .handle_sign_r3(&mut body, Some(&srv.boot_gate), peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/sign/r4") => {
-                let (status, resp_json) = srv.p256.handle_sign_r4(&mut body);
+                let (status, resp_json) =
+                    srv.p256
+                        .handle_sign_r4(&mut body, Some(&srv.boot_gate), peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/sign/r5") => {
-                let (status, resp_json) = srv.p256.handle_sign_r5(&mut body);
+                let (status, resp_json) =
+                    srv.p256
+                        .handle_sign_r5(&mut body, Some(&srv.boot_gate), peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/presign/r2") => {
                 let (status, resp_json) =
-                    srv.p256.handle_presign_r2(&mut body, Some(&srv.boot_gate));
+                    srv.p256
+                        .handle_presign_r2(&mut body, Some(&srv.boot_gate), peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/presign/r3") => {
                 let (status, resp_json) =
-                    srv.p256.handle_presign_r3(&mut body, Some(&srv.boot_gate));
+                    srv.p256
+                        .handle_presign_r3(&mut body, Some(&srv.boot_gate), peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/presign/r4") => {
-                let (status, resp_json) = srv.p256.handle_presign_r4(&mut body);
+                let (status, resp_json) =
+                    srv.p256
+                        .handle_presign_r4(&mut body, Some(&srv.boot_gate), peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/presign/r5") => {
-                let (status, resp_json) = srv.p256.handle_presign_r5(&mut body);
+                let (status, resp_json) =
+                    srv.p256
+                        .handle_presign_r5(&mut body, Some(&srv.boot_gate), peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/presign/sign") => {
                 let (status, resp_json) =
-                    srv.p256.handle_presign_sign(&mut body, Some(&srv.boot_gate));
+                    srv.p256
+                        .handle_presign_sign(&mut body, Some(&srv.boot_gate), peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/boot-gate/register") => {
@@ -1534,9 +1642,14 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_monarch_http_health_status_unseal_eval_seal() {
-        let srv = MonarchServer::new(
-            Zeroizing::new("standalone-test-key".into()),
+        let oracle_key = "standalone-test-key";
+        let admin_key = "standalone-admin-key";
+        let srv = MonarchServer::new_with_options(
+            Zeroizing::new(oracle_key.into()),
             MonarchBlindOracleConfig::default(),
+            HmacReplayVerifier::new(Zeroizing::new(oracle_key.as_bytes().to_vec()), true),
+            Some(Zeroizing::new(admin_key.into())),
+            false,
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1555,11 +1668,22 @@ mod tests {
 
         let ceremony = generate_monarch_r255_ceremony(1, 1).unwrap();
         let unseal_body = json!({ "share_token": ceremony.node_tokens[0].1.as_str() }).to_string();
+        // Oracle key MUST be rejected on control unseal.
+        let (st, _) = raw_call(
+            addr,
+            "POST",
+            "/api/v1/blind/unseal",
+            Some(oracle_key),
+            Some(&unseal_body),
+        )
+        .await;
+        assert_eq!(st, 401);
+
         let (st, body) = raw_call(
             addr,
             "POST",
             "/api/v1/blind/unseal",
-            Some("standalone-test-key"),
+            Some(admin_key),
             Some(&unseal_body),
         )
         .await;
@@ -1573,7 +1697,7 @@ mod tests {
             .try_into()
             .unwrap();
 
-        let (st, body) = raw_call(addr, "GET", "/status", Some("standalone-test-key"), None).await;
+        let (st, body) = raw_call(addr, "GET", "/status", Some(oracle_key), None).await;
         assert_eq!(st, 200);
         let status: JsonValue = serde_json::from_str(&body).unwrap();
         assert_eq!(status["role"], json!("monarch-oracle"));
@@ -1587,7 +1711,7 @@ mod tests {
             addr,
             "POST",
             "/api/v1/blind/eval-r255",
-            Some("standalone-test-key"),
+            Some(oracle_key),
             Some(&eval_body),
         )
         .await;
@@ -1618,13 +1742,100 @@ mod tests {
             addr,
             "POST",
             "/api/v1/blind/seal",
-            Some("standalone-test-key"),
+            Some(admin_key),
             Some("{}"),
         )
         .await;
         assert_eq!(st, 200);
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_control_rejects_oracle_key_when_admin_key_unset_unless_dev_opt_in() {
+        let oracle_key = "oracle-only-key";
+        let srv_default = MonarchServer::new_with_options(
+            Zeroizing::new(oracle_key.into()),
+            MonarchBlindOracleConfig::default(),
+            HmacReplayVerifier::new(Zeroizing::new(oracle_key.as_bytes().to_vec()), true),
+            None,
+            false,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h1 = tokio::spawn({
+            let srv = Arc::clone(&srv_default);
+            async move {
+                let _ = srv.serve_http(listener).await;
+            }
+        });
+        let (st, _) = raw_call(
+            addr,
+            "POST",
+            "/api/v1/blind/seal",
+            Some(oracle_key),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st, 401);
+        h1.abort();
+
+        // Explicit dev opt-in restores loopback oracle-key control for local testing.
+        let srv_dev = MonarchServer::new_with_all_options(
+            Zeroizing::new(oracle_key.into()),
+            MonarchBlindOracleConfig::default(),
+            HmacReplayVerifier::new(Zeroizing::new(oracle_key.as_bytes().to_vec()), true),
+            None,
+            false,
+            true,
+            false,
+        );
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let h2 = tokio::spawn({
+            let srv = Arc::clone(&srv_dev);
+            async move {
+                let _ = srv.serve_http(listener2).await;
+            }
+        });
+        let (st, _) = raw_call(
+            addr2,
+            "POST",
+            "/api/v1/blind/seal",
+            Some(oracle_key),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st, 200);
+        h2.abort();
+    }
+
+    #[test]
+    fn hmac_nonce_cache_fails_closed_when_saturated_without_evicting_unexpired_nonces() {
+        let mut cache = HmacNonceCache::new();
+        let now = 1_700_000_000i64;
+        for i in 0..MAX_HMAC_NONCE_CACHE_ENTRIES {
+            assert_eq!(
+                cache.check_and_insert(&format!("nonce-{i:08}"), now, now),
+                NonceInsertOutcome::Accepted
+            );
+        }
+        // Cache is full of unexpired nonces: a brand-new nonce MUST fail closed (Saturated).
+        assert_eq!(
+            cache.check_and_insert("nonce-overflow-1", now, now),
+            NonceInsertOutcome::Saturated
+        );
+        // Earliest unexpired nonce MUST still be present and rejected as Replayed (never evicted!).
+        assert_eq!(
+            cache.check_and_insert("nonce-00000000", now, now),
+            NonceInsertOutcome::Replayed
+        );
+        // Once time advances past the skew window, expired nonces prune cleanly and new nonces succeed.
+        let later = now + HTTP_HMAC_MAX_SKEW_SECS + 1;
+        assert_eq!(
+            cache.check_and_insert("nonce-after-expiry", later, later),
+            NonceInsertOutcome::Accepted
+        );
     }
 
     #[tokio::test]
@@ -2137,6 +2348,181 @@ mod tests {
         assert_eq!(
             verifier.preflight_headers(&head),
             Err("expired X-Elektrine-Timestamp")
+        );
+    }
+
+    #[tokio::test]
+    async fn frost_and_p256_signing_endpoints_require_admin_hmac_verifier_and_mandatory_hmac() {
+        let oracle_key = "oracle-signing-test-key";
+        let admin_key = "admin-signing-test-key";
+
+        let run_stream = |srv: Arc<MonarchServer>, peer_kind: ControlPeerKind, req: String| async move {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let h = tokio::spawn(async move {
+                let _ = handle_http_stream(server, peer_kind, srv).await;
+            });
+            client.write_all(req.as_bytes()).await.unwrap();
+            let _ = client.shutdown().await;
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let _ = h.await;
+            String::from_utf8_lossy(&resp)
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap()
+        };
+
+        let signed_post = |path: &str, key: &str, nonce: &str, body: &str| {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .to_string();
+            let sig = compute_http_hmac_sha256_hex(
+                key.as_bytes(),
+                "POST",
+                path,
+                &ts,
+                nonce,
+                body.as_bytes(),
+            );
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {key}\r\n\
+                 X-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+                 X-Elektrine-Signature: {sig}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let unsigned_post = |path: &str, key: &str, body: &str| {
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {key}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+
+        // 1. When admin_hmac_verifier is missing (admin_api_key = None), ALL FROST & P-256
+        //    signing endpoints MUST fail closed (401) even with a signed oracle key.
+        let srv_no_admin = MonarchServer::new_with_options(
+            Zeroizing::new(oracle_key.into()),
+            MonarchBlindOracleConfig::default(),
+            HmacReplayVerifier::new(Zeroizing::new(oracle_key.as_bytes().to_vec()), true),
+            None,
+            false,
+        );
+        for (idx, path) in [
+            "/api/v1/frost/commit",
+            "/api/v1/frost/sign",
+            "/api/v1/p256/sign/r1",
+            "/api/v1/p256/presign/sign",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                run_stream(
+                    Arc::clone(&srv_no_admin),
+                    ControlPeerKind::LoopbackOrUnix,
+                    signed_post(path, oracle_key, &format!("noadmin-nonce-{idx:04}"), "{}"),
+                )
+                .await,
+                401,
+                "expected {path} to fail closed when admin_hmac_verifier is missing"
+            );
+        }
+
+        // 2. When admin_hmac_verifier IS configured, even if global require_hmac = false,
+        //    unsigned requests to FROST and P-256 signing endpoints MUST be rejected (401)
+        //    on both loopback and mesh for both admin_key and oracle_key.
+        let srv_with_admin = MonarchServer::new_with_full_options(
+            Zeroizing::new(oracle_key.into()),
+            MonarchBlindOracleConfig::default(),
+            HmacReplayVerifier::new(Zeroizing::new(oracle_key.as_bytes().to_vec()), false),
+            Some(Zeroizing::new(admin_key.into())),
+            false,
+            true,
+        );
+        assert_eq!(
+            run_stream(
+                Arc::clone(&srv_with_admin),
+                ControlPeerKind::LoopbackOrUnix,
+                unsigned_post("/api/v1/frost/commit", admin_key, r#"{"key_id":"kt_log"}"#),
+            )
+            .await,
+            401
+        );
+        assert_eq!(
+            run_stream(
+                Arc::clone(&srv_with_admin),
+                ControlPeerKind::NetbirdMesh,
+                unsigned_post("/api/v1/frost/commit", admin_key, r#"{"key_id":"kt_log"}"#),
+            )
+            .await,
+            401
+        );
+        assert_eq!(
+            run_stream(
+                Arc::clone(&srv_with_admin),
+                ControlPeerKind::LoopbackOrUnix,
+                unsigned_post(
+                    "/api/v1/p256/sign/r1",
+                    oracle_key,
+                    r#"{"key_id":"tls_p256"}"#
+                ),
+            )
+            .await,
+            401
+        );
+        // Remote IP using admin_key on signing path is rejected (401).
+        assert_eq!(
+            run_stream(
+                Arc::clone(&srv_with_admin),
+                ControlPeerKind::Remote,
+                signed_post(
+                    "/api/v1/frost/commit",
+                    admin_key,
+                    "remote-admin-nonce-0001",
+                    r#"{"key_id":"kt_log"}"#,
+                ),
+            )
+            .await,
+            401
+        );
+        // Properly HMAC-signed admin request over mesh passes auth (404 key not unsealed, not 401).
+        assert_eq!(
+            run_stream(
+                Arc::clone(&srv_with_admin),
+                ControlPeerKind::NetbirdMesh,
+                signed_post(
+                    "/api/v1/frost/commit",
+                    admin_key,
+                    "mesh-admin-sign-0001",
+                    r#"{"key_id":"kt_log"}"#,
+                ),
+            )
+            .await,
+            404
+        );
+        // Properly HMAC-signed oracle request passes auth (404 key not unsealed, not 401).
+        assert_eq!(
+            run_stream(
+                srv_with_admin,
+                ControlPeerKind::LoopbackOrUnix,
+                signed_post(
+                    "/api/v1/frost/commit",
+                    oracle_key,
+                    "oracle-sign-0001",
+                    r#"{"key_id":"kt_log"}"#,
+                ),
+            )
+            .await,
+            404
         );
     }
 }

@@ -662,7 +662,7 @@ fn atomine_edge_gate_exempts_api_federation_and_health_endpoints() {
     assert!(is_atomine_exempt("/oauth/token", &[]));
     assert!(is_atomine_exempt("/assets/app.js", &[]));
     assert!(is_atomine_exempt("/wasm/elektrine_wasm.js", &[]));
-    assert!(is_atomine_exempt("/wasm/enclave_worker.js", &[]));
+    assert!(is_atomine_exempt("/wasm/crypto_worker.js", &[]));
     assert!(is_atomine_exempt("/wasm/elektrine_wasm_bg.wasm", &[]));
     assert!(is_atomine_exempt("/sw.js", &[]));
     assert!(is_atomine_exempt("/fonts/Geist-latin.woff2", &[]));
@@ -711,15 +711,23 @@ fn atomine_edge_gate_exempts_api_federation_and_health_endpoints() {
         "/app",
         &[("Accept".to_string(), "application/json".to_string())]
     ));
-    // Pure ActivityPub Accept on platform origins is exempt for federation
-    // (covered in depth by activitypub_accept_and_signal_preview_bypass_atomine_gate),
-    // while browser Accept headers containing text/html or */* are never exempt.
+    // Pure ActivityPub Accept on platform origins is exempt ONLY on explicit
+    // ActivityPub endpoints (actor/object/outbox/inbox/webfinger/nodeinfo),
+    // never on arbitrary paths or when browser text/html or */* is present.
     assert!(is_atomine_exempt(
-        "/alice",
+        "/@alice",
         &[("Accept".to_string(), "application/activity+json".to_string())]
     ));
     assert!(!is_atomine_exempt(
         "/alice",
+        &[("Accept".to_string(), "application/activity+json".to_string())]
+    ));
+    assert!(!is_atomine_exempt(
+        "/login",
+        &[("Accept".to_string(), "application/activity+json".to_string())]
+    ));
+    assert!(!is_atomine_exempt(
+        "/@alice",
         &[(
             "Accept".to_string(),
             "text/html,application/activity+json,*/*".to_string()
@@ -1250,7 +1258,7 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
         },
         &root,
         &scope,
-        &hash_message(b"GET /app#1"),
+        &hash_message(b"GET /app/1"),
     )
     .unwrap();
     let env1 = AttestedRlnEnvelope {
@@ -1258,7 +1266,7 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
         root_bundle: root_bundle.clone(),
         epoch: epoch.clone(),
         slot: 0,
-        message: "GET /app#1".to_string(),
+        message: "GET /app/1".to_string(),
     };
     let rln_hdr1 = format!(
         "AttestedRLN token=\"{}\"",
@@ -1273,7 +1281,7 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
         },
         &root,
         &scope,
-        &hash_message(b"GET /app#2"),
+        &hash_message(b"GET /app/2"),
     )
     .unwrap();
     let env2 = AttestedRlnEnvelope {
@@ -1281,7 +1289,7 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
         root_bundle,
         epoch,
         slot: 0,
-        message: "GET /app#2".to_string(),
+        message: "GET /app/2".to_string(),
     };
     let rln_hdr2 = format!(
         "AttestedRLN token=\"{}\"",
@@ -1367,10 +1375,22 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
     assert!(!pp_replay_resp.contains("ORIGIN_SECRET"));
     assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
 
-    // 4. Valid Attested RLN proof passes straight through to origin, and same-slot double-spend triggers Shamir slash (403).
+    // 4. Valid Attested RLN proof rejects mismatched request path/method, passes on exact
+    //    "{METHOD} {path}", and same-slot double-spend on a second path triggers Shamir slash (403).
+    let mut c_rln_wrong = TcpStream::connect(edge_addr).await.unwrap();
+    let rln_req_wrong = format!(
+        "GET /app/wrong HTTP/1.1\r\nHost: gated.example\r\nAuthorization: {rln_hdr1}\r\nConnection: close\r\n\r\n"
+    );
+    c_rln_wrong.write_all(rln_req_wrong.as_bytes()).await.unwrap();
+    let rln_resp_wrong =
+        String::from_utf8_lossy(&read_raw_http_response(&mut c_rln_wrong).await).into_owned();
+    assert!(rln_resp_wrong.starts_with("HTTP/1.1 403 "), "resp={rln_resp_wrong}");
+    assert!(rln_resp_wrong.contains("request_binding_mismatch"), "resp={rln_resp_wrong}");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
     let mut c_rln1 = TcpStream::connect(edge_addr).await.unwrap();
     let rln_req1 = format!(
-        "GET /app HTTP/1.1\r\nHost: gated.example\r\nAuthorization: {rln_hdr1}\r\nConnection: close\r\n\r\n"
+        "GET /app/1 HTTP/1.1\r\nHost: gated.example\r\nAuthorization: {rln_hdr1}\r\nConnection: close\r\n\r\n"
     );
     c_rln1.write_all(rln_req1.as_bytes()).await.unwrap();
     let rln_resp1 =
@@ -1380,7 +1400,7 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
 
     let mut c_rln2 = TcpStream::connect(edge_addr).await.unwrap();
     let rln_req2 = format!(
-        "GET /app HTTP/1.1\r\nHost: gated.example\r\nAuthorization: {rln_hdr2}\r\nConnection: close\r\n\r\n"
+        "GET /app/2 HTTP/1.1\r\nHost: gated.example\r\nAuthorization: {rln_hdr2}\r\nConnection: close\r\n\r\n"
     );
     c_rln2.write_all(rln_req2.as_bytes()).await.unwrap();
     let rln_resp2 =
@@ -1478,6 +1498,7 @@ async fn ohttp_rejects_unknown_authority_and_enforces_rate_limiter() {
         Arc::new(EdgeMetrics::default()),
         Some(format!("http://127.0.0.1:{origin_port}")),
     )
+    .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)))
     .with_endpoint_rate_limits(10, 2);
 
     let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1856,7 +1877,14 @@ async fn h9_ohttp_scrubs_headers_blocks_blind_l4_and_enforces_atomine_gate() {
             let (enc, ctx) =
                 encapsulate_request_deterministic(&identity.ohttp_key_config, &sk, &raw)
                     .unwrap();
-            let (status, _, body) = handle_ohttp_request(&state, "src-tok", &enc).await;
+            let (status, _, body) = handle_ohttp_request(
+                &state,
+                IpAddr::from([127, 0, 0, 1]),
+                &[],
+                "src-tok",
+                &enc,
+            )
+            .await;
             assert_eq!(status, 200);
             let dec = decapsulate_response(&ctx, &body).unwrap();
             decode_bhttp_response(&dec).unwrap()
@@ -2065,20 +2093,68 @@ fn authenticated_origin_pull_signs_header_and_strips_spoofed_client_header() {
 
 #[test]
 fn split_edge_headers_are_always_stripped_and_signed() {
-    let split_auth = sign_split_edge_auth_header(
+    let body_hash = crate::attest::sha256_hex(b"{\"share\":1}");
+    let split_auth = sign_split_edge_auth_header_with_nonce(
         "customer-origin-secret",
         "ca-edge-01",
         "POST",
         "edge1.customer.test",
         "/api/split-xor/v1/exchange",
+        &body_hash,
         1_700_000_000,
+        "0123456789abcdef0123456789abcdef",
+    )
+    .expect("v2 split auth");
+    assert!(split_auth.starts_with("v2=1700000000.0123456789abcdef0123456789abcdef."));
+    assert_eq!(
+        split_auth.len(),
+        "v2=1700000000.0123456789abcdef0123456789abcdef.".len() + 64
     );
-    assert!(split_auth.starts_with("v1=1700000000."));
-    assert_eq!(split_auth.len(), "v1=1700000000.".len() + 64);
+
+    // Pre-derived edgek2:<hex> key produces the exact same signature as master HKDF for ca-edge-01,
+    // and cannot forge nl-edge-01.
+    let derived_ca = derive_split_edge_key("customer-origin-secret", "ca-edge-01").unwrap();
+    let edgek2_ca = format!("edgek2:{}", data_encoding::HEXLOWER.encode(&*derived_ca));
+    let split_auth_prekey = sign_split_edge_auth_header_with_nonce(
+        &edgek2_ca,
+        "ca-edge-01",
+        "POST",
+        "edge1.customer.test",
+        "/api/split-xor/v1/exchange",
+        &body_hash,
+        1_700_000_000,
+        "0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    assert_eq!(split_auth, split_auth_prekey);
+
+    let forged_nl = sign_split_edge_auth_header_with_nonce(
+        &edgek2_ca,
+        "nl-edge-01",
+        "POST",
+        "edge1.customer.test",
+        "/api/split-xor/v1/exchange",
+        &body_hash,
+        1_700_000_000,
+        "0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    let expected_nl = sign_split_edge_auth_header_with_nonce(
+        "customer-origin-secret",
+        "nl-edge-01",
+        "POST",
+        "edge1.customer.test",
+        "/api/split-xor/v1/exchange",
+        &body_hash,
+        1_700_000_000,
+        "0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    assert_ne!(forged_nl, expected_nl);
 
     let headers = vec![
         ("X-Elektrine-Split-Edge".to_string(), "spoofed-edge".to_string()),
-        ("X-Elektrine-Split-Edge-Auth".to_string(), "v1=1.forged".to_string()),
+        ("X-Elektrine-Split-Edge-Auth".to_string(), "v2=1.0000000000000000.forged".to_string()),
         ("Accept".to_string(), "application/json".to_string()),
     ];
     let rewrites = vec![
@@ -2102,6 +2178,104 @@ fn split_edge_headers_are_always_stripped_and_signed() {
     assert!(!head.contains("forged"));
     assert!(head.contains("x-elektrine-split-edge: ca-edge-01\r\n"));
     assert!(head.contains(&format!("x-elektrine-split-edge-auth: {split_auth}\r\n")));
+}
+
+#[tokio::test]
+async fn platform_origin_signs_split_xor_exchange_with_v2_body_bound_auth() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel::<(Vec<(String, String)>, Vec<u8>)>();
+    tokio::spawn(async move {
+        let Ok((mut sock, _)) = upstream.accept().await else {
+            return;
+        };
+        let Ok((head, leftover)) =
+            read_http_head(&mut sock, MAX_HTTP_HEAD_BYTES, CLIENT_HEAD_TIMEOUT).await
+        else {
+            return;
+        };
+        let body = read_bounded_body(&mut sock, &head.headers, leftover, 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let _ = tx.send((head.headers, body));
+        let _ = write_http_response(&mut sock, 200, "application/octet-stream", b"ok").await;
+    });
+
+    let master_secret = "platform-split-master-secret-9999";
+    let derived = derive_split_edge_key(master_secret, "ca-edge-01").unwrap();
+    let prekey = format!("edgek2:{}", data_encoding::HEXLOWER.encode(&*derived));
+
+    let bundle = crate::config_sync::ConfigBundle {
+        site_id: 1,
+        exp: "2099-01-01T00:00:00Z".to_string(),
+        etag: "sha256-split-test".to_string(),
+        edge_ips: crate::config_sync::EdgeIps::default(),
+        atomine_secret_hex: None,
+        privacy_pass_keys: Vec::new(),
+        attested_rln_keys: Vec::new(),
+        wasm_integrity_json: None,
+        ohttp_relays: Vec::new(),
+        rules: Vec::new(),
+        origins: vec![OriginEntry {
+            host: "elektrine.com".to_string(),
+            origin_type: "platform".to_string(),
+            atomine_gate: false,
+            origin_auth_secret: Some(prekey),
+            ..OriginEntry::default()
+        }],
+    };
+    let table = OriginTable::from_bundle(&bundle);
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("ca-edge-01", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://127.0.0.1:{upstream_port}")),
+    )
+    .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(18)))
+    .with_allow_private_origins_for_test(true);
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    let share_payload = b"opaque-xor-share-payload-bytes-1234";
+    let mut client = TcpStream::connect(edge_addr).await.unwrap();
+    let req = format!(
+        "POST /api/split-xor/v1/exchange HTTP/1.1\r\nHost: elektrine.com\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        share_payload.len()
+    );
+    client.write_all(req.as_bytes()).await.unwrap();
+    client.write_all(share_payload).await.unwrap();
+    let raw_resp = read_raw_http_response(&mut client).await;
+    let parsed_resp = parse_http_response(&raw_resp).unwrap();
+    assert_eq!(parsed_resp.status, 200);
+
+    let (rx_headers, rx_body) = rx.await.unwrap();
+    assert_eq!(rx_body, share_payload);
+    let edge_hdr = first_header(&rx_headers, EDGE_SPLIT_TAG_HEADER).expect("split edge tag");
+    assert_eq!(edge_hdr, "ca-edge-01");
+    let auth_hdr = first_header(&rx_headers, EDGE_SPLIT_TAG_AUTH_HEADER).expect("split edge auth");
+    let rest = auth_hdr.strip_prefix("v2=").expect("v2 prefix");
+    let parts: Vec<&str> = rest.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    let ts: u64 = parts[0].parse().unwrap();
+    let nonce = parts[1];
+    assert_eq!(nonce.len(), 32);
+
+    let expected = sign_split_edge_auth_header_with_nonce(
+        master_secret,
+        "ca-edge-01",
+        "POST",
+        "elektrine.com",
+        "/api/split-xor/v1/exchange",
+        &crate::attest::sha256_hex(share_payload),
+        ts,
+        nonce,
+    )
+    .unwrap();
+    assert_eq!(auth_hdr, expected);
 }
 
 #[tokio::test]
@@ -2562,7 +2736,7 @@ async fn atomine_edge_gate_serves_head_only_link_previews_and_blocks_body_scrapi
 }
 
 #[test]
-fn activitypub_accept_and_signal_preview_bypass_atomine_gate() {
+fn activitypub_accept_exempts_only_activitypub_endpoints_not_arbitrary_paths() {
     let ap_headers = vec![
         ("accept".to_string(), "application/activity+json".to_string()),
         (
@@ -2570,16 +2744,82 @@ fn activitypub_accept_and_signal_preview_bypass_atomine_gate() {
             "http.rb/5.2.0 (Mastodon/4.3.0; +https://mastodon.social/)".to_string(),
         ),
     ];
-    assert!(is_atomine_exempt("/maxfield", &ap_headers));
+    let ld_headers = vec![(
+        "accept".to_string(),
+        "application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"".to_string(),
+    )];
+
+    // Explicit ActivityPub actor/object/outbox/inbox/webfinger/nodeinfo endpoints ARE exempt.
+    let explicit_platform = OriginEntry {
+        origin_type: "platform".to_string(),
+        atomine_exempt_paths: vec!["/health".to_string()],
+        ..OriginEntry::default()
+    };
+    for ap_path in [
+        "/users/maxfield",
+        "/users/maxfield/outbox",
+        "/users/maxfield/inbox",
+        "/users/maxfield/statuses/42",
+        "/actors/relay",
+        "/objects/abc",
+        "/activities/abc",
+        "/contexts/abc",
+        "/inbox",
+        "/outbox",
+        "/relay",
+        "/nodeinfo/2.0",
+        "/.well-known/webfinger",
+        "/@maxfield",
+    ] {
+        assert!(
+            is_atomine_exempt_for_origin(&explicit_platform, "GET", ap_path, &ap_headers, false),
+            "AP path {ap_path} with application/activity+json must be exempt"
+        );
+        assert!(
+            is_atomine_exempt_for_origin(&explicit_platform, "HEAD", ap_path, &ld_headers, false),
+            "AP path {ap_path} with application/ld+json must be exempt"
+        );
+    }
+
+    // Arbitrary GET/HEAD paths MUST NOT bypass Atomine Gate via spoofed ActivityPub Accept!
+    for non_ap_path in [
+        "/",
+        "/maxfield",
+        "/login",
+        "/register",
+        "/search",
+        "/mail",
+        "/timeline",
+        "/settings",
+        "/admin",
+        "/users/../admin",
+        "/@alice/../admin",
+    ] {
+        assert!(
+            !is_atomine_exempt_for_origin(&explicit_platform, "GET", non_ap_path, &ap_headers, false),
+            "non-AP path {non_ap_path} must NOT bypass Atomine via Accept: application/activity+json"
+        );
+        assert!(
+            !is_atomine_exempt_for_origin(&explicit_platform, "GET", non_ap_path, &ld_headers, false),
+            "non-AP path {non_ap_path} must NOT bypass Atomine via Accept: application/ld+json"
+        );
+    }
+
     assert!(is_atomine_exempt("/health", &[]));
     assert!(is_atomine_exempt("/health/platform", &[]));
 
-    // Browser Accept headers containing text/html or */* must NOT bypass the gate.
+    // Browser Accept headers containing text/html or */* must NOT bypass the gate even on AP paths.
     let browser_headers = vec![(
         "accept".to_string(),
         "text/html,application/activity+json,*/*;q=0.8".to_string(),
     )];
-    assert!(!is_atomine_exempt("/maxfield", &browser_headers));
+    assert!(!is_atomine_exempt_for_origin(
+        &explicit_platform,
+        "GET",
+        "/users/maxfield",
+        &browser_headers,
+        false
+    ));
 
     // Customer origins never inherit platform ActivityPub Accept exemptions.
     let customer = OriginEntry {
@@ -2589,7 +2829,7 @@ fn activitypub_accept_and_signal_preview_bypass_atomine_gate() {
     assert!(!is_atomine_exempt_for_origin(
         &customer,
         "GET",
-        "/maxfield",
+        "/users/maxfield",
         &ap_headers,
         false
     ));
@@ -2604,7 +2844,7 @@ fn activitypub_accept_and_signal_preview_bypass_atomine_gate() {
 }
 
 #[tokio::test]
-async fn atomine_edge_gate_allows_seo_crawlers_full_html_and_blocks_ai_or_credentialed_bots() {
+async fn atomine_edge_gate_blocks_spoofed_crawler_ua_and_allows_only_verified_crawler_cidrs() {
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_addr = origin_listener.local_addr().unwrap();
 
@@ -2624,6 +2864,52 @@ async fn atomine_edge_gate_allows_seo_crawlers_full_html_and_blocks_ai_or_creden
         }
     });
 
+    // Part A: With default empty verified_crawler_cidrs, spoofed Googlebot/Bingbot UAs MUST be challenged!
+    let mut table_unverified = OriginTable::default();
+    table_unverified.insert_for_test(OriginEntry {
+        host: "elektrine.test".to_string(),
+        origin_type: "platform".to_string(),
+        atomine_gate: true,
+        ..OriginEntry::default()
+    });
+    let state_unverified = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-seo-unverified", 1, None)),
+        Arc::new(RwLock::new(table_unverified)),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://{origin_addr}")),
+    )
+    .with_allow_private_origins_for_test(true);
+
+    let unverified_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unverified_addr = unverified_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(unverified_listener, state_unverified).await;
+    });
+
+    for ua in [
+        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+        "DuckDuckBot/1.1; (+http://duckduckgo.com/duckduckbot.html)",
+    ] {
+        let mut c = TcpStream::connect(unverified_addr).await.unwrap();
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: {ua}\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let raw = String::from_utf8_lossy(&read_raw_http_response(&mut c).await).into_owned();
+        assert!(
+            raw.contains("name=\"challenge\""),
+            "unverified IP spoofing ua={ua} MUST be challenged: {raw}"
+        );
+        assert!(
+            !raw.contains("FULL_SEO_BODY"),
+            "unverified IP spoofing ua={ua} must never receive origin body"
+        );
+    }
+
+    // Part B: With verified_crawler_cidrs explicitly containing peer IP (127.0.0.1/32),
+    // recognized search crawlers pass, while proxied external loopback requests, AI bots,
+    // and credentialed requests remain challenged.
     let mut table = OriginTable::default();
     table.insert_for_test(OriginEntry {
         host: "elektrine.test".to_string(),
@@ -2637,7 +2923,8 @@ async fn atomine_edge_gate_allows_seo_crawlers_full_html_and_blocks_ai_or_creden
         Arc::new(EdgeMetrics::default()),
         Some(format!("http://{origin_addr}")),
     )
-    .with_allow_private_origins_for_test(true);
+    .with_allow_private_origins_for_test(true)
+    .with_verified_crawler_cidrs(IpCidr::parse_list("127.0.0.1/32"));
 
     let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let edge_addr = edge_listener.local_addr().unwrap();
@@ -2645,7 +2932,7 @@ async fn atomine_edge_gate_allows_seo_crawlers_full_html_and_blocks_ai_or_creden
         let _ = serve(edge_listener, state).await;
     });
 
-    // 1) Googlebot, Google-InspectionTool, Bingbot, DuckDuckBot, and Applebot get full HTML.
+    // 1) Verified-CIDR Googlebot, Bingbot, DuckDuckBot, and Applebot get full HTML.
     for ua in [
         "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
         "Mozilla/5.0 (compatible; Google-InspectionTool/1.0;)",
@@ -2663,6 +2950,15 @@ async fn atomine_edge_gate_allows_seo_crawlers_full_html_and_blocks_ai_or_creden
         assert!(raw.contains("FULL_SEO_BODY"), "ua={ua} must get full body: {raw}");
         assert!(!raw.contains("name=\"challenge\""), "ua={ua} must not be challenged");
     }
+
+    // 1b) Proxied external request over loopback (X-Forwarded-Proto: https) stays challenged even if 127.0.0.1 is listed.
+    let mut c_proxied = TcpStream::connect(edge_addr).await.unwrap();
+    c_proxied
+        .write_all(b"GET / HTTP/1.1\r\nHost: elektrine.test\r\nUser-Agent: Googlebot/2.1\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let proxied_raw = String::from_utf8_lossy(&read_raw_http_response(&mut c_proxied).await).into_owned();
+    assert!(proxied_raw.contains("name=\"challenge\""), "proxied external request must be challenged");
 
     // 2) AI training/scraping bots (including Applebot-Extended and Google-Extended) stay challenged.
     for ua in [
@@ -2769,6 +3065,171 @@ async fn adaptive_under_attack_keeps_static_origin_fast_then_auto_engages_pow_on
         r2.contains("name=\"challenge\""),
         "spike must auto-engage Atomine PoW: {r2}"
     );
+}
+
+#[tokio::test]
+async fn ohttp_default_upstream_enforces_waf_rules_atomine_and_unfurl_auth() {
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = origin_hits.clone();
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = origin_listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_head(&mut sock, 65536, Duration::from_secs(5)).await;
+            let _ = write_http_response(&mut sock, 200, "text/plain", b"UPSTREAM_OK").await;
+        }
+    });
+
+    let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-ohttp-sec", 7, None));
+    let state = EdgeProxyState::new(
+        identity.clone(),
+        Arc::new(RwLock::new(OriginTable::default())),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://127.0.0.1:{origin_port}")),
+    )
+    .with_site_token(Some(Zeroizing::new("ess_ohttp_unfurl_tok".to_string())))
+    .with_atomine_gate(true, Arc::new(AtomineEdgeGate::generate(4)))
+    .with_unfurl_config(UnfurlConfig::default().with_jitter_range_ms(0, 0));
+
+    let send_ohttp = |peer_ip: IpAddr, outer_hdrs: Vec<(String, String)>, req: BhttpRequest, seed: u8| {
+        let id = identity.clone();
+        let st = state.clone();
+        async move {
+            let raw = encode_bhttp_request(&req).unwrap();
+            let (enc, ctx) =
+                encapsulate_request_deterministic(&id.ohttp_key_config, &[seed; 32], &raw).unwrap();
+            let (status, _, body) =
+                handle_ohttp_request(&st, peer_ip, &outer_hdrs, "src-ohttp", &enc).await;
+            assert_eq!(status, 200);
+            let dec = decapsulate_response(&ctx, &body).unwrap();
+            decode_bhttp_response(&dec).unwrap()
+        }
+    };
+
+    // 1. Default-upstream OHTTP request MUST be blocked by Atomine Gate (no bypass!).
+    let r_gated = send_ohttp(
+        IpAddr::from([198, 51, 100, 10]),
+        vec![],
+        BhttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            authority: format!("127.0.0.1:{origin_port}"),
+            path: "/private-page".into(),
+            headers: vec![],
+            body: vec![],
+        },
+        0x11,
+    )
+    .await;
+    assert_eq!(r_gated.status, 403);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Default-upstream OHTTP double-encoded traversal MUST be blocked by baseline WAF (even on exempt path).
+    let r_waf = send_ohttp(
+        IpAddr::from([198, 51, 100, 10]),
+        vec![],
+        BhttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            authority: format!("127.0.0.1:{origin_port}"),
+            path: "/.well-known/%252e%252e%252fsecret".into(),
+            headers: vec![],
+            body: vec![],
+        },
+        0x22,
+    )
+    .await;
+    assert_eq!(r_waf.status, 403);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    // 3. OHTTP-encapsulated POST /_edge/unfurl from external peer without bearer token MUST return 403 unfurl_forbidden!
+    let r_unfurl_unauth = send_ohttp(
+        IpAddr::from([198, 51, 100, 10]),
+        vec![],
+        BhttpRequest {
+            method: "POST".into(),
+            scheme: "https".into(),
+            authority: "elektrine.com".into(),
+            path: "/_edge/unfurl".into(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: br#"{"url":"http://169.254.169.254/"}"#.to_vec(),
+        },
+        0x33,
+    )
+    .await;
+    assert_eq!(r_unfurl_unauth.status, 403);
+    assert!(String::from_utf8_lossy(&r_unfurl_unauth.body).contains("unfurl_forbidden"));
+
+    // 4. OHTTP-encapsulated POST /_edge/unfurl proxied externally over loopback (X-Forwarded-Proto: https) also blocked.
+    let r_unfurl_proxied = send_ohttp(
+        IpAddr::from([127, 0, 0, 1]),
+        vec![("x-forwarded-proto".into(), "https".into())],
+        BhttpRequest {
+            method: "POST".into(),
+            scheme: "https".into(),
+            authority: "elektrine.com".into(),
+            path: "/_edge/unfurl".into(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: br#"{"url":"http://169.254.169.254/"}"#.to_vec(),
+        },
+        0x44,
+    )
+    .await;
+    assert_eq!(r_unfurl_proxied.status, 403);
+    assert!(String::from_utf8_lossy(&r_unfurl_proxied.body).contains("unfurl_forbidden"));
+
+    // 5. With valid site bearer token, /_edge/unfurl passes auth and reaches SSRF check (forbidden_ip, not unfurl_forbidden).
+    let r_unfurl_authed = send_ohttp(
+        IpAddr::from([198, 51, 100, 10]),
+        vec![],
+        BhttpRequest {
+            method: "POST".into(),
+            scheme: "https".into(),
+            authority: "elektrine.com".into(),
+            path: "/_edge/unfurl".into(),
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("authorization".into(), "Bearer ess_ohttp_unfurl_tok".into()),
+            ],
+            body: br#"{"url":"http://169.254.169.254/"}"#.to_vec(),
+        },
+        0x55,
+    )
+    .await;
+    assert_eq!(r_unfurl_authed.status, 403);
+    assert!(String::from_utf8_lossy(&r_unfurl_authed.body).contains("forbidden_ip"));
+}
+
+#[tokio::test]
+async fn status_never_reports_ech_present_when_threshold_tls_is_active() {
+    let identity = Arc::new(EdgeRuntimeIdentity::generate(
+        "edge-ttls-ech",
+        1,
+        Some("FAKE_ECH_B64".to_string()),
+    ));
+    let state = EdgeProxyState::new(
+        identity,
+        Arc::new(RwLock::new(OriginTable::default())),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_threshold_tls_active(true);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(listener, state).await;
+    });
+
+    let mut c = TcpStream::connect(addr).await.unwrap();
+    c.write_all(b"GET /status HTTP/1.1\r\nHost: edge\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let parsed = parse_http_response(&read_raw_http_response(&mut c).await).unwrap();
+    assert_eq!(parsed.status, 200);
+    let json: serde_json::Value = serde_json::from_slice(&parsed.body).unwrap();
+    assert_eq!(json["ech_present"], false);
 }
 
 #[tokio::test]

@@ -147,7 +147,10 @@ mod tests {
     use std::sync::Arc;
 
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, ServerConfig, ServerConnection, SignatureScheme};
+    use rustls::{
+        ClientConfig, ClientConnection, DigitallySignedStruct, ServerConfig, ServerConnection,
+        SignatureScheme,
+    };
     use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
     use super::*;
@@ -238,9 +241,7 @@ mod tests {
         assert_eq!(active.hybrid_component().unwrap().0, NamedGroup::X25519);
         assert_eq!(active.hybrid_component().unwrap().1.len(), 32);
 
-        let completed = X25519MLKEM768
-            .start_and_complete(active.pub_key())
-            .unwrap();
+        let completed = X25519MLKEM768.start_and_complete(active.pub_key()).unwrap();
         assert_eq!(completed.group, NamedGroup::X25519MLKEM768);
         assert_eq!(completed.pub_key.len(), 1120);
         assert_eq!(completed.secret.secret_bytes().len(), 64);
@@ -300,9 +301,11 @@ mod tests {
         );
 
         // 1. PQ client <-> PQ server negotiates X25519MLKEM768
-        let mut c1 =
-            ClientConnection::new(Arc::clone(&pq_client_cfg), ServerName::try_from("mx.elektrine.com").unwrap())
-                .unwrap();
+        let mut c1 = ClientConnection::new(
+            Arc::clone(&pq_client_cfg),
+            ServerName::try_from("mx.elektrine.com").unwrap(),
+        )
+        .unwrap();
         let mut s1 = ServerConnection::new(Arc::clone(&pq_server_cfg)).unwrap();
         drive_handshake(&mut c1, &mut s1);
         assert_eq!(
@@ -328,9 +331,11 @@ mod tests {
         );
 
         // 3. PQ client <-> classical server uses hybrid_component fallback to X25519
-        let mut c3 =
-            ClientConnection::new(pq_client_cfg, ServerName::try_from("mx.elektrine.com").unwrap())
-                .unwrap();
+        let mut c3 = ClientConnection::new(
+            pq_client_cfg,
+            ServerName::try_from("mx.elektrine.com").unwrap(),
+        )
+        .unwrap();
         let mut s3 = ServerConnection::new(classical_server_cfg).unwrap();
         drive_handshake(&mut c3, &mut s3);
         assert_eq!(

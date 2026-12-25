@@ -1888,9 +1888,7 @@ async fn standard_inbound_webhook_includes_verified_receive_receipt_when_attesta
 
 #[tokio::test]
 async fn edge_sealed_webhook_with_delivery_token_omits_plaintext_rcpt_and_buckets_sealed_at() {
-    use crate::attestation::{
-        AttestationIdentity, build_seal_receipt_canonical_payload,
-    };
+    use crate::attestation::{AttestationIdentity, build_seal_receipt_canonical_payload};
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     use elektrine_core::MasterVaultKey;
     use std::collections::BTreeMap;
@@ -2066,12 +2064,20 @@ async fn edge_sealed_webhook_with_delivery_token_omits_plaintext_rcpt_and_bucket
     let post = &posts[0];
     assert_eq!(post["mta_edge_sealed"], true);
     assert_eq!(post["delivery_token"], "blinded-tok-xyz");
-    assert!(post.get("rcpt_to").is_none(), "rcpt_to must be omitted when delivery_token is present");
+    assert!(
+        post.get("rcpt_to").is_none(),
+        "rcpt_to must be omitted when delivery_token is present"
+    );
     assert_eq!(post["to"], "Encrypted recipients");
 
-    let receipt = post.get("seal_receipt").expect("seal_receipt must be present");
+    let receipt = post
+        .get("seal_receipt")
+        .expect("seal_receipt must be present");
     let sealed_at = receipt["sealed_at"].as_str().unwrap();
-    assert!(sealed_at.ends_with("T00:00:00Z"), "Monarch 86400s bucket must floor sealed_at to UTC midnight: {sealed_at}");
+    assert!(
+        sealed_at.ends_with("T00:00:00Z"),
+        "Monarch 86400s bucket must floor sealed_at to UTC midnight: {sealed_at}"
+    );
     let pub_bytes = BASE64
         .decode(receipt["public_key"].as_str().unwrap().as_bytes())
         .unwrap();
@@ -2158,7 +2164,10 @@ fn verify_edge_seal_kt_witness_cosignatures_enforces_origin_timestamp_and_key_id
             raw.extend_from_slice(&sig);
             raw
         };
-        let note = format!("{body}\n\u{2014} {witness_name} {}\n", BASE64.encode(&raw_sig));
+        let note = format!(
+            "{body}\n\u{2014} {witness_name} {}\n",
+            BASE64.encode(&raw_sig)
+        );
         EdgeSealConfig::HybridPqV4 {
             epoch: KeyEpoch::new(1).unwrap(),
             x25519_pub: [0x11u8; X25519_KEY_LEN],
@@ -2187,7 +2196,12 @@ fn verify_edge_seal_kt_witness_cosignatures_enforces_origin_timestamp_and_key_id
     .expect("valid witness cosignature must pass");
 
     // 2. Wrong C2SP checkpoint origin (cross-log replay) must fail.
-    let wrong_origin_seal = make_seal("staging.elektrine.com/kt/v1", now_secs - 30, valid_kid, true);
+    let wrong_origin_seal = make_seal(
+        "staging.elektrine.com/kt/v1",
+        now_secs - 30,
+        valid_kid,
+        true,
+    );
     assert!(
         verify_edge_seal_kt_witness_cosignatures(
             &wrong_origin_seal,
@@ -2200,7 +2214,12 @@ fn verify_edge_seal_kt_witness_cosignatures_enforces_origin_timestamp_and_key_id
     );
 
     // 3. Stale timestamp beyond max_past_age_ms must fail.
-    let stale_seal = make_seal(DEFAULT_KT_CHECKPOINT_ORIGIN, now_secs - 7_200, valid_kid, true);
+    let stale_seal = make_seal(
+        DEFAULT_KT_CHECKPOINT_ORIGIN,
+        now_secs - 7_200,
+        valid_kid,
+        true,
+    );
     assert!(
         verify_edge_seal_kt_witness_cosignatures(
             &stale_seal,
@@ -2213,7 +2232,12 @@ fn verify_edge_seal_kt_witness_cosignatures_enforces_origin_timestamp_and_key_id
     );
 
     // 4. Future timestamp beyond max_future_skew_ms must fail.
-    let future_seal = make_seal(DEFAULT_KT_CHECKPOINT_ORIGIN, now_secs + 600, valid_kid, true);
+    let future_seal = make_seal(
+        DEFAULT_KT_CHECKPOINT_ORIGIN,
+        now_secs + 600,
+        valid_kid,
+        true,
+    );
     assert!(
         verify_edge_seal_kt_witness_cosignatures(
             &future_seal,
@@ -2239,7 +2263,12 @@ fn verify_edge_seal_kt_witness_cosignatures_enforces_origin_timestamp_and_key_id
     );
 
     // 6. Mismatched 4-byte C2SP key hash prefix must fail.
-    let bad_kid_seal = make_seal(DEFAULT_KT_CHECKPOINT_ORIGIN, now_secs - 10, [0, 0, 0, 0], true);
+    let bad_kid_seal = make_seal(
+        DEFAULT_KT_CHECKPOINT_ORIGIN,
+        now_secs - 10,
+        [0, 0, 0, 0],
+        true,
+    );
     assert!(
         verify_edge_seal_kt_witness_cosignatures(
             &bad_kid_seal,

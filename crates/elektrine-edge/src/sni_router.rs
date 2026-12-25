@@ -638,6 +638,86 @@ fn parse_origin_host_port(url: &str) -> Option<(String, u16)> {
     }
 }
 
+const MAX_CLIENT_HELLO_RECORDS: usize = 32;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClientHelloScan {
+    NotTls,
+    NeedMore,
+    Complete(Vec<u8>),
+    Malformed,
+}
+
+/// Walks one or more consecutive TLS Handshake (0x16) records and reassembles
+/// a fragmented ClientHello message up to `MAX_CLIENT_HELLO_BUF` bytes and
+/// `MAX_CLIENT_HELLO_RECORDS` records.
+fn reassemble_client_hello_handshake(buf: &[u8]) -> ClientHelloScan {
+    if buf.is_empty() {
+        return ClientHelloScan::NeedMore;
+    }
+    if buf[0] != 0x16 {
+        return ClientHelloScan::NotTls;
+    }
+
+    let mut off = 0usize;
+    let mut record_count = 0usize;
+    let mut hs_bytes: Vec<u8> = Vec::new();
+    let mut expected_hs_total: Option<usize> = None;
+
+    while off < buf.len() {
+        if buf.len() - off < 5 {
+            return ClientHelloScan::NeedMore;
+        }
+        let content_type = buf[off];
+        if content_type != 0x16 {
+            return ClientHelloScan::Malformed;
+        }
+        let rec_len = u16::from_be_bytes([buf[off + 3], buf[off + 4]]) as usize;
+        if rec_len == 0 || rec_len > MAX_CLIENT_HELLO_BUF {
+            return ClientHelloScan::Malformed;
+        }
+        record_count += 1;
+        if record_count > MAX_CLIENT_HELLO_RECORDS {
+            return ClientHelloScan::Malformed;
+        }
+        let Some(rec_end) = off.checked_add(5).and_then(|v| v.checked_add(rec_len)) else {
+            return ClientHelloScan::Malformed;
+        };
+        if buf.len() < rec_end {
+            return ClientHelloScan::NeedMore;
+        }
+        if hs_bytes.len().saturating_add(rec_len) > MAX_CLIENT_HELLO_BUF {
+            return ClientHelloScan::Malformed;
+        }
+        hs_bytes.extend_from_slice(&buf[off + 5..rec_end]);
+        off = rec_end;
+
+        if expected_hs_total.is_none() && hs_bytes.len() >= 4 {
+            if hs_bytes[0] != 0x01 {
+                return ClientHelloScan::Malformed;
+            }
+            let hs_len =
+                ((hs_bytes[1] as usize) << 16) | ((hs_bytes[2] as usize) << 8) | (hs_bytes[3] as usize);
+            let Some(total) = hs_len.checked_add(4) else {
+                return ClientHelloScan::Malformed;
+            };
+            if total > MAX_CLIENT_HELLO_BUF {
+                return ClientHelloScan::Malformed;
+            }
+            expected_hs_total = Some(total);
+        }
+
+        if let Some(total) = expected_hs_total
+            && hs_bytes.len() >= total
+        {
+            hs_bytes.truncate(total);
+            return ClientHelloScan::Complete(hs_bytes);
+        }
+    }
+
+    ClientHelloScan::NeedMore
+}
+
 async fn read_initial_tls_hello(stream: &mut TcpStream) -> Result<Vec<u8>, ()> {
     read_initial_tls_hello_with_timeout(stream, CLIENT_HELLO_TIMEOUT).await
 }
@@ -656,47 +736,39 @@ async fn read_initial_tls_hello_with_timeout(
             .map_err(|_| ())?
             .map_err(|_| ())?;
         if n == 0 {
-            return if buf.is_empty() { Err(()) } else { Ok(buf) };
+            if buf.is_empty() {
+                return Err(());
+            }
+            return match reassemble_client_hello_handshake(&buf) {
+                ClientHelloScan::NotTls | ClientHelloScan::Complete(_) => Ok(buf),
+                ClientHelloScan::NeedMore | ClientHelloScan::Malformed => Err(()),
+            };
         }
         if buf.len() + n > MAX_CLIENT_HELLO_BUF {
             return Err(());
         }
         buf.extend_from_slice(&chunk[..n]);
 
-        // If non-TLS, bail immediately so backend handles it (or rejects).
-        if buf[0] != 0x16 {
-            return Ok(buf);
-        }
-        if buf.len() >= 5 {
-            let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-            if buf.len() >= 5 + rec_len {
-                return Ok(buf);
-            }
+        match reassemble_client_hello_handshake(&buf) {
+            ClientHelloScan::NotTls | ClientHelloScan::Complete(_) => return Ok(buf),
+            ClientHelloScan::NeedMore => continue,
+            ClientHelloScan::Malformed => return Err(()),
         }
     }
 }
 
 /// Parses a TLS ClientHello SNI hostname (extension `0x0000`, name_type `0x00`) without
-/// terminating TLS or touching private keys.
+/// terminating TLS or touching private keys, reassembling ClientHello messages split
+/// across multiple TLS handshake records.
 pub fn parse_tls_client_hello_sni(buf: &[u8]) -> Option<String> {
-    if buf.len() < 5 || buf[0] != 0x16 {
+    let hs = match reassemble_client_hello_handshake(buf) {
+        ClientHelloScan::Complete(hs) => hs,
+        _ => return None,
+    };
+    if hs.len() < 4 || hs[0] != 0x01 {
         return None;
     }
-    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    let rec_end = 5usize.checked_add(rec_len)?;
-    if buf.len() < rec_end || rec_len < 4 {
-        return None;
-    }
-
-    let hs = &buf[5..rec_end];
-    if hs[0] != 0x01 {
-        return None;
-    }
-    let hs_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
-    if hs.len() < 4 + hs_len {
-        return None;
-    }
-    let body = &hs[4..4 + hs_len];
+    let body = &hs[4..];
 
     if body.len() < 34 {
         return None;
@@ -1247,5 +1319,80 @@ mod tests {
                 .is_err(),
             "public blind_l4 must still block loopback/private SSRF targets"
         );
+    }
+
+    fn fragment_client_hello_into_tls_records(single_record: &[u8], chunk_sizes: &[usize]) -> Vec<u8> {
+        assert_eq!(single_record[0], 0x16);
+        let hs_payload = &single_record[5..];
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let mut idx = 0usize;
+        while pos < hs_payload.len() {
+            let take = chunk_sizes
+                .get(idx)
+                .copied()
+                .unwrap_or(hs_payload.len() - pos)
+                .min(hs_payload.len() - pos);
+            out.push(0x16);
+            out.push(0x03);
+            out.push(0x01);
+            out.extend_from_slice(&(take as u16).to_be_bytes());
+            out.extend_from_slice(&hs_payload[pos..pos + take]);
+            pos += take;
+            idx += 1;
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn sni_router_reassembles_fragmented_multi_record_client_hello_and_blocks_malformed() {
+        let single = build_synthetic_client_hello("vault.blind.example");
+        // Split across 4 TLS records, including a tiny 2-byte first record (before hs_len)
+        // and a split right across the SNI extension bytes.
+        let fragmented = fragment_client_hello_into_tls_records(&single, &[2, 10, 30]);
+        assert_eq!(
+            parse_tls_client_hello_sni(&fragmented).as_deref(),
+            Some("vault.blind.example")
+        );
+
+        // Stream the fragmented records in separate delayed TCP writes and confirm
+        // `read_initial_tls_hello_with_timeout` accumulates all records before returning.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wire = fragmented.clone();
+        let client_task = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let mid = wire.len() / 2;
+            s.write_all(&wire[..7]).await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            s.write_all(&wire[7..mid]).await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            s.write_all(&wire[mid..]).await.unwrap();
+            s.flush().await.unwrap();
+        });
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+        let collected = read_initial_tls_hello_with_timeout(&mut server_stream, Duration::from_secs(2))
+            .await
+            .expect("multi-record fragmented ClientHello must accumulate completely");
+        assert_eq!(collected, fragmented);
+        assert_eq!(
+            parse_tls_client_hello_sni(&collected).as_deref(),
+            Some("vault.blind.example")
+        );
+        let _ = client_task.await;
+
+        // Interleaving a non-handshake TLS record before ClientHello finishes must fail closed.
+        let mut malformed = fragmented[..7].to_vec();
+        malformed.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 0x04, 1, 2, 3, 4]);
+        assert_eq!(reassemble_client_hello_handshake(&malformed), ClientHelloScan::Malformed);
+        assert_eq!(parse_tls_client_hello_sni(&malformed), None);
+
+        // Excessive tiny-record fragmentation (> MAX_CLIENT_HELLO_RECORDS) fails closed.
+        let tiny_chunks = vec![1usize; MAX_CLIENT_HELLO_RECORDS + 2];
+        let excessive = fragment_client_hello_into_tls_records(&single, &tiny_chunks);
+        assert_eq!(reassemble_client_hello_handshake(&excessive), ClientHelloScan::Malformed);
+        assert_eq!(parse_tls_client_hello_sni(&excessive), None);
     }
 }

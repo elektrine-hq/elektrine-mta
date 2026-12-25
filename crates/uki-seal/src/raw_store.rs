@@ -253,13 +253,15 @@ fn write_half_frame(
         .map_err(|e| format!("seek payload {offset} failed: {e}"))?;
     f.write_all(payload)
         .map_err(|e| format!("write payload failed: {e}"))?;
-    f.sync_all().map_err(|e| format!("sync payload failed: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("sync payload failed: {e}"))?;
 
     f.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("seek header {offset} failed: {e}"))?;
     f.write_all(&hdr)
         .map_err(|e| format!("write header failed: {e}"))?;
-    f.sync_all().map_err(|e| format!("sync header failed: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("sync header failed: {e}"))?;
     Ok(())
 }
 
@@ -270,17 +272,31 @@ fn next_slot_target_and_seq(
     stride: u64,
 ) -> Result<(u64, u64), String> {
     let (off_a, off_b) = slot_offsets_for_stride(domain, stride);
-    let seq_a = read_half_frame(f, off_a, domain, stride).ok().map(|(s, _)| s);
-    let seq_b = read_half_frame(f, off_b, domain, stride).ok().map(|(s, _)| s);
+    let seq_a = read_half_frame(f, off_a, domain, stride)
+        .ok()
+        .map(|(s, _)| s);
+    let seq_b = read_half_frame(f, off_b, domain, stride)
+        .ok()
+        .map(|(s, _)| s);
 
     let (target_off, next_seq) = match (seq_a, seq_b) {
         (None, None) => (off_a, 1u64),
-        (Some(a), None) => (off_b, a.checked_add(1).ok_or("raw vault sequence overflow")?),
-        (None, Some(b)) => (off_a, b.checked_add(1).ok_or("raw vault sequence overflow")?),
-        (Some(a), Some(b)) if a >= b => {
-            (off_b, a.checked_add(1).ok_or("raw vault sequence overflow")?)
-        }
-        (Some(_), Some(b)) => (off_a, b.checked_add(1).ok_or("raw vault sequence overflow")?),
+        (Some(a), None) => (
+            off_b,
+            a.checked_add(1).ok_or("raw vault sequence overflow")?,
+        ),
+        (None, Some(b)) => (
+            off_a,
+            b.checked_add(1).ok_or("raw vault sequence overflow")?,
+        ),
+        (Some(a), Some(b)) if a >= b => (
+            off_b,
+            a.checked_add(1).ok_or("raw vault sequence overflow")?,
+        ),
+        (Some(_), Some(b)) => (
+            off_a,
+            b.checked_add(1).ok_or("raw vault sequence overflow")?,
+        ),
     };
     if next_seq == u64::MAX {
         return Err("raw vault sequence reached saturation limit".to_string());
@@ -389,8 +405,8 @@ pub fn read_raw_vault_candidates(
 ) -> Result<Vec<(u64, Vec<u8>)>, String> {
     let stride = probe_raw_store_stride(device)?;
     let (off_a, off_b) = slot_offsets_for_stride(domain, stride);
-    let mut f = File::open(device)
-        .map_err(|e| format!("failed opening {} ro: {e}", device.display()))?;
+    let mut f =
+        File::open(device).map_err(|e| format!("failed opening {} ro: {e}", device.display()))?;
 
     let mut candidates = Vec::new();
     if let Ok(frame_a) = read_half_frame(&mut f, off_a, domain, stride) {
@@ -598,8 +614,13 @@ pub fn write_seq_file(path: &Path, seq: u64) -> Result<(), String> {
         f.sync_all()
             .map_err(|e| format!("failed syncing {}: {e}", tmp.display()))?;
     }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| format!("failed renaming {} -> {}: {e}", tmp.display(), path.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        format!(
+            "failed renaming {} -> {}: {e}",
+            tmp.display(),
+            path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -642,20 +663,22 @@ pub fn write_raw_meta(device: &Path, meta: &RawNodeMeta) -> Result<(), String> {
         .map_err(|e| format!("seek meta payload failed: {e}"))?;
     f.write_all(&body)
         .map_err(|e| format!("write meta payload failed: {e}"))?;
-    f.sync_all().map_err(|e| format!("sync meta payload failed: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("sync meta payload failed: {e}"))?;
 
     f.seek(SeekFrom::Start(META_OFFSET))
         .map_err(|e| format!("seek meta header failed: {e}"))?;
     f.write_all(&hdr)
         .map_err(|e| format!("write meta header failed: {e}"))?;
-    f.sync_all().map_err(|e| format!("sync meta header failed: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("sync meta header failed: {e}"))?;
     Ok(())
 }
 
 pub fn read_raw_meta(device: &Path) -> Result<RawNodeMeta, String> {
     probe_raw_store(device)?;
-    let mut f = File::open(device)
-        .map_err(|e| format!("open {} ro failed: {e}", device.display()))?;
+    let mut f =
+        File::open(device).map_err(|e| format!("open {} ro failed: {e}", device.display()))?;
     f.seek(SeekFrom::Start(META_OFFSET))
         .map_err(|e| format!("seek meta header failed: {e}"))?;
     let mut hdr = [0u8; SLOT_HEADER_BYTES];
@@ -757,7 +780,11 @@ mod tests {
         );
 
         // Corrupt Half B (seq=2); reader must cleanly fall back to Half A (seq=1).
-        let mut f = OpenOptions::new().read(true).write(true).open(&img).unwrap();
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&img)
+            .unwrap();
         let (_, off_b) = slot_offsets_for_stride(VaultDomain::Secrets, SLOT_HALF_BYTES);
         f.seek(SeekFrom::Start(off_b + SLOT_HEADER_BYTES as u64 + 8))
             .unwrap();
@@ -776,14 +803,23 @@ mod tests {
         // Active tampering of the newest slot (forging a valid BLAKE3 frame header
         // over tampered AEAD ciphertext) MUST fail closed rather than silently
         // downgrading to the older Half A (seq=1) slot.
-        let mut tampered_vault = read_raw_vault_candidates(&img, VaultDomain::Secrets).unwrap()[0].1.clone();
+        let mut tampered_vault = read_raw_vault_candidates(&img, VaultDomain::Secrets).unwrap()[0]
+            .1
+            .clone();
         let last_idx = tampered_vault.len() - 1;
         tampered_vault[last_idx] ^= 0xAA;
-        let seq_tampered = write_raw_vault_bytes(&img, VaultDomain::Secrets, &tampered_vault).unwrap();
+        let seq_tampered =
+            write_raw_vault_bytes(&img, VaultDomain::Secrets, &tampered_vault).unwrap();
         assert!(seq_tampered >= 2);
-        let tamper_err = unseal_from_raw_store(&img, &root.join("out_tampered"), &hw, VaultDomain::Secrets)
-            .expect_err("intact higher-seq tampered AEAD slot must fail closed without downgrade");
-        assert!(tamper_err.contains("latest intact raw vault slot"), "{tamper_err}");
+        let tamper_err =
+            unseal_from_raw_store(&img, &root.join("out_tampered"), &hw, VaultDomain::Secrets)
+                .expect_err(
+                    "intact higher-seq tampered AEAD slot must fail closed without downgrade",
+                );
+        assert!(
+            tamper_err.contains("latest intact raw vault slot"),
+            "{tamper_err}"
+        );
 
         // Cross-domain isolation: kt-witness-state slot is empty.
         assert!(
@@ -794,8 +830,13 @@ mod tests {
         // Wrong measurement fails closed.
         let wrong_hw = test_hw(0x99);
         assert!(
-            unseal_from_raw_store(&img, &root.join("out_wrong"), &wrong_hw, VaultDomain::Secrets)
-                .is_err()
+            unseal_from_raw_store(
+                &img,
+                &root.join("out_wrong"),
+                &wrong_hw,
+                VaultDomain::Secrets
+            )
+            .is_err()
         );
 
         // NodeAppsState domain round-trips in its own isolated A/B slot.
@@ -814,9 +855,21 @@ mod tests {
         let mta_src = root.join("mta_src");
         fs::create_dir_all(mta_src.join("run/elektrine/mta-state")).unwrap();
         fs::create_dir_all(mta_src.join("var/lib/elektrine/dkim")).unwrap();
-        fs::write(mta_src.join("run/elektrine/mta-state/bayes.enc"), b"sealed-bayes").unwrap();
-        fs::write(mta_src.join("run/elektrine/mta-state/mx-tls.enc"), b"sealed-mxtls").unwrap();
-        fs::write(mta_src.join("var/lib/elektrine/dkim/example.com.default.key"), b"dkim-key").unwrap();
+        fs::write(
+            mta_src.join("run/elektrine/mta-state/bayes.enc"),
+            b"sealed-bayes",
+        )
+        .unwrap();
+        fs::write(
+            mta_src.join("run/elektrine/mta-state/mx-tls.enc"),
+            b"sealed-mxtls",
+        )
+        .unwrap();
+        fs::write(
+            mta_src.join("var/lib/elektrine/dkim/example.com.default.key"),
+            b"dkim-key",
+        )
+        .unwrap();
         let (mta_cnt, mta_seq) =
             seal_directory_to_raw_store(&mta_src, &img, &hw, VaultDomain::MtaState).unwrap();
         assert_eq!(mta_cnt, 3);
@@ -915,13 +968,18 @@ mod tests {
         // Host replays T1's genuine ELKUKI01 ciphertext (sealed at seq=1) into a
         // forged ELKSLT01 frame with outer seq=2 and a recomputed unkeyed BLAKE3
         // checksum. AEAD AAD + authenticated payload raw_seq MUST reject it!
-        let t1_candidates = read_raw_vault_candidates(&snap_t1, VaultDomain::NodeAppsState).unwrap();
+        let t1_candidates =
+            read_raw_vault_candidates(&snap_t1, VaultDomain::NodeAppsState).unwrap();
         assert_eq!(t1_candidates[0].0, 1);
         let forged_img = root.join("raw-vault-forged-seq.img");
         fs::copy(&snap_t1, &forged_img).unwrap();
         let (off_a, off_b) = slot_offsets_for_stride(VaultDomain::NodeAppsState, SLOT_HALF_BYTES);
         {
-            let mut f = OpenOptions::new().read(true).write(true).open(&forged_img).unwrap();
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&forged_img)
+                .unwrap();
             // Zero Half A and write T1's ciphertext into Half B with forged seq=2.
             f.seek(SeekFrom::Start(off_a)).unwrap();
             f.write_all(&[0u8; SLOT_HEADER_BYTES]).unwrap();
@@ -945,7 +1003,8 @@ mod tests {
         )
         .expect_err("forged outer seq over rolled-back ELKUKI01 ciphertext must fail AEAD");
         assert!(
-            forged_err.contains("forged raw slot sequence") || forged_err.contains("AEAD decryption failed"),
+            forged_err.contains("forged raw slot sequence")
+                || forged_err.contains("AEAD decryption failed"),
             "{forged_err}"
         );
         assert!(!out_forged.exists());
@@ -975,7 +1034,10 @@ mod tests {
             Some(1),
         )
         .expect_err("unflagged legacy vault must fail closed when --min-seq is enforced");
-        assert!(legacy_err.contains("sequence-authenticated"), "{legacy_err}");
+        assert!(
+            legacy_err.contains("sequence-authenticated"),
+            "{legacy_err}"
+        );
         // Without --min-seq, legacy vault remains readable for upgrade compatibility.
         assert!(
             unseal_from_raw_store(
@@ -1020,7 +1082,11 @@ mod tests {
         assert_eq!(read_raw_meta(&img).unwrap(), meta);
 
         // Tamper one byte in meta payload -> BLAKE3 rejects.
-        let mut f = OpenOptions::new().read(true).write(true).open(&img).unwrap();
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&img)
+            .unwrap();
         f.seek(SeekFrom::Start(META_OFFSET + SLOT_HEADER_BYTES as u64 + 2))
             .unwrap();
         f.write_all(b"X").unwrap();
@@ -1100,8 +1166,13 @@ mod tests {
 
         // Measurement-bound unseal against the BINDING=2 slot must fail closed.
         assert!(
-            unseal_from_raw_store(&img, &root.join("dest_wrong_mode"), &wrapped_new, VaultDomain::CaddyCache)
-                .is_err()
+            unseal_from_raw_store(
+                &img,
+                &root.join("dest_wrong_mode"),
+                &wrapped_new,
+                VaultDomain::CaddyCache
+            )
+            .is_err()
         );
 
         let _ = fs::remove_dir_all(root);
@@ -1123,13 +1194,16 @@ mod tests {
         };
 
         // Seal seq=1 into half A.
-        let (_, seq1) =
-            seal_directory_to_raw_store(&src, &img, &hw, VaultDomain::Secrets).unwrap();
+        let (_, seq1) = seal_directory_to_raw_store(&src, &img, &hw, VaultDomain::Secrets).unwrap();
         assert_eq!(seq1, 1);
 
         // Hostile hypervisor plants a forged unkeyed frame with seq = u64::MAX - 1 in half B.
         let (_, off_b) = slot_offsets_for_stride(VaultDomain::Secrets, SLOT_HALF_BYTES);
-        let mut f = OpenOptions::new().read(true).write(true).open(&img).unwrap();
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&img)
+            .unwrap();
         write_half_frame(
             &mut f,
             off_b,
@@ -1143,8 +1217,7 @@ mod tests {
 
         // Next raw-seal must ignore the unauthenticated half B, overwrite half B with seq=2,
         // and preserve half A intact.
-        let (_, seq2) =
-            seal_directory_to_raw_store(&src, &img, &hw, VaultDomain::Secrets).unwrap();
+        let (_, seq2) = seal_directory_to_raw_store(&src, &img, &hw, VaultDomain::Secrets).unwrap();
         assert_eq!(seq2, 2);
 
         let dest = root.join("dest");
@@ -1176,8 +1249,10 @@ mod tests {
         };
 
         // Previous UKI measurement populated both A (seq=1) and B (seq=2).
-        let (_, s1) = seal_directory_to_raw_store(&src, &img, &hw_old, VaultDomain::Secrets).unwrap();
-        let (_, s2) = seal_directory_to_raw_store(&src, &img, &hw_old, VaultDomain::Secrets).unwrap();
+        let (_, s1) =
+            seal_directory_to_raw_store(&src, &img, &hw_old, VaultDomain::Secrets).unwrap();
+        let (_, s2) =
+            seal_directory_to_raw_store(&src, &img, &hw_old, VaultDomain::Secrets).unwrap();
         assert_eq!((s1, s2), (1, 2));
 
         // Upgraded UKI measurement cannot decrypt either old slot; sealing must succeed with
@@ -1227,7 +1302,11 @@ mod tests {
         fs::create_dir_all(src.join("var/lib/elektrine-node-apps/social-pds")).unwrap();
         // 3.5 MiB raw file base64-encodes to ~4.7 MiB, exceeding legacy 4 MiB slots but fitting 16 MiB slots.
         let big = vec![0x5au8; 3_500_000];
-        fs::write(src.join("var/lib/elektrine-node-apps/social-pds/state.json"), &big).unwrap();
+        fs::write(
+            src.join("var/lib/elektrine-node-apps/social-pds/state.json"),
+            &big,
+        )
+        .unwrap();
 
         let hw = HardwareSealingKey {
             key: zeroize::Zeroizing::new([0x77u8; 32]),

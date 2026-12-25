@@ -142,23 +142,98 @@ pub fn sign_origin_auth_header(
     format!("v1={now_secs}.{hex_sig}")
 }
 
+const SPLIT_EDGE_KDF_SALT: &[u8] = b"elektrine-split-edge-kdf-v2";
+const SPLIT_EDGE_KDF_INFO_PREFIX: &[u8] = b"split-edge-key-v2:";
+const SPLIT_EDGE_PREKEY_PREFIX: &str = "edgek2:";
+
+/// Resolves the 32-byte per-edge signing key `K_edge` for `X-Elektrine-Split-Edge-Auth` v2.
+///
+/// If `secret` starts with `"edgek2:"` followed by 64 hex characters, decodes those
+/// 32 bytes directly as `K_edge` so an edge node never needs the master secret or any
+/// other edge's key. Otherwise derives `K_edge` via single-block RFC 5869 HKDF-SHA256.
+pub fn derive_split_edge_key(secret: &str, edge_id: &str) -> Option<Zeroizing<[u8; 32]>> {
+    use data_encoding::HEXLOWER_PERMISSIVE;
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    let trimmed = secret.trim();
+    if trimmed.is_empty() || edge_id.is_empty() {
+        return None;
+    }
+    if let Some(hex_key) = trimmed.strip_prefix(SPLIT_EDGE_PREKEY_PREFIX) {
+        if hex_key.len() != 64 {
+            return None;
+        }
+        let decoded = HEXLOWER_PERMISSIVE.decode(hex_key.as_bytes()).ok()?;
+        let arr: [u8; 32] = decoded.try_into().ok()?;
+        return Some(Zeroizing::new(arr));
+    }
+
+    let mut extract = <Hmac<Sha256> as KeyInit>::new_from_slice(SPLIT_EDGE_KDF_SALT)
+        .expect("HMAC-SHA256 accepts any key length");
+    extract.update(trimmed.as_bytes());
+    let mut prk = Zeroizing::new([0u8; 32]);
+    prk.copy_from_slice(&extract.finalize().into_bytes());
+
+    let mut expand = <Hmac<Sha256> as KeyInit>::new_from_slice(&*prk)
+        .expect("HMAC-SHA256 accepts 32-byte PRK");
+    expand.update(SPLIT_EDGE_KDF_INFO_PREFIX);
+    expand.update(edge_id.as_bytes());
+    expand.update(&[0x01]);
+    let okm = expand.finalize().into_bytes();
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&okm);
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_split_edge_auth_header_with_nonce(
+    secret: &str,
+    edge_id: &str,
+    method: &str,
+    host: &str,
+    path: &str,
+    body_sha256_hex: &str,
+    now_secs: u64,
+    nonce_hex: &str,
+) -> Option<String> {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+
+    let k_edge = derive_split_edge_key(secret, edge_id)?;
+    let method_upper = method.to_ascii_uppercase();
+    let canonical = format!(
+        "split-edge-v2\n{edge_id}\n{method_upper}\n{host}\n{path}\n{now_secs}\n{nonce_hex}\n{body_sha256_hex}"
+    );
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&*k_edge)
+        .expect("HMAC-SHA256 accepts 32-byte key");
+    mac.update(canonical.as_bytes());
+    let hex_sig = data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes());
+    Some(format!("v2={now_secs}.{nonce_hex}.{hex_sig}"))
+}
+
 pub fn sign_split_edge_auth_header(
     secret: &str,
     edge_id: &str,
     method: &str,
     host: &str,
     path: &str,
+    body_sha256_hex: &str,
     now_secs: u64,
-) -> String {
-    use hmac::{Hmac, KeyInit, Mac};
-    use sha2::Sha256;
-
-    let canonical = format!("split-edge\n{edge_id}\n{method}\n{host}\n{path}\n{now_secs}");
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes())
-        .expect("HMAC-SHA256 accepts any key length");
-    mac.update(canonical.as_bytes());
-    let hex_sig = data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes());
-    format!("v1={now_secs}.{hex_sig}")
+) -> Option<String> {
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).ok()?;
+    let nonce_hex = data_encoding::HEXLOWER.encode(&nonce);
+    sign_split_edge_auth_header_with_nonce(
+        secret,
+        edge_id,
+        method,
+        host,
+        path,
+        body_sha256_hex,
+        now_secs,
+        &nonce_hex,
+    )
 }
 
 pub(super) async fn connect_origin_upstream(

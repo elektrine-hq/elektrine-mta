@@ -95,7 +95,11 @@ async fn handle_conn(
         if buf.len().saturating_add(n) > MAX_REQ_BYTES {
             return timeout(
                 request_timeout,
-                write_json(&mut stream, 413, &json!({"ok": false, "error": "payload_too_large"})),
+                write_json(
+                    &mut stream,
+                    413,
+                    &json!({"ok": false, "error": "payload_too_large"}),
+                ),
             )
             .await
             .unwrap_or(Ok(()));
@@ -110,7 +114,11 @@ async fn handle_conn(
             if content_len > MAX_REQ_BYTES {
                 return timeout(
                     request_timeout,
-                    write_json(&mut stream, 413, &json!({"ok": false, "error": "payload_too_large"})),
+                    write_json(
+                        &mut stream,
+                        413,
+                        &json!({"ok": false, "error": "payload_too_large"}),
+                    ),
                 )
                 .await
                 .unwrap_or(Ok(()));
@@ -126,7 +134,11 @@ async fn handle_conn(
     let Some(pos) = header_end else {
         return timeout(
             request_timeout,
-            write_json(&mut stream, 400, &json!({"ok": false, "error": "bad_request"})),
+            write_json(
+                &mut stream,
+                400,
+                &json!({"ok": false, "error": "bad_request"}),
+            ),
         )
         .await
         .unwrap_or(Ok(()));
@@ -137,7 +149,11 @@ async fn handle_conn(
     if !matches!(req.parse(&buf[..pos]), Ok(httparse::Status::Complete(_))) {
         return timeout(
             request_timeout,
-            write_json(&mut stream, 400, &json!({"ok": false, "error": "bad_request"})),
+            write_json(
+                &mut stream,
+                400,
+                &json!({"ok": false, "error": "bad_request"}),
+            ),
         )
         .await
         .unwrap_or(Ok(()));
@@ -164,7 +180,10 @@ async fn handle_conn(
         .unwrap_or(Ok(()))
 }
 
-async fn handle_split_mx_csr(state: &ControlApiState, auth_header: &str) -> (u16, serde_json::Value) {
+async fn handle_split_mx_csr(
+    state: &ControlApiState,
+    auth_header: &str,
+) -> (u16, serde_json::Value) {
     if !is_authorized(&state.api_key, auth_header) {
         return (401, json!({"ok": false, "error": "unauthorized"}));
     }
@@ -175,19 +194,29 @@ async fn handle_split_mx_csr(state: &ControlApiState, auth_header: &str) -> (u16
         return (400, json!({"ok": false, "error": "split_mx_not_primary"}));
     }
     let Some(ref identity) = split_cfg.threshold_tls else {
-        return (503, json!({"ok": false, "error": "split_mx_threshold_tls_not_configured"}));
+        return (
+            503,
+            json!({"ok": false, "error": "split_mx_threshold_tls_not_configured"}),
+        );
     };
     let spki = match identity.spki_sha256_hex() {
         Ok(s) => s,
         Err(e) => return (500, json!({"ok": false, "error": e})),
     };
-    let mut client =
-        match crate::split_mx::SplitMxPeerClient::connect(&split_cfg.peer_addr, &split_cfg.hmac_key)
-            .await
-        {
-            Ok(c) => c,
-            Err(e) => return (502, json!({"ok": false, "error": format!("peer connect failed: {e}")})),
-        };
+    let mut client = match crate::split_mx::SplitMxPeerClient::connect(
+        &split_cfg.peer_addr,
+        &split_cfg.hmac_key,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                502,
+                json!({"ok": false, "error": format!("peer connect failed: {e}")}),
+            );
+        }
+    };
     let csr_res = client.sign_pkcs10_csr(identity, &state.hostname).await;
     client.close().await;
     match csr_res {
@@ -202,7 +231,10 @@ async fn handle_split_mx_csr(state: &ControlApiState, auth_header: &str) -> (u16
                 "csr_pem": csr_pem
             }),
         ),
-        Err(e) => (502, json!({"ok": false, "error": format!("2PC CSR sign failed: {e}")})),
+        Err(e) => (
+            502,
+            json!({"ok": false, "error": format!("2PC CSR sign failed: {e}")}),
+        ),
     }
 }
 
@@ -259,7 +291,10 @@ pub fn dispatch_request(
                 .as_ref()
                 .and_then(|cfg| cfg.threshold_cert_store.as_ref())
             else {
-                return (503, json!({"ok": false, "error": "split_mx_threshold_tls_not_enabled"}));
+                return (
+                    503,
+                    json!({"ok": false, "error": "split_mx_threshold_tls_not_enabled"}),
+                );
             };
             let parsed: InstallCertRequest = match serde_json::from_slice(body) {
                 Ok(v) => v,
@@ -334,7 +369,10 @@ pub fn dispatch_request(
                     Err(e) => (422, json!({"ok": false, "error": e})),
                 };
             }
-            (503, json!({"ok": false, "error": "enclave_tls_not_enabled"}))
+            (
+                503,
+                json!({"ok": false, "error": "enclave_tls_not_enabled"}),
+            )
         }
         ("GET", "/api/v1/bayes/stats") => match &state.bayes {
             Some(model) => (200, json!({"ok": true, "stats": model.stats()})),
@@ -374,9 +412,7 @@ fn is_authorized(expected_key: &str, auth_header: &str) -> bool {
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
 fn parse_content_length(headers_raw: &[u8]) -> usize {
@@ -540,7 +576,10 @@ mod tests {
                 break;
             }
         }
-        assert!(closed, "trickling slowloris client must be closed by total deadline");
+        assert!(
+            closed,
+            "trickling slowloris client must be closed by total deadline"
+        );
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 }

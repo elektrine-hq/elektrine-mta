@@ -84,7 +84,10 @@ fn cmd_p256_keygen(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let max_signers: u16 = rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(3);
     let out = generate_p256_ceremony(key_id, threshold, max_signers)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    println!("# Monarch {}-of-{} Threshold ECDSA P-256 ceremony ({})", out.threshold, out.max_signers, out.key_id);
+    println!(
+        "# Monarch {}-of-{} Threshold ECDSA P-256 ceremony ({})",
+        out.threshold, out.max_signers, out.key_id
+    );
     println!("GROUP_PUBKEY_HEX={}", out.group_pubkey_hex);
     println!("SPKI_SHA256_HEX={}", out.spki_sha256_hex);
     for (nid, tok) in &out.node_tokens {
@@ -387,7 +390,8 @@ fn cmd_init() -> Result<(), Box<dyn std::error::Error>> {
         println!("[ok] Installed /usr/local/bin/monarch");
     }
 
-    let _ = Command::new("swapoff").arg("-a").status();
+    crate::ram::disable_swap_and_verify()
+        .map_err(|e| io::Error::other(format!("refusing init: {e}")))?;
     if let Ok(fstab) = fs::read_to_string("/etc/fstab") {
         let mut changed = false;
         let updated: Vec<String> = fstab
@@ -768,9 +772,7 @@ fn cmd_frost_unseal(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if trimmed.is_empty() {
         return Err("empty FROST token".into());
     }
-    let mut payload = Zeroizing::new(
-        json!({ "token": trimmed, "refresh": refresh }).to_string(),
-    );
+    let mut payload = Zeroizing::new(json!({ "token": trimmed, "refresh": refresh }).to_string());
     zeroize_with_fence(&mut *raw);
 
     let req_res = loopback_http_request(
@@ -803,8 +805,12 @@ fn cmd_frost_seal(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Some(kid) => json!({ "key_id": kid }).to_string(),
         None => "{}".to_string(),
     };
-    let (status, resp_body) =
-        loopback_http_request("POST", "/api/v1/frost/seal", &api_key, Some(body.as_bytes()))?;
+    let (status, resp_body) = loopback_http_request(
+        "POST",
+        "/api/v1/frost/seal",
+        &api_key,
+        Some(body.as_bytes()),
+    )?;
     if status == 200 {
         println!("Sealed FROST shares and wiped ephemeral nonces from RAM.");
         Ok(())
@@ -822,19 +828,30 @@ fn cmd_frost_sign(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .get(1)
         .map(String::as_str)
         .ok_or("usage: monarch frost-sign <key_id> <file> [--out <sig_path>]")?;
-    let out_path = rest
-        .windows(2)
-        .find_map(|w| if w[0] == "--out" { Some(w[1].as_str()) } else { None });
+    let out_path = rest.windows(2).find_map(|w| {
+        if w[0] == "--out" {
+            Some(w[1].as_str())
+        } else {
+            None
+        }
+    });
 
-    let quorum = FrostQuorumConfig::from_env(key_id)?
-        .ok_or_else(|| format!("MONARCH_FROST_{}_GROUP_PUBKEY is not set", key_id.to_ascii_uppercase()))?;
+    let quorum = FrostQuorumConfig::from_env(key_id)?.ok_or_else(|| {
+        format!(
+            "MONARCH_FROST_{}_GROUP_PUBKEY is not set",
+            key_id.to_ascii_uppercase()
+        )
+    })?;
     let bytes = fs::read(file_path)?;
     let sig = quorum.sign_sync(&bytes)?;
     let sig_b64 = data_encoding::BASE64.encode(&sig);
 
     if let Some(out) = out_path {
         fs::write(out, format!("{sig_b64}\n"))?;
-        println!("Wrote FROST Ed25519 signature to {out} (group_pubkey: {})", quorum.group_pubkey_hex());
+        println!(
+            "Wrote FROST Ed25519 signature to {out} (group_pubkey: {})",
+            quorum.group_pubkey_hex()
+        );
     } else {
         println!("{sig_b64}");
     }

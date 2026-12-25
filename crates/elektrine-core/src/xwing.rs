@@ -6,7 +6,10 @@ use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::{Digest, Sha3_256};
 use shake::Shake256;
 use subtle::ConstantTimeEq;
-use x_wing::{EncapsulationKey as XWingEncapKey, TryKeyInit as _};
+use x_wing::{
+    Ciphertext as XWingCiphertext, DecapsulationKey as XWingDecapKey,
+    EncapsulationKey as XWingEncapKey, TryKeyInit as _,
+};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 use zeroize::Zeroizing;
 
@@ -41,7 +44,7 @@ pub fn xwing_combiner(
 }
 
 pub struct XWingSecretKey {
-    seed: Zeroizing<[u8; XWING_SEED_LEN]>,
+    seed: Option<Zeroizing<[u8; XWING_SEED_LEN]>>,
     mlkem_seed: Zeroizing<[u8; 64]>,
     x25519_secret: Zeroizing<[u8; X25519_KEY_LEN]>,
     public_key: [u8; XWING_PUBLIC_KEY_LEN],
@@ -49,7 +52,9 @@ pub struct XWingSecretKey {
 
 impl Drop for XWingSecretKey {
     fn drop(&mut self) {
-        zeroize_with_fence(&mut *self.seed);
+        if let Some(ref mut s) = self.seed {
+            zeroize_with_fence(&mut **s);
+        }
         zeroize_with_fence(&mut *self.mlkem_seed);
         zeroize_with_fence(&mut *self.x25519_secret);
     }
@@ -83,7 +88,7 @@ impl XWingSecretKey {
         zeroize_with_fence(&mut *expanded);
 
         let mut sk = Self::from_components(mlkem_seed, x25519_secret);
-        sk.seed = seed;
+        sk.seed = Some(seed);
         sk
     }
 
@@ -102,7 +107,7 @@ impl XWingSecretKey {
         public_key[MLKEM768_EK_LEN..].copy_from_slice(x_pk.as_bytes());
 
         Self {
-            seed: Zeroizing::new([0u8; XWING_SEED_LEN]),
+            seed: None,
             mlkem_seed,
             x25519_secret,
             public_key,
@@ -130,11 +135,30 @@ impl XWingSecretKey {
         &self,
         ct: &[u8; XWING_CIPHERTEXT_LEN],
     ) -> Result<Zeroizing<[u8; XWING_SHARED_SECRET_LEN]>, CoreError> {
-        let ct_m_slice = &ct[..MLKEM768_CT_LEN];
         let ct_x: &[u8; X25519_KEY_LEN] = ct[MLKEM768_CT_LEN..]
             .try_into()
             .map_err(|_| CoreError::MalformedEnvelope)?;
 
+        let x_sk = X25519Secret::from(*self.x25519_secret);
+        let epk = X25519PublicKey::from(*ct_x);
+        let ss_x_raw = x_sk.diffie_hellman(&epk);
+        let mut ss_x = Zeroizing::new(*ss_x_raw.as_bytes());
+        if bool::from(ss_x.ct_eq(&[0u8; 32])) {
+            zeroize_with_fence(&mut *ss_x);
+            return Err(CoreError::LowOrderSharedSecret);
+        }
+
+        if let Some(ref seed) = self.seed {
+            zeroize_with_fence(&mut *ss_x);
+            let dk = XWingDecapKey::from(**seed);
+            let xwing_ct = <&XWingCiphertext>::from(ct);
+            let ss_raw = dk.decapsulate(xwing_ct);
+            let mut ss = Zeroizing::new([0u8; XWING_SHARED_SECRET_LEN]);
+            ss.copy_from_slice(ss_raw.as_slice());
+            return Ok(ss);
+        }
+
+        let ct_m_slice = &ct[..MLKEM768_CT_LEN];
         let dk = DecapsulationKey::<MlKem768>::from_seed(Seed::from(*self.mlkem_seed));
         let ct_m_arr: [u8; MLKEM768_CT_LEN] = ct_m_slice
             .try_into()
@@ -142,16 +166,6 @@ impl XWingSecretKey {
         let ss_m_raw = dk.decapsulate(&ct_m_arr.into());
         let mut ss_m = Zeroizing::new([0u8; 32]);
         ss_m.copy_from_slice(ss_m_raw.as_slice());
-
-        let x_sk = X25519Secret::from(*self.x25519_secret);
-        let epk = X25519PublicKey::from(*ct_x);
-        let ss_x_raw = x_sk.diffie_hellman(&epk);
-        let mut ss_x = Zeroizing::new(*ss_x_raw.as_bytes());
-        if bool::from(ss_x.ct_eq(&[0u8; 32])) {
-            zeroize_with_fence(&mut *ss_m);
-            zeroize_with_fence(&mut *ss_x);
-            return Err(CoreError::LowOrderSharedSecret);
-        }
 
         let ss = xwing_combiner(&ss_m, &ss_x, ct_x, self.x25519_public_key_bytes());
         zeroize_with_fence(&mut *ss_m);

@@ -106,7 +106,7 @@ pub fn parse_rfc5322_for_phoenix_with_policy(
     hosted_domains: &HashSet<String>,
 ) -> ParsedInboundMime {
     let (hdr_bytes, body_bytes) = split_headers_and_body(raw_bytes);
-    let unfolded = unfold_headers(hdr_bytes);
+    let mut unfolded = unfold_headers(hdr_bytes);
 
     let mut headers_map = JsonMap::new();
     let mut from = None;
@@ -173,6 +173,11 @@ pub fn parse_rfc5322_for_phoenix_with_policy(
             .entry(raw_name.clone())
             .or_insert_with(|| JsonValue::String(raw_val.clone()));
     }
+    for (k, v) in &mut unfolded {
+        k.zeroize();
+        v.zeroize();
+    }
+    compiler_fence(Ordering::SeqCst);
 
     let has_multiple_from_headers =
         all_from_headers.len() > 1 || has_multiple_raw_from_headers(hdr_bytes);
@@ -251,7 +256,7 @@ pub(crate) fn unfold_headers(hdr_bytes: &[u8]) -> Vec<(String, String)> {
     }
 
     let mut out = Vec::with_capacity(lines.len());
-    for line in lines {
+    for mut line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let name = k
                 .trim_matches(|c: char| c.is_whitespace() || matches!(c, '\x0b' | '\x0c'))
@@ -260,7 +265,9 @@ pub(crate) fn unfold_headers(hdr_bytes: &[u8]) -> Vec<(String, String)> {
                 out.push((name, v.trim().to_string()));
             }
         }
+        line.zeroize();
     }
+    compiler_fence(Ordering::SeqCst);
     out
 }
 
@@ -282,6 +289,7 @@ pub(crate) fn has_multiple_raw_from_headers(hdr_bytes: &[u8]) -> bool {
         }
         unfolded_lines.push(s.into_owned());
     }
+    let mut multiple = false;
     for line in &unfolded_lines {
         if let Some((k, _)) = line.split_once(':') {
             let trimmed_name =
@@ -289,12 +297,17 @@ pub(crate) fn has_multiple_raw_from_headers(hdr_bytes: &[u8]) -> bool {
             if trimmed_name.eq_ignore_ascii_case("from") {
                 from_count += 1;
                 if from_count > 1 {
-                    return true;
+                    multiple = true;
+                    break;
                 }
             }
         }
     }
-    false
+    for line in &mut unfolded_lines {
+        line.zeroize();
+    }
+    compiler_fence(Ordering::SeqCst);
+    multiple
 }
 
 pub(crate) fn split_mime_header_segments(header_val: &str) -> Vec<&str> {
@@ -643,7 +656,7 @@ pub(crate) fn extract_mime_parts_recursive(
 
         for part in split_multipart_parts(body, delim.as_bytes(), end_delim.as_bytes()) {
             let (p_hdr_bytes, p_body) = split_headers_and_body(part);
-            let p_hdrs = unfold_headers(p_hdr_bytes);
+            let mut p_hdrs = unfold_headers(p_hdr_bytes);
             let mut p_ct = String::from("text/plain");
             let mut p_disp = String::new();
             let mut p_cte = String::new();
@@ -663,6 +676,11 @@ pub(crate) fn extract_mime_parts_recursive(
                     _ => {}
                 }
             }
+            for (k, v) in &mut p_hdrs {
+                k.zeroize();
+                v.zeroize();
+            }
+            compiler_fence(Ordering::SeqCst);
 
             let p_essence = p_ct
                 .split(';')

@@ -22,21 +22,22 @@ use std::time::Duration;
 
 use data_encoding::{BASE64, HEXLOWER_PERMISSIVE};
 use elektrine_core::{
-    BODY_BLOB_LEN, BaseOtSender, BoolTripleCursor, Fe25519, FrostKeyShare, FrostSignatureShare,
-    FrostSigningCommitment, GC_AES_BLOCKS_EVAL_BITS, GC_APP_SECRETS_EVAL_BITS, GC_EOD_EVAL_BITS,
-    GC_HANDSHAKE_EVAL_BITS, GcPayload, Gf128TripleCursor, GmwAes128Blocks, GmwGhashTag,
-    IKNP_KAPPA, IknpExtMatrix, IknpReceiver, IknpSender, KeyEpoch, P256Scalar,
-    P256ThresholdKeyShare, P256ThresholdNonce, PartyId, SplitMxX25519Share,
-    assemble_bool_beaver_triples, assemble_gf128_beaver_triples, base_ot_receiver_respond,
-    build_tls13_hkdf_expand_payload, build_tls13_server_cert_verify_preimage,
-    commit_p256_nonce_point, derive_recipient_mask_stream, finalize_p256_threshold_signature,
-    frost_aggregate, frost_commit, frost_sign_share, gc_aes128_blocks_eval,
-    gc_aes128_blocks_garble, gc_app_secrets_eval, gc_app_secrets_garble, gc_eod_eval,
-    gc_eod_garble, gc_handshake_eval, gc_handshake_garble, gf128_pack_choice_bits,
-    hmac_sha256_slices, mta_p256_pack_choice_bits, mta_pack_choice_bits, ot_bool_cross_receiver,
-    ot_bool_cross_sender, ot_gf128_cross_receiver, ot_gf128_cross_sender, ot_mta_mod_p_receiver,
-    ot_mta_mod_p_sender, ot_mta_p256_receiver, ot_mta_p256_sender, seal_mailbox_hybrid_v4_blob,
-    x25519_combine_mta_to_num_den, zeroize_with_fence,
+    BODY_BLOB_LEN, BaseOtSender, BoolTripleCursor, DKLS_MTA_GADGET_BITS, DklsMtaSenderProof,
+    Fe25519, FrostKeyShare, FrostSignatureShare, FrostSigningCommitment, GC_AES_BLOCKS_EVAL_BITS,
+    GC_APP_SECRETS_EVAL_BITS, GC_EOD_EVAL_BITS, GC_HANDSHAKE_EVAL_BITS, GcPayload,
+    Gf128TripleCursor, GmwAes128Blocks, GmwGhashTag, IKNP_KAPPA, IknpExtMatrix, IknpReceiver,
+    IknpSender, KeyEpoch, KtVerifyingKey, P256Point, P256Scalar, P256ThresholdKeyShare,
+    P256ThresholdNonce, PartyId, SplitMxX25519Share, assemble_bool_beaver_triples,
+    assemble_gf128_beaver_triples, base_ot_receiver_respond, build_tls13_hkdf_expand_payload,
+    build_tls13_server_cert_verify_preimage, commit_p256_nonce_point,
+    dkls_mta_p256_prepare_choices, dkls_mta_p256_receiver, dkls_mta_p256_sender,
+    dkls_p256_signing_check_points, finalize_p256_threshold_signature, frost_aggregate,
+    frost_commit, frost_sign_share, gc_aes128_blocks_eval, gc_aes128_blocks_garble,
+    gc_app_secrets_eval, gc_app_secrets_garble, gc_eod_eval, gc_eod_garble, gc_handshake_eval,
+    gc_handshake_garble, gf128_pack_choice_bits, hmac_sha256_slices, mta_pack_choice_bits,
+    ot_bool_cross_receiver, ot_bool_cross_sender, ot_gf128_cross_receiver, ot_gf128_cross_sender,
+    ot_mta_mod_p_receiver, ot_mta_mod_p_sender, parse_kt_verifying_key_hex,
+    seal_mailbox_hybrid_v4_blob, x25519_combine_mta_to_num_den, zeroize_with_fence,
 };
 use rustls::SignatureScheme;
 use rustls_pki_types::{CertificateDer, pem::PemObject};
@@ -58,6 +59,8 @@ const GC_MAX_AES_BLOCKS: usize = 32;
 const MAX_ENVELOPE_RECORD_BYTES: usize = 2048;
 const MAX_ENVELOPE_TOTAL_BYTES: usize = 4096;
 const MAX_ENVELOPE_RECORDS: usize = 16;
+/// Maximum RFC 8446 Section 5.4 trailing `0x00` padding bytes stripped per blind DATA record.
+pub const MAX_BLIND_TLS13_PADDING: usize = 256;
 
 #[derive(Clone)]
 pub enum SplitMxThresholdTlsIdentity {
@@ -178,7 +181,9 @@ impl SplitMxThresholdCertBundle {
         let leaf_spki = crate::enclave_tls::extract_der_spki_sha256_hex(leaf.as_ref())?;
         let expected_spki = identity.spki_sha256_hex()?;
         if leaf_spki != expected_spki {
-            return Err("threshold TLS cert leaf SPKI does not match 2-of-2 group public key".to_string());
+            return Err(
+                "threshold TLS cert leaf SPKI does not match 2-of-2 group public key".to_string(),
+            );
         }
         Ok(Self { certs, identity })
     }
@@ -203,9 +208,10 @@ impl SplitMxThresholdCertStore {
     ) -> Result<Self, String> {
         let spki_sha256_hex = identity.spki_sha256_hex()?;
         let initial_bundle = match initial_certs {
-            Some(certs) if !certs.is_empty() => {
-                Some(Arc::new(SplitMxThresholdCertBundle::new(certs, identity.clone())?))
-            }
+            Some(certs) if !certs.is_empty() => Some(Arc::new(SplitMxThresholdCertBundle::new(
+                certs,
+                identity.clone(),
+            )?)),
             _ => None,
         };
         Ok(Self {
@@ -242,7 +248,10 @@ impl SplitMxThresholdCertStore {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| format!("invalid certificate PEM: {e}"))?;
         let count = certs.len();
-        let bundle = Arc::new(SplitMxThresholdCertBundle::new(certs, self.identity.clone())?);
+        let bundle = Arc::new(SplitMxThresholdCertBundle::new(
+            certs,
+            self.identity.clone(),
+        )?);
         let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut guard = self
@@ -279,6 +288,9 @@ pub struct SplitMxConfig {
     pub threshold_tls: Option<SplitMxThresholdTlsIdentity>,
     pub threshold_cert_bundle: Option<Arc<SplitMxThresholdCertBundle>>,
     pub threshold_cert_store: Option<Arc<SplitMxThresholdCertStore>>,
+    /// Explicit opt-in for single-box TLS fallback on non-(TLS 1.3 + 0x1301 + X25519)
+    /// ClientHellos. Defaults to `false` (fail closed in strict Split-MX mode).
+    pub allow_single_box_fallback: bool,
 }
 
 impl SplitMxConfig {
@@ -314,7 +326,13 @@ impl SplitMxConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let hmac_key = Zeroizing::new(env::var("SPLIT_MX_HMAC_KEY").ok()?.trim().as_bytes().to_vec());
+        let hmac_key = Zeroizing::new(
+            env::var("SPLIT_MX_HMAC_KEY")
+                .ok()?
+                .trim()
+                .as_bytes()
+                .to_vec(),
+        );
         if hmac_key.len() < 16 {
             return None;
         }
@@ -340,7 +358,9 @@ impl SplitMxConfig {
                         if persistent.is_dir() {
                             Some(persistent.join("split-mx-fullchain.pem"))
                         } else {
-                            Some(PathBuf::from("/run/elektrine/mta-state/split-mx-fullchain.pem"))
+                            Some(PathBuf::from(
+                                "/run/elektrine/mta-state/split-mx-fullchain.pem",
+                            ))
                         }
                     });
                 let initial_certs = cert_out_path.as_ref().and_then(|p| {
@@ -382,6 +402,10 @@ impl SplitMxConfig {
         } else {
             (None, None)
         };
+        let allow_single_box_fallback = env::var("SPLIT_MX_ALLOW_SINGLE_BOX_FALLBACK")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         Some(Self {
             enabled,
             role,
@@ -391,6 +415,7 @@ impl SplitMxConfig {
             threshold_tls,
             threshold_cert_bundle,
             threshold_cert_store,
+            allow_single_box_fallback,
         })
     }
 }
@@ -416,6 +441,78 @@ pub struct BlindDataRecordOutput {
     pub is_eod: bool,
 }
 
+/// Dual-party HMAC-SHA256 authenticators binding `kind`, `sealed_eph_a`,
+/// `sealed_eph_b`, and the final double-masked `ciphertext` under both
+/// `eph_a` (mx-1) and `eph_b` (mx-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitMxBlindMacs {
+    pub mac_a_message: [u8; 32],
+    pub mac_a_preview: [u8; 32],
+    pub mac_b_message: [u8; 32],
+    pub mac_b_preview: [u8; 32],
+}
+
+/// Computes a canonical 32-byte SHA-256 digest of a v4 `sealed_eph_*` JSON
+/// envelope over its fixed binary fields so JSON key reordering (e.g. Postgres
+/// `jsonb`) never breaks MAC verification.
+pub fn canonical_sealed_eph_digest(sealed: &JsonValue) -> Result<[u8; 32], String> {
+    let epoch = sealed
+        .get("epoch")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| "sealed_eph missing valid epoch".to_string())?;
+    let decode_field = |name: &str| -> Result<Vec<u8>, String> {
+        let s = sealed
+            .get(name)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("sealed_eph missing {name}"))?;
+        BASE64
+            .decode(s.as_bytes())
+            .map_err(|_| format!("sealed_eph invalid base64 {name}"))
+    };
+    let epk = decode_field("epk_x25519")?;
+    let ct_mlkem = decode_field("ct_mlkem768")?;
+    let nonce = decode_field("nonce")?;
+    let tag = decode_field("tag")?;
+    let blob = decode_field("blob")?;
+    let mut h = Sha256::new();
+    h.update(b"split-mx-sealed-eph-v1|");
+    h.update(epoch.to_be_bytes());
+    for field in [&epk, &ct_mlkem, &nonce, &tag, &blob] {
+        h.update((field.len() as u32).to_be_bytes());
+        h.update(field);
+    }
+    Ok(h.finalize().into())
+}
+
+/// Computes the canonical v2 Split-MX HMAC-SHA256 binding `domain_label`
+/// (`b"mx1"` or `b"mx2"`), `kind` (`"message"` or `"preview"`),
+/// `sealed_eph_a`, `sealed_eph_b`, and `ciphertext`.
+pub fn compute_split_mx_mac(
+    eph_key: &[u8; 32],
+    domain_label: &[u8],
+    kind: &str,
+    digest_a: &[u8; 32],
+    digest_b: &[u8; 32],
+    ciphertext: &[u8],
+) -> [u8; 32] {
+    let kind_bytes = kind.as_bytes();
+    let kind_len = (kind_bytes.len() as u32).to_be_bytes();
+    hmac_sha256_slices(
+        eph_key,
+        &[
+            b"split-mx-2pc-mac-v2|",
+            domain_label,
+            b"|",
+            &kind_len,
+            kind_bytes,
+            digest_a,
+            digest_b,
+            ciphertext,
+        ],
+    )
+}
+
 // ----------------------------------------------------------------------------
 // Authenticated Replay-Protected Binary Wire Transport
 // ----------------------------------------------------------------------------
@@ -423,19 +520,122 @@ pub struct BlindDataRecordOutput {
 struct AuthChannel {
     stream: TcpStream,
     hmac_key: Zeroizing<Vec<u8>>,
+    session_id: [u8; 32],
+    send_dir: &'static [u8],
+    recv_dir: &'static [u8],
     send_seq: u64,
     recv_seq: u64,
 }
 
 impl AuthChannel {
-    fn new(stream: TcpStream, hmac_key: Vec<u8>) -> Self {
+    fn compute_frame_mac(
+        hmac_key: &[u8],
+        session_id: &[u8; 32],
+        dir: &[u8],
+        seq: u64,
+        payload: &[u8],
+    ) -> [u8; 32] {
+        let seq_bytes = seq.to_be_bytes();
+        hmac_sha256_slices(
+            hmac_key,
+            &[
+                b"elektrine-split-mx-wire-v3\0",
+                session_id,
+                dir,
+                &seq_bytes,
+                payload,
+            ],
+        )
+    }
+
+    async fn connect_client(mut stream: TcpStream, hmac_key: Vec<u8>) -> Result<Self, String> {
         let _ = stream.set_nodelay(true);
-        Self {
+        let mut nonce_a = [0u8; 32];
+        getrandom::fill(&mut nonce_a).map_err(|e| e.to_string())?;
+        let mac_a = hmac_sha256_slices(&hmac_key, &[b"elektrine-split-mx-hs-c2s-v3\0", &nonce_a]);
+        let mut hello = [0u8; 64];
+        hello[..32].copy_from_slice(&nonce_a);
+        hello[32..64].copy_from_slice(&mac_a);
+        timeout(SPLIT_MX_IO_TIMEOUT, stream.write_all(&hello))
+            .await
+            .map_err(|_| "split-MX auth handshake write timeout".to_string())?
+            .map_err(|e| format!("split-MX auth handshake write failed: {e}"))?;
+
+        let mut resp = [0u8; 64];
+        timeout(SPLIT_MX_IO_TIMEOUT, stream.read_exact(&mut resp))
+            .await
+            .map_err(|_| "split-MX auth handshake read timeout".to_string())?
+            .map_err(|e| format!("split-MX auth handshake read failed: {e}"))?;
+        let mut nonce_b = [0u8; 32];
+        nonce_b.copy_from_slice(&resp[..32]);
+        let expected_b = hmac_sha256_slices(
+            &hmac_key,
+            &[b"elektrine-split-mx-hs-s2c-v3\0", &nonce_a, &nonce_b],
+        );
+        if !bool::from(resp[32..64].ct_eq(&expected_b)) {
+            return Err("split-MX server auth handshake HMAC mismatch".to_string());
+        }
+        let mut h = Sha256::new();
+        h.update(b"elektrine-split-mx-session-v3\0");
+        h.update(nonce_a);
+        h.update(nonce_b);
+        let session_id: [u8; 32] = h.finalize().into();
+
+        Ok(Self {
             stream,
             hmac_key: Zeroizing::new(hmac_key),
+            session_id,
+            send_dir: b"c2s",
+            recv_dir: b"s2c",
             send_seq: 0,
             recv_seq: 0,
+        })
+    }
+
+    async fn accept_server(mut stream: TcpStream, hmac_key: Vec<u8>) -> Result<Self, String> {
+        let _ = stream.set_nodelay(true);
+        let mut hello = [0u8; 64];
+        timeout(SPLIT_MX_IO_TIMEOUT, stream.read_exact(&mut hello))
+            .await
+            .map_err(|_| "split-MX auth handshake read timeout".to_string())?
+            .map_err(|e| format!("split-MX auth handshake read failed: {e}"))?;
+        let mut nonce_a = [0u8; 32];
+        nonce_a.copy_from_slice(&hello[..32]);
+        let expected_a =
+            hmac_sha256_slices(&hmac_key, &[b"elektrine-split-mx-hs-c2s-v3\0", &nonce_a]);
+        if !bool::from(hello[32..64].ct_eq(&expected_a)) {
+            return Err("split-MX client auth handshake HMAC mismatch".to_string());
         }
+
+        let mut nonce_b = [0u8; 32];
+        getrandom::fill(&mut nonce_b).map_err(|e| e.to_string())?;
+        let mac_b = hmac_sha256_slices(
+            &hmac_key,
+            &[b"elektrine-split-mx-hs-s2c-v3\0", &nonce_a, &nonce_b],
+        );
+        let mut resp = [0u8; 64];
+        resp[..32].copy_from_slice(&nonce_b);
+        resp[32..64].copy_from_slice(&mac_b);
+        timeout(SPLIT_MX_IO_TIMEOUT, stream.write_all(&resp))
+            .await
+            .map_err(|_| "split-MX auth handshake write timeout".to_string())?
+            .map_err(|e| format!("split-MX auth handshake write failed: {e}"))?;
+
+        let mut h = Sha256::new();
+        h.update(b"elektrine-split-mx-session-v3\0");
+        h.update(nonce_a);
+        h.update(nonce_b);
+        let session_id: [u8; 32] = h.finalize().into();
+
+        Ok(Self {
+            stream,
+            hmac_key: Zeroizing::new(hmac_key),
+            session_id,
+            send_dir: b"s2c",
+            recv_dir: b"c2s",
+            send_seq: 0,
+            recv_seq: 0,
+        })
     }
 
     async fn send_bytes(&mut self, payload: &[u8]) -> Result<(), String> {
@@ -443,11 +643,16 @@ impl AuthChannel {
             return Err("split-MX frame exceeds size limit".to_string());
         }
         let seq = self.send_seq;
-        self.send_seq = self.send_seq.wrapping_add(1);
-        let seq_bytes = seq.to_be_bytes();
-        let mac = hmac_sha256_slices(
+        self.send_seq = self
+            .send_seq
+            .checked_add(1)
+            .ok_or_else(|| "split-MX send_seq overflow".to_string())?;
+        let mac = Self::compute_frame_mac(
             &self.hmac_key,
-            &[b"elektrine-split-mx-wire-v2\0", &seq_bytes, payload],
+            &self.session_id,
+            self.send_dir,
+            seq,
+            payload,
         );
         let len = (payload.len() as u32).to_be_bytes();
         let mut frame = Vec::with_capacity(4 + 32 + payload.len());
@@ -479,11 +684,16 @@ impl AuthChannel {
                 .map_err(|e| format!("split-MX payload read failed: {e}"))?;
         }
         let seq = self.recv_seq;
-        self.recv_seq = self.recv_seq.wrapping_add(1);
-        let seq_bytes = seq.to_be_bytes();
-        let expected = hmac_sha256_slices(
+        self.recv_seq = self
+            .recv_seq
+            .checked_add(1)
+            .ok_or_else(|| "split-MX recv_seq overflow".to_string())?;
+        let expected = Self::compute_frame_mac(
             &self.hmac_key,
-            &[b"elektrine-split-mx-wire-v2\0", &seq_bytes, &payload],
+            &self.session_id,
+            self.recv_dir,
+            seq,
+            &payload,
         );
         if !bool::from(hdr[4..36].ct_eq(&expected)) {
             return Err("split-MX HMAC authentication failed".to_string());
@@ -511,12 +721,16 @@ impl AuthChannel {
 enum PeerCmd {
     InitHandshake {
         client_x25519_u_b64: String,
+        mx1_edwards_pub_b64: String,
     },
     DeriveHandshakeSecrets {
         th_sh_b64: String,
     },
     SignCertVerify {
-        th_cert_b64: String,
+        transcript_before_sh_b64: String,
+        server_hello_b64: String,
+        ee_msg_b64: String,
+        cert_msg_b64: String,
     },
     SignCsr {
         hostname: String,
@@ -534,12 +748,17 @@ enum PeerCmd {
         epoch: u32,
         x25519_pub_b64: String,
         mlkem768_ek_b64: String,
+        #[serde(default)]
+        kt_proof: Option<JsonValue>,
     },
     DecryptBlindDataRecord {
         nonce_b64: String,
         aad_b64: String,
         ciphertext_b64: String,
         expected_tag_b64: String,
+    },
+    CommitBlindDataMac {
+        sealed_eph_a_digest_b64: String,
     },
     Close,
 }
@@ -568,6 +787,12 @@ struct InitHandshakeResp {
 #[derive(Serialize, Deserialize)]
 struct EnterBlindDataResp {
     sealed_eph_b: JsonValue,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CommitBlindDataMacResp {
+    mac_b_message_b64: String,
+    mac_b_preview_b64: String,
 }
 
 // ----------------------------------------------------------------------------
@@ -693,9 +918,7 @@ async fn exchange_bool_triples(
     getrandom::fill(&mut *u).map_err(|e| e.to_string())?;
     getrandom::fill(&mut *v).map_err(|e| e.to_string())?;
 
-    let (m_out, rb) = iknp_r
-        .extend(&v, count * 8)
-        .map_err(|e| e.to_string())?;
+    let (m_out, rb) = iknp_r.extend(&v, count * 8).map_err(|e| e.to_string())?;
     let m_out_bytes = encode_iknp_matrix(&m_out);
 
     let m_in_bytes = match party {
@@ -839,44 +1062,128 @@ async fn run_mta_receiver(
     ot_mta_mod_p_receiver(ys, &cts, &rb).map_err(|e| e.to_string())
 }
 
-async fn run_mta_p256_sender(
+fn encode_dkls_mta_proof(proof: &DklsMtaSenderProof) -> Vec<u8> {
+    let count = proof.x_hat_commit_pts.len();
+    let total_ots = proof.cts.len();
+    let mut out = Vec::with_capacity(8 + count * (65 + 32) + total_ots * (32 * 3));
+    out.extend_from_slice(&(count as u32).to_be_bytes());
+    out.extend_from_slice(&(total_ots as u32).to_be_bytes());
+    for pt in &proof.x_hat_commit_pts {
+        out.extend_from_slice(pt);
+    }
+    for xt in &proof.x_tilde {
+        out.extend_from_slice(xt);
+    }
+    for c in &proof.cts {
+        out.extend_from_slice(c);
+    }
+    for c in &proof.cts_hat {
+        out.extend_from_slice(c);
+    }
+    for u in &proof.u_checks {
+        out.extend_from_slice(u);
+    }
+    out
+}
+
+fn decode_dkls_mta_proof(raw: &[u8], expected_count: usize) -> Result<DklsMtaSenderProof, String> {
+    if raw.len() < 8 {
+        return Err("truncated DKLS MtA proof".to_string());
+    }
+    let count = u32::from_be_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let total_ots = u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize;
+    if count != expected_count || total_ots != expected_count * DKLS_MTA_GADGET_BITS {
+        return Err("unexpected DKLS MtA proof dimensions".to_string());
+    }
+    let expected_len = 8 + count * (65 + 32) + total_ots * (32 * 3);
+    if raw.len() != expected_len {
+        return Err("DKLS MtA proof length mismatch".to_string());
+    }
+    let mut pos = 8;
+    let mut x_hat_commit_pts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut pt = [0u8; 65];
+        pt.copy_from_slice(&raw[pos..pos + 65]);
+        pos += 65;
+        x_hat_commit_pts.push(pt);
+    }
+    let mut x_tilde = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut xt = [0u8; 32];
+        xt.copy_from_slice(&raw[pos..pos + 32]);
+        pos += 32;
+        x_tilde.push(xt);
+    }
+    let mut cts = Vec::with_capacity(total_ots);
+    for _ in 0..total_ots {
+        let mut c = [0u8; 32];
+        c.copy_from_slice(&raw[pos..pos + 32]);
+        pos += 32;
+        cts.push(c);
+    }
+    let mut cts_hat = Vec::with_capacity(total_ots);
+    for _ in 0..total_ots {
+        let mut c = [0u8; 32];
+        c.copy_from_slice(&raw[pos..pos + 32]);
+        pos += 32;
+        cts_hat.push(c);
+    }
+    let mut u_checks = Vec::with_capacity(total_ots);
+    for _ in 0..total_ots {
+        let mut u = [0u8; 32];
+        u.copy_from_slice(&raw[pos..pos + 32]);
+        pos += 32;
+        u_checks.push(u);
+    }
+    Ok(DklsMtaSenderProof {
+        cts,
+        cts_hat,
+        x_hat_commit_pts,
+        x_tilde,
+        u_checks,
+    })
+}
+
+async fn run_dkls_mta_p256_sender(
     xs: &[P256Scalar],
+    check_bases: &[P256Point],
+    session_ctx: &[u8],
     ch: &mut AuthChannel,
     iknp_s: &mut IknpSender,
 ) -> Result<Vec<P256Scalar>, String> {
     let m_raw = ch.recv_bytes().await?;
     let m = decode_iknp_matrix(&m_raw)?;
     let sb = iknp_s.process_matrix(&m).map_err(|e| e.to_string())?;
-    let (a_shares, cts) = ot_mta_p256_sender(xs, &sb).map_err(|e| e.to_string())?;
-    let mut ct_flat = Vec::with_capacity(cts.len() * 32);
-    for ct in &cts {
-        ct_flat.extend_from_slice(ct);
-    }
-    ch.send_bytes(&ct_flat).await?;
+    let (a_shares, proof) =
+        dkls_mta_p256_sender(xs, check_bases, session_ctx, &sb).map_err(|e| e.to_string())?;
+    ch.send_bytes(&encode_dkls_mta_proof(&proof)).await?;
     Ok(a_shares)
 }
 
-async fn run_mta_p256_receiver(
+async fn run_dkls_mta_p256_receiver(
     ys: &[P256Scalar],
+    expected_x_pts: &[P256Point],
+    check_bases: &[P256Point],
+    session_ctx: &[u8],
     ch: &mut AuthChannel,
     iknp_r: &mut IknpReceiver,
 ) -> Result<Vec<P256Scalar>, String> {
-    let choices = mta_p256_pack_choice_bits(ys);
+    let encoding = dkls_mta_p256_prepare_choices(ys, session_ctx).map_err(|e| e.to_string())?;
     let (m, rb) = iknp_r
-        .extend(&choices, ys.len() * 256)
+        .extend(&encoding.choice_bits, ys.len() * DKLS_MTA_GADGET_BITS)
         .map_err(|e| e.to_string())?;
     ch.send_bytes(&encode_iknp_matrix(&m)).await?;
-    let ct_flat = ch.recv_bytes().await?;
-    if ct_flat.len() != ys.len() * 256 * 32 {
-        return Err("invalid P-256 MtA ciphertext payload".to_string());
-    }
-    let mut cts = Vec::with_capacity(ys.len() * 256);
-    for chunk in ct_flat.chunks_exact(32) {
-        let mut c = [0u8; 32];
-        c.copy_from_slice(chunk);
-        cts.push(c);
-    }
-    ot_mta_p256_receiver(ys, &cts, &rb).map_err(|e| e.to_string())
+    let proof_raw = ch.recv_bytes().await?;
+    let proof = decode_dkls_mta_proof(&proof_raw, ys.len())?;
+    dkls_mta_p256_receiver(
+        &encoding,
+        expected_x_pts,
+        check_bases,
+        session_ctx,
+        &proof,
+        &rb,
+    )
+    .map_err(|e| e.to_string())
 }
 
 async fn run_2pc_sign_cert_verify_p256(
@@ -892,7 +1199,7 @@ async fn run_2pc_sign_cert_verify_p256(
     let own_r = nonce.pub_point;
 
     // Commit-reveal nonce points R1, R2 so neither side can bias R_x
-    let peer_r: [u8; 65] = match party {
+    let (r1, r2) = match party {
         PartyId::A => {
             let commit_1 = commit_p256_nonce_point(&own_r);
             ch.send_bytes(&commit_1).await?;
@@ -901,7 +1208,7 @@ async fn run_2pc_sign_cert_verify_p256(
                 .try_into()
                 .map_err(|_| "invalid mx-2 P-256 R2 point".to_string())?;
             ch.send_bytes(&own_r).await?;
-            r2
+            (own_r, r2)
         }
         PartyId::B => {
             let c1_raw = ch.recv_bytes().await?;
@@ -917,35 +1224,59 @@ async fn run_2pc_sign_cert_verify_p256(
             if !bool::from(c1.ct_eq(&expected_c1)) {
                 return Err("mx-1 P-256 R1 commitment mismatch".to_string());
             }
-            r1
+            (r1, own_r)
         }
     };
 
+    let peer_r = match party {
+        PartyId::A => r2,
+        PartyId::B => r1,
+    };
     let (r_be, mta_inputs) = nonce
         .prepare_mta_inputs(key, &peer_r, &msg_hash)
         .map_err(|e| e.to_string())?;
 
+    let q1_pubkey = match party {
+        PartyId::A => key.own_pubkey(),
+        PartyId::B => key.peer_pubkey(),
+    };
+    let (check_bases, expected_x_pts) =
+        dkls_p256_signing_check_points(&r1, q1_pubkey, &r_be, &msg_hash)
+            .map_err(|e| e.to_string())?;
+
+    let mut session_ctx = Vec::with_capacity(32 + 65 * 3 + 32);
+    session_ctx.extend_from_slice(&ch.session_id);
+    session_ctx.extend_from_slice(&r1);
+    session_ctx.extend_from_slice(&r2);
+    session_ctx.extend_from_slice(key.group_pubkey());
+    session_ctx.extend_from_slice(&msg_hash);
+
     match party {
         PartyId::A => {
-            let alpha = run_mta_p256_sender(&mta_inputs, ch, iknp_s).await?;
+            let alpha =
+                run_dkls_mta_p256_sender(&mta_inputs, &check_bases, &session_ctx, ch, iknp_s)
+                    .await?;
             let s1 = alpha[0].add(alpha[1]);
             let s2_raw = ch.recv_bytes().await?;
             let s2_be: [u8; 32] = s2_raw
                 .try_into()
                 .map_err(|_| "invalid mx-2 P-256 signature share".to_string())?;
             let s2 = P256Scalar::from_be_bytes_mod_n(&s2_be);
-            let der_sig = finalize_p256_threshold_signature(
-                key.group_pubkey(),
-                &msg_hash,
-                &r_be,
-                s1,
-                s2,
-            )
-            .map_err(|e| format!("2PC P-256 CertVerify verify failed: {e}"))?;
+            let der_sig =
+                finalize_p256_threshold_signature(key.group_pubkey(), &msg_hash, &r_be, s1, s2)
+                    .map_err(|e| format!("2PC P-256 CertVerify verify failed: {e}"))?;
             Ok(Some(der_sig))
         }
         PartyId::B => {
-            let beta = run_mta_p256_receiver(&mta_inputs, ch, iknp_r).await?;
+            let beta = run_dkls_mta_p256_receiver(
+                &mta_inputs,
+                &expected_x_pts,
+                &check_bases,
+                &session_ctx,
+                ch,
+                iknp_r,
+            )
+            .await?;
             let s2 = beta[0].add(beta[1]);
             ch.send_bytes(&s2.to_be_bytes()).await?;
             Ok(None)
@@ -983,8 +1314,8 @@ async fn run_2pc_sign_cert_verify_frost(
         PartyId::A => vec![own_com, peer_com],
         PartyId::B => vec![peer_com, own_com],
     };
-    let own_sig_share = frost_sign_share(share, nonces, &commitments, preimage)
-        .map_err(|e| e.to_string())?;
+    let own_sig_share =
+        frost_sign_share(share, nonces, &commitments, preimage).map_err(|e| e.to_string())?;
 
     match party {
         PartyId::A => {
@@ -1052,7 +1383,10 @@ fn is_valid_envelope_prefix(partial: &str) -> bool {
     if partial.is_empty() {
         return true;
     }
-    if partial.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+    if partial
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
         return false;
     }
     let upper = partial.to_ascii_uppercase();
@@ -1071,7 +1405,8 @@ fn is_valid_envelope_prefix(partial: &str) -> bool {
             if verb.starts_with(&upper) {
                 return true;
             }
-        } else if (matches!(*verb, "EHLO" | "HELO" | "NOOP") && upper.starts_with(&format!("{verb} ")))
+        } else if (matches!(*verb, "EHLO" | "HELO" | "NOOP")
+            && upper.starts_with(&format!("{verb} ")))
             || (matches!(*verb, "MAIL FROM:" | "RCPT TO:") && upper.starts_with(verb))
         {
             return true;
@@ -1080,12 +1415,32 @@ fn is_valid_envelope_prefix(partial: &str) -> bool {
     false
 }
 
+fn extract_smtp_rcpt_path(arg: &str) -> String {
+    let trimmed = arg.trim();
+    if let Some(start) = trimmed.find('<')
+        && let Some(end) = trimmed[start + 1..].find('>')
+    {
+        return trimmed[start + 1..start + 1 + end]
+            .trim()
+            .to_ascii_lowercase();
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| c == '<' || c == '>')
+        .to_ascii_lowercase()
+}
+
 /// Validates decrypted SMTP envelope bytes unilaterally on `mx-2` BEFORE releasing `ks_b`.
-/// Latches `envelope_closed = true` immediately upon seeing `DATA\r\n` or `QUIT\r\n`.
+/// Latches `envelope_closed = true` immediately upon seeing `DATA\r\n` or `QUIT\r\n`,
+/// and records the single `RCPT TO` recipient address so `EnterBlindData` can verify
+/// recipient key binding against Key Transparency.
 fn validate_envelope_smtp_chunk(
     line_buf: &mut Vec<u8>,
     chunk: &[u8],
     envelope_closed: &mut bool,
+    envelope_rcpt_to: &mut Option<String>,
 ) -> Result<(), String> {
     if *envelope_closed {
         return Err("Envelope already closed on mx-2".to_string());
@@ -1115,11 +1470,30 @@ fn validate_envelope_smtp_chunk(
             let Some(closes_envelope) = is_valid_complete_envelope_line(line) else {
                 return Err("disallowed non-envelope command rejected by mx-2".to_string());
             };
+            let upper = line.to_ascii_uppercase();
+            if upper.starts_with("MAIL FROM:") || upper == "RSET" {
+                *envelope_rcpt_to = None;
+            } else if upper.starts_with("RCPT TO:") {
+                let rcpt = extract_smtp_rcpt_path(&line[8..]);
+                if rcpt.is_empty() || !rcpt.contains('@') {
+                    return Err("invalid RCPT TO syntax rejected by mx-2".to_string());
+                }
+                if let Some(existing) = envelope_rcpt_to.as_ref()
+                    && existing != &rcpt
+                {
+                    return Err(
+                        "Split-MX allows only one RCPT TO recipient per transaction".to_string()
+                    );
+                }
+                *envelope_rcpt_to = Some(rcpt);
+            }
             consumed = i + 2;
             i = consumed;
             if closes_envelope {
                 if consumed < bytes.len() {
-                    return Err("trailing bytes after DATA/QUIT forbidden in envelope record".to_string());
+                    return Err(
+                        "trailing bytes after DATA/QUIT forbidden in envelope record".to_string(),
+                    );
                 }
                 *envelope_closed = true;
                 break;
@@ -1280,9 +1654,8 @@ async fn run_2pc_gcm_record(
     } else {
         let bool_needed = GmwAes128Blocks::triples_needed(total_aes_blocks) + 16;
         let mut bool_cur = exchange_bool_triples(party, bool_needed, ch, iknp_s, iknp_r).await?;
-        let (mut aes, mut wire) =
-            GmwAes128Blocks::start(party, rk, &pub_blocks, &mut bool_cur)
-                .map_err(|e| e.to_string())?;
+        let (mut aes, mut wire) = GmwAes128Blocks::start(party, rk, &pub_blocks, &mut bool_cur)
+            .map_err(|e| e.to_string())?;
         loop {
             let peer_wire = exchange_round_bytes(party, ch, &wire).await?;
             match aes
@@ -1341,7 +1714,12 @@ async fn run_2pc_x25519_additive_share(
     // Round 1: 3 parallel MtAs for x1*x2, y1*y2, (d*x1*y1)*(x2*y2)
     let r1 = match party {
         PartyId::A => {
-            run_mta_sender(&[x_self, y_self, Fe25519::D.mul(x_self).mul(y_self)], ch, iknp_s).await?
+            run_mta_sender(
+                &[x_self, y_self, Fe25519::D.mul(x_self).mul(y_self)],
+                ch,
+                iknp_s,
+            )
+            .await?
         }
         PartyId::B => run_mta_receiver(&[x_self, y_self, x_self.mul(y_self)], ch, iknp_r).await?,
     };
@@ -1397,8 +1775,9 @@ fn build_sealed_v4_json(
     eph_key: &[u8; 32],
     kind: &str,
 ) -> Result<JsonValue, String> {
-    let key_epoch = KeyEpoch::new(u8::try_from(epoch).map_err(|_| "invalid key epoch".to_string())?)
-        .map_err(|e| e.to_string())?;
+    let key_epoch =
+        KeyEpoch::new(u8::try_from(epoch).map_err(|_| "invalid key epoch".to_string())?)
+            .map_err(|e| e.to_string())?;
     let payload_json = Zeroizing::new(
         serde_json::to_vec(&json!({
             "eph_b64": BASE64.encode(eph_key),
@@ -1450,9 +1829,232 @@ fn decode_fixed_b64<const N: usize>(s: &str) -> Result<[u8; N], String> {
 // Secondary Peer Server (`mx-2`): holds only B-shares
 // ----------------------------------------------------------------------------
 
+fn load_split_mx_kt_key_from_env() -> Option<KtVerifyingKey> {
+    if let Ok(raw_b64) = env::var("SPLIT_MX_KT_PUBKEY_B64") {
+        let trimmed = raw_b64.trim();
+        if !trimmed.is_empty()
+            && let Ok(bytes) = BASE64.decode(trimmed.as_bytes())
+            && let Ok(arr) = <[u8; 32]>::try_from(bytes)
+            && let Ok(vk) = KtVerifyingKey::from_bytes(&arr)
+        {
+            return Some(vk);
+        }
+    }
+    if let Ok(raw_hex) = env::var("ELEKTRINE_KT_VERIFY_PUBKEY_HEX") {
+        let trimmed = raw_hex.trim();
+        if !trimmed.is_empty()
+            && let Ok(vk) = parse_kt_verifying_key_hex(trimmed)
+        {
+            return Some(vk);
+        }
+    }
+    None
+}
+
+fn load_split_mx_burner_key_from_env() -> Option<Zeroizing<[u8; 64]>> {
+    let raw = env::var("ELEKTRINE_BURNER_MASTER_KEY_HEX").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = HEXLOWER_PERMISSIVE.decode(trimmed.as_bytes()).ok()?;
+    let arr: [u8; 64] = bytes.try_into().ok()?;
+    Some(Zeroizing::new(arr))
+}
+
+fn load_split_mx_allowed_csr_hosts_from_env() -> Vec<String> {
+    env::var("SPLIT_MX_ALLOWED_CSR_HOSTS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn allow_unverified_kt_from_env() -> bool {
+    env::var("SPLIT_MX_ALLOW_UNVERIFIED_KT")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Strictly parses an RFC 8446 TLS 1.3 handshake message buffer, verifying
+/// that 1 or more handshake frames `(type: u8, len: u24, body)` consume the
+/// exact byte slice with no trailing garbage and match `expected_first_type`.
+fn validate_tls_handshake_frames(
+    buf: &[u8],
+    expected_first_type: Option<u8>,
+) -> Result<usize, String> {
+    if buf.len() < 4 {
+        return Err("truncated TLS 1.3 handshake message".to_string());
+    }
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < buf.len() {
+        if pos + 4 > buf.len() {
+            return Err("truncated TLS 1.3 handshake header".to_string());
+        }
+        let msg_type = buf[pos];
+        if count == 0
+            && let Some(exp) = expected_first_type
+            && msg_type != exp
+        {
+            return Err(format!(
+                "unexpected TLS 1.3 handshake message type 0x{msg_type:02x}"
+            ));
+        }
+        let body_len = ((buf[pos + 1] as usize) << 16)
+            | ((buf[pos + 2] as usize) << 8)
+            | (buf[pos + 3] as usize);
+        let next = pos
+            .checked_add(4)
+            .and_then(|v| v.checked_add(body_len))
+            .ok_or_else(|| "TLS 1.3 handshake frame length overflow".to_string())?;
+        if next > buf.len() {
+            return Err("TLS 1.3 handshake frame extends past buffer".to_string());
+        }
+        pos = next;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// RFC 8446 Section 4.1.3 HelloRetryRequest sentinel random.
+const TLS13_HRR_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
+
+/// Parses an RFC 8446 TLS 1.3 `ServerHello` handshake message structurally and
+/// verifies:
+/// - Exact single handshake frame (`0x02`) with no trailing bytes
+/// - `legacy_version == 0x0303`, non-HRR `random`, `cipher_suite == 0x1301`
+///   (`TLS_AES_128_GCM_SHA256`), `legacy_compression_method == 0x00`
+/// - Non-duplicate extensions containing BOTH `supported_versions (0x002b) == 0x0304`
+///   AND `key_share (0x0033)` with `named_group == X25519 (0x001d)` matching
+///   `expected_joint_u`.
+fn parse_and_verify_tls13_server_hello_key_share(
+    sh_bytes: &[u8],
+    expected_joint_u: &[u8; 32],
+) -> Result<(), String> {
+    let frames = validate_tls_handshake_frames(sh_bytes, Some(0x02))?;
+    if frames != 1 {
+        return Err("ServerHello buffer must contain exactly one handshake message".to_string());
+    }
+    let body = &sh_bytes[4..];
+    // legacy_version (2) + random (32) + sid_len (1) + cipher_suite (2) + comp (1) + ext_len (2) = 40 min
+    if body.len() < 40 {
+        return Err("ServerHello body too short".to_string());
+    }
+    if body[0..2] != [0x03, 0x03] {
+        return Err("ServerHello legacy_version must be 0x0303".to_string());
+    }
+    if bool::from(body[2..34].ct_eq(&TLS13_HRR_RANDOM)) {
+        return Err("HelloRetryRequest random forbidden in SignCertVerify ServerHello".to_string());
+    }
+    let sid_len = body[34] as usize;
+    if sid_len > 32 || body.len() < 35 + sid_len + 5 {
+        return Err("ServerHello legacy_session_id_echo length invalid".to_string());
+    }
+    let cs_pos = 35 + sid_len;
+    if body[cs_pos..cs_pos + 2] != [0x13, 0x01] {
+        return Err("ServerHello cipher_suite must be TLS_AES_128_GCM_SHA256 (0x1301)".to_string());
+    }
+    if body[cs_pos + 2] != 0x00 {
+        return Err("ServerHello compression method must be 0x00".to_string());
+    }
+    let ext_total = u16::from_be_bytes([body[cs_pos + 3], body[cs_pos + 4]]) as usize;
+    let mut pos = cs_pos + 5;
+    if pos + ext_total != body.len() {
+        return Err("ServerHello extensions total length mismatch".to_string());
+    }
+
+    let mut seen_types: Vec<u16> = Vec::new();
+    let mut saw_tls13_version = false;
+    let mut saw_matching_key_share = false;
+    while pos < body.len() {
+        if pos + 4 > body.len() {
+            return Err("truncated ServerHello extension header".to_string());
+        }
+        let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+        pos += 4;
+        if pos + ext_len > body.len() {
+            return Err("truncated ServerHello extension payload".to_string());
+        }
+        if seen_types.contains(&ext_type) {
+            return Err("duplicate extension type in ServerHello".to_string());
+        }
+        seen_types.push(ext_type);
+        let ext_data = &body[pos..pos + ext_len];
+        pos += ext_len;
+
+        match ext_type {
+            0x002b => {
+                if ext_data != [0x03, 0x04] {
+                    return Err(
+                        "ServerHello supported_versions must be TLS 1.3 (0x0304)".to_string()
+                    );
+                }
+                saw_tls13_version = true;
+            }
+            0x0033 => {
+                if ext_data.len() != 36 || ext_data[0..4] != [0x00, 0x1d, 0x00, 0x20] {
+                    return Err("ServerHello key_share must be a 32-byte X25519 entry".to_string());
+                }
+                if !bool::from(ext_data[4..36].ct_eq(expected_joint_u)) {
+                    return Err(
+                        "ServerHello key_share does not match joint 2PC X25519 public key"
+                            .to_string(),
+                    );
+                }
+                saw_matching_key_share = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_tls13_version {
+        return Err("ServerHello missing TLS 1.3 supported_versions extension".to_string());
+    }
+    if !saw_matching_key_share {
+        return Err("ServerHello missing matching X25519 key_share extension".to_string());
+    }
+    Ok(())
+}
+
+fn blind_padding_share_commit(
+    hmac_key: &[u8],
+    session_id: &[u8; 32],
+    party_label: &[u8],
+    idx: usize,
+    share_byte: u8,
+    salt: &[u8; 16],
+) -> [u8; 32] {
+    let idx_bytes = (idx as u64).to_be_bytes();
+    hmac_sha256_slices(
+        hmac_key,
+        &[
+            b"elektrine-split-mx-pad-commit-v1\0",
+            session_id,
+            party_label,
+            &idx_bytes,
+            &[share_byte],
+            salt,
+        ],
+    )
+}
+
 pub struct SplitMxPeerServer {
     hmac_key: Zeroizing<Vec<u8>>,
     threshold_tls: Option<SplitMxThresholdTlsIdentity>,
+    kt_verifying_key: Option<KtVerifyingKey>,
+    require_kt: bool,
+    burner_master_key: Option<Zeroizing<[u8; 64]>>,
+    allowed_csr_hosts: Vec<String>,
 }
 
 impl SplitMxPeerServer {
@@ -1460,6 +2062,10 @@ impl SplitMxPeerServer {
         Self {
             hmac_key: Zeroizing::new(hmac_key),
             threshold_tls: None,
+            kt_verifying_key: None,
+            require_kt: false,
+            burner_master_key: None,
+            allowed_csr_hosts: Vec::new(),
         }
     }
 
@@ -1470,7 +2076,36 @@ impl SplitMxPeerServer {
         Self {
             hmac_key: Zeroizing::new(hmac_key),
             threshold_tls,
+            kt_verifying_key: load_split_mx_kt_key_from_env(),
+            require_kt: !allow_unverified_kt_from_env(),
+            burner_master_key: load_split_mx_burner_key_from_env(),
+            allowed_csr_hosts: load_split_mx_allowed_csr_hosts_from_env(),
         }
+    }
+
+    pub fn with_kt_verifying_key(mut self, kt_key: KtVerifyingKey) -> Self {
+        self.kt_verifying_key = Some(kt_key);
+        self.require_kt = true;
+        self
+    }
+
+    pub fn with_require_kt(mut self, require_kt: bool) -> Self {
+        self.require_kt = require_kt;
+        self
+    }
+
+    pub fn with_allowed_csr_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.allowed_csr_hosts = hosts
+            .into_iter()
+            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn with_burner_master_key(mut self, key: [u8; 64]) -> Self {
+        self.burner_master_key = Some(Zeroizing::new(key));
+        self
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
@@ -1484,11 +2119,13 @@ impl SplitMxPeerServer {
     }
 
     async fn handle_connection(&self, stream: TcpStream) -> Result<(), String> {
-        let mut ch = AuthChannel::new(stream, self.hmac_key.to_vec());
+        let mut ch = AuthChannel::accept_server(stream, self.hmac_key.to_vec()).await?;
         let (mut iknp_s, mut iknp_r) = setup_bidirectional_iknp_server(&mut ch).await?;
 
         let mut x25519_b: Option<SplitMxX25519Share> = None;
         let mut client_u: Option<[u8; 32]> = None;
+        let mut joint_server_u: Option<[u8; 32]> = None;
+        let mut saved_th_sh: Option<[u8; 32]> = None;
         let mut derived_1_b: Option<[u8; 32]> = None;
         let mut cert_verify_signed = false;
         let mut rk_b: Option<[[u8; 16]; 11]> = None;
@@ -1498,11 +2135,15 @@ impl SplitMxPeerServer {
         let mut envelope_records: usize = 0;
         let mut envelope_bytes: usize = 0;
         let mut envelope_line_buf: Vec<u8> = Vec::new();
+        let mut envelope_rcpt_to: Option<String> = None;
         let mut blind_mode = false;
         let mut eph_b: Option<Zeroizing<[u8; 32]>> = None;
+        let mut sealed_eph_b_digest: Option<[u8; 32]> = None;
         let mut blind_offset: usize = 0;
         let mut tail5_b = [0u8; 5];
         let mut tail_filled: usize = 0;
+        let mut eod_seen = false;
+        let mut mac_b_committed = false;
 
         loop {
             let cmd: PeerCmd = match ch.recv_json().await {
@@ -1512,12 +2153,17 @@ impl SplitMxPeerServer {
             match cmd {
                 PeerCmd::InitHandshake {
                     client_x25519_u_b64,
+                    mx1_edwards_pub_b64,
                 } => {
                     let cu: [u8; 32] = decode_fixed_b64(&client_x25519_u_b64)?;
+                    let pub_a: [u8; 32] = decode_fixed_b64(&mx1_edwards_pub_b64)?;
                     let share = SplitMxX25519Share::generate().map_err(|e| e.to_string())?;
                     let pub_b = share.edwards_public_bytes();
+                    let combined_u = SplitMxX25519Share::combine_to_x25519_public(&pub_a, &pub_b)
+                        .map_err(|e| e.to_string())?;
                     x25519_b = Some(share);
                     client_u = Some(cu);
+                    joint_server_u = Some(combined_u);
                     ch.send_json(&InitHandshakeResp {
                         mx2_edwards_pub_b64: BASE64.encode(&pub_b),
                     })
@@ -1525,6 +2171,7 @@ impl SplitMxPeerServer {
                 }
                 PeerCmd::DeriveHandshakeSecrets { th_sh_b64 } => {
                     let th_sh: [u8; 32] = decode_fixed_b64(&th_sh_b64)?;
+                    saved_th_sh = Some(th_sh);
                     let share = x25519_b
                         .take()
                         .ok_or_else(|| "missing x25519_b".to_string())?;
@@ -1560,15 +2207,74 @@ impl SplitMxPeerServer {
                     ch.send_bytes(&encode_gc_payload(&payload)).await?;
                     derived_1_b = Some(d1_b);
                 }
-                PeerCmd::SignCertVerify { th_cert_b64 } => {
+                PeerCmd::SignCertVerify {
+                    transcript_before_sh_b64,
+                    server_hello_b64,
+                    ee_msg_b64,
+                    cert_msg_b64,
+                } => {
                     if derived_1_b.is_none() || rk_b.is_some() || cert_verify_signed {
-                        return Err("SignCertVerify allowed once between handshake and app secrets".to_string());
+                        return Err(
+                            "SignCertVerify allowed once between handshake and app secrets"
+                                .to_string(),
+                        );
                     }
-                    let id = self
-                        .threshold_tls
-                        .as_ref()
-                        .ok_or_else(|| "mx-2 has no threshold TLS identity configured".to_string())?;
-                    let th_cert: [u8; 32] = decode_fixed_b64(&th_cert_b64)?;
+                    let id = self.threshold_tls.as_ref().ok_or_else(|| {
+                        "mx-2 has no threshold TLS identity configured".to_string()
+                    })?;
+                    let expected_joint_u = joint_server_u
+                        .ok_or_else(|| "missing joint_server_u from InitHandshake".to_string())?;
+                    let expected_th_sh = saved_th_sh.ok_or_else(|| {
+                        "missing saved_th_sh from DeriveHandshakeSecrets".to_string()
+                    })?;
+
+                    let tx_before_sh = BASE64
+                        .decode(transcript_before_sh_b64.as_bytes())
+                        .map_err(|_| "bad transcript_before_sh_b64".to_string())?;
+                    let sh_bytes = BASE64
+                        .decode(server_hello_b64.as_bytes())
+                        .map_err(|_| "bad server_hello_b64".to_string())?;
+                    let ee_bytes = BASE64
+                        .decode(ee_msg_b64.as_bytes())
+                        .map_err(|_| "bad ee_msg_b64".to_string())?;
+                    let cert_bytes = BASE64
+                        .decode(cert_msg_b64.as_bytes())
+                        .map_err(|_| "bad cert_msg_b64".to_string())?;
+
+                    // Structurally parse raw TLS 1.3 handshake transcript messages and verify
+                    // ServerHello embeds the joint 2PC X25519 key in its real key_share (0x0033)
+                    // extension and matches the exact th_sh used in DeriveHandshakeSecrets.
+                    if tx_before_sh.len() > 32_768
+                        || sh_bytes.len() > 4096
+                        || ee_bytes.len() > 4096
+                        || cert_bytes.len() > 32_768
+                    {
+                        return Err(
+                            "oversized TLS 1.3 handshake transcript in SignCertVerify".to_string()
+                        );
+                    }
+                    let _ = validate_tls_handshake_frames(&tx_before_sh, Some(0x01))?;
+                    parse_and_verify_tls13_server_hello_key_share(&sh_bytes, &expected_joint_u)?;
+                    if validate_tls_handshake_frames(&ee_bytes, Some(0x08))? != 1
+                        || validate_tls_handshake_frames(&cert_bytes, Some(0x0b))? != 1
+                    {
+                        return Err(
+                            "invalid EncryptedExtensions or Certificate framing in SignCertVerify"
+                                .to_string(),
+                        );
+                    }
+
+                    let mut tx_hasher = Sha256::new();
+                    tx_hasher.update(&tx_before_sh);
+                    tx_hasher.update(&sh_bytes);
+                    let computed_th_sh: [u8; 32] = tx_hasher.clone().finalize().into();
+                    if !bool::from(computed_th_sh.ct_eq(&expected_th_sh)) {
+                        return Err("SignCertVerify transcript th_sh mismatch".to_string());
+                    }
+                    tx_hasher.update(&ee_bytes);
+                    tx_hasher.update(&cert_bytes);
+                    let th_cert: [u8; 32] = tx_hasher.finalize().into();
+
                     let preimage = build_tls13_server_cert_verify_preimage(&th_cert)
                         .map_err(|e| format!("CertVerify preimage error: {e}"))?;
                     match id {
@@ -1605,13 +2311,15 @@ impl SplitMxPeerServer {
                         || rk_b.is_some()
                         || cert_verify_signed
                     {
-                        return Err("SignCsr only allowed as standalone session command".to_string());
+                        return Err(
+                            "SignCsr only allowed as standalone session command".to_string()
+                        );
                     }
-                    let clean_host = validate_csr_hostname(&hostname)?;
-                    let id = self
-                        .threshold_tls
-                        .as_ref()
-                        .ok_or_else(|| "mx-2 has no threshold TLS identity configured".to_string())?;
+                    let clean_host =
+                        validate_csr_hostname_with_allowlist(&hostname, &self.allowed_csr_hosts)?;
+                    let id = self.threshold_tls.as_ref().ok_or_else(|| {
+                        "mx-2 has no threshold TLS identity configured".to_string()
+                    })?;
                     let spki_der = id.spki_der()?;
                     let cri_der =
                         crate::enclave_tls::build_pkcs10_csr_cri_der(&clean_host, &spki_der);
@@ -1685,14 +2393,19 @@ impl SplitMxPeerServer {
                 } => {
                     // ONE-WAY RATCHET: refuse to open ANY plaintext once DATA seen or BlindDataMode active!
                     if blind_mode || envelope_closed {
-                        return Err("Envelope decryption forbidden after DATA/BlindDataMode".to_string());
+                        return Err(
+                            "Envelope decryption forbidden after DATA/BlindDataMode".to_string()
+                        );
                     }
                     let rk = rk_b.ok_or_else(|| "missing rk_b".to_string())?;
-                    let base_iv = client_app_iv.ok_or_else(|| "missing client_app_iv".to_string())?;
+                    let base_iv =
+                        client_app_iv.ok_or_else(|| "missing client_app_iv".to_string())?;
                     let nonce: [u8; 12] = decode_fixed_b64(&nonce_b64)?;
                     let expected_nonce = compute_tls13_record_nonce(&base_iv, client_app_seq);
                     if !bool::from(nonce.ct_eq(&expected_nonce)) {
-                        return Err("non-monotonic TLS 1.3 record nonce rejected by mx-2".to_string());
+                        return Err(
+                            "non-monotonic TLS 1.3 record nonce rejected by mx-2".to_string()
+                        );
                     }
                     client_app_seq = client_app_seq
                         .checked_add(1)
@@ -1710,7 +2423,9 @@ impl SplitMxPeerServer {
                     if envelope_records >= MAX_ENVELOPE_RECORDS
                         || envelope_bytes.saturating_add(ct.len()) > MAX_ENVELOPE_TOTAL_BYTES
                     {
-                        return Err("Envelope total byte/record budget exceeded on mx-2".to_string());
+                        return Err(
+                            "Envelope total byte/record budget exceeded on mx-2".to_string()
+                        );
                     }
                     envelope_records += 1;
                     envelope_bytes += ct.len();
@@ -1763,6 +2478,7 @@ impl SplitMxPeerServer {
                                 &mut envelope_line_buf,
                                 payload,
                                 &mut envelope_closed,
+                                &mut envelope_rcpt_to,
                             ) {
                                 zeroize_with_fence(&mut ks_b);
                                 return Err(err);
@@ -1782,19 +2498,57 @@ impl SplitMxPeerServer {
                     epoch,
                     x25519_pub_b64,
                     mlkem768_ek_b64,
+                    kt_proof,
                 } => {
+                    if blind_mode {
+                        return Err("EnterBlindData already active on mx-2".to_string());
+                    }
+                    let key_epoch = KeyEpoch::new(
+                        u8::try_from(epoch).map_err(|_| "invalid key epoch".to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?;
                     let xpub: [u8; 32] = decode_fixed_b64(&x25519_pub_b64)?;
                     let ek: [u8; 1184] = decode_fixed_b64(&mlkem768_ek_b64)?;
+                    if let Some(ref kt_key) = self.kt_verifying_key {
+                        let rcpt = envelope_rcpt_to.as_deref().ok_or_else(|| {
+                            "EnterBlindData requires prior RCPT TO in SMTP envelope when KT verification is enabled"
+                                .to_string()
+                        })?;
+                        let edge_seal = crate::phoenix_bridge::EdgeSealConfig::HybridPqV4 {
+                            epoch: key_epoch,
+                            x25519_pub: xpub,
+                            mlkem768_ek: Box::new(ek),
+                            kt_proof,
+                        };
+                        crate::phoenix_bridge::verify_edge_seal_kt_proof_with_burner(
+                            rcpt,
+                            &edge_seal,
+                            kt_key,
+                            self.burner_master_key.as_deref(),
+                        )
+                        .map_err(|e| {
+                            format!("EnterBlindData recipient KT verification failed: {e}")
+                        })?;
+                    } else if self.require_kt {
+                        return Err(
+                            "EnterBlindData failed closed: KT verification required but no KT verifying key is configured"
+                                .to_string(),
+                        );
+                    }
                     let mut k_b = Zeroizing::new([0u8; 32]);
                     getrandom::fill(&mut *k_b).map_err(|e| e.to_string())?;
                     let sealed_eph_b =
                         build_sealed_v4_json(epoch, &xpub, &ek, &k_b, "split_mx_eph_b")?;
+                    let digest_b = canonical_sealed_eph_digest(&sealed_eph_b)?;
                     envelope_closed = true;
                     blind_mode = true;
                     eph_b = Some(k_b);
+                    sealed_eph_b_digest = Some(digest_b);
                     blind_offset = 0;
                     tail5_b = [0u8; 5];
                     tail_filled = 0;
+                    eod_seen = false;
+                    mac_b_committed = false;
                     ch.send_json(&EnterBlindDataResp { sealed_eph_b }).await?;
                 }
                 PeerCmd::DecryptBlindDataRecord {
@@ -1803,16 +2557,19 @@ impl SplitMxPeerServer {
                     ciphertext_b64,
                     expected_tag_b64,
                 } => {
-                    if !blind_mode {
-                        return Err("Not in BlindDataMode".to_string());
+                    if !blind_mode || mac_b_committed {
+                        return Err("Not in active BlindDataMode".to_string());
                     }
                     let rk = rk_b.ok_or_else(|| "missing rk_b".to_string())?;
-                    let base_iv = client_app_iv.ok_or_else(|| "missing client_app_iv".to_string())?;
+                    let base_iv =
+                        client_app_iv.ok_or_else(|| "missing client_app_iv".to_string())?;
                     let k_b = eph_b.as_ref().ok_or_else(|| "missing eph_b".to_string())?;
                     let nonce: [u8; 12] = decode_fixed_b64(&nonce_b64)?;
                     let expected_nonce = compute_tls13_record_nonce(&base_iv, client_app_seq);
                     if !bool::from(nonce.ct_eq(&expected_nonce)) {
-                        return Err("non-monotonic TLS 1.3 DATA record nonce rejected by mx-2".to_string());
+                        return Err(
+                            "non-monotonic TLS 1.3 DATA record nonce rejected by mx-2".to_string()
+                        );
                     }
                     client_app_seq = client_app_seq
                         .checked_add(1)
@@ -1841,10 +2598,80 @@ impl SplitMxPeerServer {
                     )
                     .await?;
 
-                    // Open ONLY the single trailing inner TLS 1.3 content-type byte!
-                    let ct_type_share_b = *ks_b.last().unwrap();
-                    let _ = exchange_round_bytes(PartyId::B, &mut ch, &[ct_type_share_b]).await?;
-                    let payload_len = ks_b.len() - 1;
+                    // RFC 8446 Section 5.4: strip trailing 0x00 padding bytes (up to
+                    // MAX_BLIND_TLS13_PADDING) until the inner content-type byte (0x17).
+                    // Mutual commit-then-open: BOTH parties commit first, mx-1 opens first,
+                    // and mx-2 verifies commit_a AND checks `opened == 0x00 || opened == 0x17`
+                    // BEFORE revealing `ks_b[idx]`, aborting immediately without leaking ks_b[idx]
+                    // on any invalid byte!
+                    let mut idx = ks_b.len() - 1;
+                    let mut zeros_stripped = 0usize;
+                    let payload_len = loop {
+                        let byte_b = ks_b[idx];
+                        let mut salt_b = [0u8; 16];
+                        getrandom::fill(&mut salt_b).map_err(|e| e.to_string())?;
+                        let commit_b = blind_padding_share_commit(
+                            &ch.hmac_key,
+                            &ch.session_id,
+                            b"b",
+                            idx,
+                            byte_b,
+                            &salt_b,
+                        );
+                        let commit_a_raw = ch.recv_bytes().await?;
+                        let commit_a: [u8; 32] = commit_a_raw
+                            .try_into()
+                            .map_err(|_| "invalid mx-1 blind padding commitment".to_string())?;
+                        ch.send_bytes(&commit_b).await?;
+
+                        let open_a_raw = ch.recv_bytes().await?;
+                        if open_a_raw.len() != 17 {
+                            zeroize_with_fence(&mut ks_b);
+                            return Err("invalid mx-1 blind padding opening length".to_string());
+                        }
+                        let byte_a = open_a_raw[0];
+                        let salt_a: [u8; 16] = open_a_raw[1..17].try_into().unwrap();
+                        let expected_commit_a = blind_padding_share_commit(
+                            &ch.hmac_key,
+                            &ch.session_id,
+                            b"a",
+                            idx,
+                            byte_a,
+                            &salt_a,
+                        );
+                        if !bool::from(commit_a.ct_eq(&expected_commit_a)) {
+                            zeroize_with_fence(&mut ks_b);
+                            return Err(
+                                "mx-1 blind padding commitment verification failed".to_string()
+                            );
+                        }
+                        let opened = byte_b ^ byte_a;
+                        if opened != 0x00 && opened != 0x17 {
+                            zeroize_with_fence(&mut ks_b);
+                            return Err(format!(
+                                "unexpected TLS 1.3 inner content type 0x{opened:02x} during DATA (refused before revealing ks_b)"
+                            ));
+                        }
+                        if opened == 0x00
+                            && (zeros_stripped + 1 > MAX_BLIND_TLS13_PADDING || idx == 0)
+                        {
+                            zeroize_with_fence(&mut ks_b);
+                            return Err(
+                                "excessive or invalid TLS 1.3 zero padding in blind DATA record"
+                                    .to_string(),
+                            );
+                        }
+                        let mut open_b = [0u8; 17];
+                        open_b[0] = byte_b;
+                        open_b[1..17].copy_from_slice(&salt_b);
+                        ch.send_bytes(&open_b).await?;
+                        if opened == 0x00 {
+                            zeros_stripped += 1;
+                            idx -= 1;
+                            continue;
+                        }
+                        break idx;
+                    };
                     let payload_ks_b = &ks_b[..payload_len];
 
                     // Update sliding 5-byte tail share window for 1-bit EOD detector
@@ -1857,7 +2684,13 @@ impl SplitMxPeerServer {
                     let (eod_payload, eod_bit_b) =
                         gc_eod_garble(&tail5_b, &eod_snd).map_err(|e| e.to_string())?;
                     ch.send_bytes(&encode_gc_payload(&eod_payload)).await?;
-                    let _ = exchange_round_bytes(PartyId::B, &mut ch, &[eod_bit_b]).await?;
+                    let eod_bit_a = exchange_round_bytes(PartyId::B, &mut ch, &[eod_bit_b]).await?;
+                    if eod_bit_a.len() == 1
+                        && tail_filled >= 5
+                        && ((eod_bit_b ^ eod_bit_a[0]) & 1) == 1
+                    {
+                        eod_seen = true;
+                    }
 
                     // Mask ks_b with recipient-only mask_b (using stream offset) -> pure random noise!
                     let mask_b =
@@ -1869,6 +2702,47 @@ impl SplitMxPeerServer {
                     }
                     zeroize_with_fence(&mut ks_b);
                     ch.send_bytes(&masked_share_b).await?;
+                }
+                PeerCmd::CommitBlindDataMac {
+                    sealed_eph_a_digest_b64,
+                } => {
+                    if !blind_mode || !eod_seen || mac_b_committed {
+                        return Err("CommitBlindDataMac allowed once after EOD in BlindDataMode"
+                            .to_string());
+                    }
+                    let digest_a: [u8; 32] = decode_fixed_b64(&sealed_eph_a_digest_b64)?;
+                    let digest_b = sealed_eph_b_digest
+                        .ok_or_else(|| "missing sealed_eph_b_digest".to_string())?;
+                    let k_b = eph_b.as_ref().ok_or_else(|| "missing eph_b".to_string())?;
+                    let ciphertext = ch.recv_bytes().await?;
+                    if ciphertext.len() != blind_offset {
+                        return Err(
+                            "CommitBlindDataMac ciphertext length does not match blind stream offset"
+                                .to_string(),
+                        );
+                    }
+                    let mac_b_msg = compute_split_mx_mac(
+                        k_b,
+                        b"mx2",
+                        "message",
+                        &digest_a,
+                        &digest_b,
+                        &ciphertext,
+                    );
+                    let mac_b_prev = compute_split_mx_mac(
+                        k_b,
+                        b"mx2",
+                        "preview",
+                        &digest_a,
+                        &digest_b,
+                        &ciphertext,
+                    );
+                    mac_b_committed = true;
+                    ch.send_json(&CommitBlindDataMacResp {
+                        mac_b_message_b64: BASE64.encode(&mac_b_msg),
+                        mac_b_preview_b64: BASE64.encode(&mac_b_prev),
+                    })
+                    .await?;
                 }
                 PeerCmd::Close => break,
             }
@@ -1890,6 +2764,8 @@ pub struct SplitMxPeerClient {
     derived_1_a: Option<[u8; 32]>,
     rk_a: Option<[[u8; 16]; 11]>,
     eph_a: Option<Zeroizing<[u8; 32]>>,
+    sealed_eph_a_digest: Option<[u8; 32]>,
+    sealed_eph_b_digest: Option<[u8; 32]>,
     blind_offset: usize,
     tail5_a: [u8; 5],
     tail_filled: usize,
@@ -1901,7 +2777,7 @@ impl SplitMxPeerClient {
             .await
             .map_err(|_| format!("split-MX connect timeout to {peer_addr}"))?
             .map_err(|e| format!("split-MX connect failed to {peer_addr}: {e}"))?;
-        let mut ch = AuthChannel::new(stream, hmac_key.to_vec());
+        let mut ch = AuthChannel::connect_client(stream, hmac_key.to_vec()).await?;
         let (iknp_s, iknp_r) = setup_bidirectional_iknp_client(&mut ch).await?;
         Ok(Self {
             ch,
@@ -1912,6 +2788,8 @@ impl SplitMxPeerClient {
             derived_1_a: None,
             rk_a: None,
             eph_a: None,
+            sealed_eph_a_digest: None,
+            sealed_eph_b_digest: None,
             blind_offset: 0,
             tail5_a: [0u8; 5],
             tail_filled: 0,
@@ -1926,12 +2804,13 @@ impl SplitMxPeerClient {
         self.ch
             .send_json(&PeerCmd::InitHandshake {
                 client_x25519_u_b64: BASE64.encode(client_x25519_u),
+                mx1_edwards_pub_b64: BASE64.encode(&pub_a),
             })
             .await?;
         let resp: InitHandshakeResp = self.ch.recv_json().await?;
         let pub_b: [u8; 32] = decode_fixed_b64(&resp.mx2_edwards_pub_b64)?;
-        let combined_u =
-            SplitMxX25519Share::combine_to_x25519_public(&pub_a, &pub_b).map_err(|e| e.to_string())?;
+        let combined_u = SplitMxX25519Share::combine_to_x25519_public(&pub_a, &pub_b)
+            .map_err(|e| e.to_string())?;
         self.x25519_a = Some(share_a);
         self.client_u = Some(*client_x25519_u);
         Ok(combined_u)
@@ -1998,17 +2877,26 @@ impl SplitMxPeerClient {
 
     /// Jointly signs the RFC 8446 TLS 1.3 `CertificateVerify` handshake signature
     /// with `mx-2` using 2-of-2 Threshold ECDSA P-256 or 2-of-2 FROST Ed25519.
-    /// Neither MX ever holds the full TLS certificate private key.
+    /// Sends raw handshake transcript messages so `mx-2` independently verifies
+    /// that `ServerHello` embeds the joint 2PC X25519 public key and computes
+    /// `th_cert` itself before signing.
     pub async fn sign_cert_verify(
         &mut self,
         identity: &SplitMxThresholdTlsIdentity,
+        transcript_before_sh: &[u8],
+        server_hello: &[u8],
+        ee_msg: &[u8],
+        cert_msg: &[u8],
         th_cert: &[u8; 32],
     ) -> Result<(SignatureScheme, Vec<u8>), String> {
         let preimage = build_tls13_server_cert_verify_preimage(th_cert)
             .map_err(|e| format!("CertVerify preimage error: {e}"))?;
         self.ch
             .send_json(&PeerCmd::SignCertVerify {
-                th_cert_b64: BASE64.encode(th_cert),
+                transcript_before_sh_b64: BASE64.encode(transcript_before_sh),
+                server_hello_b64: BASE64.encode(server_hello),
+                ee_msg_b64: BASE64.encode(ee_msg),
+                cert_msg_b64: BASE64.encode(cert_msg),
             })
             .await?;
         let sig = match identity {
@@ -2186,19 +3074,39 @@ impl SplitMxPeerClient {
         x25519_pub: &[u8; 32],
         mlkem768_ek: &[u8; 1184],
     ) -> Result<(JsonValue, JsonValue), String> {
+        self.enter_blind_data_with_kt(epoch, x25519_pub, mlkem768_ek, None)
+            .await
+    }
+
+    /// Permanently latches `mx-2` into `BlindDataMode` while forwarding the
+    /// recipient's Key Transparency proof so `mx-2` independently authenticates
+    /// `(rcpt_to, epoch, x25519_pub, mlkem768_ek)` before sealing `eph_b`.
+    pub async fn enter_blind_data_with_kt(
+        &mut self,
+        epoch: u32,
+        x25519_pub: &[u8; 32],
+        mlkem768_ek: &[u8; 1184],
+        kt_proof: Option<&JsonValue>,
+    ) -> Result<(JsonValue, JsonValue), String> {
         let mut k_a = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *k_a).map_err(|e| e.to_string())?;
-        let sealed_eph_a = build_sealed_v4_json(epoch, x25519_pub, mlkem768_ek, &k_a, "split_mx_eph_a")?;
+        let sealed_eph_a =
+            build_sealed_v4_json(epoch, x25519_pub, mlkem768_ek, &k_a, "split_mx_eph_a")?;
+        let digest_a = canonical_sealed_eph_digest(&sealed_eph_a)?;
 
         self.ch
             .send_json(&PeerCmd::EnterBlindData {
                 epoch,
                 x25519_pub_b64: BASE64.encode(x25519_pub),
                 mlkem768_ek_b64: BASE64.encode(mlkem768_ek),
+                kt_proof: kt_proof.cloned(),
             })
             .await?;
         let resp: EnterBlindDataResp = self.ch.recv_json().await?;
+        let digest_b = canonical_sealed_eph_digest(&resp.sealed_eph_b)?;
         self.eph_a = Some(k_a);
+        self.sealed_eph_a_digest = Some(digest_a);
+        self.sealed_eph_b_digest = Some(digest_b);
         self.blind_offset = 0;
         self.tail5_a = [0u8; 5];
         self.tail_filled = 0;
@@ -2216,7 +3124,11 @@ impl SplitMxPeerClient {
         expected_tag: &[u8; 16],
     ) -> Result<BlindDataRecordOutput, String> {
         let rk = self.rk_a.ok_or_else(|| "missing rk_a".to_string())?;
-        let k_a = self.eph_a.as_ref().ok_or_else(|| "not in blind data mode".to_string())?.clone();
+        let k_a = self
+            .eph_a
+            .as_ref()
+            .ok_or_else(|| "not in blind data mode".to_string())?
+            .clone();
         if ciphertext.is_empty() {
             return Err("empty TLS 1.3 inner record".to_string());
         }
@@ -2243,16 +3155,75 @@ impl SplitMxPeerClient {
         )
         .await?;
 
-        // Open ONLY the single trailing TLS 1.3 inner content-type byte (must be 0x17 application_data).
-        let last_idx = ciphertext.len() - 1;
-        let ct_type_share_a = ciphertext[last_idx] ^ ks_a[last_idx];
-        let peer_ct_type = exchange_round_bytes(PartyId::A, &mut self.ch, &[ct_type_share_a]).await?;
-        let inner_type = ct_type_share_a ^ peer_ct_type[0];
-        if inner_type != 0x17 {
-            return Err(format!("unexpected TLS 1.3 inner content type 0x{inner_type:02x} during DATA"));
-        }
+        // RFC 8446 Section 5.4: mutual commit-then-open for trailing 0x00 padding and 0x17 type.
+        // mx-2 verifies commit_a and opened == 0x00 || 0x17 BEFORE revealing (byte_b, salt_b);
+        // mx-1 verifies commit_b so mx-2 cannot forge 0x00 to trick mx-1 into revealing plaintext.
+        let mut idx = ciphertext.len() - 1;
+        let mut zeros_stripped = 0usize;
+        let payload_len = loop {
+            let byte_a = ciphertext[idx] ^ ks_a[idx];
+            let mut salt_a = [0u8; 16];
+            getrandom::fill(&mut salt_a).map_err(|e| e.to_string())?;
+            let commit_a = blind_padding_share_commit(
+                &self.ch.hmac_key,
+                &self.ch.session_id,
+                b"a",
+                idx,
+                byte_a,
+                &salt_a,
+            );
+            self.ch.send_bytes(&commit_a).await?;
+            let commit_b_raw = self.ch.recv_bytes().await?;
+            let commit_b: [u8; 32] = commit_b_raw
+                .try_into()
+                .map_err(|_| "invalid mx-2 blind padding commitment".to_string())?;
 
-        let payload_len = last_idx;
+            let mut open_a = [0u8; 17];
+            open_a[0] = byte_a;
+            open_a[1..17].copy_from_slice(&salt_a);
+            self.ch.send_bytes(&open_a).await?;
+
+            let open_b_raw = self.ch.recv_bytes().await?;
+            if open_b_raw.len() != 17 {
+                zeroize_with_fence(&mut ks_a);
+                return Err("invalid mx-2 blind padding opening length".to_string());
+            }
+            let byte_b = open_b_raw[0];
+            let salt_b: [u8; 16] = open_b_raw[1..17].try_into().unwrap();
+            let expected_commit_b = blind_padding_share_commit(
+                &self.ch.hmac_key,
+                &self.ch.session_id,
+                b"b",
+                idx,
+                byte_b,
+                &salt_b,
+            );
+            if !bool::from(commit_b.ct_eq(&expected_commit_b)) {
+                zeroize_with_fence(&mut ks_a);
+                return Err("mx-2 blind padding commitment verification failed".to_string());
+            }
+            let opened = byte_a ^ byte_b;
+            if opened == 0x00 {
+                zeros_stripped += 1;
+                if zeros_stripped > MAX_BLIND_TLS13_PADDING || idx == 0 {
+                    zeroize_with_fence(&mut ks_a);
+                    return Err(
+                        "excessive or invalid TLS 1.3 zero padding in blind DATA record"
+                            .to_string(),
+                    );
+                }
+                idx -= 1;
+                continue;
+            }
+            if opened != 0x17 {
+                zeroize_with_fence(&mut ks_a);
+                return Err(format!(
+                    "unexpected TLS 1.3 inner content type 0x{opened:02x} during DATA"
+                ));
+            }
+            break idx;
+        };
+
         let mut share_a = Vec::with_capacity(payload_len);
         for i in 0..payload_len {
             share_a.push(ciphertext[i] ^ ks_a[i]);
@@ -2295,6 +3266,47 @@ impl SplitMxPeerClient {
         })
     }
 
+    /// Executes the final `CommitBlindDataMac` round with `mx-2` so both `mx-1`
+    /// (`eph_a`) and `mx-2` (`eph_b`) authenticate `kind || sealed_eph_a ||
+    /// sealed_eph_b || ciphertext` for `"message"` and `"preview"`.
+    pub async fn commit_blind_data_macs(
+        &mut self,
+        ciphertext: &[u8],
+    ) -> Result<SplitMxBlindMacs, String> {
+        let k_a = self
+            .eph_a
+            .as_ref()
+            .ok_or_else(|| "not in blind data mode".to_string())?;
+        let digest_a = self
+            .sealed_eph_a_digest
+            .ok_or_else(|| "missing sealed_eph_a_digest".to_string())?;
+        let digest_b = self
+            .sealed_eph_b_digest
+            .ok_or_else(|| "missing sealed_eph_b_digest".to_string())?;
+
+        let mac_a_message =
+            compute_split_mx_mac(k_a, b"mx1", "message", &digest_a, &digest_b, ciphertext);
+        let mac_a_preview =
+            compute_split_mx_mac(k_a, b"mx1", "preview", &digest_a, &digest_b, ciphertext);
+
+        self.ch
+            .send_json(&PeerCmd::CommitBlindDataMac {
+                sealed_eph_a_digest_b64: BASE64.encode(&digest_a),
+            })
+            .await?;
+        self.ch.send_bytes(ciphertext).await?;
+        let resp: CommitBlindDataMacResp = self.ch.recv_json().await?;
+        let mac_b_message: [u8; 32] = decode_fixed_b64(&resp.mac_b_message_b64)?;
+        let mac_b_preview: [u8; 32] = decode_fixed_b64(&resp.mac_b_preview_b64)?;
+
+        Ok(SplitMxBlindMacs {
+            mac_a_message,
+            mac_a_preview,
+            mac_b_message,
+            mac_b_preview,
+        })
+    }
+
     pub async fn close(mut self) {
         let _ = self.ch.send_json(&PeerCmd::Close).await;
     }
@@ -2334,6 +3346,21 @@ fn validate_csr_hostname(raw: &str) -> Result<String, String> {
     Ok(clean)
 }
 
+fn validate_csr_hostname_with_allowlist(raw: &str, allowed: &[String]) -> Result<String, String> {
+    let clean = validate_csr_hostname(raw)?;
+    if allowed.is_empty() {
+        return Err(
+            "SignCsr rejected: SPLIT_MX_ALLOWED_CSR_HOSTS allowlist must be non-empty".to_string(),
+        );
+    }
+    if !allowed.iter().any(|h| h == &clean) {
+        return Err("CSR hostname not in SPLIT_MX_ALLOWED_CSR_HOSTS allowlist".to_string());
+    }
+    Ok(clean)
+}
+
+/// O(len) seekable counter-mode stream matching `elektrine_core::derive_recipient_mask_stream`
+/// bit-for-bit without allocating or hashing `[0..offset]`.
 pub fn derive_recipient_mask_stream_at(
     ephemeral_key: &[u8; 32],
     domain_label: &[u8],
@@ -2343,8 +3370,25 @@ pub fn derive_recipient_mask_stream_at(
     if len == 0 {
         return Vec::new();
     }
-    let full = derive_recipient_mask_stream(ephemeral_key, domain_label, offset + len);
-    full[offset..offset + len].to_vec()
+    let mut out = Vec::with_capacity(len);
+    let mut ctr: u32 = (offset / 32) as u32;
+    let mut skip = offset % 32;
+    let mut remaining = len;
+    while remaining > 0 {
+        let mut h = Sha256::new();
+        h.update(b"elektrine-split-mx-mask-v1\0");
+        h.update(domain_label);
+        h.update(ephemeral_key);
+        h.update(ctr.to_be_bytes());
+        let block = h.finalize();
+        let avail = 32 - skip;
+        let take = remaining.min(avail);
+        out.extend_from_slice(&block[skip..skip + take]);
+        skip = 0;
+        remaining -= take;
+        ctr = ctr.wrapping_add(1);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2368,10 +3412,10 @@ mod csr_tests {
         let hmac_key = b"split-mx-test-hmac-key-0123456789".to_vec();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let srv = Arc::new(SplitMxPeerServer::new_with_threshold_tls(
-            hmac_key.clone(),
-            Some(id_b),
-        ));
+        let srv = Arc::new(
+            SplitMxPeerServer::new_with_threshold_tls(hmac_key.clone(), Some(id_b))
+                .with_allowed_csr_hosts(vec!["mx.elektrine.com".to_string()]),
+        );
         let srv_handle = tokio::spawn(async move {
             let _ = srv.serve(listener).await;
         });
@@ -2410,5 +3454,263 @@ mod csr_tests {
             assert!(txt.contains("DNS:mx.elektrine.com"));
             assert!(txt.contains("prime256v1"));
         }
+    }
+
+    #[tokio::test]
+    async fn blind_data_record_strips_rfc8446_trailing_zero_padding_and_rejects_non_app_type() {
+        use elektrine_core::{IndependentEpochKeypair, unseal_mailbox_hybrid_v4};
+        use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+        use ring::agreement::{EphemeralPrivateKey, UnparsedPublicKey, X25519, agree_ephemeral};
+        use ring::rand::SystemRandom;
+
+        let hmac_key = b"split-mx-padding-test-hmac-key-32b".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::new(SplitMxPeerServer::new(hmac_key.clone()));
+        let srv_handle = tokio::spawn(async move {
+            let _ = srv.serve(listener).await;
+        });
+
+        let mut client = SplitMxPeerClient::connect(&addr.to_string(), &hmac_key)
+            .await
+            .unwrap();
+
+        // Simulate a TLS 1.3 client X25519 keypair to derive the exact client_app_key/iv locally.
+        let rng = SystemRandom::new();
+        let cli_sk = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
+        let cli_pk_bytes: [u8; 32] = cli_sk
+            .compute_public_key()
+            .unwrap()
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let server_u = client.init_handshake(&cli_pk_bytes).await.unwrap();
+        let shared: [u8; 32] =
+            agree_ephemeral(cli_sk, &UnparsedPublicKey::new(&X25519, &server_u), |k| {
+                Ok::<[u8; 32], ()>(k.try_into().unwrap())
+            })
+            .unwrap()
+            .unwrap();
+
+        let th_sh = [0x11u8; 32];
+        let _hs = client.derive_handshake_secrets(&th_sh).await.unwrap();
+        let th_sf = [0x22u8; 32];
+        let app = client.derive_app_secrets(&th_sf).await.unwrap();
+
+        // Recompute RFC 8446 client_application_traffic_secret_0 from shared secret
+        let d0 = tls13_derived_0();
+        let hs_secret = hmac_sha256_slices(&d0, &[&shared]);
+        let empty_hash: [u8; 32] = Sha256::digest(b"").into();
+        let d1_lbl = build_tls13_hkdf_expand_payload(b"derived", &empty_hash, 32);
+        let d1 = hmac_sha256_slices(&hs_secret, &[&d1_lbl]);
+        let master = hmac_sha256_slices(&d1, &[&[0u8; 32]]);
+        let cap_lbl = build_tls13_hkdf_expand_payload(b"c ap traffic", &th_sf, 32);
+        let cap_secret = hmac_sha256_slices(&master, &[&cap_lbl]);
+        let key_lbl = build_tls13_hkdf_expand_payload(b"key", b"", 16);
+        let key_bytes = &hmac_sha256_slices(&cap_secret, &[&key_lbl])[..16];
+        let aead = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, key_bytes).unwrap());
+
+        let recipient_kp = IndependentEpochKeypair::generate(KeyEpoch::new(4).unwrap()).unwrap();
+        let (sealed_a, sealed_b) = client
+            .enter_blind_data(
+                4,
+                &recipient_kp.public_bundle().x25519_pk,
+                &recipient_kp.public_bundle().mlkem768_ek,
+            )
+            .await
+            .unwrap();
+
+        // Build TLS 1.3 inner plaintext with 23 bytes of RFC 8446 trailing 0x00 padding after 0x17!
+        let email = b"Subject: RFC 8446 padded\r\n\r\nBody\r\n.\r\n";
+        let mut inner = Vec::with_capacity(email.len() + 1 + 23);
+        inner.extend_from_slice(email);
+        inner.push(0x17);
+        inner.extend_from_slice(&[0x00u8; 23]);
+        let nonce0 = compute_tls13_record_nonce(&app.client_app_iv, 0);
+        let rec_len = (inner.len() + 16) as u16;
+        let aad0 = [
+            0x17,
+            0x03,
+            0x03,
+            (rec_len >> 8) as u8,
+            (rec_len & 0xff) as u8,
+        ];
+        let mut sealed0 = inner;
+        aead.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce0),
+            Aad::from(&aad0),
+            &mut sealed0,
+        )
+        .unwrap();
+        let (ct0, tag0) = sealed0.split_at(sealed0.len() - 16);
+
+        let out0 = client
+            .decrypt_blind_data_record(&nonce0, &aad0, ct0, tag0.try_into().unwrap())
+            .await
+            .expect("23 bytes of RFC 8446 zero padding must be stripped cleanly");
+        assert!(out0.is_eod);
+        assert_eq!(out0.double_masked_payload.len(), email.len());
+
+        let unseal = |env: &JsonValue, kind: &str| -> [u8; 32] {
+            let blob = BASE64
+                .decode(env["blob"].as_str().unwrap().as_bytes())
+                .unwrap();
+            let plain =
+                unseal_mailbox_hybrid_v4(recipient_kp.secret_bundle(), &blob, kind).unwrap();
+            let parsed: JsonValue = serde_json::from_slice(&plain).unwrap();
+            BASE64
+                .decode(parsed["eph_b64"].as_str().unwrap().as_bytes())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let eph_a = unseal(&sealed_a, "split_mx_eph_a");
+        let eph_b = unseal(&sealed_b, "split_mx_eph_b");
+        let mask_a = derive_recipient_mask_stream_at(&eph_a, b"mx1", 0, email.len());
+        let mask_b = derive_recipient_mask_stream_at(&eph_b, b"mx2", 0, email.len());
+        let recovered: Vec<u8> = (0..email.len())
+            .map(|i| out0.double_masked_payload[i] ^ mask_a[i] ^ mask_b[i])
+            .collect();
+        assert_eq!(recovered.as_slice(), email.as_slice());
+
+        // Non-0x17 inner content type (0x15 TLS alert + trailing zeros) MUST fail closed!
+        let mut alert_inner = vec![0x01u8, 0x00u8, 0x15u8, 0x00u8, 0x00u8];
+        let nonce1 = compute_tls13_record_nonce(&app.client_app_iv, 1);
+        let rec_len1 = (alert_inner.len() + 16) as u16;
+        let aad1 = [
+            0x17,
+            0x03,
+            0x03,
+            (rec_len1 >> 8) as u8,
+            (rec_len1 & 0xff) as u8,
+        ];
+        aead.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce1),
+            Aad::from(&aad1),
+            &mut alert_inner,
+        )
+        .unwrap();
+        let (ct1, tag1) = alert_inner.split_at(alert_inner.len() - 16);
+        let alert_res = client
+            .decrypt_blind_data_record(&nonce1, &aad1, ct1, tag1.try_into().unwrap())
+            .await;
+        assert!(
+            alert_res.is_err(),
+            "non-0x17 inner TLS content type must fail closed in blind DATA mode"
+        );
+
+        client.close().await;
+        srv_handle.abort();
+    }
+
+    #[test]
+    fn server_hello_parser_rejects_smuggled_key_share_outside_real_extension() {
+        let joint_u = [0x42u8; 32];
+        let mut fake_sh = Vec::new();
+        // Handshake header: ServerHello (0x02), body length placeholder
+        fake_sh.extend_from_slice(&[0x02, 0x00, 0x00, 0x00]);
+        // legacy_version 0x0303
+        fake_sh.extend_from_slice(&[0x03, 0x03]);
+        // random (32B)
+        fake_sh.extend_from_slice(&[0x11u8; 32]);
+        // legacy_session_id_echo (0B)
+        fake_sh.push(0x00);
+        // cipher_suite TLS_AES_128_GCM_SHA256
+        fake_sh.extend_from_slice(&[0x13, 0x01]);
+        // compression 0x00
+        fake_sh.push(0x00);
+        // Extensions: supported_versions (0x002b), unknown ext (0xff01) smuggling the 36-byte
+        // [0x00,0x1d,0x00,0x20 || joint_u] pattern, and real key_share (0x0033) with attacker key!
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        exts.extend_from_slice(&[0xff, 0x01, 0x00, 36]);
+        exts.extend_from_slice(&[0x00, 0x1d, 0x00, 0x20]);
+        exts.extend_from_slice(&joint_u);
+        exts.extend_from_slice(&[0x00, 0x33, 0x00, 36, 0x00, 0x1d, 0x00, 0x20]);
+        exts.extend_from_slice(&[0x99u8; 32]); // attacker key!
+        fake_sh.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        fake_sh.extend_from_slice(&exts);
+        let body_len = fake_sh.len() - 4;
+        fake_sh[1] = ((body_len >> 16) & 0xff) as u8;
+        fake_sh[2] = ((body_len >> 8) & 0xff) as u8;
+        fake_sh[3] = (body_len & 0xff) as u8;
+
+        // Naive windows(36) would have accepted this; strict structural parser MUST reject it!
+        assert!(parse_and_verify_tls13_server_hello_key_share(&fake_sh, &joint_u).is_err());
+
+        // Valid ServerHello with joint_u inside genuine key_share (0x0033) succeeds.
+        let mut good_sh = Vec::new();
+        good_sh.extend_from_slice(&[0x02, 0x00, 0x00, 0x00]);
+        good_sh.extend_from_slice(&[0x03, 0x03]);
+        good_sh.extend_from_slice(&[0x22u8; 32]);
+        good_sh.push(0x00);
+        good_sh.extend_from_slice(&[0x13, 0x01, 0x00]);
+        let mut good_exts = Vec::new();
+        good_exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+        good_exts.extend_from_slice(&[0x00, 0x33, 0x00, 36, 0x00, 0x1d, 0x00, 0x20]);
+        good_exts.extend_from_slice(&joint_u);
+        good_sh.extend_from_slice(&(good_exts.len() as u16).to_be_bytes());
+        good_sh.extend_from_slice(&good_exts);
+        let good_len = good_sh.len() - 4;
+        good_sh[1] = ((good_len >> 16) & 0xff) as u8;
+        good_sh[2] = ((good_len >> 8) & 0xff) as u8;
+        good_sh[3] = (good_len & 0xff) as u8;
+        assert!(parse_and_verify_tls13_server_hello_key_share(&good_sh, &joint_u).is_ok());
+    }
+
+    #[test]
+    fn sign_csr_allowlist_fails_closed_when_empty_or_unmatched() {
+        assert!(validate_csr_hostname_with_allowlist("mx.elektrine.com", &[]).is_err());
+        let allow = vec!["mx.elektrine.com".to_string()];
+        assert!(validate_csr_hostname_with_allowlist("mx.elektrine.com", &allow).is_ok());
+        assert!(validate_csr_hostname_with_allowlist("evil.example.com", &allow).is_err());
+    }
+
+    #[test]
+    fn auth_channel_mac_separates_session_nonce_and_direction() {
+        let key = b"split-mx-channel-test-key-0123456";
+        let s1 = [0x11u8; 32];
+        let s2 = [0x22u8; 32];
+        let c2s = AuthChannel::compute_frame_mac(key, &s1, b"c2s", 0, b"payload");
+        let s2c = AuthChannel::compute_frame_mac(key, &s1, b"s2c", 0, b"payload");
+        let other_session = AuthChannel::compute_frame_mac(key, &s2, b"c2s", 0, b"payload");
+        assert_ne!(
+            c2s, s2c,
+            "direction tag must prevent same-connection reflection"
+        );
+        assert_ne!(
+            c2s, other_session,
+            "session nonce must prevent cross-connection replay"
+        );
+    }
+
+    #[tokio::test]
+    async fn enter_blind_data_fails_closed_when_kt_required_but_key_missing() {
+        use elektrine_core::IndependentEpochKeypair;
+
+        let hmac_key = b"split-mx-kt-failclosed-key-012345".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::new(SplitMxPeerServer::new(hmac_key.clone()).with_require_kt(true));
+        let srv_handle = tokio::spawn(async move {
+            let _ = srv.serve(listener).await;
+        });
+
+        let mut client = SplitMxPeerClient::connect(&addr.to_string(), &hmac_key)
+            .await
+            .unwrap();
+        let recipient_kp = IndependentEpochKeypair::generate(KeyEpoch::new(4).unwrap()).unwrap();
+        let res = client
+            .enter_blind_data(
+                4,
+                &recipient_kp.public_bundle().x25519_pk,
+                &recipient_kp.public_bundle().mlkem768_ek,
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "EnterBlindData must fail closed when require_kt=true and no KT verifying key is set"
+        );
+        srv_handle.abort();
     }
 }

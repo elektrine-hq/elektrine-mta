@@ -31,8 +31,7 @@ use crate::{CoreError, fill_random};
 /// Domain-separated fixed public AES-128 key for the circular correlation-robust
 /// Half-Gates hash `H(x, tweak) = AES_K(sigma(x) ^ tweak) ^ sigma(x)`.
 const GC_FIXED_AES_KEY: [u8; 16] = [
-    0x6b, 0x3f, 0x91, 0x44, 0xc8, 0x12, 0x7e, 0xa5,
-    0x20, 0xd4, 0x59, 0x8b, 0xe1, 0x07, 0x3c, 0xf6,
+    0x6b, 0x3f, 0x91, 0x44, 0xc8, 0x12, 0x7e, 0xa5, 0x20, 0xd4, 0x59, 0x8b, 0xe1, 0x07, 0x3c, 0xf6,
 ];
 
 /// Wire label: 128-bit `[u8; 16]`.
@@ -147,7 +146,11 @@ impl HalfGatesGarbler {
     }
 
     /// Encodes Garbler's own input bits as active labels `W0 ^ (bit * Delta)` to send to Evaluator.
-    pub fn encode_garbler_bits(&self, zeros: &[Wire], bits_lsb: &[u8]) -> Result<Vec<u8>, CoreError> {
+    pub fn encode_garbler_bits(
+        &self,
+        zeros: &[Wire],
+        bits_lsb: &[u8],
+    ) -> Result<Vec<u8>, CoreError> {
         if bits_lsb.len() * 8 < zeros.len() {
             return Err(CoreError::FrostError("GC garbler input buffer too short"));
         }
@@ -448,7 +451,11 @@ fn push_bytes<const N: usize>(dst: &mut Vec<Wire>, bytes: &[[Wire; 8]; N]) {
 // ----------------------------------------------------------------------------
 
 /// 32-bit modular addition `a + b (mod 2^32)`: 31 AND gates.
-fn gc_add32<B: GcBackend>(b: &mut B, x: &[Wire; 32], y: &[Wire; 32]) -> Result<[Wire; 32], CoreError> {
+fn gc_add32<B: GcBackend>(
+    b: &mut B,
+    x: &[Wire; 32],
+    y: &[Wire; 32],
+) -> Result<[Wire; 32], CoreError> {
     let mut out = [[0u8; 16]; 32];
     out[0] = b.xor(x[0], y[0]);
     let mut carry = b.and(x[0], y[0])?;
@@ -724,7 +731,10 @@ fn const_sha256_state<B: GcBackend>(b: &B, state_bytes: &[u8; 32]) -> [[Wire; 32
 
 /// Builds the 64-byte padded second block of `HMAC(key32, msg)` where `msg.len() <= 55`.
 /// Total hashed length is `64 + msg.len()` bytes (`(64 + msg.len()) * 8` bits).
-fn build_hmac_second_block_wires<B: GcBackend>(b: &B, msg: &[[Wire; 8]]) -> Result<[[Wire; 8]; 64], CoreError> {
+fn build_hmac_second_block_wires<B: GcBackend>(
+    b: &B,
+    msg: &[[Wire; 8]],
+) -> Result<[[Wire; 8]; 64], CoreError> {
     if msg.len() > 55 {
         return Err(CoreError::FrostError("GC HMAC payload exceeds 55 bytes"));
     }
@@ -1079,10 +1089,8 @@ fn gc_aes128_encrypt_block<B: GcBackend>(
         }
         // ShiftRows
         st = [
-            sub[0], sub[5], sub[10], sub[15],
-            sub[4], sub[9], sub[14], sub[3],
-            sub[8], sub[13], sub[2], sub[7],
-            sub[12], sub[1], sub[6], sub[11],
+            sub[0], sub[5], sub[10], sub[15], sub[4], sub[9], sub[14], sub[3], sub[8], sub[13],
+            sub[2], sub[7], sub[12], sub[1], sub[6], sub[11],
         ];
         if r < 10 {
             gc_aes_mix_columns(b, &mut st);
@@ -1120,7 +1128,9 @@ fn build_handshake_circuit<B: GcBackend>(
     th_sh: &[u8; 32],
 ) -> Result<Vec<Wire>, CoreError> {
     if eval_in.len() != 256 || garb_in.len() != 512 {
-        return Err(CoreError::FrostError("GC handshake input wire count mismatch"));
+        return Err(CoreError::FrostError(
+            "GC handshake input wire count mismatch",
+        ));
     }
     let u_a: [Wire; 256] = eval_in[..256].try_into().unwrap();
     let u_b: [Wire; 256] = garb_in[..256].try_into().unwrap();
@@ -1139,9 +1149,18 @@ fn build_handshake_circuit<B: GcBackend>(
     let (hs_ipad, hs_opad) = gc_hmac_key_states(b, &hs)?;
 
     let empty_hash: [u8; 32] = Sha256::digest(b"").into();
-    let p_c_hs = const_bytes_vec(b, &build_tls13_hkdf_expand_payload(b"c hs traffic", th_sh, 32));
-    let p_s_hs = const_bytes_vec(b, &build_tls13_hkdf_expand_payload(b"s hs traffic", th_sh, 32));
-    let p_der = const_bytes_vec(b, &build_tls13_hkdf_expand_payload(b"derived", &empty_hash, 32));
+    let p_c_hs = const_bytes_vec(
+        b,
+        &build_tls13_hkdf_expand_payload(b"c hs traffic", th_sh, 32),
+    );
+    let p_s_hs = const_bytes_vec(
+        b,
+        &build_tls13_hkdf_expand_payload(b"s hs traffic", th_sh, 32),
+    );
+    let p_der = const_bytes_vec(
+        b,
+        &build_tls13_hkdf_expand_payload(b"derived", &empty_hash, 32),
+    );
 
     let c_hs = gc_hmac_with_states(b, &hs_ipad, &hs_opad, &p_c_hs)?;
     let s_hs = gc_hmac_with_states(b, &hs_ipad, &hs_opad, &p_s_hs)?;
@@ -1236,7 +1255,9 @@ fn build_app_secrets_circuit<B: GcBackend>(
     th_sf: &[u8; 32],
 ) -> Result<Vec<Wire>, CoreError> {
     if eval_in.len() != 256 || garb_in.len() != 1760 {
-        return Err(CoreError::FrostError("GC app_secrets input wire count mismatch"));
+        return Err(CoreError::FrostError(
+            "GC app_secrets input wire count mismatch",
+        ));
     }
     let d1_a = slice_to_bytes::<32>(&eval_in[0..256]);
     let d1_b = slice_to_bytes::<32>(&garb_in[0..256]);
@@ -1256,8 +1277,14 @@ fn build_app_secrets_circuit<B: GcBackend>(
 
     // 3. s_ap_traffic, c_ap_traffic = Derive-Secret(ms, label, th_sf) (2 + 4 = 6 compressions)
     let (ms_ipad, ms_opad) = gc_hmac_key_states(b, &ms)?;
-    let p_s_ap = const_bytes_vec(b, &build_tls13_hkdf_expand_payload(b"s ap traffic", th_sf, 32));
-    let p_c_ap = const_bytes_vec(b, &build_tls13_hkdf_expand_payload(b"c ap traffic", th_sf, 32));
+    let p_s_ap = const_bytes_vec(
+        b,
+        &build_tls13_hkdf_expand_payload(b"s ap traffic", th_sf, 32),
+    );
+    let p_c_ap = const_bytes_vec(
+        b,
+        &build_tls13_hkdf_expand_payload(b"c ap traffic", th_sf, 32),
+    );
     let s_ap = gc_hmac_with_states(b, &ms_ipad, &ms_opad, &p_s_ap)?;
     let c_ap = gc_hmac_with_states(b, &ms_ipad, &ms_opad, &p_c_ap)?;
 
@@ -1378,7 +1405,9 @@ fn build_aes128_blocks_circuit<B: GcBackend>(
 ) -> Result<Vec<Wire>, CoreError> {
     let n = pub_blocks.len();
     if eval_in.len() != 1408 || garb_in.len() != 1408 + n * 128 {
-        return Err(CoreError::FrostError("GC aes128_blocks input wire count mismatch"));
+        return Err(CoreError::FrostError(
+            "GC aes128_blocks input wire count mismatch",
+        ));
     }
     let rk_a_flat = slice_to_bytes::<176>(&eval_in[0..1408]);
     let rk_b_flat = slice_to_bytes::<176>(&garb_in[0..1408]);
@@ -1585,22 +1614,25 @@ mod tests {
     #[test]
     fn half_gates_aes_sbox_matches_fips197_all_256_bytes() {
         const SBOX: [u8; 256] = [
-            0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
-            0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
-            0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-            0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
-            0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
-            0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
-            0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
-            0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
-            0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
-            0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
-            0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
-            0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
-            0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
-            0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
-            0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
-            0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+            0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7,
+            0xab, 0x76, 0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf,
+            0x9c, 0xa4, 0x72, 0xc0, 0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5,
+            0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15, 0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a,
+            0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75, 0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e,
+            0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84, 0x53, 0xd1, 0x00, 0xed,
+            0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf, 0xd0, 0xef,
+            0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+            0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff,
+            0xf3, 0xd2, 0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d,
+            0x64, 0x5d, 0x19, 0x73, 0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee,
+            0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb, 0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c,
+            0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79, 0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5,
+            0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08, 0xba, 0x78, 0x25, 0x2e,
+            0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a, 0x70, 0x3e,
+            0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+            0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55,
+            0x28, 0xdf, 0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f,
+            0xb0, 0x54, 0xbb, 0x16,
         ];
         for x in 0u8..=255 {
             let mut g = HalfGatesGarbler::new(32).unwrap();
@@ -1633,7 +1665,11 @@ mod tests {
         let empty_hash: [u8; 32] = Sha256::digest(b"").into();
         let d0 = hmac_sha256_slices(
             &early,
-            &[&build_tls13_hkdf_expand_payload(b"derived", &empty_hash, 32)],
+            &[&build_tls13_hkdf_expand_payload(
+                b"derived",
+                &empty_hash,
+                32,
+            )],
         );
         let th_sh = [0x42u8; 32];
         let th_sf = [0x99u8; 32];
@@ -1642,15 +1678,27 @@ mod tests {
         let hs_exp = hmac_sha256_slices(&d0, &[&z_expected]);
         let c_hs_exp = hmac_sha256_slices(
             &hs_exp,
-            &[&build_tls13_hkdf_expand_payload(b"c hs traffic", &th_sh, 32)],
+            &[&build_tls13_hkdf_expand_payload(
+                b"c hs traffic",
+                &th_sh,
+                32,
+            )],
         );
         let s_hs_exp = hmac_sha256_slices(
             &hs_exp,
-            &[&build_tls13_hkdf_expand_payload(b"s hs traffic", &th_sh, 32)],
+            &[&build_tls13_hkdf_expand_payload(
+                b"s hs traffic",
+                &th_sh,
+                32,
+            )],
         );
         let d1_exp = hmac_sha256_slices(
             &hs_exp,
-            &[&build_tls13_hkdf_expand_payload(b"derived", &empty_hash, 32)],
+            &[&build_tls13_hkdf_expand_payload(
+                b"derived",
+                &empty_hash,
+                32,
+            )],
         );
 
         // Run GC Handshake
@@ -1671,11 +1719,19 @@ mod tests {
         let ms_exp = hmac_sha256_slices(&d1_exp, &[&[0u8; 32]]);
         let s_ap_exp = hmac_sha256_slices(
             &ms_exp,
-            &[&build_tls13_hkdf_expand_payload(b"s ap traffic", &th_sf, 32)],
+            &[&build_tls13_hkdf_expand_payload(
+                b"s ap traffic",
+                &th_sf,
+                32,
+            )],
         );
         let c_ap_exp = hmac_sha256_slices(
             &ms_exp,
-            &[&build_tls13_hkdf_expand_payload(b"c ap traffic", &th_sf, 32)],
+            &[&build_tls13_hkdf_expand_payload(
+                b"c ap traffic",
+                &th_sf,
+                32,
+            )],
         );
         let c_key_exp = hmac_sha256_slices(
             &c_ap_exp,

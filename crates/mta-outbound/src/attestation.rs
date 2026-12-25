@@ -134,10 +134,7 @@ impl OutboundAttestationIdentity {
         out.insert("role".into(), json!(self.role));
         out.insert("boot_id".into(), json!(self.boot_id));
         out.insert("public_key".into(), json!(self.public_key_b64));
-        out.insert(
-            "runtime_invariants_digest".into(),
-            json!(invariants_digest),
-        );
+        out.insert("runtime_invariants_digest".into(), json!(invariants_digest));
         out.insert("runtime_invariants".into(), json!(runtime_invariants));
         if let Some(ref seal_digest) = self.seal_key_sha256 {
             out.insert("seal_key_sha256".into(), json!(seal_digest));

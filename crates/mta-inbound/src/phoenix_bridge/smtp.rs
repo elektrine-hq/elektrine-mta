@@ -277,6 +277,11 @@ pub(crate) async fn handle_phoenix_smtp_session(
         {
             let server_identity = if let Some(bundle) = split_cfg.active_threshold_cert_bundle() {
                 crate::split_mx_tls13::SplitMxServerIdentity::Threshold(bundle)
+            } else if split_cfg.threshold_tls.is_some() && !split_cfg.allow_single_box_fallback {
+                return Err(AirlockError::TlsConfig(
+                    "Split-MX strict mode requires an active 2-of-2 threshold certificate chain"
+                        .into(),
+                ));
             } else {
                 crate::split_mx_tls13::SplitMxServerIdentity::Local(cert_src())
             };
@@ -298,6 +303,13 @@ pub(crate) async fn handle_phoenix_smtp_session(
                     stream,
                     peeked,
                 })) => {
+                    if !split_cfg.allow_single_box_fallback {
+                        drop(stream);
+                        drop(peeked);
+                        return Err(AirlockError::TlsConfig(
+                            "Split-MX strict mode rejected single-box TLS fallback (client must support TLS 1.3 + TLS_AES_128_GCM_SHA256 + X25519)".into(),
+                        ));
+                    }
                     let prefixed = PrefixedTcpStream::new(peeked, stream);
                     let tls_stream = tokio::time::timeout(
                         SMTP_TLS_HANDSHAKE_TIMEOUT,
@@ -408,16 +420,19 @@ async fn run_split_mx_smtp_session(
     cfg: &PhoenixBridgeConfig,
     state: &mut SmtpTxState,
 ) -> Result<(), AirlockError> {
-    let mut pending_buf: Vec<u8> = Vec::new();
+    let mut pending_buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     let map_err = |e: String| AirlockError::Io(io::Error::other(e));
 
     loop {
         while !pending_buf.windows(2).any(|w| w == b"\r\n") {
-            let Some(chunk) = tls.read_envelope_app().await.map_err(map_err)? else {
+            let Some(mut chunk) = tls.read_envelope_app().await.map_err(map_err)? else {
+                zeroize_with_fence(&mut *pending_buf);
                 tls.close().await;
                 return Ok(());
             };
             if pending_buf.len() + chunk.len() > MAX_SMTP_CMD_LINE_BYTES * 2 {
+                zeroize_with_fence(&mut chunk);
+                zeroize_with_fence(&mut *pending_buf);
                 let _ = tls
                     .write_server_app(b"500 5.5.1 Command line too long\r\n")
                     .await;
@@ -425,13 +440,12 @@ async fn run_split_mx_smtp_session(
                 return Ok(());
             }
             pending_buf.extend_from_slice(&chunk);
+            zeroize_with_fence(&mut chunk);
         }
 
-        let crlf_pos = pending_buf
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .unwrap();
-        let line_bytes: Vec<u8> = pending_buf.drain(..crlf_pos + 2).collect();
+        let crlf_pos = pending_buf.windows(2).position(|w| w == b"\r\n").unwrap();
+        let line_bytes: Zeroizing<Vec<u8>> =
+            Zeroizing::new(pending_buf.drain(..crlf_pos + 2).collect());
         let cmd = Zeroizing::new(String::from_utf8_lossy(&line_bytes).trim().to_string());
         let upper = smtp_command_prefix(&cmd);
         state.command_count = state.command_count.saturating_add(1);
@@ -443,7 +457,11 @@ async fn run_split_mx_smtp_session(
             return Ok(());
         }
 
-        if upper.starts_with("EHLO ") || upper.starts_with("HELO ") || upper == "EHLO" || upper == "HELO" {
+        if upper.starts_with("EHLO ")
+            || upper.starts_with("HELO ")
+            || upper == "EHLO"
+            || upper == "HELO"
+        {
             let helo_arg = if cmd.len() > 5 { cmd[5..].trim() } else { "" };
             if has_ascii_control_bytes(helo_arg) {
                 tls.write_server_app(b"501 5.5.4 Invalid EHLO/HELO argument\r\n")
@@ -508,9 +526,11 @@ async fn run_split_mx_smtp_session(
             }
             // Blind 2PC DATA seals to one recipient's PQ public key per transaction.
             if !state.recipients.is_empty() {
-                tls.write_server_app(b"452 4.5.3 Split-MX requires one recipient per DATA transaction\r\n")
-                    .await
-                    .map_err(map_err)?;
+                tls.write_server_app(
+                    b"452 4.5.3 Split-MX requires one recipient per DATA transaction\r\n",
+                )
+                .await
+                .map_err(map_err)?;
                 continue;
             }
             match cfg.verify_recipient_with_seal(&rcpt).await {
@@ -567,7 +587,12 @@ async fn run_split_mx_smtp_session(
             };
 
             let (sealed_a, sealed_b) = tls
-                .enter_blind_data(epoch.as_u8() as u32, x25519_pub, mlkem768_ek)
+                .enter_blind_data_with_kt(
+                    epoch.as_u8() as u32,
+                    x25519_pub,
+                    mlkem768_ek,
+                    kt_proof.as_ref(),
+                )
                 .await
                 .map_err(map_err)?;
 
@@ -580,6 +605,11 @@ async fn run_split_mx_smtp_session(
                 .await
                 .map_err(map_err)?;
 
+            let macs = tls
+                .commit_blind_data_macs(&double_masked)
+                .await
+                .map_err(map_err)?;
+
             let ct_b64 = BASE64.encode(&double_masked);
             let msg_env = json!({
                 "version": 5,
@@ -588,6 +618,8 @@ async fn run_split_mx_smtp_session(
                 "sealed_eph_a": sealed_a.clone(),
                 "sealed_eph_b": sealed_b.clone(),
                 "ciphertext_b64": ct_b64.clone(),
+                "mac_a_b64": BASE64.encode(&macs.mac_a_message),
+                "mac_b_b64": BASE64.encode(&macs.mac_b_message),
             });
             let preview_env = json!({
                 "version": 5,
@@ -596,6 +628,8 @@ async fn run_split_mx_smtp_session(
                 "sealed_eph_a": sealed_a,
                 "sealed_eph_b": sealed_b,
                 "ciphertext_b64": ct_b64,
+                "mac_a_b64": BASE64.encode(&macs.mac_a_preview),
+                "mac_b_b64": BASE64.encode(&macs.mac_b_preview),
             });
 
             let mail_from = state.mail_from.as_deref().unwrap_or("");
@@ -606,13 +640,19 @@ async fn run_split_mx_smtp_session(
             payload.insert("split_mx_2pc".into(), JsonValue::Bool(true));
             if let Some(tok) = delivery_token {
                 payload.insert("delivery_token".into(), JsonValue::String(tok));
-                payload.insert("to".into(), JsonValue::String("Encrypted recipients".into()));
+                payload.insert(
+                    "to".into(),
+                    JsonValue::String("Encrypted recipients".into()),
+                );
             } else {
                 payload.insert("rcpt_to".into(), JsonValue::String(rcpt.clone()));
                 payload.insert("to".into(), JsonValue::String(rcpt.clone()));
             }
             payload.insert("from".into(), JsonValue::String("Encrypted sender".into()));
-            payload.insert("subject".into(), JsonValue::String("Encrypted message".into()));
+            payload.insert(
+                "subject".into(),
+                JsonValue::String("Encrypted message".into()),
+            );
             payload.insert("spf".into(), JsonValue::String("none".into()));
             payload.insert("dkim".into(), JsonValue::String("none".into()));
             payload.insert("dmarc".into(), JsonValue::String("none".into()));
@@ -879,9 +919,7 @@ pub(crate) async fn process_single_smtp_command<R: AsyncRead + Unpin, W: AsyncWr
                         state
                             .recipient_edge_seals
                             .insert(norm_rcpt.clone(), ver.edge_seal.clone());
-                        state
-                            .recipient_verifications
-                            .insert(norm_rcpt.clone(), ver);
+                        state.recipient_verifications.insert(norm_rcpt.clone(), ver);
                         state.recipient_set.insert(norm_rcpt);
                         state.recipients.push(rcpt);
                         writer.write_all(b"250 2.1.5 Ok\r\n").await?;
@@ -914,9 +952,7 @@ pub(crate) async fn process_single_smtp_command<R: AsyncRead + Unpin, W: AsyncWr
                     state
                         .recipient_edge_seals
                         .insert(norm_rcpt.clone(), ver.edge_seal.clone());
-                    state
-                        .recipient_verifications
-                        .insert(norm_rcpt.clone(), ver);
+                    state.recipient_verifications.insert(norm_rcpt.clone(), ver);
                     state.recipient_set.insert(norm_rcpt);
                     state.recipients.push(rcpt);
                     writer.write_all(b"250 2.1.5 Ok\r\n").await?;
@@ -2047,7 +2083,9 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
             .and_then(|opt| opt.as_ref())
             .or_else(|| cached_verification.and_then(|v| v.edge_seal.as_ref()));
         let delivery_token_opt = cached_verification.and_then(|v| v.delivery_token.clone());
-        let timestamp_bucket_secs = cached_verification.map(|v| v.timestamp_bucket_secs).unwrap_or(0);
+        let timestamp_bucket_secs = cached_verification
+            .map(|v| v.timestamp_bucket_secs)
+            .unwrap_or(0);
 
         let mut payload = JsonMap::new();
         if let Some(edge_seal) = maybe_edge_seal {
@@ -2112,8 +2150,14 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
                 JsonValue::String(sender_origin_hash_hex.clone()),
             );
             if let Some(ref delivery_token) = delivery_token_opt {
-                payload.insert("delivery_token".into(), JsonValue::String(delivery_token.clone()));
-                payload.insert("to".into(), JsonValue::String("Encrypted recipients".into()));
+                payload.insert(
+                    "delivery_token".into(),
+                    JsonValue::String(delivery_token.clone()),
+                );
+                payload.insert(
+                    "to".into(),
+                    JsonValue::String("Encrypted recipients".into()),
+                );
             } else {
                 payload.insert("rcpt_to".into(), JsonValue::String(rcpt.clone()));
                 payload.insert("to".into(), JsonValue::String(rcpt.clone()));
@@ -2160,11 +2204,7 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
                     spf: Some(rspamd.spf.clone().unwrap_or_else(|| "none".into())),
                     dkim: Some(rspamd.dkim.clone().unwrap_or_else(|| "none".into())),
                     dmarc: Some(rspamd.dmarc.clone().unwrap_or_else(|| "none".into())),
-                    spam_score: if rspamd.ran {
-                        Some(rspamd.score)
-                    } else {
-                        None
-                    },
+                    spam_score: if rspamd.ran { Some(rspamd.score) } else { None },
                     kt_epoch: receipt_kt_epoch,
                     kt_tree_size: receipt_kt_tree_size,
                     sender_hash: att_id.daily_sender_hash(mail_from),
@@ -2344,9 +2384,8 @@ pub fn parse_smtp_path(raw: &str) -> String {
 mod unit_tests {
     use super::*;
     use elektrine_core::pq_x3dh_email::{
-        PQ_X3DH_ARMOR_BEGIN, PQ_X3DH_ARMOR_END, PQ_X3DH_HEADER_ENVELOPE,
-        PQ_X3DH_HEADER_PREKEY_ID, PQ_X3DH_HEADER_RATCHET_EPOCH, PqX3dhPrekeySecret,
-        ratchet_step_seal, seal_pq_x3dh_email,
+        PQ_X3DH_ARMOR_BEGIN, PQ_X3DH_ARMOR_END, PQ_X3DH_HEADER_ENVELOPE, PQ_X3DH_HEADER_PREKEY_ID,
+        PQ_X3DH_HEADER_RATCHET_EPOCH, PqX3dhPrekeySecret, ratchet_step_seal, seal_pq_x3dh_email,
     };
 
     #[test]
@@ -2401,7 +2440,10 @@ mod unit_tests {
              {PQ_X3DH_ARMOR_BEGIN}\r\n{env_b64}\r\n{PQ_X3DH_ARMOR_END}\r\n"
         );
         let armored_parsed = parse_rfc5322_for_phoenix(armored_raw.as_bytes());
-        assert_eq!(inspect_inbound_pq_x3dh_envelope(&armored_parsed), Some(true));
+        assert_eq!(
+            inspect_inbound_pq_x3dh_envelope(&armored_parsed),
+            Some(true)
+        );
 
         // 3. Ratcheted epoch 1 envelope validates cleanly
         let ratcheted = ratchet_step_seal(
@@ -2421,7 +2463,10 @@ mod unit_tests {
              {PQ_X3DH_ARMOR_BEGIN}\r\n{r_b64}\r\n{PQ_X3DH_ARMOR_END}\r\n"
         );
         let ratchet_parsed = parse_rfc5322_for_phoenix(ratchet_raw.as_bytes());
-        assert_eq!(inspect_inbound_pq_x3dh_envelope(&ratchet_parsed), Some(true));
+        assert_eq!(
+            inspect_inbound_pq_x3dh_envelope(&ratchet_parsed),
+            Some(true)
+        );
 
         // 4. Malformed / truncated / mismatched header reports Some(false) without panicking
         let bad_hdr_raw = format!(
@@ -2438,6 +2483,25 @@ mod unit_tests {
              {PQ_X3DH_ARMOR_BEGIN}\r\n{r_b64}\r\n{PQ_X3DH_ARMOR_END}\r\n"
         );
         let mismatch_parsed = parse_rfc5322_for_phoenix(mismatch_epoch_raw.as_bytes());
-        assert_eq!(inspect_inbound_pq_x3dh_envelope(&mismatch_parsed), Some(false));
+        assert_eq!(
+            inspect_inbound_pq_x3dh_envelope(&mismatch_parsed),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn split_mx_strict_mode_disables_single_box_tls_fallback_by_default() {
+        let cfg = crate::split_mx::SplitMxConfig {
+            enabled: true,
+            role: crate::split_mx::SplitMxRole::Primary,
+            peer_addr: "127.0.0.1:9999".to_string(),
+            listen_addr: None,
+            hmac_key: Zeroizing::new(b"0123456789abcdef".to_vec()),
+            threshold_tls: None,
+            threshold_cert_bundle: None,
+            threshold_cert_store: None,
+            allow_single_box_fallback: false,
+        };
+        assert!(!cfg.allow_single_box_fallback);
     }
 }

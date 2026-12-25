@@ -5,8 +5,7 @@ use ml_kem::{B32, Decapsulate, DecapsulationKey, EncapsulationKey, KeyExport, Ml
 use zeroize::Zeroizing;
 
 use crate::{
-    CoreError, MLKEM768_CT_LEN, MLKEM768_EK_LEN, MLKEM768_SEED_LEN, fill_random,
-    zeroize_with_fence,
+    CoreError, MLKEM768_CT_LEN, MLKEM768_EK_LEN, MLKEM768_SEED_LEN, fill_random, zeroize_with_fence,
 };
 
 /// Ephemeral or static FIPS 203 ML-KEM-768 keypair backed by a zeroized 64-byte
@@ -42,9 +41,8 @@ impl MlKem768Keypair {
     /// Decapsulates a 1088-byte ML-KEM-768 ciphertext into a zeroized 32-byte
     /// shared secret.
     pub fn decapsulate(&self, ct: &[u8]) -> Result<Zeroizing<[u8; 32]>, CoreError> {
-        let ct_arr: [u8; MLKEM768_CT_LEN] = ct
-            .try_into()
-            .map_err(|_| CoreError::MalformedEnvelope)?;
+        let ct_arr: [u8; MLKEM768_CT_LEN] =
+            ct.try_into().map_err(|_| CoreError::MalformedEnvelope)?;
         let dk = DecapsulationKey::<MlKem768>::from_seed(Seed::from(*self.seed));
         let mut ss_raw = dk.decapsulate(&ct_arr.into());
         let mut ss = Zeroizing::new([0u8; 32]);

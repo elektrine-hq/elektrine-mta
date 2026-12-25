@@ -225,76 +225,79 @@ impl PhoenixOutboundServer {
             Some(dane) => (dane, true),
             None => (&self.resolver, false),
         };
-        let (mut mx_hosts, mx_dnssec_ad): (Vec<(u16, String)>, bool) = match mx_resolver
-            .mx_lookup(rcpt_domain)
-            .await
-        {
-            Ok(lookup) => {
-                self.metrics
-                    .consecutive_dns_errors
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-                match extract_mx_lookup_outcome(
-                    lookup.answers(),
-                    lookup.message().metadata.authentic_data,
-                    mx_local_dnssec,
-                    self.trust_dnssec_ad,
-                ) {
-                    MxLookupOutcome::NullMx => {
-                        // MED-2: RFC 7505 Null MX (`0 .`) explicitly refuses mail
-                        // with a permanent 5xx hard bounce instead of falling back to A/AAAA.
-                        let err = DispatcherError::RemoteHardBounce5xx(format!(
-                            "domain {rcpt_domain} publishes RFC 7505 Null MX (accepts no mail)"
-                        ));
-                        return finalize_domain_rcpt_outcomes(rcpts, outcomes, per_idx_err, Some(err));
-                    }
-                    MxLookupOutcome::Hosts {
-                        hosts,
-                        authenticated,
-                    } => {
-                        let implicit_ad = if hosts.is_empty() {
-                            if mx_local_dnssec {
-                                lookup.answers().iter().all(|r| r.proof == Proof::Secure)
-                                    && lookup.message().metadata.authentic_data
+        let (mut mx_hosts, mx_dnssec_ad): (Vec<(u16, String)>, bool) =
+            match mx_resolver.mx_lookup(rcpt_domain).await {
+                Ok(lookup) => {
+                    self.metrics
+                        .consecutive_dns_errors
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    match extract_mx_lookup_outcome(
+                        lookup.answers(),
+                        lookup.message().metadata.authentic_data,
+                        mx_local_dnssec,
+                        self.trust_dnssec_ad,
+                    ) {
+                        MxLookupOutcome::NullMx => {
+                            // MED-2: RFC 7505 Null MX (`0 .`) explicitly refuses mail
+                            // with a permanent 5xx hard bounce instead of falling back to A/AAAA.
+                            let err = DispatcherError::RemoteHardBounce5xx(format!(
+                                "domain {rcpt_domain} publishes RFC 7505 Null MX (accepts no mail)"
+                            ));
+                            return finalize_domain_rcpt_outcomes(
+                                rcpts,
+                                outcomes,
+                                per_idx_err,
+                                Some(err),
+                            );
+                        }
+                        MxLookupOutcome::Hosts {
+                            hosts,
+                            authenticated,
+                        } => {
+                            let implicit_ad = if hosts.is_empty() {
+                                if mx_local_dnssec {
+                                    lookup.answers().iter().all(|r| r.proof == Proof::Secure)
+                                        && lookup.message().metadata.authentic_data
+                                } else {
+                                    self.trust_dnssec_ad && lookup.message().metadata.authentic_data
+                                }
                             } else {
-                                self.trust_dnssec_ad && lookup.message().metadata.authentic_data
-                            }
-                        } else {
-                            authenticated
-                        };
-                        (hosts, implicit_ad)
+                                authenticated
+                            };
+                            (hosts, implicit_ad)
+                        }
                     }
                 }
-            }
-            Err(e) if is_dns_record_absent(&e) => {
-                self.metrics
-                    .consecutive_dns_errors
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
-                // MED-2 (RFC 7672 §2.2.1): When MX absence is DNSSEC-proven,
-                // enforce `_25._tcp.<rcpt_domain>` TLSA records on the implicit MX.
-                // Never blindly trust `self.trust_dnssec_ad` without a verified
-                // DNSSEC proof or explicit wire AD=1 bit on the negative response.
-                let implicit_ad = if mx_local_dnssec {
-                    implicit_mx_absence_dnssec_authenticated(&e, true)
-                } else if self.trust_dnssec_ad {
-                    probe_mx_negative_ad_bit(&self.dns_servers, rcpt_domain).await
-                } else {
-                    false
-                };
-                (Vec::new(), implicit_ad)
-            }
-            Err(e) => {
-                self.metrics
-                    .dns_errors_total
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.metrics
-                    .consecutive_dns_errors
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let err = DispatcherError::RemoteTempDeferral4xx(format!(
-                    "MX lookup for {rcpt_domain} failed (fail-closed): {e}"
-                ));
-                return finalize_domain_rcpt_outcomes(rcpts, outcomes, per_idx_err, Some(err));
-            }
-        };
+                Err(e) if is_dns_record_absent(&e) => {
+                    self.metrics
+                        .consecutive_dns_errors
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    // MED-2 (RFC 7672 §2.2.1): When MX absence is DNSSEC-proven,
+                    // enforce `_25._tcp.<rcpt_domain>` TLSA records on the implicit MX.
+                    // Never blindly trust `self.trust_dnssec_ad` without a verified
+                    // DNSSEC proof or explicit wire AD=1 bit on the negative response.
+                    let implicit_ad = if mx_local_dnssec {
+                        implicit_mx_absence_dnssec_authenticated(&e, true)
+                    } else if self.trust_dnssec_ad {
+                        probe_mx_negative_ad_bit(&self.dns_servers, rcpt_domain).await
+                    } else {
+                        false
+                    };
+                    (Vec::new(), implicit_ad)
+                }
+                Err(e) => {
+                    self.metrics
+                        .dns_errors_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.metrics
+                        .consecutive_dns_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let err = DispatcherError::RemoteTempDeferral4xx(format!(
+                        "MX lookup for {rcpt_domain} failed (fail-closed): {e}"
+                    ));
+                    return finalize_domain_rcpt_outcomes(rcpts, outcomes, per_idx_err, Some(err));
+                }
+            };
 
         if mx_hosts.is_empty() {
             mx_hosts.push((0, rcpt_domain.to_string()));
@@ -967,7 +970,11 @@ pub(crate) async fn probe_mx_negative_ad_bit(
         {
             continue;
         }
-        if resp.answers.iter().any(|r| r.record_type() == RecordType::MX) {
+        if resp
+            .answers
+            .iter()
+            .any(|r| r.record_type() == RecordType::MX)
+        {
             return false;
         }
         return resp.metadata.authentic_data;

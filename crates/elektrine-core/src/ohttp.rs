@@ -20,9 +20,7 @@ pub const OHTTP_KEY_CONFIG_LEN: usize = 41;
 
 const HPKE_VERSION: &[u8] = b"HPKE-v1";
 const KEM_SUITE_ID: [u8; 5] = [b'K', b'E', b'M', 0x00, 0x20];
-const HPKE_SUITE_ID: [u8; 10] = [
-    b'H', b'P', b'K', b'E', 0x00, 0x20, 0x00, 0x01, 0x00, 0x01,
-];
+const HPKE_SUITE_ID: [u8; 10] = [b'H', b'P', b'K', b'E', 0x00, 0x20, 0x00, 0x01, 0x00, 0x01];
 const REQUEST_INFO_PREFIX: &[u8] = b"message/bhttp request\x00";
 const RESPONSE_EXPORTER_CONTEXT: &[u8] = b"message/bhttp response";
 
@@ -741,8 +739,7 @@ mod tests {
 
         let (enc_req, client_ctx) =
             encapsulate_request_deterministic(&cfg, &eph_sk, &padded_req).unwrap();
-        let (dec_req_bytes, server_ctx) =
-            decapsulate_request(7, &recipient_sk, &enc_req).unwrap();
+        let (dec_req_bytes, server_ctx) = decapsulate_request(7, &recipient_sk, &enc_req).unwrap();
         let dec_req = decode_bhttp_request(&dec_req_bytes).unwrap();
         assert_eq!(dec_req.method, "GET");
         assert_eq!(dec_req.path, "/api/kt/head");
@@ -793,7 +790,10 @@ mod tests {
             "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13"
         );
         // Pin exact golden wire prefix & length so cross-language ports stay byte-exact.
-        assert_eq!(hex(&cfg.to_key_config_list_bytes()), "00290700207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13000400010001");
+        assert_eq!(
+            hex(&cfg.to_key_config_list_bytes()),
+            "00290700207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13000400010001"
+        );
         assert!(enc_req.len() == 7 + 32 + 128 + 16);
         assert!(enc_res.len() == 16 + 128 + 16);
     }
@@ -831,8 +831,7 @@ mod tests {
             encapsulate_request_deterministic(&cfg, &eph_sk, &bhttp_req).unwrap();
         let (dec_req, server_ctx) = decapsulate_request(1, &recipient_sk, &enc_req).unwrap();
         assert_eq!(dec_req, bhttp_req);
-        let enc_res =
-            encapsulate_response_deterministic(&server_ctx, &resp_nonce, b"ok").unwrap();
+        let enc_res = encapsulate_response_deterministic(&server_ctx, &resp_nonce, b"ok").unwrap();
         let dec_res = decapsulate_response(&client_ctx, &enc_res).unwrap();
         assert_eq!(dec_res, b"ok");
         assert_eq!(
@@ -843,10 +842,10 @@ mod tests {
             hex(&enc_res),
             "c1c2c3c4c5c6c7c8c9cacbcccdcecfd06a734fcf48527f8f4b9eaf49e412dfff7074"
         );
-        assert_eq!(hex(&cfg.to_key_config_list_bytes()), format!(
-            "0029010020{}000400010001",
-            hex(&cfg.public_key)
-        ));
+        assert_eq!(
+            hex(&cfg.to_key_config_list_bytes()),
+            format!("0029010020{}000400010001", hex(&cfg.public_key))
+        );
     }
 
     #[test]
@@ -854,6 +853,9 @@ mod tests {
         // 8-byte QUIC varint encoding 2^62 - 1 (0x3fff_ffff_ffff_ffff)
         let malicious = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
         let mut pos = 0usize;
-        assert_eq!(decode_len_bytes(&malicious, &mut pos), Err(OhttpError::InvalidBhttp));
+        assert_eq!(
+            decode_len_bytes(&malicious, &mut pos),
+            Err(OhttpError::InvalidBhttp)
+        );
     }
 }

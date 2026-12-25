@@ -8,9 +8,10 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use crypto_bigint::{NonZero, U256};
+use blake3::Hasher as Blake3Hasher;
+use core::sync::atomic::{Ordering, compiler_fence};
+use crypto_bigint::{Choice, CtEq, CtGt, CtSelect, NonZero, U256};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
@@ -55,7 +56,7 @@ impl P256Field {
     }
 
     fn is_zero(self) -> bool {
-        self.0 == U256::ZERO
+        self.0.ct_eq(&U256::ZERO).to_bool()
     }
 
     fn add(self, rhs: Self) -> Self {
@@ -79,23 +80,25 @@ impl P256Field {
         self.mul(self)
     }
 
+    fn ct_select(a: Self, b: Self, choice: Choice) -> Self {
+        Self(U256::ct_select(&a.0, &b.0, choice))
+    }
+
     fn invert(self) -> Self {
-        if self.is_zero() {
-            return Self::ZERO;
-        }
         let exp = P256_P.wrapping_sub(&U256::from_u8(2));
         let exp_bytes = exp.to_le_bytes();
         let mut res = Self::ONE;
         let mut base = self;
         for byte in exp_bytes.as_ref() {
             for bit in 0..8 {
-                if ((byte >> bit) & 1) == 1 {
-                    res = res.mul(base);
-                }
+                let take = Choice::from_u8_lsb((byte >> bit) & 1);
+                let prod = res.mul(base);
+                res = Self::ct_select(res, prod, take);
                 base = base.square();
             }
         }
-        res
+        let is_zero = self.0.ct_eq(&U256::ZERO);
+        Self::ct_select(res, Self::ZERO, is_zero)
     }
 }
 
@@ -105,7 +108,8 @@ pub struct P256Scalar(U256);
 
 impl Zeroize for P256Scalar {
     fn zeroize(&mut self) {
-        self.0 = U256::ZERO;
+        self.0.zeroize();
+        compiler_fence(Ordering::SeqCst);
     }
 }
 
@@ -118,19 +122,19 @@ impl P256Scalar {
     }
 
     pub fn from_be_bytes_mod_n(bytes: &[u8; 32]) -> Self {
-        let mut v = U256::from_be_slice(bytes);
-        while v >= P256_N {
-            v = v.wrapping_sub(&P256_N);
-        }
-        Self(v)
+        let v = U256::from_be_slice(bytes);
+        Self(U256::rem_wide(
+            (v, U256::ZERO),
+            &NonZero::new(P256_N).unwrap(),
+        ))
     }
 
     pub fn from_le_bytes_mod_n(bytes: &[u8; 32]) -> Self {
-        let mut v = U256::from_le_slice(bytes);
-        while v >= P256_N {
-            v = v.wrapping_sub(&P256_N);
-        }
-        Self(v)
+        let v = U256::from_le_slice(bytes);
+        Self(U256::rem_wide(
+            (v, U256::ZERO),
+            &NonZero::new(P256_N).unwrap(),
+        ))
     }
 
     pub fn from_be_bytes_nonzero(bytes: &[u8; 32]) -> Result<Self, CoreError> {
@@ -154,7 +158,7 @@ impl P256Scalar {
     }
 
     pub fn is_zero(self) -> bool {
-        self.0 == U256::ZERO
+        self.0.ct_eq(&U256::ZERO).to_bool()
     }
 
     pub fn random_nonzero() -> Result<Self, CoreError> {
@@ -165,7 +169,7 @@ impl P256Scalar {
             let hi = U256::from_le_slice(&wide[32..]);
             let v = U256::rem_wide((lo, hi), &NonZero::new(P256_N).unwrap());
             zeroize_with_fence(&mut *wide);
-            if v != U256::ZERO {
+            if !v.ct_eq(&U256::ZERO).to_bool() {
                 return Ok(Self(v));
             }
         }
@@ -181,11 +185,7 @@ impl P256Scalar {
     }
 
     pub fn neg(self) -> Self {
-        if self.is_zero() {
-            Self::ZERO
-        } else {
-            Self(P256_N.wrapping_sub(&self.0))
-        }
+        Self::ZERO.sub(self)
     }
 
     pub fn mul(self, rhs: Self) -> Self {
@@ -194,30 +194,26 @@ impl P256Scalar {
     }
 
     pub fn invert(self) -> Self {
-        if self.is_zero() {
-            return Self::ZERO;
-        }
         let exp = P256_N.wrapping_sub(&U256::from_u8(2));
         let exp_bytes = exp.to_le_bytes();
         let mut res = Self::ONE;
         let mut base = self;
         for byte in exp_bytes.as_ref() {
             for bit in 0..8 {
-                if ((byte >> bit) & 1) == 1 {
-                    res = res.mul(base);
-                }
+                let take = Choice::from_u8_lsb((byte >> bit) & 1);
+                let prod = res.mul(base);
+                res = Self(U256::ct_select(&res.0, &prod.0, take));
                 base = base.mul(base);
             }
         }
-        res
+        let is_zero = self.0.ct_eq(&U256::ZERO);
+        Self(U256::ct_select(&res.0, &U256::ZERO, is_zero))
     }
 
     pub fn normalize_low_s(self) -> Self {
-        if self.0 > P256_N_HALF {
-            self.neg()
-        } else {
-            self
-        }
+        let is_high = self.0.ct_gt(&P256_N_HALF);
+        let negated = self.neg();
+        Self(U256::ct_select(&self.0, &negated.0, is_high))
     }
 
     pub fn bit(&self, k: usize) -> u8 {
@@ -226,7 +222,11 @@ impl P256Scalar {
     }
 }
 
-/// Jacobian projective point on NIST P-256 (`secp256r1`).
+/// Homogeneous projective point `(X : Y : Z)` on NIST P-256 (`secp256r1`),
+/// representing affine `(X / Z, Y / Z)` for `Z != 0` and identity `(0 : 1 : 0)`.
+/// Uses Renes-Costello-Batina (2015) complete exception-free addition and doubling
+/// formulas for `a = -3` so `add`, `double`, and `scalar_mul` execute identical
+/// operations without secret-dependent branches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct P256Point {
     x: P256Field,
@@ -236,7 +236,7 @@ pub struct P256Point {
 
 impl P256Point {
     pub const IDENTITY: Self = Self {
-        x: P256Field::ONE,
+        x: P256Field::ZERO,
         y: P256Field::ONE,
         z: P256Field::ZERO,
     };
@@ -253,7 +253,9 @@ impl P256Point {
 
     pub fn from_uncompressed_bytes(bytes: &[u8; 65]) -> Result<Self, CoreError> {
         if bytes[0] != 0x04 {
-            return Err(CoreError::FrostError("expected uncompressed P-256 point 0x04"));
+            return Err(CoreError::FrostError(
+                "expected uncompressed P-256 point 0x04",
+            ));
         }
         let mut xb = [0u8; 32];
         let mut yb = [0u8; 32];
@@ -263,7 +265,11 @@ impl P256Point {
         let y = P256Field::from_be_bytes_canonical(&yb)?;
         // Verify curve equation y^2 == x^3 - 3x + b (mod p)
         let lhs = y.square();
-        let rhs = x.square().mul(x).sub(P256Field::THREE.mul(x)).add(P256Field::B);
+        let rhs = x
+            .square()
+            .mul(x)
+            .sub(P256Field::THREE.mul(x))
+            .add(P256Field::B);
         if lhs != rhs {
             return Err(CoreError::FrostError("point is not on NIST P-256 curve"));
         }
@@ -276,13 +282,13 @@ impl P256Point {
 
     pub fn to_affine_xy(self) -> Result<([u8; 32], [u8; 32]), CoreError> {
         if self.is_identity() {
-            return Err(CoreError::FrostError("cannot encode P-256 point at infinity"));
+            return Err(CoreError::FrostError(
+                "cannot encode P-256 point at infinity",
+            ));
         }
         let z_inv = self.z.invert();
-        let z_inv2 = z_inv.square();
-        let z_inv3 = z_inv2.mul(z_inv);
-        let ax = self.x.mul(z_inv2);
-        let ay = self.y.mul(z_inv3);
+        let ax = self.x.mul(z_inv);
+        let ay = self.y.mul(z_inv);
         Ok((ax.to_be_bytes(), ay.to_be_bytes()))
     }
 
@@ -295,20 +301,30 @@ impl P256Point {
         Ok(out)
     }
 
+    /// Complete constant-time projective doubling for `a = -3` (Renes-Costello-Batina 2015).
+    /// Handles identity and all curve points identically with zero branches.
     pub fn double(self) -> Self {
-        if self.is_identity() || self.y.is_zero() {
-            return Self::IDENTITY;
-        }
-        // Standard a = -3 Jacobian doubling
-        let delta = self.z.square();
-        let gamma = self.y.square();
-        let beta = self.x.mul(gamma);
-        let alpha = P256Field::THREE.mul(self.x.sub(delta).mul(self.x.add(delta)));
-        let four_beta = beta.double().double();
-        let x3 = alpha.square().sub(four_beta.double());
-        let eight_gamma2 = gamma.square().double().double().double();
-        let y3 = alpha.mul(four_beta.sub(x3)).sub(eight_gamma2);
-        let z3 = self.y.add(self.z).square().sub(gamma).sub(delta);
+        let t0 = self.x.square();
+        let t1 = self.y.square();
+        let t2 = self.z.square();
+        let t3 = self.x.mul(self.y).double();
+        let t4 = self.y.mul(self.z).double();
+        let xz2 = self.x.mul(self.z).double();
+
+        let a_term = xz2.sub(P256Field::B.mul(t2));
+        let a3 = a_term.double().add(a_term);
+        let x3_mid = t1.add(a3);
+        let z3_mid = t1.sub(a3);
+
+        let t2_3 = t2.double().add(t2);
+        let y3_base = P256Field::B.mul(xz2).sub(t2_3).sub(t0);
+        let y3_3 = y3_base.double().add(y3_base);
+
+        let t0_3 = t0.double().add(t0).sub(t2_3);
+
+        let x3 = t3.mul(x3_mid).sub(t4.mul(y3_3));
+        let y3 = x3_mid.mul(z3_mid).add(t0_3.mul(y3_3));
+        let z3 = t4.mul(z3_mid).add(t3.mul(t0_3));
         Self {
             x: x3,
             y: y3,
@@ -316,37 +332,53 @@ impl P256Point {
         }
     }
 
+    /// Complete constant-time projective addition for `a = -3` (Renes-Costello-Batina 2015,
+    /// Algorithm 4). Exception-free for all inputs including `P = O`, `Q = O`, `P = Q`,
+    /// and `P = -Q` with zero secret-dependent branches.
     pub fn add(self, rhs: Self) -> Self {
-        if self.is_identity() {
-            return rhs;
-        }
-        if rhs.is_identity() {
-            return self;
-        }
-        let z1z1 = self.z.square();
-        let z2z2 = rhs.z.square();
-        let u1 = self.x.mul(z2z2);
-        let u2 = rhs.x.mul(z1z1);
-        let s1 = self.y.mul(rhs.z).mul(z2z2);
-        let s2 = rhs.y.mul(self.z).mul(z1z1);
-        let h = u2.sub(u1);
-        let r = s2.sub(s1);
-        if h.is_zero() {
-            if r.is_zero() {
-                return self.double();
-            }
-            return Self::IDENTITY;
-        }
-        let hh = h.square();
-        let hhh = h.mul(hh);
-        let v = u1.mul(hh);
-        let x3 = r.square().sub(hhh).sub(v.double());
-        let y3 = r.mul(v.sub(x3)).sub(s1.mul(hhh));
-        let z3 = self.z.mul(rhs.z).mul(h);
+        let t0 = self.x.mul(rhs.x);
+        let t1 = self.y.mul(rhs.y);
+        let t2 = self.z.mul(rhs.z);
+
+        let t3 = self.x.add(self.y).mul(rhs.x.add(rhs.y)).sub(t0.add(t1));
+        let t4 = self.y.add(self.z).mul(rhs.y.add(rhs.z)).sub(t1.add(t2));
+        let y3 = self.x.add(self.z).mul(rhs.x.add(rhs.z)).sub(t0.add(t2));
+
+        let z3 = P256Field::B.mul(t2);
+        let x3 = y3.sub(z3);
+        let z3 = x3.double();
+        let x3 = x3.add(z3);
+        let z3 = t1.sub(x3);
+        let x3 = t1.add(x3);
+
+        let y3 = P256Field::B.mul(y3);
+        let t1 = t2.double();
+        let t2 = t1.add(t2);
+        let y3 = y3.sub(t2).sub(t0);
+        let t1 = y3.double();
+        let y3 = t1.add(y3);
+
+        let t1 = t0.double();
+        let t0 = t1.add(t0).sub(t2);
+
+        let t1 = t4.mul(y3);
+        let t2 = t0.mul(y3);
+        let y3_out = x3.mul(z3).add(t2);
+        let x3_out = t3.mul(x3).sub(t1);
+        let z3_out = t4.mul(z3).add(t3.mul(t0));
+
         Self {
-            x: x3,
-            y: y3,
-            z: z3,
+            x: x3_out,
+            y: y3_out,
+            z: z3_out,
+        }
+    }
+
+    fn ct_select(a: Self, b: Self, choice: Choice) -> Self {
+        Self {
+            x: P256Field::ct_select(a.x, b.x, choice),
+            y: P256Field::ct_select(a.y, b.y, choice),
+            z: P256Field::ct_select(a.z, b.z, choice),
         }
     }
 
@@ -354,9 +386,9 @@ impl P256Point {
         let mut acc = Self::IDENTITY;
         let mut base = self;
         for bit_idx in 0..256 {
-            if s.bit(bit_idx) == 1 {
-                acc = acc.add(base);
-            }
+            let take = Choice::from_u8_lsb(s.bit(bit_idx));
+            let added = acc.add(base);
+            acc = Self::ct_select(acc, added, take);
             base = base.double();
         }
         acc
@@ -383,12 +415,16 @@ pub fn verify_p256_ecdsa_hash(
     let u2 = r.mul(w);
     let pt = P256Point::mul_generator(u1).add(q.scalar_mul(u2));
     if pt.is_identity() {
-        return Err(CoreError::FrostError("ECDSA verification point at infinity"));
+        return Err(CoreError::FrostError(
+            "ECDSA verification point at infinity",
+        ));
     }
     let (rx, _) = pt.to_affine_xy()?;
     let rx_mod_n = P256Scalar::from_be_bytes_mod_n(&rx);
     if rx_mod_n != r {
-        return Err(CoreError::FrostError("P-256 ECDSA signature verification failed"));
+        return Err(CoreError::FrostError(
+            "P-256 ECDSA signature verification failed",
+        ));
     }
     Ok(())
 }
@@ -432,10 +468,8 @@ pub fn mta_p256_pack_choice_bits(elements: &[P256Scalar]) -> Vec<u8> {
     let mut out = vec![0u8; total_bits / 8];
     for (e_idx, y) in elements.iter().enumerate() {
         for k in 0..256 {
-            if y.bit(k) == 1 {
-                let flat = e_idx * 256 + k;
-                out[flat / 8] |= 1u8 << (flat % 8);
-            }
+            let flat = e_idx * 256 + k;
+            out[flat / 8] |= (y.bit(k) & 1) << (flat % 8);
         }
     }
     out
@@ -449,7 +483,9 @@ pub fn ot_mta_p256_sender(
 ) -> Result<(Vec<P256Scalar>, Vec<[u8; 32]>), CoreError> {
     let count = x_inputs.len();
     if batch.rows_q.len() != count * 256 {
-        return Err(CoreError::FrostError("OT MtA P-256 sender batch length mismatch"));
+        return Err(CoreError::FrostError(
+            "OT MtA P-256 sender batch length mismatch",
+        ));
     }
     let mut a_shares = Vec::with_capacity(count);
     let mut cts = Vec::with_capacity(count * 256);
@@ -484,7 +520,9 @@ pub fn ot_mta_p256_receiver(
 ) -> Result<Vec<P256Scalar>, CoreError> {
     let count = y_inputs.len();
     if cts.len() != count * 256 || batch.rows_t.len() != count * 256 {
-        return Err(CoreError::FrostError("OT MtA P-256 receiver length mismatch"));
+        return Err(CoreError::FrostError(
+            "OT MtA P-256 receiver length mismatch",
+        ));
     }
     let mut b_shares = Vec::with_capacity(count);
 
@@ -493,21 +531,360 @@ pub fn ot_mta_p256_receiver(
         for k in 0..256 {
             let idx = e_idx * 256 + k;
             let mr = batch.hash_chosen_32(idx);
-            let t_k = if y.bit(k) == 1 {
-                let mut plain = [0u8; 32];
-                for j in 0..32 {
-                    plain[j] = mr[j] ^ cts[idx][j];
-                }
-                P256Scalar::from_le_bytes_mod_n(&plain)
-            } else {
-                P256Scalar::from_le_bytes_mod_n(&mr)
-            };
+            let mask = 0u8.wrapping_sub(y.bit(k) & 1);
+            let mut chosen = [0u8; 32];
+            for j in 0..32 {
+                chosen[j] = mr[j] ^ (cts[idx][j] & mask);
+            }
+            let t_k = P256Scalar::from_le_bytes_mod_n(&chosen);
             sum_t = sum_t.add(t_k);
         }
         b_shares.push(sum_t);
     }
 
     Ok(b_shares)
+}
+
+// ----------------------------------------------------------------------------
+// Maliciously-Secure DKLS18/19 Checked OT-MtA modulo P-256 curve order n
+// ----------------------------------------------------------------------------
+
+/// Total OT choice bits per scalar in DKLS18/19 gadget-blinded MtA:
+/// 256 canonical bits of `y_masked = y - sum(r_k * g_k) mod n` + 256 random
+/// Leftover-Hash-Lemma blinding bits `r_0..r_255` so even a selective-failure
+/// abort reveals zero bits of the underlying secret scalar `y`.
+pub const DKLS_MTA_GADGET_BITS: usize = 512;
+
+/// Receiver's gadget-blinded choice encoding for `count` parallel DKLS18/19 MtAs.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct DklsMtaChoiceEncoding {
+    #[zeroize(skip)]
+    pub count: usize,
+    /// Packed LSB-first choice bits (`count * DKLS_MTA_GADGET_BITS / 8` bytes).
+    pub choice_bits: Vec<u8>,
+}
+
+/// Sender's DKLS18/19 MtA ciphertexts + consistency check proof.
+///
+/// The sender commits to both the real MtA ciphertexts `cts` and a parallel
+/// random check run `cts_hat` (for fresh blinding scalars `x_hat_i`), plus
+/// elliptic-curve point commitments `x_hat_commit_pts[i] = x_hat_i * check_base_i`.
+/// After Fiat-Shamir challenge `chi`, the sender opens:
+/// - `x_tilde[i] = chi * x_i + x_hat_i (mod n)`
+/// - `u_checks[idx] = chi * s_idx + s_hat_idx (mod n)`
+///
+/// The receiver verifies BOTH:
+/// 1. Every OT index `idx`: `chi * t_idx + t_hat_idx == u_checks[idx] + b_idx * g_idx * x_tilde[i] (mod n)`
+/// 2. Elliptic-curve consistency: `x_tilde[i] * check_base_i == chi * expected_x_pt_i + x_hat_commit_pts[i]`
+///    before releasing any signature share, aborting immediately on any deviation.
+#[derive(Clone, Debug)]
+pub struct DklsMtaSenderProof {
+    pub cts: Vec<[u8; 32]>,
+    pub cts_hat: Vec<[u8; 32]>,
+    pub x_hat_commit_pts: Vec<[u8; 65]>,
+    pub x_tilde: Vec<[u8; 32]>,
+    pub u_checks: Vec<[u8; 32]>,
+}
+
+fn dkls_gadget_weights(
+    session_context: &[u8],
+    elem_idx: usize,
+) -> [P256Scalar; DKLS_MTA_GADGET_BITS] {
+    let mut weights = [P256Scalar::ZERO; DKLS_MTA_GADGET_BITS];
+    let mut pow2 = P256Scalar::ONE;
+    for slot in weights.iter_mut().take(256) {
+        *slot = pow2;
+        pow2 = pow2.add(pow2);
+    }
+    let mut h = Blake3Hasher::new();
+    h.update(b"elektrine-dkls19-gadget-v1\0");
+    h.update(&(elem_idx as u64).to_le_bytes());
+    h.update(session_context);
+    let mut reader = h.finalize_xof();
+    let mut wide = [0u8; 64];
+    for slot in weights.iter_mut().skip(256) {
+        reader.fill(&mut wide);
+        let lo = U256::from_le_slice(&wide[..32]);
+        let hi = U256::from_le_slice(&wide[32..]);
+        *slot = P256Scalar(U256::rem_wide((lo, hi), &NonZero::new(P256_N).unwrap()));
+    }
+    weights
+}
+
+fn dkls_derive_ot_pair(pad: &[u8; 32], idx: usize) -> ([u8; 32], [u8; 32]) {
+    let mut h0 = Blake3Hasher::new_keyed(pad);
+    h0.update(b"elektrine-dkls19-ot-data-v1\0");
+    h0.update(&(idx as u64).to_le_bytes());
+    let d0: [u8; 32] = *h0.finalize().as_bytes();
+
+    let mut h1 = Blake3Hasher::new_keyed(pad);
+    h1.update(b"elektrine-dkls19-ot-check-v1\0");
+    h1.update(&(idx as u64).to_le_bytes());
+    let d1: [u8; 32] = *h1.finalize().as_bytes();
+
+    (d0, d1)
+}
+
+fn dkls_fiat_shamir_chi(
+    session_context: &[u8],
+    cts: &[[u8; 32]],
+    cts_hat: &[[u8; 32]],
+    x_hat_commit_pts: &[[u8; 65]],
+) -> P256Scalar {
+    let mut h = Blake3Hasher::new();
+    h.update(b"elektrine-dkls19-chi-v1\0");
+    h.update(&(session_context.len() as u64).to_le_bytes());
+    h.update(session_context);
+    for c in cts {
+        h.update(c);
+    }
+    for c in cts_hat {
+        h.update(c);
+    }
+    for pt in x_hat_commit_pts {
+        h.update(pt);
+    }
+    let mut wide = [0u8; 64];
+    h.finalize_xof().fill(&mut wide);
+    let lo = U256::from_le_slice(&wide[..32]);
+    let hi = U256::from_le_slice(&wide[32..]);
+    let v = U256::rem_wide((lo, hi), &NonZero::new(P256_N).unwrap());
+    if v.ct_eq(&U256::ZERO).to_bool() {
+        P256Scalar::ONE
+    } else {
+        P256Scalar(v)
+    }
+}
+
+/// Encodes each receiver scalar `y_i` into a 512-bit gadget-blinded choice vector
+/// `b_i = [bits(y_i - sum_{k=256..512} r_k * g_k mod n) || r_0..r_255]`.
+pub fn dkls_mta_p256_prepare_choices(
+    y_inputs: &[P256Scalar],
+    session_context: &[u8],
+) -> Result<DklsMtaChoiceEncoding, CoreError> {
+    let count = y_inputs.len();
+    let bytes_per_elem = DKLS_MTA_GADGET_BITS / 8;
+    let mut choice_bits = vec![0u8; count * bytes_per_elem];
+    let mut rand_pad = Zeroizing::new([0u8; 32]);
+
+    for (e_idx, &y) in y_inputs.iter().enumerate() {
+        let weights = dkls_gadget_weights(session_context, e_idx);
+        fill_random(&mut *rand_pad)?;
+        let mut r_sum = P256Scalar::ZERO;
+        for k in 0..256 {
+            let bit = (rand_pad[k / 8] >> (k % 8)) & 1;
+            let choice = Choice::from_u8_lsb(bit);
+            let added = r_sum.add(weights[256 + k]);
+            r_sum = P256Scalar(U256::ct_select(&r_sum.0, &added.0, choice));
+        }
+        let y_masked = y.sub(r_sum);
+        let y_le = Zeroizing::new(y_masked.to_le_bytes());
+        let base = e_idx * bytes_per_elem;
+        choice_bits[base..base + 32].copy_from_slice(&*y_le);
+        choice_bits[base + 32..base + 64].copy_from_slice(&*rand_pad);
+    }
+
+    Ok(DklsMtaChoiceEncoding { count, choice_bits })
+}
+
+/// Maliciously-secure DKLS18/19 Sender side of `count` parallel `mod n` MtAs.
+/// Requires `batch.rows_q.len() == x_inputs.len() * DKLS_MTA_GADGET_BITS` and
+/// `check_bases.len() == x_inputs.len()`.
+pub fn dkls_mta_p256_sender(
+    x_inputs: &[P256Scalar],
+    check_bases: &[P256Point],
+    session_context: &[u8],
+    batch: &IknpSenderBatch,
+) -> Result<(Vec<P256Scalar>, DklsMtaSenderProof), CoreError> {
+    let count = x_inputs.len();
+    if check_bases.len() != count || batch.rows_q.len() != count * DKLS_MTA_GADGET_BITS {
+        return Err(CoreError::FrostError(
+            "DKLS MtA P-256 sender length mismatch",
+        ));
+    }
+
+    let mut a_shares = Vec::with_capacity(count);
+    let mut cts = Vec::with_capacity(count * DKLS_MTA_GADGET_BITS);
+    let mut cts_hat = Vec::with_capacity(count * DKLS_MTA_GADGET_BITS);
+    let mut x_hats = Vec::with_capacity(count);
+    let mut x_hat_commit_pts = Vec::with_capacity(count);
+    let mut s_vals = Vec::with_capacity(count * DKLS_MTA_GADGET_BITS);
+    let mut s_hat_vals = Vec::with_capacity(count * DKLS_MTA_GADGET_BITS);
+
+    for (e_idx, &x) in x_inputs.iter().enumerate() {
+        let weights = dkls_gadget_weights(session_context, e_idx);
+        let x_hat = P256Scalar::random_nonzero()?;
+        let commit_pt = check_bases[e_idx]
+            .scalar_mul(x_hat)
+            .to_uncompressed_bytes()?;
+        x_hats.push(x_hat);
+        x_hat_commit_pts.push(commit_pt);
+
+        let mut sum_s = P256Scalar::ZERO;
+        for (k, &g_k) in weights.iter().enumerate() {
+            let idx = e_idx * DKLS_MTA_GADGET_BITS + k;
+            let (m0, m1) = batch.hash_pair_32(idx);
+            let (d0, d0_hat) = dkls_derive_ot_pair(&m0, idx);
+            let (d1, d1_hat) = dkls_derive_ot_pair(&m1, idx);
+
+            let s_k = P256Scalar::from_le_bytes_mod_n(&d0);
+            let s_hat_k = P256Scalar::from_le_bytes_mod_n(&d0_hat);
+            let t1 = s_k.add(g_k.mul(x)).to_le_bytes();
+            let t1_hat = s_hat_k.add(g_k.mul(x_hat)).to_le_bytes();
+
+            let mut ct = [0u8; 32];
+            let mut ct_hat = [0u8; 32];
+            for j in 0..32 {
+                ct[j] = d1[j] ^ t1[j];
+                ct_hat[j] = d1_hat[j] ^ t1_hat[j];
+            }
+            cts.push(ct);
+            cts_hat.push(ct_hat);
+            s_vals.push(s_k);
+            s_hat_vals.push(s_hat_k);
+            sum_s = sum_s.add(s_k);
+        }
+        a_shares.push(sum_s.neg());
+    }
+
+    let chi = dkls_fiat_shamir_chi(session_context, &cts, &cts_hat, &x_hat_commit_pts);
+    let mut x_tilde = Vec::with_capacity(count);
+    for e_idx in 0..count {
+        let xt = chi.mul(x_inputs[e_idx]).add(x_hats[e_idx]);
+        x_tilde.push(xt.to_be_bytes());
+        x_hats[e_idx].zeroize();
+    }
+    let mut u_checks = Vec::with_capacity(count * DKLS_MTA_GADGET_BITS);
+    for idx in 0..(count * DKLS_MTA_GADGET_BITS) {
+        let u_k = chi.mul(s_vals[idx]).add(s_hat_vals[idx]);
+        u_checks.push(u_k.to_be_bytes());
+        s_vals[idx].zeroize();
+        s_hat_vals[idx].zeroize();
+    }
+
+    Ok((
+        a_shares,
+        DklsMtaSenderProof {
+            cts,
+            cts_hat,
+            x_hat_commit_pts,
+            x_tilde,
+            u_checks,
+        },
+    ))
+}
+
+/// Maliciously-secure DKLS18/19 Receiver side of `count` parallel `mod n` MtAs.
+/// Verifies BOTH the elliptic-curve input consistency proof (`x_tilde * base == chi * expected_pt + x_hat_pt`)
+/// AND every per-OT algebraic consistency check (`chi * t_k + t_hat_k == u_k + b_k * g_k * x_tilde`),
+/// aborting immediately on any mismatch so a malicious sender cannot extract `d`.
+pub fn dkls_mta_p256_receiver(
+    encoding: &DklsMtaChoiceEncoding,
+    expected_x_pts: &[P256Point],
+    check_bases: &[P256Point],
+    session_context: &[u8],
+    proof: &DklsMtaSenderProof,
+    batch: &IknpReceiverBatch,
+) -> Result<Vec<P256Scalar>, CoreError> {
+    let count = encoding.count;
+    let total_ots = count * DKLS_MTA_GADGET_BITS;
+    if expected_x_pts.len() != count
+        || check_bases.len() != count
+        || encoding.choice_bits.len() != total_ots / 8
+        || proof.cts.len() != total_ots
+        || proof.cts_hat.len() != total_ots
+        || proof.x_hat_commit_pts.len() != count
+        || proof.x_tilde.len() != count
+        || proof.u_checks.len() != total_ots
+        || batch.rows_t.len() != total_ots
+    {
+        return Err(CoreError::FrostError(
+            "DKLS MtA P-256 receiver length mismatch",
+        ));
+    }
+
+    let chi = dkls_fiat_shamir_chi(
+        session_context,
+        &proof.cts,
+        &proof.cts_hat,
+        &proof.x_hat_commit_pts,
+    );
+
+    // 1. Verify EC consistency: x_tilde[i] * check_bases[i] == chi * expected_x_pts[i] + x_hat_commit_pts[i]
+    let mut x_tilde_scalars = Vec::with_capacity(count);
+    for e_idx in 0..count {
+        let xt = P256Scalar::from_be_bytes_mod_n(&proof.x_tilde[e_idx]);
+        let x_hat_pt = P256Point::from_uncompressed_bytes(&proof.x_hat_commit_pts[e_idx])?;
+        let lhs = check_bases[e_idx].scalar_mul(xt);
+        let rhs = expected_x_pts[e_idx].scalar_mul(chi).add(x_hat_pt);
+        let lhs_b = lhs.to_uncompressed_bytes()?;
+        let rhs_b = rhs.to_uncompressed_bytes()?;
+        if !bool::from(lhs_b.ct_eq(&rhs_b)) {
+            return Err(CoreError::FrostError(
+                "DKLS MtA EC input consistency check failed",
+            ));
+        }
+        x_tilde_scalars.push(xt);
+    }
+
+    // 2. Decrypt each OT and verify algebraic check chi * t_k + t_hat_k == u_k + b_k * g_k * x_tilde
+    let mut b_shares = Vec::with_capacity(count);
+    for (e_idx, &xt) in x_tilde_scalars.iter().enumerate() {
+        let weights = dkls_gadget_weights(session_context, e_idx);
+        let mut sum_t = P256Scalar::ZERO;
+        for (k, &g_k) in weights.iter().enumerate() {
+            let idx = e_idx * DKLS_MTA_GADGET_BITS + k;
+            let bit = (encoding.choice_bits[idx / 8] >> (idx % 8)) & 1;
+            let mask = 0u8.wrapping_sub(bit);
+
+            let mr = batch.hash_chosen_32(idx);
+            let (dr, dr_hat) = dkls_derive_ot_pair(&mr, idx);
+            let mut chosen = [0u8; 32];
+            let mut chosen_hat = [0u8; 32];
+            for j in 0..32 {
+                chosen[j] = dr[j] ^ (proof.cts[idx][j] & mask);
+                chosen_hat[j] = dr_hat[j] ^ (proof.cts_hat[idx][j] & mask);
+            }
+            let t_k = P256Scalar::from_le_bytes_mod_n(&chosen);
+            let t_hat_k = P256Scalar::from_le_bytes_mod_n(&chosen_hat);
+            let u_k = P256Scalar::from_be_bytes_mod_n(&proof.u_checks[idx]);
+
+            let lhs = chi.mul(t_k).add(t_hat_k);
+            let bit_choice = Choice::from_u8_lsb(bit);
+            let g_xt = g_k.mul(xt);
+            let add_term = P256Scalar(U256::ct_select(&U256::ZERO, &g_xt.0, bit_choice));
+            let rhs = u_k.add(add_term);
+            if lhs != rhs {
+                return Err(CoreError::FrostError(
+                    "DKLS MtA sender consistency check failed (abort)",
+                ));
+            }
+            sum_t = sum_t.add(t_k);
+        }
+        b_shares.push(sum_t);
+    }
+
+    Ok(b_shares)
+}
+
+/// Computes the exact DKLS18/19 EC verification bases and expected sender points
+/// for 2-of-2 P-256 signing where Party A inputs `x_0 = k_1^-1 * (h + r * d_1)`
+/// and `x_1 = k_1^-1` with public nonce `R_1 = k_1 * G` and key share `Q_1 = d_1 * G`:
+/// - `x_0 * R_1 == h * G + r * Q_1`
+/// - `x_1 * R_1 == G`
+pub fn dkls_p256_signing_check_points(
+    r1_uncompressed: &[u8; 65],
+    q1_uncompressed: &[u8; 65],
+    r_be: &[u8; 32],
+    msg_hash: &[u8; 32],
+) -> Result<([P256Point; 2], [P256Point; 2]), CoreError> {
+    let r1 = P256Point::from_uncompressed_bytes(r1_uncompressed)?;
+    let q1 = P256Point::from_uncompressed_bytes(q1_uncompressed)?;
+    let r = P256Scalar::from_be_bytes_nonzero(r_be)?;
+    let h = P256Scalar::from_be_bytes_mod_n(msg_hash);
+    let expected_x0_pt = P256Point::mul_generator(h).add(q1.scalar_mul(r));
+    let expected_x1_pt = P256Point::GENERATOR;
+    Ok(([r1, r1], [expected_x0_pt, expected_x1_pt]))
 }
 
 // ----------------------------------------------------------------------------
@@ -579,7 +956,8 @@ impl P256ThresholdKeyShare {
 
     /// Generates an independent random secret share and its public point + Schnorr PoK
     /// for zero-dealer 2-of-2 P-256 key generation.
-    pub fn generate_dkg_contribution() -> Result<(Zeroizing<[u8; 32]>, [u8; 65], [u8; 65], [u8; 32]), CoreError> {
+    pub fn generate_dkg_contribution()
+    -> Result<(Zeroizing<[u8; 32]>, [u8; 65], [u8; 65], [u8; 32]), CoreError> {
         let mut d = P256Scalar::random_nonzero()?;
         let q_bytes = P256Point::mul_generator(d).to_uncompressed_bytes()?;
         let mut k = P256Scalar::random_nonzero()?;
@@ -671,7 +1049,9 @@ impl P256ThresholdNonce {
         let peer_pt = P256Point::from_uncompressed_bytes(peer_r_point)?;
         let big_r = peer_pt.scalar_mul(self.k);
         if big_r.is_identity() {
-            return Err(CoreError::FrostError("degenerate P-256 signing nonce point"));
+            return Err(CoreError::FrostError(
+                "degenerate P-256 signing nonce point",
+            ));
         }
         let (rx_be, _) = big_r.to_affine_xy()?;
         let r = P256Scalar::from_be_bytes_mod_n(&rx_be);
@@ -710,7 +1090,9 @@ impl P256ThresholdNonce {
         let peer_pt = P256Point::from_uncompressed_bytes(peer_r_point)?;
         let big_r = peer_pt.scalar_mul(self.k);
         if big_r.is_identity() {
-            return Err(CoreError::FrostError("degenerate P-256 signing nonce point"));
+            return Err(CoreError::FrostError(
+                "degenerate P-256 signing nonce point",
+            ));
         }
         let (rx_be, _) = big_r.to_affine_xy()?;
         let r = P256Scalar::from_be_bytes_mod_n(&rx_be);
@@ -773,8 +1155,15 @@ impl P256ShamirKeyShare {
         share_be: &[u8; 32],
         group_pubkey: &[u8; 65],
     ) -> Result<Self, CoreError> {
-        if threshold != 2 || max_signers < 2 || max_signers > 16 || node_id < 1 || node_id > max_signers {
-            return Err(CoreError::FrostError("invalid P-256 Shamir parameters (requires t=2, 2<=n<=16)"));
+        if threshold != 2
+            || max_signers < 2
+            || max_signers > 16
+            || node_id < 1
+            || node_id > max_signers
+        {
+            return Err(CoreError::FrostError(
+                "invalid P-256 Shamir parameters (requires t=2, 2<=n<=16)",
+            ));
         }
         let secret_share = P256Scalar::from_be_bytes_nonzero(share_be)?;
         let _ = P256Point::from_uncompressed_bytes(group_pubkey)?;
@@ -822,7 +1211,9 @@ impl P256ShamirKeyShare {
         peer_node_id: u16,
     ) -> Result<P256ThresholdKeyShare, CoreError> {
         if peer_node_id < 1 || peer_node_id > self.max_signers || peer_node_id == self.node_id {
-            return Err(CoreError::FrostError("invalid P-256 peer_node_id for quorum"));
+            return Err(CoreError::FrostError(
+                "invalid P-256 peer_node_id for quorum",
+            ));
         }
         let lambda = Self::lagrange_coeff_for_pair(self.node_id, peer_node_id)?;
         let weighted = self.secret_share.mul(lambda);
@@ -841,7 +1232,9 @@ pub fn p256_shamir_keygen_dealer(
     max_signers: u16,
 ) -> Result<Vec<P256ShamirKeyShare>, CoreError> {
     if threshold != 2 || max_signers < 2 || max_signers > 16 {
-        return Err(CoreError::FrostError("P-256 Shamir keygen requires threshold=2 and 2<=n<=16"));
+        return Err(CoreError::FrostError(
+            "P-256 Shamir keygen requires threshold=2 and 2<=n<=16",
+        ));
     }
     let mut d = P256Scalar::random_nonzero()?;
     let mut a1 = P256Scalar::random_nonzero()?;
@@ -892,8 +1285,10 @@ mod tests {
         P256ThresholdKeyShare::verify_dkg_pok(&qa, &ra, &za).unwrap();
         P256ThresholdKeyShare::verify_dkg_pok(&qb, &rb, &zb).unwrap();
 
-        let key_a = P256ThresholdKeyShare::from_share_and_peer_pubkey(PartyId::A, &da, &qb).unwrap();
-        let key_b = P256ThresholdKeyShare::from_share_and_peer_pubkey(PartyId::B, &db, &qa).unwrap();
+        let key_a =
+            P256ThresholdKeyShare::from_share_and_peer_pubkey(PartyId::A, &da, &qb).unwrap();
+        let key_b =
+            P256ThresholdKeyShare::from_share_and_peer_pubkey(PartyId::B, &db, &qa).unwrap();
         assert_eq!(key_a.group_pubkey(), key_b.group_pubkey());
 
         let msg_hash: [u8; 32] = Sha256::digest(b"TLS 1.3, server CertificateVerify test").into();
@@ -960,5 +1355,165 @@ mod tests {
                 finalize_p256_threshold_signature(&group_pk, &msg_hash, &r_a, s1, s2).unwrap();
             assert_eq!(der_sig[0], 0x30);
         }
+    }
+
+    #[test]
+    fn complete_projective_p256_handles_all_edge_cases() {
+        let g = P256Point::GENERATOR;
+        let id = P256Point::IDENTITY;
+
+        // O + O = O, 2*O = O
+        assert!(id.add(id).is_identity());
+        assert!(id.double().is_identity());
+
+        // O + G = G, G + O = G
+        assert_eq!(
+            id.add(g).to_uncompressed_bytes().unwrap(),
+            g.to_uncompressed_bytes().unwrap()
+        );
+        assert_eq!(
+            g.add(id).to_uncompressed_bytes().unwrap(),
+            g.to_uncompressed_bytes().unwrap()
+        );
+
+        // G + G = 2G = scalar_mul(2)
+        let g2_add = g.add(g).to_uncompressed_bytes().unwrap();
+        let g2_dbl = g.double().to_uncompressed_bytes().unwrap();
+        let g2_mul = P256Point::mul_generator(P256Scalar::from_u64(2))
+            .to_uncompressed_bytes()
+            .unwrap();
+        assert_eq!(g2_add, g2_dbl);
+        assert_eq!(g2_add, g2_mul);
+
+        // G + (-G) = O
+        let neg_g = P256Point::mul_generator(P256Scalar::ONE.neg());
+        assert!(g.add(neg_g).is_identity());
+
+        // 0*G = O, 1*G = G, (n-1)*G + G = O
+        assert!(P256Point::mul_generator(P256Scalar::ZERO).is_identity());
+        assert_eq!(
+            P256Point::mul_generator(P256Scalar::ONE)
+                .to_uncompressed_bytes()
+                .unwrap(),
+            g.to_uncompressed_bytes().unwrap()
+        );
+        // Scalar with many trailing zeros exercises repeated IDENTITY + base before first set bit.
+        let mut trailing_zero_scalar_be = [0u8; 32];
+        trailing_zero_scalar_be[0] = 0x80; // 2^255
+        let s_tz = P256Scalar::from_be_bytes_mod_n(&trailing_zero_scalar_be);
+        let p_tz = P256Point::mul_generator(s_tz);
+        let p_tz_neg = P256Point::mul_generator(s_tz.neg());
+        assert!(p_tz.add(p_tz_neg).is_identity());
+    }
+
+    #[test]
+    fn p256_scalar_zeroize_clears_secret_value() {
+        let mut s = P256Scalar::random_nonzero().unwrap();
+        assert!(!s.is_zero());
+        s.zeroize();
+        assert!(s.is_zero());
+        assert_eq!(s.to_be_bytes(), [0u8; 32]);
+    }
+
+    #[test]
+    fn dkls19_checked_mta_2of2_ecdsa_succeeds_and_aborts_on_malicious_sender() {
+        let (da, qa, ra, za) = P256ThresholdKeyShare::generate_dkg_contribution().unwrap();
+        let (db, qb, rb, zb) = P256ThresholdKeyShare::generate_dkg_contribution().unwrap();
+        P256ThresholdKeyShare::verify_dkg_pok(&qa, &ra, &za).unwrap();
+        P256ThresholdKeyShare::verify_dkg_pok(&qb, &rb, &zb).unwrap();
+
+        let key_a =
+            P256ThresholdKeyShare::from_share_and_peer_pubkey(PartyId::A, &da, &qb).unwrap();
+        let key_b =
+            P256ThresholdKeyShare::from_share_and_peer_pubkey(PartyId::B, &db, &qa).unwrap();
+        let msg_hash: [u8; 32] = Sha256::digest(b"DKLS19 maliciously-secure ECDSA test").into();
+
+        let nonce_a = P256ThresholdNonce::generate().unwrap();
+        let nonce_b = P256ThresholdNonce::generate().unwrap();
+        let r1 = nonce_a.pub_point;
+        let r2 = nonce_b.pub_point;
+
+        let (r_a, x_in) = nonce_a.prepare_mta_inputs(&key_a, &r2, &msg_hash).unwrap();
+        let (r_b, y_in) = nonce_b.prepare_mta_inputs(&key_b, &r1, &msg_hash).unwrap();
+        assert_eq!(r_a, r_b);
+
+        let session_ctx = b"dkls19-test-session-1";
+        let (check_bases, expected_x_pts) =
+            dkls_p256_signing_check_points(&r1, &qa, &r_a, &msg_hash).unwrap();
+
+        let (mut iknp_s, mut iknp_r) = setup_iknp();
+        let enc = dkls_mta_p256_prepare_choices(&y_in, session_ctx).unwrap();
+        let (mat, r_batch) = iknp_r
+            .extend(&enc.choice_bits, y_in.len() * DKLS_MTA_GADGET_BITS)
+            .unwrap();
+        let s_batch = iknp_s.process_matrix(&mat).unwrap();
+
+        let (alpha, proof) =
+            dkls_mta_p256_sender(&x_in, &check_bases, session_ctx, &s_batch).unwrap();
+        let beta = dkls_mta_p256_receiver(
+            &enc,
+            &expected_x_pts,
+            &check_bases,
+            session_ctx,
+            &proof,
+            &r_batch,
+        )
+        .unwrap();
+
+        let der = finalize_p256_threshold_signature(
+            key_a.group_pubkey(),
+            &msg_hash,
+            &r_a,
+            alpha[0].add(alpha[1]),
+            beta[0].add(beta[1]),
+        )
+        .unwrap();
+        assert_eq!(der[0], 0x30);
+
+        // Attack 1: Malicious sender tampers with an MtA ciphertext (selective-failure probe)
+        // -> must abort on consistency check (find a 1-bit index so receiver opens ct).
+        let mut tampered_ct = proof.clone();
+        let mut flipped_idx = 0usize;
+        for idx in 0..(y_in.len() * DKLS_MTA_GADGET_BITS) {
+            if ((enc.choice_bits[idx / 8] >> (idx % 8)) & 1) == 1 {
+                flipped_idx = idx;
+                break;
+            }
+        }
+        tampered_ct.cts[flipped_idx][0] ^= 0x01;
+        assert!(
+            dkls_mta_p256_receiver(
+                &enc,
+                &expected_x_pts,
+                &check_bases,
+                session_ctx,
+                &tampered_ct,
+                &r_batch,
+            )
+            .is_err()
+        );
+
+        // Attack 2: Malicious sender substitutes a bogus x_0 not consistent with (R1, Q1, h, r)
+        // -> must abort via EC input consistency check!
+        let (mut iknp_s2, mut iknp_r2) = setup_iknp();
+        let enc2 = dkls_mta_p256_prepare_choices(&y_in, session_ctx).unwrap();
+        let (mat2, r_batch2) = iknp_r2
+            .extend(&enc2.choice_bits, y_in.len() * DKLS_MTA_GADGET_BITS)
+            .unwrap();
+        let s_batch2 = iknp_s2.process_matrix(&mat2).unwrap();
+        let bogus_x_in = [x_in[0].add(P256Scalar::ONE), x_in[1]];
+        let (_alpha_bad, proof_bad) =
+            dkls_mta_p256_sender(&bogus_x_in, &check_bases, session_ctx, &s_batch2).unwrap();
+        assert!(
+            dkls_mta_p256_receiver(
+                &enc2,
+                &expected_x_pts,
+                &check_bases,
+                session_ctx,
+                &proof_bad,
+                &r_batch2,
+            )
+            .is_err()
+        );
     }
 }

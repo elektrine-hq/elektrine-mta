@@ -468,7 +468,11 @@ pub fn verify_kt_vrf_inclusion_proof(
 ) -> Result<VerifiedKtProof, CoreError> {
     crate::kt_vrf::verify_kt_vrf_key_endorsement(pinned_kt_key, vrf_public_key, vrf_signature)?;
 
-    if leaf.len() != 1 + 32 + 1 + 1 + 32 + 8 || leaf[0] != 3 || leaf[33] != expected_kind || leaf[34] != 32 {
+    if leaf.len() != 1 + 32 + 1 + 1 + 32 + 8
+        || leaf[0] != 3
+        || leaf[33] != expected_kind
+        || leaf[34] != 32
+    {
         return Err(CoreError::PubkeyMerkleSignatureInvalid);
     }
 

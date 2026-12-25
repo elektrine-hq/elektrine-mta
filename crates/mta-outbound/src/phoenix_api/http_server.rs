@@ -553,13 +553,7 @@ where
                                 obj.insert("stealth_deferred".into(), json!(true));
                                 obj.insert("stealth_window_ms".into(), json!(window_ms));
                             }
-                            write_json_response(
-                                &mut write_half,
-                                202,
-                                &resp,
-                                keep_alive,
-                            )
-                            .await?;
+                            write_json_response(&mut write_half, 202, &resp, keep_alive).await?;
                         }
                         Err(SendHttpError::KeyRotated410) => {
                             srv.metrics.sent_error_total.fetch_add(1, Ordering::Relaxed);
@@ -899,6 +893,7 @@ pub fn parse_loaded_dkim_key(
     ))
 }
 
+#[allow(dead_code)]
 pub(crate) fn persist_dkim_key_on_disk(
     base_dir: &Path,
     domain: &str,
@@ -906,7 +901,32 @@ pub(crate) fn persist_dkim_key_on_disk(
     private_key_pem: &str,
     seal_key: Option<&[u8; 32]>,
 ) -> io::Result<()> {
+    persist_dkim_key_on_disk_with_policy(
+        base_dir,
+        domain,
+        selector,
+        private_key_pem,
+        seal_key,
+        false,
+    )
+}
+
+pub(crate) fn persist_dkim_key_on_disk_with_policy(
+    base_dir: &Path,
+    domain: &str,
+    selector: &str,
+    private_key_pem: &str,
+    seal_key: Option<&[u8; 32]>,
+    allow_plaintext_dev: bool,
+) -> io::Result<()> {
     use std::io::Write;
+
+    if seal_key.is_none() && !allow_plaintext_dev {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing plaintext dkim.json write without dkim_seal_key",
+        ));
+    }
 
     let domain_dir = base_dir.join(domain);
     fs::create_dir_all(&domain_dir)?;
@@ -966,6 +986,7 @@ pub(crate) fn persist_dkim_key_on_disk(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn load_dkim_directory(
     dir: &Path,
     primary_domain: &str,
@@ -973,12 +994,28 @@ pub(crate) fn load_dkim_directory(
     seal_key: Option<&[u8; 32]>,
     out: &mut HashMap<String, Arc<LoadedDomainDkim>>,
 ) {
+    load_dkim_directory_with_policy(dir, primary_domain, default_selector, seal_key, false, out)
+}
+
+pub(crate) fn load_dkim_directory_with_policy(
+    dir: &Path,
+    primary_domain: &str,
+    default_selector: &str,
+    seal_key: Option<&[u8; 32]>,
+    allow_plaintext_dev: bool,
+    out: &mut HashMap<String, Arc<LoadedDomainDkim>>,
+) {
     if !dir.exists() {
         return;
     }
 
+    // Never fall back to plaintext DKIM files when encrypted/enclave sealing is configured
+    // or when plaintext dev mode is not explicitly enabled.
+    let permit_plaintext = seal_key.is_none() && allow_plaintext_dev;
+
     let root_priv = dir.join("private");
-    if root_priv.is_file()
+    if permit_plaintext
+        && root_priv.is_file()
         && let Ok(pem) = fs::read(&root_priv).map(Zeroizing::new)
     {
         let sel = fs::read_to_string(dir.join("selector"))
@@ -1022,6 +1059,10 @@ pub(crate) fn load_dkim_directory(
                     }
                     parsed.zeroize();
                 }
+                continue;
+            }
+
+            if !permit_plaintext {
                 continue;
             }
 

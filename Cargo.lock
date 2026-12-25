@@ -1430,6 +1430,7 @@ dependencies = [
  "getrandom 0.4.3",
  "httparse",
  "libc",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

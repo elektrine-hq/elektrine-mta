@@ -447,7 +447,10 @@ impl PhoenixOutboundServer {
         let mut scan_and_send_mime = if defer_in_ram {
             if require_dkim && !self.has_dkim_key_for_domain(&sign_domain).await {
                 zeroize_with_fence(&mut *mime_bytes);
-                return Err((503, format!("DKIM signing key not loaded for {sign_domain}")));
+                return Err((
+                    503,
+                    format!("DKIM signing key not loaded for {sign_domain}"),
+                ));
             }
             std::mem::replace(&mut mime_bytes, Zeroizing::new(Vec::new()))
         } else {
@@ -818,7 +821,10 @@ pub(crate) fn validate_raw_mime_single_from_alignment(
     }
     let from_headers = extract_raw_from_headers(crlf_mime);
     if from_headers.is_empty() {
-        return Err((400, "raw_base64 message missing top-level From header".into()));
+        return Err((
+            400,
+            "raw_base64 message missing top-level From header".into(),
+        ));
     }
     if from_headers.len() > 1 {
         return Err((
@@ -845,7 +851,12 @@ pub(crate) fn validate_raw_mime_single_from_alignment(
     let from_dom = extract_email_domain(&from_email)
         .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
         .filter(|d| !d.is_empty())
-        .ok_or_else(|| (400, "raw_base64 From header has invalid sender domain".into()))?;
+        .ok_or_else(|| {
+            (
+                400,
+                "raw_base64 From header has invalid sender domain".into(),
+            )
+        })?;
     if from_dom != expected_dom {
         return Err((
             400,

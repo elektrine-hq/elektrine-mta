@@ -290,6 +290,67 @@ where
     Ok(())
 }
 
+const SINGLETON_SECURITY_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "authorization",
+    "proxy-authorization",
+    "signature",
+    "signature-input",
+    "digest",
+    "content-digest",
+    "date",
+    "x-elektrine-timestamp",
+    "x-elektrine-nonce",
+    "x-elektrine-signature",
+    "x-arblarg-domain",
+    "x-arblarg-key-id",
+    "x-arblarg-timestamp",
+    "x-arblarg-content-digest",
+    "x-arblarg-request-id",
+    "x-arblarg-signature",
+];
+
+fn parse_http_request_head(
+    head_bytes: &[u8],
+) -> Result<(String, String, String, HashMap<String, String>), u16> {
+    let mut raw_headers = [httparse::EMPTY_HEADER; 64];
+    let mut parsed = httparse::Request::new(&mut raw_headers);
+    match parsed.parse(head_bytes) {
+        Ok(httparse::Status::Complete(_)) => {}
+        _ => return Err(400),
+    }
+
+    let method = parsed.method.ok_or(400u16)?.to_ascii_uppercase();
+    let raw_target = parsed.path.ok_or(400u16)?;
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_target.to_string(), String::new()),
+    };
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for h in parsed.headers.iter() {
+        let key = h.name.to_ascii_lowercase();
+        let val = String::from_utf8_lossy(h.value).trim().to_string();
+        if let Some(existing) = headers.get_mut(&key) {
+            if SINGLETON_SECURITY_HEADERS.contains(&key.as_str()) {
+                return Err(400);
+            }
+            if key == "cookie" {
+                existing.push_str("; ");
+            } else {
+                existing.push_str(", ");
+            }
+            existing.push_str(&val);
+        } else {
+            headers.insert(key, val);
+        }
+    }
+
+    Ok((method, path, query, headers))
+}
+
 async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u16> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
@@ -308,26 +369,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u16> {
         }
     };
 
-    let mut raw_headers = [httparse::EMPTY_HEADER; 64];
-    let mut parsed = httparse::Request::new(&mut raw_headers);
-    match parsed.parse(&buf[..header_end]) {
-        Ok(httparse::Status::Complete(_)) => {}
-        _ => return Err(400),
-    }
-
-    let method = parsed.method.ok_or(400u16)?.to_ascii_uppercase();
-    let raw_target = parsed.path.ok_or(400u16)?;
-    let (path, query) = match raw_target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (raw_target.to_string(), String::new()),
-    };
-
-    let mut headers = HashMap::new();
-    for h in parsed.headers.iter() {
-        let key = h.name.to_ascii_lowercase();
-        let val = String::from_utf8_lossy(h.value).trim().to_string();
-        headers.insert(key, val);
-    }
+    let (method, path, query, headers) = parse_http_request_head(&buf[..header_end])?;
 
     let is_chunked = headers
         .get("transfer-encoding")
@@ -338,7 +380,11 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, u16> {
                 // Reject ambiguous Transfer-Encoding + Content-Length (RFC 9112 smuggling defense).
                 return Err(400);
             }
-            let parsed_len = raw.trim().parse::<usize>().map_err(|_| 400u16)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(400);
+            }
+            let parsed_len = trimmed.parse::<usize>().map_err(|_| 400u16)?;
             if parsed_len > MAX_BODY_BYTES {
                 return Err(413);
             }
@@ -768,5 +814,36 @@ mod tests {
             read_chunked_request_body(&mut empty3, bad, 1024).await,
             Err(400)
         );
+    }
+
+    #[test]
+    fn rejects_duplicate_security_sensitive_headers_and_combines_list_headers() {
+        for dup_hdr in [
+            "Host: a.example\r\nHost: b.example",
+            "Content-Length: 5\r\nContent-Length: 10",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity",
+            "Authorization: Bearer a\r\nAuthorization: Bearer b",
+            "Signature: keyId=\"a\"\r\nSignature: keyId=\"b\"",
+            "Digest: SHA-256=aaa\r\nDigest: SHA-256=bbb",
+            "Date: Mon, 01 Jan 2026 00:00:00 GMT\r\nDate: Tue, 02 Jan 2026 00:00:00 GMT",
+            "X-Elektrine-Signature: aaa\r\nX-Elektrine-Signature: bbb",
+            "X-Arblarg-Domain: a.example\r\nX-Arblarg-Domain: b.example",
+        ] {
+            let raw = format!("POST /inbox HTTP/1.1\r\n{dup_hdr}\r\n\r\n");
+            assert_eq!(
+                parse_http_request_head(raw.as_bytes()),
+                Err(400),
+                "duplicate header must be rejected with 400: {dup_hdr}"
+            );
+        }
+
+        // Non-singleton headers are combined per RFC 9110 rather than silently overwritten.
+        let ok_raw = b"GET /users/alice HTTP/1.1\r\nHost: pds.example\r\nAccept: application/activity+json\r\nAccept: application/json\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n";
+        let (_, _, _, hdrs) = parse_http_request_head(ok_raw).unwrap();
+        assert_eq!(
+            hdrs.get("accept").map(String::as_str),
+            Some("application/activity+json, application/json")
+        );
+        assert_eq!(hdrs.get("cookie").map(String::as_str), Some("a=1; b=2"));
     }
 }

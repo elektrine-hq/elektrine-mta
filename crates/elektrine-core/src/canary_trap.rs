@@ -627,11 +627,10 @@ fn strip_hidden_leaf_elements(input: &str) -> String {
             if let Some(rel_gt) = bytes[name_end..].iter().position(|&b| b == b'>') {
                 let tag_close = name_end + rel_gt;
                 let open_tag_str = &input[i..=tag_close];
-                let open_has_tracker_css =
-                    !find_tracking_css_declarations(open_tag_str).is_empty()
-                        && (contains_ascii_ci(open_tag_str.as_bytes(), b"opacity")
-                            || contains_ascii_ci(open_tag_str.as_bytes(), b"font-size")
-                            || contains_ascii_ci(open_tag_str.as_bytes(), b"display"));
+                let open_has_tracker_css = !find_tracking_css_declarations(open_tag_str).is_empty()
+                    && (contains_ascii_ci(open_tag_str.as_bytes(), b"opacity")
+                        || contains_ascii_ci(open_tag_str.as_bytes(), b"font-size")
+                        || contains_ascii_ci(open_tag_str.as_bytes(), b"display"));
 
                 if open_has_tracker_css {
                     if tag_name.eq_ignore_ascii_case(b"img") {
@@ -757,7 +756,8 @@ fn is_high_entropy_canary_value(value: &str) -> bool {
     let mut is_hex_only = true;
 
     for &b in bytes {
-        let valid_b64_or_hex = b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'=');
+        let valid_b64_or_hex =
+            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'=');
         if !valid_b64_or_hex {
             return false;
         }
@@ -842,7 +842,14 @@ fn find_url_end(bytes: &[u8], start: usize) -> usize {
 
 fn process_url(url: &str, flagged_names: &mut Vec<String>, build_clean: bool) -> (usize, String) {
     let Some(q_idx) = url.find('?') else {
-        return (0, if build_clean { url.to_string() } else { String::new() });
+        return (
+            0,
+            if build_clean {
+                url.to_string()
+            } else {
+                String::new()
+            },
+        );
     };
     let base = &url[..q_idx];
     let after_q = &url[q_idx + 1..];
@@ -852,7 +859,14 @@ fn process_url(url: &str, flagged_names: &mut Vec<String>, build_clean: bool) ->
     };
 
     if query.is_empty() {
-        return (0, if build_clean { url.to_string() } else { String::new() });
+        return (
+            0,
+            if build_clean {
+                url.to_string()
+            } else {
+                String::new()
+            },
+        );
     }
 
     let uses_html_amp = query.contains("&amp;") || query.contains("&AMP;");
@@ -920,10 +934,7 @@ fn process_url(url: &str, flagged_names: &mut Vec<String>, build_clean: bool) ->
     (removed, rebuilt)
 }
 
-fn scan_and_optionally_strip_urls(
-    input: &str,
-    build_output: bool,
-) -> (usize, Vec<String>, String) {
+fn scan_and_optionally_strip_urls(input: &str, build_output: bool) -> (usize, Vec<String>, String) {
     let bytes = input.as_bytes();
     let mut total_flagged = 0usize;
     let mut flagged_names = Vec::new();
@@ -1138,7 +1149,16 @@ mod tests {
         assert_eq!(report.canary_url_params, 8);
         assert_eq!(
             report.flagged_params,
-            vec!["utm_source", "mc_eid", "fbclid", "gclid", "ref", "trk", "sig", "tok"]
+            vec![
+                "utm_source",
+                "mc_eid",
+                "fbclid",
+                "gclid",
+                "ref",
+                "trk",
+                "sig",
+                "tok"
+            ]
         );
 
         let cleaned = strip_text(text);

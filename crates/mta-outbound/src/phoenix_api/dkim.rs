@@ -13,9 +13,19 @@ use zeroize::Zeroizing;
 use crate::tls_dane::RsaSigningKeyRef;
 
 use super::{
-    PhoenixOutboundServer, parse_loaded_dkim_key, persist_dkim_key_on_disk, sanitize_domain_name,
-    sanitize_selector_name, strip_dkim_signatures_for_domain_in_ram,
+    PhoenixOutboundServer, parse_loaded_dkim_key, persist_dkim_key_on_disk_with_policy,
+    sanitize_domain_name, sanitize_selector_name, strip_dkim_signatures_for_domain_in_ram,
 };
+
+/// Returns `true` ONLY when `ELEKTRINE_DEV_ALLOW_PLAINTEXT_DKIM=1/true/yes` is
+/// explicitly configured for local development. Defaults to `false` (fail closed)
+/// so enclave/production outbound relays never silently fall back to plaintext
+/// `dkim.json` persistence on disk.
+pub fn allow_plaintext_dkim_disk_for_dev() -> bool {
+    std::env::var("ELEKTRINE_DEV_ALLOW_PLAINTEXT_DKIM")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
 
 /// Monarch FROST RFC 8463 Ed25519 DKIM signing configuration (`a=ed25519-sha256`).
 ///
@@ -59,7 +69,10 @@ impl FrostEd25519DkimConfig {
     /// Returns the RFC 8463 DNS TXT value to publish at `<selector>._domainkey.<domain>`.
     #[allow(dead_code)]
     pub fn dns_txt_value(&self) -> String {
-        format!("v=DKIM1; k=ed25519; p={}", self.quorum.group_pubkey_base64())
+        format!(
+            "v=DKIM1; k=ed25519; p={}",
+            self.quorum.group_pubkey_base64()
+        )
     }
 
     pub fn sign_dkim_header(&self, headers: &[&str], mime: &[u8]) -> Result<String, String> {
@@ -206,16 +219,33 @@ impl PhoenixOutboundServer {
         Arc::new(inner)
     }
 
+    /// Explicitly opts into plaintext `dkim.json` persistence for dev/unit tests only.
+    pub fn with_allow_plaintext_dkim_for_dev(self: Arc<Self>, allow: bool) -> Arc<Self> {
+        let mut inner = Arc::try_unwrap(self)
+            .unwrap_or_else(|_| panic!("with_allow_plaintext_dkim_for_dev requires unique Arc"));
+        inner.allow_plaintext_dkim_dev = allow;
+        Arc::new(inner)
+    }
+
     /// Generates an RSA-2048 DKIM signing keypair strictly inside enclave RAM,
-    /// seals it at rest under `dkim_seal_key` (if configured), loads it into
-    /// memory, and returns only the loaded public metadata. The private key
-    /// never leaves `mta-outbound` and is zeroized immediately after sealing.
+    /// seals it at rest under `dkim_seal_key` (failing closed if `dkim_dir` is
+    /// configured without `dkim_seal_key`), loads it into memory, and returns
+    /// only the loaded public metadata. The private key never leaves `mta-outbound`
+    /// and is zeroized immediately after sealing.
     pub async fn generate_enclave_dkim_domain(
         &self,
         domain: &str,
         selector: Option<&str>,
     ) -> Result<Arc<LoadedDomainDkim>, DkimDomainError> {
         use rsa::pkcs1::EncodeRsaPrivateKey as _;
+
+        if self.dkim_dir.is_some() && self.dkim_seal_key.is_none() && !self.allow_plaintext_dkim_dev
+        {
+            return Err(DkimDomainError::Forbidden(
+                "enclave DKIM persistence requires dkim_seal_key; refusing plaintext dkim.json fallback"
+                    .to_string(),
+            ));
+        }
 
         let clean_domain = sanitize_domain_name(domain).map_err(DkimDomainError::Invalid)?;
         let raw_sel = selector
@@ -224,17 +254,19 @@ impl PhoenixOutboundServer {
             .unwrap_or(self.default_dkim_selector.as_str());
         let clean_selector = sanitize_selector_name(raw_sel).map_err(DkimDomainError::Invalid)?;
 
-        let pem_zeroized = tokio::task::spawn_blocking(move || -> Result<Zeroizing<String>, String> {
-            let (rsa_sk, _spki_pem) = elektrine_core::edge_seal::generate_rsa_2048_spki_keypair()
-                .map_err(|_| "RSA-2048 DKIM key generation failed".to_string())?;
-            let pem = rsa_sk
-                .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
-                .map_err(|e| format!("DKIM PKCS#1 PEM encode failed: {e}"))?;
-            Ok(Zeroizing::new(pem.as_str().to_string()))
-        })
-        .await
-        .map_err(|e| DkimDomainError::Invalid(format!("DKIM keygen task failed: {e}")))?
-        .map_err(DkimDomainError::Invalid)?;
+        let pem_zeroized =
+            tokio::task::spawn_blocking(move || -> Result<Zeroizing<String>, String> {
+                let (rsa_sk, _spki_pem) =
+                    elektrine_core::edge_seal::generate_rsa_2048_spki_keypair()
+                        .map_err(|_| "RSA-2048 DKIM key generation failed".to_string())?;
+                let pem = rsa_sk
+                    .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
+                    .map_err(|e| format!("DKIM PKCS#1 PEM encode failed: {e}"))?;
+                Ok(Zeroizing::new(pem.as_str().to_string()))
+            })
+            .await
+            .map_err(|e| DkimDomainError::Invalid(format!("DKIM keygen task failed: {e}")))?
+            .map_err(DkimDomainError::Invalid)?;
 
         let res = self
             .upsert_dkim_domain(&clean_domain, &clean_selector, &pem_zeroized)
@@ -278,18 +310,26 @@ impl PhoenixOutboundServer {
         }
 
         if let Some(ref base_dir) = self.dkim_dir {
+            if self.dkim_seal_key.is_none() && !self.allow_plaintext_dkim_dev {
+                return Err(DkimDomainError::Forbidden(
+                    "DKIM disk persistence requires dkim_seal_key (set ELEKTRINE_DEV_ALLOW_PLAINTEXT_DKIM=1 only for local dev)"
+                        .to_string(),
+                ));
+            }
             let base_dir_owned = base_dir.clone();
             let domain_owned = clean_domain.clone();
             let selector_owned = clean_selector.clone();
             let pem_owned = Zeroizing::new(private_key_pem.to_string());
             let seal_key_owned = self.dkim_seal_key.clone();
+            let allow_plain = self.allow_plaintext_dkim_dev;
             tokio::task::spawn_blocking(move || {
-                persist_dkim_key_on_disk(
+                persist_dkim_key_on_disk_with_policy(
                     &base_dir_owned,
                     &domain_owned,
                     &selector_owned,
                     &pem_owned,
                     seal_key_owned.as_deref(),
+                    allow_plain,
                 )
             })
             .await

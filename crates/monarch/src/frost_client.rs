@@ -46,7 +46,10 @@ impl std::fmt::Debug for FrostQuorumConfig {
             .field("threshold", &self.threshold)
             .field("urls", &self.urls)
             .field("api_key", &"[REDACTED]")
-            .field("group_public_key_hex", &HEXLOWER.encode(&self.group_public_key))
+            .field(
+                "group_public_key_hex",
+                &HEXLOWER.encode(&self.group_public_key),
+            )
             .finish()
     }
 }
@@ -155,7 +158,11 @@ impl FrostQuorumConfig {
             let Ok(resp) = transport(url, "/api/v1/frost/commit", &r1_body) else {
                 continue;
             };
-            let Some(node_id) = resp.get("node_id").and_then(|v| v.as_u64()).map(|n| n as u16) else {
+            let Some(node_id) = resp
+                .get("node_id")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u16)
+            else {
                 continue;
             };
             if !self.verifying_shares.contains_key(&node_id)
@@ -235,7 +242,10 @@ impl FrostQuorumConfig {
                 .and_then(|v| v.as_u64())
                 .map(|n| n as u16);
             if resp_node_id != Some(s.node_id) {
-                return Err(format!("FROST Round-2 node_id mismatch on node {}", s.node_id));
+                return Err(format!(
+                    "FROST Round-2 node_id mismatch on node {}",
+                    s.node_id
+                ));
             }
             let share_hex = resp
                 .get("sig_share_hex")
@@ -306,9 +316,9 @@ fn is_allowed_mesh_plaintext_host(host_only: &str) -> bool {
 
 fn parse_http_host_port(base_url: &str) -> Result<(String, String), String> {
     let trimmed = base_url.trim().trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("Monarch FROST client requires WireGuard/mesh http:// URL (got {trimmed})"))?;
+    let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
+        format!("Monarch FROST client requires WireGuard/mesh http:// URL (got {trimmed})")
+    })?;
     let host_port = rest.split('/').next().unwrap_or(rest);
     if host_port.is_empty() {
         return Err("empty host in Monarch URL".to_string());
@@ -338,8 +348,8 @@ fn http_post_json(
     body: &[u8],
 ) -> Result<JsonValue, String> {
     let (host_hdr, addr) = parse_http_host_port(base_url)?;
-    let mut stream = TcpStream::connect(&addr)
-        .map_err(|e| format!("connect {addr} failed: {e}"))?;
+    let mut stream =
+        TcpStream::connect(&addr).map_err(|e| format!("connect {addr} failed: {e}"))?;
     let _ = stream.set_read_timeout(Some(DEFAULT_CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(DEFAULT_CLIENT_TIMEOUT));
 
@@ -404,8 +414,10 @@ mod tests {
     #[test]
     fn frost_quorum_client_signs_across_two_surviving_nodes_and_verifies() {
         let ceremony = generate_frost_ceremony("dkim", 2, 3).unwrap();
-        let n1 = MonarchFrostState::default();
-        let n3 = MonarchFrostState::default();
+        let mut n1 = MonarchFrostState::default();
+        let mut n3 = MonarchFrostState::default();
+        n1.set_allowed_oracle_keys(&["dkim"]);
+        n3.set_allowed_oracle_keys(&["dkim"]);
         n1.unseal_token(&ceremony.node_tokens[0].1, false).unwrap();
         n3.unseal_token(&ceremony.node_tokens[2].1, false).unwrap();
 
@@ -432,10 +444,18 @@ mod tests {
                 let mut buf = body.to_vec();
                 let (st, resp) = match (url, path) {
                     ("http://vpsbg-down.mesh:18081", _) => return Err("timeout".to_string()),
-                    ("http://servury.mesh:18081", "/api/v1/frost/commit") => n1.handle_commit(&mut buf, false),
-                    ("http://servury.mesh:18081", "/api/v1/frost/sign") => n1.handle_sign(&mut buf, false),
-                    ("http://onidel.mesh:18081", "/api/v1/frost/commit") => n3.handle_commit(&mut buf, false),
-                    ("http://onidel.mesh:18081", "/api/v1/frost/sign") => n3.handle_sign(&mut buf, false),
+                    ("http://servury.mesh:18081", "/api/v1/frost/commit") => {
+                        n1.handle_commit(&mut buf, false)
+                    }
+                    ("http://servury.mesh:18081", "/api/v1/frost/sign") => {
+                        n1.handle_sign(&mut buf, false)
+                    }
+                    ("http://onidel.mesh:18081", "/api/v1/frost/commit") => {
+                        n3.handle_commit(&mut buf, false)
+                    }
+                    ("http://onidel.mesh:18081", "/api/v1/frost/sign") => {
+                        n3.handle_sign(&mut buf, false)
+                    }
                     _ => return Err("unknown route".to_string()),
                 };
                 if st == 200 {

@@ -163,7 +163,10 @@ async fn seal_key_multi_rcpt_unseal_410_rotation_and_delay() {
         Some(&wire_body),
     )
     .await;
-    assert_eq!(code_replay, 409, "replayed sealed_envelope must be rejected: {resp_replay}");
+    assert_eq!(
+        code_replay, 409,
+        "replayed sealed_envelope must be rejected: {resp_replay}"
+    );
 
     // A freshly sealed envelope for /api/v1/send-sealed succeeds cleanly.
     let env_bytes_2 = seal_outbound_payload_for_recipients(
@@ -183,7 +186,10 @@ async fn seal_key_multi_rcpt_unseal_410_rotation_and_delay() {
         Some(&wire_body_2),
     )
     .await;
-    assert_eq!(code_second, 200, "/api/v1/send-sealed failed: {resp_second}");
+    assert_eq!(
+        code_second, 200,
+        "/api/v1/send-sealed failed: {resp_second}"
+    );
     assert_eq!(delivered_msgs.lock().await.len(), 2);
     assert!(delivered_msgs.lock().await[0].contains("Subject: Sealed Outbound Payload"));
 

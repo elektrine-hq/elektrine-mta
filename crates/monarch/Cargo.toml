@@ -21,6 +21,7 @@ elektrine-core = { workspace = true, features = ["std"] }
 getrandom = { workspace = true, features = ["std"] }
 httparse.workspace = true
 libc.workspace = true
+ring.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 sha2.workspace = true

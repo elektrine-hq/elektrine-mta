@@ -21,8 +21,8 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::XChaCha20Poly1305;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
@@ -245,7 +245,9 @@ fn parse_ed25519_point(bytes: &[u8; FROST_ELEMENT_LEN]) -> Result<EdwardsPoint, 
         return Err(CoreError::FrostError("non-canonical Ed25519 point"));
     }
     if !point.is_torsion_free() {
-        return Err(CoreError::FrostError("Ed25519 point has small-order torsion"));
+        return Err(CoreError::FrostError(
+            "Ed25519 point has small-order torsion",
+        ));
     }
     if point.is_identity() {
         return Err(CoreError::FrostError("identity Ed25519 point forbidden"));
@@ -264,7 +266,9 @@ fn parse_ed25519_point_allowing_identity(
         return Err(CoreError::FrostError("non-canonical Ed25519 point"));
     }
     if !point.is_torsion_free() {
-        return Err(CoreError::FrostError("Ed25519 point has small-order torsion"));
+        return Err(CoreError::FrostError(
+            "Ed25519 point has small-order torsion",
+        ));
     }
     Ok(point)
 }
@@ -782,11 +786,22 @@ pub fn frost_dkg_seal_share(
     sender_id: u16,
     recipient_id: u16,
     share_bytes: &[u8; FROST_SCALAR_LEN],
-) -> Result<([u8; FROST_DKG_SHARE_NONCE_LEN], [u8; FROST_DKG_ENCRYPTED_SHARE_LEN]), CoreError> {
+) -> Result<
+    (
+        [u8; FROST_DKG_SHARE_NONCE_LEN],
+        [u8; FROST_DKG_ENCRYPTED_SHARE_LEN],
+    ),
+    CoreError,
+> {
     let sk = X25519Secret::from(sender_kp.secret);
-    let shared = Zeroizing::new(sk.diffie_hellman(&X25519PublicKey::from(*recipient_pk)).to_bytes());
+    let shared = Zeroizing::new(
+        sk.diffie_hellman(&X25519PublicKey::from(*recipient_pk))
+            .to_bytes(),
+    );
     if bool::from(shared.ct_eq(&[0u8; 32])) {
-        return Err(CoreError::FrostError("low-order X25519 peer public key in DKG"));
+        return Err(CoreError::FrostError(
+            "low-order X25519 peer public key in DKG",
+        ));
     }
     let aead_key = derive_dkg_share_aead_key(
         &shared,
@@ -835,9 +850,14 @@ pub fn frost_dkg_open_share(
     ciphertext: &[u8; FROST_DKG_ENCRYPTED_SHARE_LEN],
 ) -> Result<Zeroizing<[u8; FROST_SCALAR_LEN]>, CoreError> {
     let sk = X25519Secret::from(recipient_kp.secret);
-    let shared = Zeroizing::new(sk.diffie_hellman(&X25519PublicKey::from(*sender_pk)).to_bytes());
+    let shared = Zeroizing::new(
+        sk.diffie_hellman(&X25519PublicKey::from(*sender_pk))
+            .to_bytes(),
+    );
     if bool::from(shared.ct_eq(&[0u8; 32])) {
-        return Err(CoreError::FrostError("low-order X25519 sender public key in DKG"));
+        return Err(CoreError::FrostError(
+            "low-order X25519 sender public key in DKG",
+        ));
     }
     let aead_key = derive_dkg_share_aead_key(
         &shared,
@@ -867,7 +887,9 @@ pub fn frost_dkg_open_share(
         .map_err(|_| CoreError::FrostError("DKG share AEAD decryption failed"))?;
     if pt_vec.len() != FROST_SCALAR_LEN {
         zeroize_with_fence(&mut pt_vec);
-        return Err(CoreError::FrostError("unexpected DKG plaintext share length"));
+        return Err(CoreError::FrostError(
+            "unexpected DKG plaintext share length",
+        ));
     }
     let mut out = Zeroizing::new([0u8; FROST_SCALAR_LEN]);
     out.copy_from_slice(&pt_vec);
@@ -910,14 +932,19 @@ fn verify_dkg_packages_and_sum(
             return Err(CoreError::FrostError("out-of-range DKG sender id"));
         }
         if pkg.commitments.len() != expected_t {
-            return Err(CoreError::FrostError("wrong DKG commitment polynomial degree"));
+            return Err(CoreError::FrostError(
+                "wrong DKG commitment polynomial degree",
+            ));
         }
         if peer_commitments.contains_key(&pkg.node_id) {
             return Err(CoreError::FrostError("duplicate DKG round1 package"));
         }
 
         if pkg.node_id == secret.node_id {
-            for (expected_c, wire_c) in expected_local_commitments.iter().zip(pkg.commitments.iter()) {
+            for (expected_c, wire_c) in expected_local_commitments
+                .iter()
+                .zip(pkg.commitments.iter())
+            {
                 if expected_c.ct_eq(wire_c).unwrap_u8() != 1 {
                     return Err(CoreError::FrostError(
                         "DKG round1 package for local node does not match local polynomial",
@@ -949,7 +976,13 @@ fn verify_dkg_packages_and_sum(
             let challenge = h_dkg(pkg.node_id, &pkg.commitments[0], &pkg.pok_r);
             let lhs = mu * ED25519_BASEPOINT_POINT;
             let rhs = r_pt + challenge * pts[0];
-            if lhs.compress().to_bytes().ct_eq(&rhs.compress().to_bytes()).unwrap_u8() != 1 {
+            if lhs
+                .compress()
+                .to_bytes()
+                .ct_eq(&rhs.compress().to_bytes())
+                .unwrap_u8()
+                != 1
+            {
                 return Err(CoreError::FrostError("DKG Schnorr PoK verification failed"));
             }
         }
@@ -1110,7 +1143,8 @@ pub fn frost_sign_share(
         .ok_or(CoreError::FrostError("missing binding factor"))?;
     let challenge = h2(&group_r_bytes, &group_pubkey, message);
 
-    let z_i = nonces.hiding + nonces.binding * rho_i + lambda_i * key_share.signing_scalar() * challenge;
+    let z_i =
+        nonces.hiding + nonces.binding * rho_i + lambda_i * key_share.signing_scalar() * challenge;
     nonces.hiding.zeroize();
     nonces.binding.zeroize();
 
@@ -1138,7 +1172,9 @@ pub fn frost_verify_share(
     let (_, hiding_pt, binding_pt, _, _) = sorted
         .iter()
         .find(|(id, _, _, _, _)| *id == sig_share.node_id)
-        .ok_or(CoreError::FrostError("signature share signer not in commitments"))?;
+        .ok_or(CoreError::FrostError(
+            "signature share signer not in commitments",
+        ))?;
 
     let (binding_factors, _group_r, group_r_bytes) =
         compute_binding_factors_and_group_commitment(group_public_key, &sorted, message)?;
@@ -1198,9 +1234,9 @@ pub fn frost_aggregate(
 
     let mut z_sum = Scalar::ZERO;
     for (node_id, hiding_pt, binding_pt, _, _) in &sorted {
-        let sig_share = shares_by_id
-            .get(node_id)
-            .ok_or(CoreError::FrostError("missing signature share for committed node"))?;
+        let sig_share = shares_by_id.get(node_id).ok_or(CoreError::FrostError(
+            "missing signature share for committed node",
+        ))?;
         let y_i_bytes = verifying_shares
             .get(node_id)
             .ok_or(CoreError::FrostError("missing pinned verifying share"))?;
@@ -1316,8 +1352,9 @@ mod tests {
         let coms = alloc::vec![c1, c3];
         let sh1 = frost_sign_share(&ks1, n1, &coms, msg).unwrap();
         let sh3 = frost_sign_share(&ks3, n3, &coms, msg).unwrap();
-        let sig_before = frost_aggregate(&ks1.group_public_key_bytes(), &vs1, &coms, msg, &[sh1, sh3])
-            .expect("sign before refresh");
+        let sig_before =
+            frost_aggregate(&ks1.group_public_key_bytes(), &vs1, &coms, msg, &[sh1, sh3])
+                .expect("sign before refresh");
 
         // Now run Proactive Share Refresh: shares change, group_public_key stays IDENTICAL.
         let (rsec1, rpkg1) = frost_refresh_round1(1, 2, 3).unwrap();
@@ -1368,8 +1405,10 @@ mod tests {
         .expect("sign after refresh");
 
         let vk = VerifyingKey::from_bytes(&ks1.group_public_key_bytes()).unwrap();
-        vk.verify_strict(msg, &Signature::from_bytes(&sig_before)).unwrap();
-        vk.verify_strict(msg, &Signature::from_bytes(&sig_after)).unwrap();
+        vk.verify_strict(msg, &Signature::from_bytes(&sig_before))
+            .unwrap();
+        vk.verify_strict(msg, &Signature::from_bytes(&sig_after))
+            .unwrap();
 
         // Mixing pre-refresh ks1 with post-refresh rks2 MUST fail verification!
         let (mn1, mc1) = frost_commit(&ks1).unwrap();
@@ -1378,8 +1417,14 @@ mod tests {
         let msh1 = frost_sign_share(&ks1, mn1, &mcoms, msg).unwrap();
         let msh2 = frost_sign_share(&rks2, mn2, &mcoms, msg).unwrap();
         assert!(
-            frost_aggregate(&ks1.group_public_key_bytes(), &refreshed_vs, &mcoms, msg, &[msh1, msh2])
-                .is_err()
+            frost_aggregate(
+                &ks1.group_public_key_bytes(),
+                &refreshed_vs,
+                &mcoms,
+                msg,
+                &[msh1, msh2]
+            )
+            .is_err()
         );
     }
 

@@ -52,10 +52,38 @@ fn allow_unhardened_ram_env(val: Option<&str>) -> bool {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn check_swap_read_result(res: std::io::Result<String>) -> Result<(), String> {
     let swaps = res.map_err(|e| format!("failed to read /proc/swaps (fail-closed): {e}"))?;
-    if swaps.lines().count() > 1 {
+    let mut lines = swaps.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(header) = lines.next() else {
+        return Err("empty /proc/swaps output (fail-closed)".into());
+    };
+    if !header.starts_with("Filename") {
+        return Err("unexpected /proc/swaps header format (fail-closed)".into());
+    }
+    if lines.next().is_some() {
         return Err("swap is active on host: refusing to boot zero-swap daemon".into());
     }
     Ok(())
+}
+
+/// Validates the outcome of `swapoff -a` followed by a live `/proc/swaps` check.
+/// Never silently swallows `swapoff` errors or reports success while swap remains active.
+pub fn verify_swapoff_outcome(
+    swapoff_res: std::io::Result<std::process::ExitStatus>,
+    proc_swaps_res: std::io::Result<String>,
+) -> Result<(), String> {
+    let status = swapoff_res.map_err(|e| format!("failed to execute swapoff -a: {e}"))?;
+    if !status.success() {
+        return Err(format!("swapoff -a exited with non-zero status: {status}"));
+    }
+    check_swap_read_result(proc_swaps_res)
+        .map_err(|e| format!("swapoff -a completed but swap verification failed: {e}"))
+}
+
+/// Executes `swapoff -a` and verifies via `/proc/swaps` that zero swap devices remain active.
+pub fn disable_swap_and_verify() -> Result<(), String> {
+    let swapoff_res = std::process::Command::new("swapoff").arg("-a").status();
+    let proc_swaps_res = std::fs::read_to_string("/proc/swaps");
+    verify_swapoff_outcome(swapoff_res, proc_swaps_res)
 }
 
 pub fn harden_cli_core_and_dumpable(binary_name: &str) {
@@ -93,9 +121,17 @@ pub fn harden_process_ram(binary_name: &str) -> Result<(), String> {
         rlim_max: 0,
     };
     // SAFETY: Setting RLIMIT_CORE to 0 prevents kernel core dumps on fatal signals.
-    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero_core) } != 0 {
+    let mut verify_core = libc::rlimit {
+        rlim_cur: 1,
+        rlim_max: 1,
+    };
+    let core_ok = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero_core) == 0 }
+        && unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut verify_core) == 0 }
+        && verify_core.rlim_cur == 0
+        && verify_core.rlim_max == 0;
+    if !core_ok {
         let msg = format!(
-            "{binary_name}: setrlimit(RLIMIT_CORE=0) failed: {}",
+            "{binary_name}: setrlimit(RLIMIT_CORE=0) failed or could not be verified: {}",
             std::io::Error::last_os_error()
         );
         if allow_unhardened {
@@ -161,6 +197,8 @@ mod tests {
         assert!(
             check_swap_read_result(Ok("Filename\tType\tSize\tUsed\tPriority\n".into())).is_ok()
         );
+        assert!(check_swap_read_result(Ok(String::new())).is_err());
+        assert!(check_swap_read_result(Ok("garbage\n".into())).is_err());
         assert!(
             check_swap_read_result(Ok(
                 "Filename\tType\tSize\tUsed\tPriority\n/swapfile\tfile\t1024\t0\t-2\n".into()
@@ -178,5 +216,50 @@ mod tests {
         let inv = collect_runtime_invariants();
         assert_eq!(inv.version, "zero-log-invariants-v1");
         assert!(inv.verify_digest());
+    }
+
+    #[test]
+    fn swapoff_verification_fails_closed_on_command_error_or_remaining_swap() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let ok_status = std::process::ExitStatus::from_raw(0);
+        let fail_status = std::process::ExitStatus::from_raw(1 << 8);
+        let clean_swaps = || Ok("Filename\tType\tSize\tUsed\tPriority\n".to_string());
+        let active_swaps = || {
+            Ok(
+                "Filename\tType\tSize\tUsed\tPriority\n/dev/vda2\tpartition\t1024\t0\t-2\n"
+                    .to_string(),
+            )
+        };
+
+        // Succeeds ONLY when swapoff exits 0 AND /proc/swaps proves zero active swap.
+        assert!(verify_swapoff_outcome(Ok(ok_status), clean_swaps()).is_ok());
+
+        // Fails if swapoff binary cannot be spawned.
+        assert!(
+            verify_swapoff_outcome(
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+                clean_swaps()
+            )
+            .is_err()
+        );
+
+        // Fails if swapoff exits non-zero (even if /proc/swaps looks clean).
+        assert!(verify_swapoff_outcome(Ok(fail_status), clean_swaps()).is_err());
+
+        // Fails if swapoff exits 0 but swap remains active in /proc/swaps.
+        assert!(verify_swapoff_outcome(Ok(ok_status), active_swaps()).is_err());
+
+        // Fails if /proc/swaps cannot be read after swapoff.
+        assert!(
+            verify_swapoff_outcome(
+                Ok(ok_status),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied"
+                ))
+            )
+            .is_err()
+        );
     }
 }

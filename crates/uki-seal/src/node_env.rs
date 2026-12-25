@@ -142,7 +142,10 @@ fn is_allowed_control_plane_host(host_port: &str) -> bool {
     {
         return false;
     }
-    matches!(host, "elektrine.com" | "api.elektrine.com" | "origin.elektrine.com")
+    matches!(
+        host,
+        "elektrine.com" | "api.elektrine.com" | "origin.elektrine.com"
+    )
 }
 
 /// Matches `is_allowed_api_url` in `elektrine-node-bootstrap.sh`:
@@ -362,7 +365,10 @@ pub fn verify_node_env_file(path: &Path, require_digest: bool) -> Result<Verifie
         return Err(format!("refusing symlink node env at {}", path.display()));
     }
     if !meta.file_type().is_file() {
-        return Err(format!("node env is not a regular file: {}", path.display()));
+        return Err(format!(
+            "node env is not a regular file: {}",
+            path.display()
+        ));
     }
     if meta.len() > MAX_NODE_ENV_BYTES {
         return Err(format!(
@@ -535,10 +541,7 @@ pub fn verify_node_env_str(content: &str, require_digest: bool) -> Result<Verifi
     let onion = get("NODE_ONION_ADDRESS").trim().to_ascii_lowercase();
     if !onion.is_empty() {
         let valid = onion.strip_suffix(".onion").is_some_and(|stem| {
-            stem.len() == 56
-                && stem
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+            stem.len() == 56 && stem.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
         });
         if !valid {
             return Err("invalid NODE_ONION_ADDRESS".to_string());
@@ -586,7 +589,9 @@ pub fn verify_node_env_str(content: &str, require_digest: bool) -> Result<Verifi
     if !peer_urls.is_empty() {
         for entry in peer_urls.split(',') {
             if !is_allowed_api_url(entry) {
-                return Err(format!("untrusted KT_WITNESS_PEER_FLOOR_URLS entry: {entry}"));
+                return Err(format!(
+                    "untrusted KT_WITNESS_PEER_FLOOR_URLS entry: {entry}"
+                ));
             }
         }
     }
@@ -740,8 +745,10 @@ mod tests {
 
     #[test]
     fn rejects_tampered_role_mask_digest() {
-        let env = valid_env("arblarg_node", false)
-            .replace("NODE_ROLES=arblarg_node", "NODE_ROLES=arblarg_node,mta_relay");
+        let env = valid_env("arblarg_node", false).replace(
+            "NODE_ROLES=arblarg_node",
+            "NODE_ROLES=arblarg_node,mta_relay",
+        );
         let err = verify_node_env_str(&env, true).unwrap_err();
         assert!(err.contains("role_mask_digest mismatch"), "{err}");
     }
@@ -754,7 +761,10 @@ mod tests {
         );
         assert!(verify_node_env_str(&bad_meta, true).is_err());
 
-        let bad_key = format!("LD_PRELOAD=/tmp/evil.so\n{}", valid_env("arblarg_node", false));
+        let bad_key = format!(
+            "LD_PRELOAD=/tmp/evil.so\n{}",
+            valid_env("arblarg_node", false)
+        );
         let err = verify_node_env_str(&bad_key, true).unwrap_err();
         assert!(err.contains("unknown key"), "{err}");
 
@@ -837,9 +847,17 @@ mod tests {
 
         for bad in ["::1", "fe80::1", "fd00::1", "127.0.0.1", "2602:f41c::1/64"] {
             let s = format!("{}NODE_IPV6={bad}\n", valid_env("edge_proxy", false));
-            assert!(verify_node_env_str(&s, true).is_err(), "should reject {bad}");
+            assert!(
+                verify_node_env_str(&s, true).is_err(),
+                "should reject {bad}"
+            );
         }
-        for bad_prefix in ["2602:f41c::/32", "fe80::/64", "2602:f41c::1", "2602:f41c::/129"] {
+        for bad_prefix in [
+            "2602:f41c::/32",
+            "fe80::/64",
+            "2602:f41c::1",
+            "2602:f41c::/129",
+        ] {
             let s = format!(
                 "{}NODE_IPV6_PREFIX={bad_prefix}\n",
                 valid_env("edge_proxy", false)

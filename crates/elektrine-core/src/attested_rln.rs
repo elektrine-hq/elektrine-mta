@@ -72,15 +72,15 @@ pub const MERKLE_MAX_LEAVES: usize = 1usize << MERKLE_DEPTH;
 pub const NUM_PERMS: usize = 14; // commit + 11 merkle + slope + nullifier
 pub const ROWS_PER_PERM: usize = 32;
 pub const ACTIVE_ROWS: usize = NUM_PERMS * ROWS_PER_PERM; // 448
-pub const TRACE_LEN: usize = 512;
+pub const TRACE_LEN: usize = 1024; // 576 independent ZK blinding rows per trace column (>> 76 + 4)
 pub const TRACE_WIDTH: usize = 29; // 12 S + 12 U + 4 SEC + 1 BIT
 pub const QUOTIENT_CHUNKS: usize = 3; // 3 F_{p^2} chunks (6 base-field columns)
 pub const BLOWUP: usize = 8;
-pub const LDE_LEN: usize = TRACE_LEN * BLOWUP; // 4096
-pub const COMP_LEN: usize = TRACE_LEN * 4; // 2048 (> 3 * 512)
-pub const FRI_ROUNDS: usize = 9; // 4096 -> 8
-pub const NUM_QUERIES: usize = 40; // 40 * 3 = 120 bits + 12-bit PoW = 132-bit query soundness
-pub const FRI_POW_BITS: u32 = 12;
+pub const LDE_LEN: usize = TRACE_LEN * BLOWUP; // 8192
+pub const COMP_LEN: usize = TRACE_LEN * 4; // 4096 (> 3 * 1024)
+pub const FRI_ROUNDS: usize = 10; // 8192 -> 8
+pub const NUM_QUERIES: usize = 76; // 76 * 3 + 14 = 242-bit conjectured, 76 * 1.5 + 14 = 128-bit proven Johnson soundness
+pub const FRI_POW_BITS: u32 = 14;
 pub const NUM_CONSTRAINTS: usize = 102;
 pub const NUM_DEEP_TERMS: usize = TRACE_WIDTH * 2 + QUOTIENT_CHUNKS; // 61
 
@@ -952,7 +952,10 @@ fn verify_stark_merkle_batch(
         }
         cur = next;
     }
-    sib_cursor == siblings.len() && cur.len() == 1 && cur[0].0 == 1 && bool::from(cur[0].1.ct_eq(root))
+    sib_cursor == siblings.len()
+        && cur.len() == 1
+        && cur[0].0 == 1
+        && bool::from(cur[0].1.ct_eq(root))
 }
 
 fn encode_hashes_b64url(hashes: &[[u8; 32]]) -> String {
@@ -968,7 +971,9 @@ fn decode_hashes_b64url(b64: &str) -> Result<Vec<[u8; 32]>, RlnError> {
         .decode(b64.trim().as_bytes())
         .map_err(|_| RlnError::InvalidProof("invalid base64url hash batch"))?;
     if !raw.len().is_multiple_of(32) {
-        return Err(RlnError::InvalidProof("hash batch length not multiple of 32"));
+        return Err(RlnError::InvalidProof(
+            "hash batch length not multiple of 32",
+        ));
     }
     let count = raw.len() / 32;
     let mut out = Vec::with_capacity(count);
@@ -1170,8 +1175,8 @@ fn evaluate_composition_point_base(
 
     let mut inv_bounds = [0u64; 5];
     for i in 0..5 {
-        inv_bounds[i] = gf_inv(gf_sub(x, row_points[i]))
-            .ok_or(RlnError::InvalidProof("x on boundary row"))?;
+        inv_bounds[i] =
+            gf_inv(gf_sub(x, row_points[i])).ok_or(RlnError::InvalidProof("x on boundary row"))?;
     }
 
     let mut trans_acc = FP2_ZERO;
@@ -1224,17 +1229,17 @@ fn evaluate_composition_point_base(
             gf_mul(bit, gf_sub(next[4 + j], cur[j])),
         ));
     }
-    push_trans(gf_mul(
-        prep.sel_merkle_load,
-        gf_sub(next[8], DOMAIN_MERKLE),
-    ));
+    push_trans(gf_mul(prep.sel_merkle_load, gf_sub(next[8], DOMAIN_MERKLE)));
     push_trans(gf_mul(prep.sel_merkle_load, next[9]));
     push_trans(gf_mul(prep.sel_merkle_load, next[10]));
     push_trans(gf_mul(prep.sel_merkle_load, next[11]));
 
     // 4. Secret constancy across all active rows (4 constraints)
     for j in 0..4 {
-        push_trans(gf_mul(prep.sel_sec_const, gf_sub(next[24 + j], cur[24 + j])));
+        push_trans(gf_mul(
+            prep.sel_sec_const,
+            gf_sub(next[24 + j], cur[24 + j]),
+        ));
     }
 
     let mut total = fp2_scale(trans_acc, inv_zh);
@@ -1350,7 +1355,10 @@ fn evaluate_composition_point_fp2(
     part_sbox[1..POSEIDON_WIDTH].copy_from_slice(&cur[1..POSEIDON_WIDTH]);
     let part_expected = fp2_apply_internal_mds(&part_sbox);
     for i in 0..POSEIDON_WIDTH {
-        push_trans(fp2_mul(prep.sel_partial, fp2_sub(next[i], part_expected[i])));
+        push_trans(fp2_mul(
+            prep.sel_partial,
+            fp2_sub(next[i], part_expected[i]),
+        ));
     }
 
     // 3. Merkle level transitions (13 constraints)
@@ -1379,7 +1387,10 @@ fn evaluate_composition_point_fp2(
 
     // 4. Secret constancy across all active rows (4 constraints)
     for j in 0..4 {
-        push_trans(fp2_mul(prep.sel_sec_const, fp2_sub(next[24 + j], cur[24 + j])));
+        push_trans(fp2_mul(
+            prep.sel_sec_const,
+            fp2_sub(next[24 + j], cur[24 + j]),
+        ));
     }
 
     let mut total = fp2_mul(trans_acc, inv_zh);
@@ -1781,7 +1792,32 @@ pub fn prove_rln(
     init_null[8] = DOMAIN_NULLIFIER;
     let nullifier = fill_permutation(&mut trace, 13, init_null, &rc);
 
-    // Fill rows 448..512 (64 rows) with CSPRNG Goldilocks elements for ZK blinding
+    // Blind unconstrained auxiliary cells in active rows (U[1..12] on partial rounds,
+    // U[0..12] on output step 31, and BIT on non-merkle-load rows) with fresh independent
+    // CSPRNG elements so no zero-pattern leaks through OOD or LDE evaluations.
+    for row in 0..ACTIVE_ROWS {
+        let step = row & 31;
+        let perm = row >> 5;
+        if step < POSEIDON_ROUNDS {
+            let is_partial = (POSEIDON_PARTIAL_START..POSEIDON_PARTIAL_END).contains(&step);
+            if is_partial {
+                for col in trace.iter_mut().take(24).skip(13) {
+                    col[row] = random_goldilocks_fe()?;
+                }
+            }
+        } else {
+            for col in trace.iter_mut().take(24).skip(12) {
+                col[row] = random_goldilocks_fe()?;
+            }
+        }
+        let is_merkle_load = step == 31 && perm < MERKLE_DEPTH;
+        if !is_merkle_load {
+            trace[28][row] = random_goldilocks_fe()?;
+        }
+    }
+
+    // Fill rows 448..1024 (576 rows >> NUM_QUERIES + 4) with fresh independent CSPRNG
+    // Goldilocks elements per trace column for information-theoretic zero-knowledge.
     for col in trace.iter_mut() {
         for cell in col.iter_mut().skip(ACTIVE_ROWS) {
             *cell = random_goldilocks_fe()?;
@@ -1962,10 +1998,7 @@ pub fn prove_rln(
             num_z = fp2_add(num_z, fp2_mul(beta_pows[c], fp2_sub(tv, ood_trace_cur[c])));
             num_z_next = fp2_add(
                 num_z_next,
-                fp2_mul(
-                    beta_pows[TRACE_WIDTH + c],
-                    fp2_sub(tv, ood_trace_next[c]),
-                ),
+                fp2_mul(beta_pows[TRACE_WIDTH + c], fp2_sub(tv, ood_trace_next[c])),
             );
         }
         for c in 0..QUOTIENT_CHUNKS {
@@ -2253,7 +2286,12 @@ pub fn verify_rln(proof: &AttestedRlnProof) -> Result<(), RlnError> {
             (pos, hash_u64_slice_leaf(b"rln-quotient-leaf\0", row))
         })
         .collect();
-    if !verify_stark_merkle_batch(&quotient_root, LDE_LEN, &quotient_leaves, &quotient_siblings) {
+    if !verify_stark_merkle_batch(
+        &quotient_root,
+        LDE_LEN,
+        &quotient_leaves,
+        &quotient_siblings,
+    ) {
         return Err(RlnError::InvalidProof("invalid quotient merkle path"));
     }
 
@@ -2672,5 +2710,21 @@ mod tests {
             fe4_to_hex(&proof.public_inputs.nullifier),
             "d03ffc2b9fc03be76142c15efce27df05f0a96568f721dfcaec2727126370134"
         );
+    }
+
+    #[test]
+    fn stark_parameters_guarantee_128bit_soundness_and_non_overdetermined_zk_blinding() {
+        // Conjectured soundness: NUM_QUERIES * log2(BLOWUP) + FRI_POW_BITS >= 128
+        let conjectured_bits =
+            NUM_QUERIES * (BLOWUP.trailing_zeros() as usize) + (FRI_POW_BITS as usize);
+        assert!(conjectured_bits >= 128);
+        // Proven Johnson-bound soundness: NUM_QUERIES * (log2(BLOWUP)/2) + FRI_POW_BITS >= 128
+        let proven_bits_x2 =
+            NUM_QUERIES * (BLOWUP.trailing_zeros() as usize) + 2 * (FRI_POW_BITS as usize);
+        assert!(proven_bits_x2 >= 256);
+        // Information-theoretic ZK blinding budget per column strictly exceeds revealed evaluations
+        // (NUM_QUERIES LDE openings + 4 base-field OOD equations) with large margin.
+        let blinding_rows = TRACE_LEN - ACTIVE_ROWS;
+        assert!(blinding_rows > 4 * (NUM_QUERIES + 4));
     }
 }

@@ -135,9 +135,9 @@ fn is_valid_hostname(host: &str) -> bool {
 pub fn validate_endpoint(raw: &str) -> Result<String, String> {
     let val = raw.trim();
     if val.is_empty()
-        || val
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '$' | '`' | '|' | ';' | '&' | '<' | '>' | '\\'))
+        || val.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '$' | '`' | '|' | ';' | '&' | '<' | '>' | '\\')
+        })
     {
         return Err("invalid characters in Peer Endpoint".to_string());
     }
@@ -224,10 +224,7 @@ pub fn parse_wireguard_config(text: &str) -> Result<WireGuardConfig, String> {
 
         if sec == "interface" {
             if !INTERFACE_KEYS.contains(&key.as_str()) {
-                return Err(format!(
-                    "unknown [Interface] directive {}",
-                    raw_key.trim()
-                ));
+                return Err(format!("unknown [Interface] directive {}", raw_key.trim()));
             }
             if key == "address"
                 && let Some(prev) = iface_raw.get_mut("address")
@@ -610,7 +607,13 @@ mod tests {
         );
         assert!(parse_wireguard_config(&non_cgnat).is_err());
 
-        for bad_allowed in ["0.0.0.0/0", "::/0", "10.0.0.1/32", "192.168.1.5/32", "1.1.1.1/32"] {
+        for bad_allowed in [
+            "0.0.0.0/0",
+            "::/0",
+            "10.0.0.1/32",
+            "192.168.1.5/32",
+            "1.1.1.1/32",
+        ] {
             let bad = format!(
                 "[Interface]\nPrivateKey = {VALID_KEY_1}\nAddress = 100.127.250.2/24\n\
                  [Peer]\nPublicKey = {VALID_KEY_2}\nAllowedIPs = {bad_allowed}\n"

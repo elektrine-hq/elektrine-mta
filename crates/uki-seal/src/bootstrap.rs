@@ -39,8 +39,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::sev_snp::{HardwareSealingKey, derive_hardware_sealing_key, fetch_attestation_report};
 use crate::vault::{
-    MAX_FILE_BYTES, MIN_BOOTSTRAP_UNIX_SECS, VaultDomain, is_allowed_secret_path,
-    parse_ed25519_pubkey_file, seal_entries_in_memory, unseal_to_directory_with_key_and_domain,
+    MAX_FILE_BYTES, MIN_BOOTSTRAP_UNIX_SECS, ProcessMemoryHardeningStatus, VaultDomain,
+    harden_process_memory_checked, is_allowed_secret_path, parse_ed25519_pubkey_file,
+    seal_entries_in_memory, unseal_to_directory_with_key_and_domain,
 };
 
 pub const ATTESTED_BOOTSTRAP_VERSION: &str = "elektrine-uki-bootstrap-v1";
@@ -178,7 +179,10 @@ pub fn parse_ed25519_signing_key(raw: &str) -> Result<SigningKey, String> {
         const PKCS8_PREFIX: &[u8] = &[
             0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
         ];
-        if let Some(pos) = der.windows(PKCS8_PREFIX.len()).position(|w| w == PKCS8_PREFIX) {
+        if let Some(pos) = der
+            .windows(PKCS8_PREFIX.len())
+            .position(|w| w == PKCS8_PREFIX)
+        {
             let start = pos + PKCS8_PREFIX.len();
             if der.len() >= start + 32 {
                 let mut seed = Zeroizing::new([0u8; 32]);
@@ -246,7 +250,8 @@ pub fn create_signed_bootstrap_envelope(
 
     let shared = x25519_diffie_hellman(&sender_sk, &guest_pub)
         .map_err(|_| "X25519 ECDH failed".to_string())?;
-    let aead_key = derive_bootstrap_aead_key(&shared, node_id, challenge_nonce_hex, expected_measurement);
+    let aead_key =
+        derive_bootstrap_aead_key(&shared, node_id, challenge_nonce_hex, expected_measurement);
     let cipher = ChaCha20Poly1305::new((&*aead_key).into());
 
     let plaintext = Zeroizing::new(
@@ -301,7 +306,10 @@ pub fn verify_and_decrypt_bootstrap_envelope(
     now_unix: u64,
 ) -> Result<BootstrapSecretBundle, String> {
     if envelope.version != ATTESTED_BOOTSTRAP_VERSION {
-        return Err(format!("unsupported bootstrap version: {}", envelope.version));
+        return Err(format!(
+            "unsupported bootstrap version: {}",
+            envelope.version
+        ));
     }
     if envelope.node_id.trim() != expected_node_id.trim() {
         return Err(format!(
@@ -396,7 +404,11 @@ pub fn verify_and_decrypt_bootstrap_envelope(
         &actual_meas_hex,
     );
     let cipher = ChaCha20Poly1305::new((&*aead_key).into());
-    let aad = envelope_aad(&envelope.node_id, &envelope.challenge_nonce_hex, &actual_meas_hex);
+    let aad = envelope_aad(
+        &envelope.node_id,
+        &envelope.challenge_nonce_hex,
+        &actual_meas_hex,
+    );
     let plaintext = Zeroizing::new(
         cipher
             .decrypt(
@@ -453,8 +465,7 @@ fn seal_bundle_in_memory_and_unseal(
         mem_entries.push((entry.path.clone(), entry.mode & 0o777, raw));
     }
 
-    let sealed_count =
-        seal_entries_in_memory(&mem_entries, out_vault, hw, VaultDomain::Secrets)?;
+    let sealed_count = seal_entries_in_memory(&mem_entries, out_vault, hw, VaultDomain::Secrets)?;
     let unsealed_count =
         unseal_to_directory_with_key_and_domain(out_vault, dest_dir, hw, VaultDomain::Secrets)?;
     if unsealed_count != sealed_count {
@@ -554,13 +565,30 @@ fn bind_bootstrap_listener(listen_addr: &str) -> Result<TcpListener, String> {
         Ok(l) => Ok(l),
         Err(err) => {
             if let Some(port) = listen_addr.strip_prefix("[::]:") {
-                TcpListener::bind(format!("0.0.0.0:{port}"))
-                    .map_err(|e2| format!("failed to bind {listen_addr} ({err}) and 0.0.0.0:{port} ({e2})"))
+                TcpListener::bind(format!("0.0.0.0:{port}")).map_err(|e2| {
+                    format!("failed to bind {listen_addr} ({err}) and 0.0.0.0:{port} ({e2})")
+                })
             } else {
                 Err(format!("failed to bind {listen_addr}: {err}"))
             }
         }
     }
+}
+
+fn enforce_bootstrap_memory_hardening(
+    status: ProcessMemoryHardeningStatus,
+    require_linux_sev_hardening: bool,
+) -> Result<(), String> {
+    if !status.rlimit_core_zero {
+        return Err("refusing attested bootstrap: RLIMIT_CORE=0 could not be verified".to_string());
+    }
+    if require_linux_sev_hardening && !status.dumpable_disabled {
+        return Err(
+            "refusing attested bootstrap on SEV-SNP host: PR_SET_DUMPABLE=0 could not be verified"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 pub fn run_bootstrap_listener(
@@ -571,6 +599,10 @@ pub fn run_bootstrap_listener(
     listen_addr: &str,
     timeout_secs: u64,
 ) -> Result<usize, String> {
+    let hardening = harden_process_memory_checked();
+    let on_sev_host = cfg!(target_os = "linux") && Path::new("/dev/sev-guest").exists();
+    enforce_bootstrap_memory_hardening(hardening, on_sev_host)?;
+
     let verifying_key = parse_ed25519_pubkey_file(pubkey_path)?;
     let mut hw = derive_hardware_sealing_key()?;
 
@@ -607,9 +639,11 @@ pub fn run_bootstrap_listener(
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(10));
     eprintln!(
-        "uki-seal: attested RAM bootstrap listening on {listen_addr} for node_id={node_id} (timeout={}s, measurement_prefix={})",
+        "uki-seal: attested RAM bootstrap listening on {listen_addr} for node_id={node_id} (timeout={}s, measurement_prefix={}, mlockall_active={}, rlimit_core_zero={})",
         timeout_secs.max(10),
-        HEXLOWER.encode(&hw.measurement[..8])
+        HEXLOWER.encode(&hw.measurement[..8]),
+        hardening.mlockall_active,
+        hardening.rlimit_core_zero,
     );
 
     let active_conns = AtomicUsize::new(0);
@@ -825,7 +859,9 @@ mod tests {
         assert_eq!(decrypted.files.len(), 1);
         assert_eq!(decrypted.files[0].path, "etc/elektrine-edge/env");
         assert_eq!(
-            BASE64.decode(decrypted.files[0].content_b64.as_bytes()).unwrap(),
+            BASE64
+                .decode(decrypted.files[0].content_b64.as_bytes())
+                .unwrap(),
             b"EDGE_SITE_TOKEN=ess_secret\n"
         );
 
@@ -929,5 +965,30 @@ mod tests {
             "Slowloris deadline took too long: {elapsed:?}"
         );
         let _ = client.join();
+    }
+
+    #[test]
+    fn bootstrap_memory_hardening_policy_fails_closed_when_unproven() {
+        let failed_core = ProcessMemoryHardeningStatus {
+            rlimit_core_zero: false,
+            dumpable_disabled: true,
+            mlockall_active: true,
+        };
+        assert!(enforce_bootstrap_memory_hardening(failed_core, false).is_err());
+
+        let failed_dumpable = ProcessMemoryHardeningStatus {
+            rlimit_core_zero: true,
+            dumpable_disabled: false,
+            mlockall_active: false,
+        };
+        assert!(enforce_bootstrap_memory_hardening(failed_dumpable, true).is_err());
+        assert!(enforce_bootstrap_memory_hardening(failed_dumpable, false).is_ok());
+
+        let verified = ProcessMemoryHardeningStatus {
+            rlimit_core_zero: true,
+            dumpable_disabled: true,
+            mlockall_active: true,
+        };
+        assert!(enforce_bootstrap_memory_hardening(verified, true).is_ok());
     }
 }

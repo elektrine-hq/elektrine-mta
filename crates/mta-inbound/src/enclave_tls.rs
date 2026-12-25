@@ -83,10 +83,7 @@ impl DynamicEnclaveCertResolver {
     }
 
     pub fn active_cert_count(&self) -> usize {
-        self.active
-            .read()
-            .map(|ck| ck.cert.len())
-            .unwrap_or(0)
+        self.active.read().map(|ck| ck.cert.len()).unwrap_or(0)
     }
 
     /// Validates a PEM certificate chain against the enclave key's pinned SPKI,
@@ -110,10 +107,7 @@ impl DynamicEnclaveCertResolver {
         }
         let count = certs.len();
         let next = Arc::new(CertifiedKey::new(certs, Arc::clone(&self.signing_key)));
-        let _persist_guard = self
-            .persist_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut guard = self
                 .active
@@ -156,7 +150,10 @@ pub fn load_or_generate_enclave_tls(
     seal_key: Option<&[u8; 32]>,
     optional_ca_chain: Option<Vec<CertificateDer<'static>>>,
 ) -> Result<EnclaveTlsMaterial, String> {
-    let clean_host = mx_hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+    let clean_host = mx_hostname
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if clean_host.is_empty() || clean_host.len() > 253 {
         return Err("invalid mx_hostname for enclave TLS".to_string());
     }
@@ -307,7 +304,10 @@ fn read_der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), String
     if input.len() < header_len + len {
         return Err("DER value exceeds buffer".to_string());
     }
-    Ok((&input[header_len + len..], &input[header_len..header_len + len]))
+    Ok((
+        &input[header_len + len..],
+        &input[header_len..header_len + len],
+    ))
 }
 
 fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
@@ -515,7 +515,7 @@ fn build_self_signed_x509_v3(
 
     // Subject / Issuer: CN=<hostname>
     let cn_atv = der_seq(&[
-        der_oid(&[0x55, 0x04, 0x03]), // commonName 2.5.4.3
+        der_oid(&[0x55, 0x04, 0x03]),       // commonName 2.5.4.3
         der_tlv(0x0C, hostname.as_bytes()), // UTF8String
     ]);
     let name = der_seq(&[der_tlv(0x31, &cn_atv)]);
@@ -806,8 +806,16 @@ mod tests {
             load_or_generate_enclave_tls("mx.elektrine.com", Some(&tmp), Some(&key), None).unwrap();
         assert!(first.enclave_generated);
         assert_eq!(first.spki_sha256_hex.len(), 64);
-        assert!(first.csr_pem.starts_with("-----BEGIN CERTIFICATE REQUEST-----\n"));
-        assert!(first.csr_pem.ends_with("-----END CERTIFICATE REQUEST-----\n"));
+        assert!(
+            first
+                .csr_pem
+                .starts_with("-----BEGIN CERTIFICATE REQUEST-----\n")
+        );
+        assert!(
+            first
+                .csr_pem
+                .ends_with("-----END CERTIFICATE REQUEST-----\n")
+        );
 
         // Must be accepted directly by rustls ServerConfig
         let first_cert_pem = encode_cert_pem(first.certs[0].as_ref());
@@ -873,7 +881,8 @@ mod tests {
         assert!(wrong.is_err());
 
         // Legacy ELKMTX01 (P-256) blob fails closed on wrong key, and rotates in place to ELKMTX02 (P-384) on valid key
-        let legacy_blob = seal_pkcs8_with_magic(b"legacy-p256-pkcs8", &key, LEGACY_SEAL_MAGIC_P256).unwrap();
+        let legacy_blob =
+            seal_pkcs8_with_magic(b"legacy-p256-pkcs8", &key, LEGACY_SEAL_MAGIC_P256).unwrap();
         write_atomic(&tmp, &legacy_blob).unwrap();
         assert!(
             load_or_generate_enclave_tls("mx.elektrine.com", Some(&tmp), Some(&[0x22u8; 32]), None)

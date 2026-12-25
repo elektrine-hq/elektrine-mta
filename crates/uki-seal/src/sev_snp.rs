@@ -471,7 +471,15 @@ fn parse_report_security_fields(
         generation,
     )?;
 
-    Ok((version, policy, measurement, tcb, current_tcb, committed_tcb, launch_tcb))
+    Ok((
+        version,
+        policy,
+        measurement,
+        tcb,
+        current_tcb,
+        committed_tcb,
+        launch_tcb,
+    ))
 }
 
 pub fn check_smt_disabled_policy(
@@ -978,6 +986,9 @@ mod tests {
                 .copy_from_slice(&[4, 0, 0, 0, 0, 0, 24, 209]);
         }
         let err = parse_report_and_verify_tcb(&resp, AmdCpuGeneration::Milan).unwrap_err();
-        assert!(err.contains("current"), "expected current TCB error, got: {err}");
+        assert!(
+            err.contains("current"),
+            "expected current TCB error, got: {err}"
+        );
     }
 }

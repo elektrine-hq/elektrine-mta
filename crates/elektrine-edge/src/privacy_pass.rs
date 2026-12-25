@@ -2,7 +2,7 @@
 //! `RSABSSA-SHA384-PSS-Deterministic`, `Nk = 256`, `sLen = 48`) edge verifier
 //! with bounded in-RAM single-use replay protection.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use data_encoding::BASE64URL_NOPAD;
@@ -19,7 +19,7 @@ pub const KEY_ID_LEN: usize = 32;
 pub const NK_LEN: usize = 256;
 pub const TOKEN_INPUT_LEN: usize = 2 + NONCE_LEN + CHALLENGE_DIGEST_LEN + KEY_ID_LEN;
 pub const TOKEN_LEN: usize = TOKEN_INPUT_LEN + NK_LEN;
-const MAX_REPLAY_CACHE_ENTRIES: usize = 65_536;
+const MAX_REPLAY_CACHE_ENTRIES: usize = 262_144;
 
 #[derive(Debug, Clone)]
 pub struct PrivacyPassKeySet {
@@ -74,22 +74,42 @@ impl PrivacyPassKeySet {
 
 #[derive(Debug, Default)]
 struct ReplayWindow {
-    seen: HashSet<[u8; 32]>,
-    order: VecDeque<[u8; 32]>,
+    by_kid: HashMap<[u8; KEY_ID_LEN], HashSet<[u8; 32]>>,
+    total_entries: usize,
 }
 
 impl ReplayWindow {
-    fn check_and_insert(&mut self, fingerprint: [u8; 32]) -> bool {
-        if self.seen.contains(&fingerprint) {
+    fn check_and_insert(
+        &mut self,
+        kid: [u8; KEY_ID_LEN],
+        fingerprint: [u8; 32],
+        active_keys: &PrivacyPassKeySet,
+    ) -> bool {
+        if self
+            .by_kid
+            .get(&kid)
+            .is_some_and(|set| set.contains(&fingerprint))
+        {
             return false;
         }
-        if self.order.len() >= MAX_REPLAY_CACHE_ENTRIES
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.seen.remove(&oldest);
+        if self.total_entries >= MAX_REPLAY_CACHE_ENTRIES {
+            // O(1) drop of retired (inactive) issuer key buckets without scanning active entries.
+            self.by_kid.retain(|entry_kid, set| {
+                if active_keys.get(entry_kid).is_some() {
+                    true
+                } else {
+                    self.total_entries = self.total_entries.saturating_sub(set.len());
+                    false
+                }
+            });
+            if self.total_entries >= MAX_REPLAY_CACHE_ENTRIES {
+                // Fail closed rather than allowing replay of still-active tokens.
+                return false;
+            }
         }
-        self.seen.insert(fingerprint);
-        self.order.push_back(fingerprint);
+        if self.by_kid.entry(kid).or_default().insert(fingerprint) {
+            self.total_entries += 1;
+        }
         true
     }
 }
@@ -170,7 +190,7 @@ impl PrivacyPassVerifier {
         let fp: [u8; 32] = hasher.finalize().into();
 
         match self.replay.lock() {
-            Ok(mut guard) => guard.check_and_insert(fp),
+            Ok(mut guard) => guard.check_and_insert(kid, fp, key_set),
             Err(_) => false,
         }
     }
@@ -305,5 +325,37 @@ mod tests {
         let www = build_www_authenticate_header("elektrine.com", &spki_b64);
         assert!(www.starts_with("PrivateToken challenge=\""));
         assert!(www.contains(&format!("token-key=\"{spki_b64}\"")));
+    }
+
+    #[test]
+    fn replay_window_drops_retired_kid_buckets_in_o1_and_protects_active_keys() {
+        let mut rng = TestRng(0xCAFE_BABE_1234_5678);
+        let priv_key = PrivateKey::new(&mut rng, 2048).expect("keygen");
+        let pub_key = PublicKey::from(&priv_key);
+        let spki_der = pub_key.to_public_key_der().expect("spki").into_vec();
+        let spki_b64 = BASE64URL_NOPAD.encode(&spki_der);
+        let active_kid: [u8; 32] = Sha256::digest(&spki_der).into();
+        let retired_kid = [0x99u8; 32];
+        let key_set = PrivacyPassKeySet::from_spki_b64url_list(std::slice::from_ref(&spki_b64));
+
+        let mut win = ReplayWindow::default();
+        // Saturate with retired_kid entries and one active_kid entry.
+        let mut retired_set = HashSet::with_capacity(MAX_REPLAY_CACHE_ENTRIES - 1);
+        for i in 0..(MAX_REPLAY_CACHE_ENTRIES - 1) {
+            let mut fp = [0u8; 32];
+            fp[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            retired_set.insert(fp);
+        }
+        win.by_kid.insert(retired_kid, retired_set);
+        win.total_entries = MAX_REPLAY_CACHE_ENTRIES - 1;
+        assert!(win.check_and_insert(active_kid, [0xAAu8; 32], &key_set));
+        assert_eq!(win.total_entries, MAX_REPLAY_CACHE_ENTRIES);
+
+        // Next insert for active_kid drops retired_kid bucket cleanly and succeeds.
+        assert!(win.check_and_insert(active_kid, [0xBBu8; 32], &key_set));
+        assert!(!win.by_kid.contains_key(&retired_kid));
+        assert_eq!(win.total_entries, 2);
+        // Active token replay is still blocked.
+        assert!(!win.check_and_insert(active_kid, [0xAAu8; 32], &key_set));
     }
 }

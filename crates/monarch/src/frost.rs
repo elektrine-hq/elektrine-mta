@@ -10,7 +10,10 @@
 //!   concurrent requests or hypervisor disk-snapshot rollbacks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -23,10 +26,14 @@ use elektrine_core::{
     FrostSigningCommitment, FrostSigningNonces, frost_commit, frost_dkg_finalize,
     frost_dkg_open_share, frost_dkg_round1, frost_dkg_round2_shares, frost_dkg_seal_share,
     frost_keygen_dealer, frost_refresh_finalize, frost_refresh_round1, frost_sign_share,
-    is_valid_tls13_server_cert_verify_preimage, zeroize_with_fence,
+    hmac_sha256_slices, is_valid_tls13_server_cert_verify_preimage, verify_ed25519_strict_bytes,
+    zeroize_with_fence,
 };
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::oracle::{BlindTokenBucket, DEFAULT_BLIND_ORACLE_BURST, DEFAULT_BLIND_ORACLE_RPS};
@@ -144,7 +151,11 @@ pub fn generate_frost_ceremony(
     if !valid_frost_key_id(key_id) {
         return Err("invalid FROST key_id (allowed: lowercase a-z, 0-9, _, -, max 48)".to_string());
     }
-    if max_signers == 0 || max_signers > FROST_MAX_SIGNERS || threshold == 0 || threshold > max_signers {
+    if max_signers == 0
+        || max_signers > FROST_MAX_SIGNERS
+        || threshold == 0
+        || threshold > max_signers
+    {
         return Err("require 1 <= threshold <= nodes <= 16".to_string());
     }
 
@@ -203,14 +214,17 @@ pub fn refresh_frost_tokens(tokens: &[String]) -> Result<MonarchFrostCeremonyOut
             || p.key_share.max_signers != max_signers
             || p.key_share.group_public_key_bytes() != group_pk
         {
-            return Err("all tokens must belong to the same key_id, quorum, and group_pubkey".to_string());
+            return Err(
+                "all tokens must belong to the same key_id, quorum, and group_pubkey".to_string(),
+            );
         }
     }
 
     let mut r1_secrets = Vec::with_capacity(max_signers as usize);
     let mut r1_pkgs = Vec::with_capacity(max_signers as usize);
     for id in 1..=max_signers {
-        let (sec, pkg) = frost_refresh_round1(id, threshold, max_signers).map_err(|e| e.to_string())?;
+        let (sec, pkg) =
+            frost_refresh_round1(id, threshold, max_signers).map_err(|e| e.to_string())?;
         r1_secrets.push(sec);
         r1_pkgs.push(pkg);
     }
@@ -239,7 +253,10 @@ pub fn refresh_frost_tokens(tokens: &[String]) -> Result<MonarchFrostCeremonyOut
             refreshed.node_id,
             HEXLOWER.encode(&refreshed.verifying_share_bytes()),
         ));
-        node_tokens.push((refreshed.node_id, format_frost_share_token(&key_id, &refreshed)));
+        node_tokens.push((
+            refreshed.node_id,
+            format_frost_share_token(&key_id, &refreshed),
+        ));
     }
 
     Ok(MonarchFrostCeremonyOutput {
@@ -260,9 +277,13 @@ struct EphemeralFrostNonce {
 
 struct EphemeralDkgSession {
     key_id: String,
+    ceremony_id: String,
     created_at: Instant,
     round2_emitted: bool,
     transport_kp: FrostDkgTransportKeypair,
+    own_commitments_digest_hex: String,
+    own_transport_sig_hex: String,
+    verified_peer_transport_pks: BTreeMap<u16, ([u8; FROST_DKG_TRANSPORT_PK_LEN], String)>,
     secret: FrostDkgRound1Secret,
 }
 
@@ -272,20 +293,157 @@ struct KtMonotonicState {
     last_root_hash: [u8; 32],
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-struct PersistedKtStates {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AuthenticatedKtStateFile {
+    version: u8,
+    state_seq: u64,
     kt_state: Option<KtMonotonicState>,
     smt_state: Option<KtMonotonicState>,
+    hmac_sha256_hex: String,
+}
+
+const KT_STATE_FILE_VERSION: u8 = 1;
+
+fn compute_kt_state_hmac_hex(
+    hmac_key: &[u8; 32],
+    version: u8,
+    state_seq: u64,
+    kt_state: Option<KtMonotonicState>,
+    smt_state: Option<KtMonotonicState>,
+) -> String {
+    let mut msg = Vec::with_capacity(128);
+    msg.extend_from_slice(b"elektrine-frost-kt-state-v1\0");
+    msg.push(version);
+    msg.extend_from_slice(&state_seq.to_be_bytes());
+    match kt_state {
+        Some(s) => {
+            msg.push(1);
+            msg.extend_from_slice(&s.last_tree_size.to_be_bytes());
+            msg.extend_from_slice(&s.last_root_hash);
+        }
+        None => msg.push(0),
+    }
+    match smt_state {
+        Some(s) => {
+            msg.push(1);
+            msg.extend_from_slice(&s.last_tree_size.to_be_bytes());
+            msg.extend_from_slice(&s.last_root_hash);
+        }
+        None => msg.push(0),
+    }
+    let mac = hmac_sha256_slices(hmac_key, &[&msg]);
+    HEXLOWER.encode(&mac)
+}
+
+fn derive_kt_state_hmac_key_from_raw(raw: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut h = Sha256::new();
+    h.update(b"elektrine-frost-kt-state-hmac-key-v1\0");
+    h.update(raw);
+    Zeroizing::new(h.finalize().into())
+}
+
+fn parse_kt_state_hmac_key_env() -> Option<Zeroizing<[u8; 32]>> {
+    for var in [
+        "MONARCH_FROST_KT_STATE_HMAC_KEY",
+        "MONARCH_ADMIN_API_KEY",
+        "MONARCH_ORACLE_API_KEY",
+    ] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(derive_kt_state_hmac_key_from_raw(trimmed.as_bytes()));
+            }
+        }
+    }
+    None
+}
+
+fn load_or_generate_dkg_identity_keypair() -> Ed25519KeyPair {
+    if let Ok(seed_hex) = std::env::var("MONARCH_FROST_DKG_IDENTITY_SEED_HEX")
+        && let Ok(mut seed) = decode_32_hex(&seed_hex)
+    {
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed);
+        zeroize_with_fence(&mut seed);
+        if let Ok(kp) = kp {
+            return kp;
+        }
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *seed).expect("OS CSPRNG unavailable for FROST DKG identity key");
+    Ed25519KeyPair::from_seed_unchecked(&*seed).expect("valid 32-byte Ed25519 seed")
+}
+
+fn parse_dkg_peer_identities_env() -> BTreeMap<u16, [u8; 32]> {
+    let mut map = BTreeMap::new();
+    if let Ok(raw) = std::env::var("MONARCH_FROST_DKG_PEER_IDENTITIES") {
+        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((id_str, pk_hex)) = entry.split_once(':')
+                && let (Ok(nid), Ok(pk)) = (id_str.trim().parse::<u16>(), decode_32_hex(pk_hex))
+                && nid > 0
+            {
+                map.insert(nid, pk);
+            }
+        }
+    }
+    map
+}
+
+pub fn compute_dkg_round1_commitments_digest_hex(
+    commitments: &[[u8; 32]],
+    pok_r: &[u8; 32],
+    pok_mu: &[u8; 32],
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"elektrine-frost-dkg-r1-v1\0");
+    h.update((commitments.len() as u32).to_be_bytes());
+    for c in commitments {
+        h.update(c);
+    }
+    h.update(pok_r);
+    h.update(pok_mu);
+    HEXLOWER.encode(&h.finalize())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_dkg_transport_attestation_payload(
+    key_id: &str,
+    ceremony_id: &str,
+    node_id: u16,
+    threshold: u16,
+    max_signers: u16,
+    refresh: bool,
+    transport_pubkey_hex: &str,
+    commitments_digest_hex: &str,
+) -> String {
+    format!(
+        "elektrine-frost-dkg-transport-v1\nkey_id={}\nceremony_id={}\nnode_id={}\nthreshold={}\nmax_signers={}\nrefresh={}\ntransport_pubkey={}\ncommitments_sha256={}\n",
+        key_id.trim(),
+        ceremony_id.trim(),
+        node_id,
+        threshold,
+        max_signers,
+        refresh,
+        transport_pubkey_hex.trim().to_ascii_lowercase(),
+        commitments_digest_hex.trim().to_ascii_lowercase(),
+    )
 }
 
 pub struct MonarchFrostState {
     keys: RwLock<BTreeMap<String, Arc<FrostKeyShare>>>,
     nonces: Mutex<HashMap<[u8; 16], EphemeralFrostNonce>>,
     dkg_sessions: Mutex<HashMap<[u8; 16], EphemeralDkgSession>>,
+    dkg_identity_kp: Ed25519KeyPair,
+    dkg_peer_identities: RwLock<BTreeMap<u16, [u8; 32]>>,
     kt_state: Mutex<Option<KtMonotonicState>>,
     smt_state: Mutex<Option<KtMonotonicState>>,
+    kt_state_seq: Mutex<u64>,
     kt_state_file: Option<PathBuf>,
-    allowed_oracle_keys: Option<BTreeSet<String>>,
+    kt_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
+    kt_state_corrupted: bool,
+    allow_volatile_kt_state: bool,
+    allowed_oracle_keys: BTreeSet<String>,
+    explicit_oracle_allowlist: bool,
+    allowed_dnssec_domains: BTreeSet<String>,
     locked_dnssec_domains: BTreeSet<String>,
     rate_limiter: BlindTokenBucket,
 }
@@ -307,8 +465,8 @@ fn parse_allowed_oracle_keys_env() -> Option<BTreeSet<String>> {
     if set.is_empty() { None } else { Some(set) }
 }
 
-fn parse_locked_dnssec_domains_env() -> BTreeSet<String> {
-    std::env::var("MONARCH_FROST_DNSSEC_LOCKED_DOMAINS")
+fn parse_domain_csv_env(name: &str) -> BTreeSet<String> {
+    std::env::var(name)
         .ok()
         .map(|raw| {
             raw.split(',')
@@ -319,15 +477,59 @@ fn parse_locked_dnssec_domains_env() -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-fn load_persisted_kt_states(path: &PathBuf) -> PersistedKtStates {
-    fs::read(path)
+fn parse_allow_volatile_kt_state_env() -> bool {
+    std::env::var("MONARCH_FROST_ALLOW_VOLATILE_KT_STATE")
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<PersistedKtStates>(&bytes).ok())
-        .unwrap_or_default()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+fn load_authenticated_kt_states(
+    path: &PathBuf,
+    hmac_key: Option<&[u8; 32]>,
+) -> Result<(Option<KtMonotonicState>, Option<KtMonotonicState>, u64), &'static str> {
+    if !path.exists() {
+        return Ok((None, None, 0));
+    }
+    let Some(key) = hmac_key else {
+        return Err("missing_kt_state_hmac_key");
+    };
+    let bytes = fs::read(path).map_err(|_| "kt_state_read_failed")?;
+    let parsed: AuthenticatedKtStateFile =
+        serde_json::from_slice(&bytes).map_err(|_| "kt_state_parse_failed")?;
+    if parsed.version != KT_STATE_FILE_VERSION {
+        return Err("unsupported_kt_state_version");
+    }
+    let expected_mac = compute_kt_state_hmac_hex(
+        key,
+        parsed.version,
+        parsed.state_seq,
+        parsed.kt_state,
+        parsed.smt_state,
+    );
+    let provided = parsed.hmac_sha256_hex.trim().to_ascii_lowercase();
+    if provided.len() != expected_mac.len()
+        || !bool::from(provided.as_bytes().ct_eq(expected_mac.as_bytes()))
+    {
+        return Err("kt_state_hmac_invalid");
+    }
+    Ok((parsed.kt_state, parsed.smt_state, parsed.state_seq))
 }
 
 fn is_control_only_frost_key(key_id: &str) -> bool {
     matches!(key_id, "release" | "continuity")
+}
+
+/// Keys that have strict built-in payload/policy gates and are safe to permit by
+/// default on the oracle plane even when `MONARCH_FROST_ORACLE_ALLOWED_KEYS` is unset.
+/// `edge_cp`, `dkim`, `dnssec`, and any unknown keys default CLOSED and require
+/// explicit allowlisting via `MONARCH_FROST_ORACLE_ALLOWED_KEYS` (or admin control).
+fn is_default_allowed_oracle_key(key_id: &str) -> bool {
+    matches!(key_id, "kt_log" | "rln_root" | "tls_cert") || key_id.starts_with("tls_cert_")
 }
 
 impl MonarchFrostState {
@@ -337,21 +539,123 @@ impl MonarchFrostState {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let persisted = kt_state_file
-            .as_ref()
-            .map(load_persisted_kt_states)
-            .unwrap_or_default();
+        let kt_state_hmac_key = parse_kt_state_hmac_key_env();
+        let allow_volatile_kt_state = parse_allow_volatile_kt_state_env();
+        let env_allowed = parse_allowed_oracle_keys_env();
+        let (allowed_oracle_keys, explicit_oracle_allowlist) = match env_allowed {
+            Some(set) => (set, true),
+            None => (BTreeSet::new(), false),
+        };
+        Self::new_with_config(
+            rps,
+            burst,
+            kt_state_file,
+            kt_state_hmac_key,
+            allow_volatile_kt_state,
+            allowed_oracle_keys,
+            explicit_oracle_allowlist,
+            parse_domain_csv_env("MONARCH_FROST_DNSSEC_ALLOWED_DOMAINS"),
+            parse_domain_csv_env("MONARCH_FROST_DNSSEC_LOCKED_DOMAINS"),
+        )
+    }
+
+    pub fn new_with_kt_state_persistence(
+        rps: f64,
+        burst: f64,
+        kt_state_file: PathBuf,
+        hmac_key: Zeroizing<[u8; 32]>,
+    ) -> Self {
+        Self::new_with_config(
+            rps,
+            burst,
+            Some(kt_state_file),
+            Some(hmac_key),
+            false,
+            BTreeSet::new(),
+            false,
+            BTreeSet::new(),
+            BTreeSet::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_config(
+        rps: f64,
+        burst: f64,
+        kt_state_file: Option<PathBuf>,
+        kt_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
+        allow_volatile_kt_state: bool,
+        allowed_oracle_keys: BTreeSet<String>,
+        explicit_oracle_allowlist: bool,
+        allowed_dnssec_domains: BTreeSet<String>,
+        locked_dnssec_domains: BTreeSet<String>,
+    ) -> Self {
+        let (kt_loaded, smt_loaded, seq_loaded, corrupted) = match kt_state_file.as_ref() {
+            Some(path) => match load_authenticated_kt_states(path, kt_state_hmac_key.as_deref()) {
+                Ok((kt, smt, seq)) => (kt, smt, seq, false),
+                Err(_) => (None, None, 0, true),
+            },
+            None => (None, None, 0, false),
+        };
         Self {
             keys: RwLock::new(BTreeMap::new()),
             nonces: Mutex::new(HashMap::new()),
             dkg_sessions: Mutex::new(HashMap::new()),
-            kt_state: Mutex::new(persisted.kt_state),
-            smt_state: Mutex::new(persisted.smt_state),
+            dkg_identity_kp: load_or_generate_dkg_identity_keypair(),
+            dkg_peer_identities: RwLock::new(parse_dkg_peer_identities_env()),
+            kt_state: Mutex::new(kt_loaded),
+            smt_state: Mutex::new(smt_loaded),
+            kt_state_seq: Mutex::new(seq_loaded),
             kt_state_file,
-            allowed_oracle_keys: parse_allowed_oracle_keys_env(),
-            locked_dnssec_domains: parse_locked_dnssec_domains_env(),
+            kt_state_hmac_key,
+            kt_state_corrupted: corrupted,
+            allow_volatile_kt_state,
+            allowed_oracle_keys,
+            explicit_oracle_allowlist,
+            allowed_dnssec_domains,
+            locked_dnssec_domains,
             rate_limiter: BlindTokenBucket::new(rps, burst),
         }
+    }
+
+    pub fn dkg_identity_pubkey_bytes(&self) -> [u8; 32] {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(self.dkg_identity_kp.public_key().as_ref());
+        arr
+    }
+
+    pub fn dkg_identity_pubkey_hex(&self) -> String {
+        HEXLOWER.encode(&self.dkg_identity_pubkey_bytes())
+    }
+
+    pub fn register_dkg_peer_identity(&self, node_id: u16, pubkey: [u8; 32]) {
+        if node_id == 0 {
+            return;
+        }
+        let mut peers = self
+            .dkg_peer_identities
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        peers.insert(node_id, pubkey);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_allowed_oracle_keys(&mut self, keys: &[&str]) {
+        self.allowed_oracle_keys = keys
+            .iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        self.explicit_oracle_allowlist = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_allowed_dnssec_domains(&mut self, domains: &[&str]) {
+        self.allowed_dnssec_domains = domains
+            .iter()
+            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
     }
 
     #[cfg(test)]
@@ -363,22 +667,104 @@ impl MonarchFrostState {
             .collect();
     }
 
-    fn persist_kt_states(&self, kt: Option<KtMonotonicState>, smt: Option<KtMonotonicState>) {
-        if let Some(ref path) = self.kt_state_file {
-            let payload = PersistedKtStates {
-                kt_state: kt,
-                smt_state: smt,
-            };
-            if let Ok(bytes) = serde_json::to_vec(&payload) {
-                let tmp = path.with_extension("tmp");
-                if fs::write(&tmp, &bytes).is_ok() {
-                    let _ = fs::rename(&tmp, path);
-                }
-            }
+    fn domain_matches_set(set: &BTreeSet<String>, domain: &str) -> bool {
+        let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if normalized.is_empty() {
+            return false;
         }
+        set.iter().any(|entry| {
+            normalized == *entry
+                || (normalized.len() > entry.len()
+                    && normalized.ends_with(entry.as_str())
+                    && normalized.as_bytes()[normalized.len() - entry.len() - 1] == b'.')
+        })
     }
 
-    fn authorize_key_signing(&self, key_id: &str, peer_is_control: bool) -> Result<(), (u16, JsonValue)> {
+    fn is_locked_dnssec_domain(&self, domain: &str) -> bool {
+        Self::domain_matches_set(&self.locked_dnssec_domains, domain)
+    }
+
+    fn is_allowed_dnssec_domain(&self, domain: &str) -> bool {
+        Self::domain_matches_set(&self.allowed_dnssec_domains, domain)
+    }
+
+    fn ensure_kt_persistence_ready(&self) -> Result<(), (u16, JsonValue)> {
+        if self.kt_state_corrupted {
+            return Err((
+                500,
+                json!({
+                    "error": "kt_log anti-rollback state file failed integrity/HMAC verification (fail-closed)",
+                }),
+            ));
+        }
+        if self.kt_state_file.is_none() && !self.allow_volatile_kt_state {
+            return Err((
+                503,
+                json!({
+                    "error": "kt_log anti-rollback persistence (MONARCH_FROST_KT_STATE_FILE) is not configured",
+                }),
+            ));
+        }
+        if self.kt_state_file.is_some() && self.kt_state_hmac_key.is_none() {
+            return Err((
+                503,
+                json!({
+                    "error": "kt_log anti-rollback HMAC key (MONARCH_FROST_KT_STATE_HMAC_KEY) is not configured",
+                }),
+            ));
+        }
+        Ok(())
+    }
+
+    fn persist_kt_states(
+        &self,
+        kt: Option<KtMonotonicState>,
+        smt: Option<KtMonotonicState>,
+    ) -> Result<(), &'static str> {
+        let Some(ref path) = self.kt_state_file else {
+            return if self.allow_volatile_kt_state {
+                Ok(())
+            } else {
+                Err("kt_log anti-rollback state file is not configured")
+            };
+        };
+        let Some(ref hmac_key) = self.kt_state_hmac_key else {
+            return Err("kt_log anti-rollback HMAC key is not configured");
+        };
+        let mut seq_guard = self.kt_state_seq.lock().unwrap_or_else(|e| e.into_inner());
+        let next_seq = seq_guard.saturating_add(1);
+        let mac_hex = compute_kt_state_hmac_hex(hmac_key, KT_STATE_FILE_VERSION, next_seq, kt, smt);
+        let payload = AuthenticatedKtStateFile {
+            version: KT_STATE_FILE_VERSION,
+            state_seq: next_seq,
+            kt_state: kt,
+            smt_state: smt,
+            hmac_sha256_hex: mac_hex,
+        };
+        let bytes = serde_json::to_vec(&payload).map_err(|_| "failed to serialize kt_log state")?;
+        let tmp = path.with_extension("tmp");
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|_| "failed to open kt_log anti-rollback temp file")?;
+        f.write_all(&bytes)
+            .map_err(|_| "failed to write kt_log anti-rollback temp file")?;
+        f.sync_all()
+            .map_err(|_| "failed to sync kt_log anti-rollback temp file")?;
+        drop(f);
+        fs::rename(&tmp, path).map_err(|_| "failed to atomically replace kt_log state file")?;
+        *seq_guard = next_seq;
+        Ok(())
+    }
+
+    fn authorize_key_signing(
+        &self,
+        key_id: &str,
+        peer_is_control: bool,
+    ) -> Result<(), (u16, JsonValue)> {
         if is_control_only_frost_key(key_id) && !peer_is_control {
             return Err((
                 403,
@@ -388,23 +774,36 @@ impl MonarchFrostState {
                 }),
             ));
         }
-        if !peer_is_control
-            && let Some(ref allowed) = self.allowed_oracle_keys
-            && !allowed.contains(key_id)
-        {
-            return Err((
-                403,
-                json!({
-                    "error": "FROST key_id not permitted by MONARCH_FROST_ORACLE_ALLOWED_KEYS",
-                    "key_id": key_id,
-                }),
-            ));
+        if !peer_is_control {
+            if self.explicit_oracle_allowlist {
+                if !self.allowed_oracle_keys.contains(key_id) {
+                    return Err((
+                        403,
+                        json!({
+                            "error": "FROST key_id not permitted by MONARCH_FROST_ORACLE_ALLOWED_KEYS",
+                            "key_id": key_id,
+                        }),
+                    ));
+                }
+            } else if !is_default_allowed_oracle_key(key_id) {
+                return Err((
+                    403,
+                    json!({
+                        "error": "FROST key_id defaults closed on oracle plane; explicitly allowlist via MONARCH_FROST_ORACLE_ALLOWED_KEYS or use admin control peer",
+                        "key_id": key_id,
+                    }),
+                ));
+            }
         }
         Ok(())
     }
 
     /// Loads an `mf1:...` token directly into RAM (used by tests & optional RAM-file boot).
-    pub fn unseal_token(&self, token: &str, require_same_group_pubkey: bool) -> Result<JsonValue, String> {
+    pub fn unseal_token(
+        &self,
+        token: &str,
+        require_same_group_pubkey: bool,
+    ) -> Result<JsonValue, String> {
         let parsed = parse_frost_share_token(token)?;
         let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
 
@@ -413,7 +812,8 @@ impl MonarchFrostState {
                 && existing.group_public_key_bytes() != parsed.key_share.group_public_key_bytes()
             {
                 return Err(
-                    "refresh rejected: group_pubkey_hex does not match active FROST key".to_string(),
+                    "refresh rejected: group_pubkey_hex does not match active FROST key"
+                        .to_string(),
                 );
             }
         } else if keys.len() >= MAX_FROST_KEYS {
@@ -452,6 +852,18 @@ impl MonarchFrostState {
         if let Some(map) = status_obj.as_object_mut() {
             map.insert("frost_keys_loaded".to_string(), json!(key_ids.len()));
             map.insert("frost_key_ids".to_string(), json!(key_ids));
+            map.insert(
+                "frost_dkg_identity_pubkey_hex".to_string(),
+                json!(self.dkg_identity_pubkey_hex()),
+            );
+            map.insert(
+                "kt_log_persistence_configured".to_string(),
+                json!(self.kt_state_file.is_some() && self.kt_state_hmac_key.is_some()),
+            );
+            map.insert(
+                "kt_log_state_corrupted".to_string(),
+                json!(self.kt_state_corrupted),
+            );
             if let Some(sz) = kt_hwm {
                 map.insert("kt_log_high_water_tree_size".to_string(), json!(sz));
             }
@@ -479,7 +891,10 @@ impl MonarchFrostState {
     pub fn handle_unseal(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
         if !peer_is_control {
             zeroize_with_fence(body);
-            return (403, json!({ "error": "control endpoint requires admin peer" }));
+            return (
+                403,
+                json!({ "error": "control endpoint requires admin peer" }),
+            );
         }
         #[derive(Deserialize)]
         struct UnsealReq {
@@ -491,7 +906,12 @@ impl MonarchFrostState {
         zeroize_with_fence(body);
         let mut req = match parsed {
             Ok(r) => r,
-            Err(_) => return (400, json!({ "error": "invalid JSON body for frost unseal" })),
+            Err(_) => {
+                return (
+                    400,
+                    json!({ "error": "invalid JSON body for frost unseal" }),
+                );
+            }
         };
 
         let result = self.unseal_token(&req.token, req.refresh);
@@ -505,7 +925,10 @@ impl MonarchFrostState {
     pub fn handle_seal(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
         if !peer_is_control {
             zeroize_with_fence(body);
-            return (403, json!({ "error": "control endpoint requires admin peer" }));
+            return (
+                403,
+                json!({ "error": "control endpoint requires admin peer" }),
+            );
         }
         #[derive(Deserialize, Default)]
         struct SealReq {
@@ -522,13 +945,21 @@ impl MonarchFrostState {
         let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
         let mut nonces = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
 
-        match req.key_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match req
+            .key_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(kid) => {
                 let removed = keys.remove(kid).is_some();
                 nonces.retain(|_, entry| entry.key_id != kid);
                 // Intentionally preserve kt_state and smt_state across seal/unseal so
                 // sealing a key can never reset monotonic anti-rollback high-water marks.
-                (200, json!({ "ok": true, "sealed": kid, "removed": removed }))
+                (
+                    200,
+                    json!({ "ok": true, "sealed": kid, "removed": removed }),
+                )
             }
             None => {
                 let count = keys.len();
@@ -536,18 +967,25 @@ impl MonarchFrostState {
                 nonces.clear();
                 let mut dkg = self.dkg_sessions.lock().unwrap_or_else(|e| e.into_inner());
                 dkg.clear();
-                (200, json!({ "ok": true, "sealed_all": true, "removed_count": count }))
+                (
+                    200,
+                    json!({ "ok": true, "sealed_all": true, "removed_count": count }),
+                )
             }
         }
     }
 
     /// Zero-Dealer Pedersen DKG / Live Proactive Refresh Round 1 (admin-only).
-    /// Generates this node's polynomial strictly inside SEV-SNP RAM so no single
-    /// host or operator laptop ever sees the group private key.
+    /// Generates this node's polynomial strictly inside SEV-SNP RAM and signs its
+    /// ephemeral X25519 transport public key + Round-1 commitments under its
+    /// Ed25519 identity key so a compromised coordinator cannot MITM Round-2 shares.
     pub fn handle_dkg_round1(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
         if !peer_is_control {
             zeroize_with_fence(body);
-            return (403, json!({ "error": "control endpoint requires admin peer" }));
+            return (
+                403,
+                json!({ "error": "control endpoint requires admin peer" }),
+            );
         }
         #[derive(Deserialize)]
         struct DkgR1Req {
@@ -557,28 +995,76 @@ impl MonarchFrostState {
             max_signers: u16,
             #[serde(default)]
             refresh: bool,
+            #[serde(default)]
+            ceremony_id: Option<String>,
         }
         let parsed: Result<DkgR1Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
         let req = match parsed {
             Ok(r) => r,
-            Err(_) => return (400, json!({ "error": "invalid JSON body for frost dkg round1" })),
+            Err(_) => {
+                return (
+                    400,
+                    json!({ "error": "invalid JSON body for frost dkg round1" }),
+                );
+            }
         };
         let key_id = req.key_id.trim();
         if !valid_frost_key_id(key_id) {
             return (400, json!({ "error": "invalid FROST key_id" }));
         }
+        let ceremony_id = req
+            .ceremony_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        if ceremony_id.len() > 128
+            || !ceremony_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        {
+            return (400, json!({ "error": "invalid DKG ceremony_id" }));
+        }
 
         if req.refresh {
             let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
             let Some(existing) = keys.get(key_id) else {
-                return (404, json!({ "error": "cannot refresh: FROST key_id not currently unsealed" }));
+                return (
+                    404,
+                    json!({ "error": "cannot refresh: FROST key_id not currently unsealed" }),
+                );
             };
             if existing.node_id != req.node_id
                 || existing.threshold != req.threshold
                 || existing.max_signers != req.max_signers
             {
-                return (400, json!({ "error": "refresh parameters do not match active FROST key" }));
+                return (
+                    400,
+                    json!({ "error": "refresh parameters do not match active FROST key" }),
+                );
+            }
+        }
+
+        // Ensure own identity key is registered (and never conflicts with a pinned peer identity).
+        let own_id_pk = self.dkg_identity_pubkey_bytes();
+        {
+            let mut peers = self
+                .dkg_peer_identities
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = peers.get(&req.node_id) {
+                if *existing != own_id_pk {
+                    return (
+                        403,
+                        json!({
+                            "error": "local DKG node_id conflicts with pinned peer identity key",
+                        }),
+                    );
+                }
+            } else {
+                peers.insert(req.node_id, own_id_pk);
             }
         }
 
@@ -596,6 +1082,20 @@ impl MonarchFrostState {
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
         let transport_pubkey_hex = HEXLOWER.encode(&transport_kp.public_key_bytes());
+        let commitments_digest_hex =
+            compute_dkg_round1_commitments_digest_hex(&pkg.commitments, &pkg.pok_r, &pkg.pok_mu);
+        let attest_payload = canonical_dkg_transport_attestation_payload(
+            key_id,
+            &ceremony_id,
+            pkg.node_id,
+            req.threshold,
+            req.max_signers,
+            req.refresh,
+            &transport_pubkey_hex,
+            &commitments_digest_hex,
+        );
+        let transport_sig = self.dkg_identity_kp.sign(attest_payload.as_bytes());
+        let transport_pubkey_sig_hex = HEXLOWER.encode(transport_sig.as_ref());
 
         let mut session_id = [0u8; 16];
         if getrandom::fill(&mut session_id).is_err() {
@@ -613,29 +1113,34 @@ impl MonarchFrostState {
                 session_id,
                 EphemeralDkgSession {
                     key_id: key_id.to_string(),
+                    ceremony_id: ceremony_id.clone(),
                     created_at: now,
                     round2_emitted: false,
                     transport_kp,
+                    own_commitments_digest_hex: commitments_digest_hex.clone(),
+                    own_transport_sig_hex: transport_pubkey_sig_hex.clone(),
+                    verified_peer_transport_pks: BTreeMap::new(),
                     secret,
                 },
             );
         }
 
-        let commitments_hex: Vec<String> = pkg
-            .commitments
-            .iter()
-            .map(|c| HEXLOWER.encode(c))
-            .collect();
+        let commitments_hex: Vec<String> =
+            pkg.commitments.iter().map(|c| HEXLOWER.encode(c)).collect();
 
         (
             200,
             json!({
                 "ok": true,
                 "session_id": HEXLOWER.encode(&session_id),
+                "ceremony_id": ceremony_id,
                 "key_id": key_id,
                 "node_id": pkg.node_id,
                 "refresh": req.refresh,
+                "identity_pubkey_hex": HEXLOWER.encode(&own_id_pk),
+                "commitments_digest_hex": commitments_digest_hex,
                 "transport_pubkey_hex": transport_pubkey_hex,
+                "transport_pubkey_sig_hex": transport_pubkey_sig_hex,
                 "round1_package": {
                     "node_id": pkg.node_id,
                     "commitments_hex": commitments_hex,
@@ -646,18 +1151,24 @@ impl MonarchFrostState {
         )
     }
 
-    /// Zero-Dealer Pedersen DKG / Live Refresh Round 2 (admin-only): encrypts every
-    /// peer share `f_i(j)` end-to-end to recipient `j`'s Round-1 X25519 transport
-    /// pubkey so the coordinator never sees plaintext polynomial shares.
+    /// Zero-Dealer Pedersen DKG / Live Refresh Round 2 (admin-only): verifies every
+    /// recipient's signed X25519 transport pubkey against its registered Ed25519
+    /// peer identity key BEFORE encrypting share `f_i(j)`, so a compromised
+    /// coordinator cannot substitute its own X25519 key to intercept shares.
     pub fn handle_dkg_round2(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
         if !peer_is_control {
             zeroize_with_fence(body);
-            return (403, json!({ "error": "control endpoint requires admin peer" }));
+            return (
+                403,
+                json!({ "error": "control endpoint requires admin peer" }),
+            );
         }
         #[derive(Deserialize)]
         struct PeerTransportKeyWire {
             node_id: u16,
             transport_pubkey_hex: String,
+            transport_pubkey_sig_hex: String,
+            commitments_digest_hex: String,
         }
         #[derive(Deserialize)]
         struct DkgR2Req {
@@ -671,7 +1182,7 @@ impl MonarchFrostState {
             Err(_) => {
                 return (
                     400,
-                    json!({ "error": "invalid JSON body for frost dkg round2 (requires peer_transport_pubkeys)" }),
+                    json!({ "error": "invalid JSON body for frost dkg round2 (requires signed peer_transport_pubkeys)" }),
                 );
             }
         };
@@ -679,15 +1190,41 @@ impl MonarchFrostState {
             return (400, json!({ "error": "invalid session_id" }));
         };
 
-        let mut peer_pks: BTreeMap<u16, [u8; FROST_DKG_TRANSPORT_PK_LEN]> = BTreeMap::new();
+        let mut peer_entries: BTreeMap<u16, ([u8; FROST_DKG_TRANSPORT_PK_LEN], [u8; 64], String)> =
+            BTreeMap::new();
         for p in &req.peer_transport_pubkeys {
             let Ok(pk) = decode_32_hex(&p.transport_pubkey_hex) else {
                 return (400, json!({ "error": "invalid peer transport_pubkey_hex" }));
             };
-            if peer_pks.insert(p.node_id, pk).is_some() {
-                return (400, json!({ "error": "duplicate node_id in peer_transport_pubkeys" }));
+            let Ok(sig) = decode_fixed_hex::<64>(&p.transport_pubkey_sig_hex) else {
+                return (
+                    400,
+                    json!({ "error": "invalid peer transport_pubkey_sig_hex" }),
+                );
+            };
+            let Ok(digest_bytes) = decode_32_hex(&p.commitments_digest_hex) else {
+                return (
+                    400,
+                    json!({ "error": "invalid peer commitments_digest_hex" }),
+                );
+            };
+            let digest_hex = HEXLOWER.encode(&digest_bytes);
+            if peer_entries
+                .insert(p.node_id, (pk, sig, digest_hex))
+                .is_some()
+            {
+                return (
+                    400,
+                    json!({ "error": "duplicate node_id in peer_transport_pubkeys" }),
+                );
             }
         }
+
+        let peer_identities_snapshot = self
+            .dkg_peer_identities
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
         let mut sessions = self.dkg_sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -695,23 +1232,71 @@ impl MonarchFrostState {
         let Some(sess) = sessions.get_mut(&sid) else {
             return (410, json!({ "error": "DKG session unknown or expired" }));
         };
-        if peer_pks.len() != sess.secret.max_signers as usize {
+        if peer_entries.len() != sess.secret.max_signers as usize {
             return (
                 400,
                 json!({ "error": "peer_transport_pubkeys must contain all max_signers participants" }),
             );
         }
         let own_pk = sess.transport_kp.public_key_bytes();
-        if peer_pks.get(&sess.secret.node_id) != Some(&own_pk) {
+        let Some((own_wire_pk, _, own_wire_digest)) = peer_entries.get(&sess.secret.node_id) else {
             return (
                 400,
-                json!({ "error": "local node transport_pubkey_hex mismatch in peer_transport_pubkeys" }),
+                json!({ "error": "local node missing from peer_transport_pubkeys" }),
+            );
+        };
+        if own_wire_pk != &own_pk || own_wire_digest != &sess.own_commitments_digest_hex {
+            return (
+                400,
+                json!({ "error": "local node transport_pubkey_hex or commitments_digest mismatch" }),
             );
         }
+
+        // Authenticate EVERY participant's X25519 transport public key under its
+        // registered Ed25519 identity key BEFORE encrypting any share!
+        let mut verified_map: BTreeMap<u16, ([u8; FROST_DKG_TRANSPORT_PK_LEN], String)> =
+            BTreeMap::new();
+        for (&peer_id, (pk, sig, digest_hex)) in &peer_entries {
+            let Some(peer_id_pk) = peer_identities_snapshot.get(&peer_id) else {
+                return (
+                    403,
+                    json!({
+                        "error": "DKG peer has no registered Ed25519 identity key (fail-closed)",
+                        "peer_node_id": peer_id,
+                    }),
+                );
+            };
+            let pk_hex = HEXLOWER.encode(pk);
+            let canonical = canonical_dkg_transport_attestation_payload(
+                &sess.key_id,
+                &sess.ceremony_id,
+                peer_id,
+                sess.secret.threshold,
+                sess.secret.max_signers,
+                sess.secret.is_refresh,
+                &pk_hex,
+                digest_hex,
+            );
+            if verify_ed25519_strict_bytes(peer_id_pk, canonical.as_bytes(), sig).is_err() {
+                return (
+                    403,
+                    json!({
+                        "error": "DKG peer transport_pubkey signature verification failed (possible coordinator MITM)",
+                        "peer_node_id": peer_id,
+                    }),
+                );
+            }
+            verified_map.insert(peer_id, (*pk, digest_hex.clone()));
+        }
+
         if sess.round2_emitted {
-            return (409, json!({ "error": "DKG round2 shares already emitted for this session" }));
+            return (
+                409,
+                json!({ "error": "DKG round2 shares already emitted for this session" }),
+            );
         }
         sess.round2_emitted = true;
+        sess.verified_peer_transport_pks = verified_map;
 
         let shares = match frost_dkg_round2_shares(&sess.secret) {
             Ok(s) => s,
@@ -720,8 +1305,12 @@ impl MonarchFrostState {
         let sender_pk_hex = HEXLOWER.encode(&own_pk);
         let mut shares_json: Vec<JsonValue> = Vec::with_capacity(shares.len());
         for s in &shares {
-            let Some(recipient_pk) = peer_pks.get(&s.recipient_id) else {
-                return (400, json!({ "error": "missing recipient transport_pubkey_hex" }));
+            let Some((recipient_pk, _)) = sess.verified_peer_transport_pks.get(&s.recipient_id)
+            else {
+                return (
+                    400,
+                    json!({ "error": "missing verified recipient transport_pubkey_hex" }),
+                );
             };
             let (nonce, ct) = match frost_dkg_seal_share(
                 &sess.transport_kp,
@@ -738,6 +1327,8 @@ impl MonarchFrostState {
                 "sender_id": s.sender_id,
                 "recipient_id": s.recipient_id,
                 "sender_transport_pubkey_hex": sender_pk_hex,
+                "sender_transport_pubkey_sig_hex": sess.own_transport_sig_hex,
+                "sender_commitments_digest_hex": sess.own_commitments_digest_hex,
                 "nonce_hex": HEXLOWER.encode(&nonce),
                 "encrypted_share_hex": HEXLOWER.encode(&ct),
             }));
@@ -748,6 +1339,7 @@ impl MonarchFrostState {
             json!({
                 "ok": true,
                 "session_id": HEXLOWER.encode(&sid),
+                "ceremony_id": sess.ceremony_id,
                 "key_id": sess.key_id,
                 "node_id": sess.secret.node_id,
                 "shares": shares_json,
@@ -755,10 +1347,11 @@ impl MonarchFrostState {
         )
     }
 
-    /// Zero-Dealer Pedersen DKG / Live Refresh Finalize (admin-only): decrypts
-    /// X25519-sealed peer shares, verifies all peers' Schnorr PoKs + Feldman VSS
-    /// shares + local polynomial commitment integrity, installs the resulting
-    /// `FrostKeyShare` directly into locked RAM, and destroys the ephemeral DKG polynomial.
+    /// Zero-Dealer Pedersen DKG / Live Refresh Finalize (admin-only): verifies every
+    /// sender's Ed25519-authenticated `sender_transport_pubkey_hex` bound to its
+    /// Round-1 commitments BEFORE decrypting shares, then verifies all peers' Schnorr
+    /// PoKs + Feldman VSS shares, installs the resulting `FrostKeyShare` directly
+    /// into locked RAM, and destroys the ephemeral DKG polynomial.
     pub fn handle_dkg_finalize(
         &self,
         body: &mut Vec<u8>,
@@ -766,7 +1359,10 @@ impl MonarchFrostState {
     ) -> (u16, JsonValue) {
         if !peer_is_control {
             zeroize_with_fence(body);
-            return (403, json!({ "error": "control endpoint requires admin peer" }));
+            return (
+                403,
+                json!({ "error": "control endpoint requires admin peer" }),
+            );
         }
         #[derive(Deserialize)]
         struct R1PkgWire {
@@ -780,6 +1376,7 @@ impl MonarchFrostState {
             sender_id: u16,
             recipient_id: u16,
             sender_transport_pubkey_hex: String,
+            sender_transport_pubkey_sig_hex: String,
             nonce_hex: String,
             encrypted_share_hex: String,
         }
@@ -796,7 +1393,7 @@ impl MonarchFrostState {
             Err(_) => {
                 return (
                     400,
-                    json!({ "error": "invalid JSON body for frost dkg finalize (requires encrypted shares)" }),
+                    json!({ "error": "invalid JSON body for frost dkg finalize (requires authenticated encrypted shares)" }),
                 );
             }
         };
@@ -805,11 +1402,15 @@ impl MonarchFrostState {
         };
 
         let mut r1_packages = Vec::with_capacity(req.round1_packages.len());
+        let mut r1_digests_by_node: BTreeMap<u16, String> = BTreeMap::new();
         for p in &req.round1_packages {
             let mut commitments = Vec::with_capacity(p.commitments_hex.len());
             for c_hex in &p.commitments_hex {
                 let Ok(c) = decode_32_hex(c_hex) else {
-                    return (400, json!({ "error": "invalid commitment hex in DKG round1_packages" }));
+                    return (
+                        400,
+                        json!({ "error": "invalid commitment hex in DKG round1_packages" }),
+                    );
                 };
                 commitments.push(c);
             }
@@ -819,6 +1420,14 @@ impl MonarchFrostState {
             let Ok(pok_mu) = decode_32_hex(&p.pok_mu_hex) else {
                 return (400, json!({ "error": "invalid pok_mu_hex" }));
             };
+            let digest_hex =
+                compute_dkg_round1_commitments_digest_hex(&commitments, &pok_r, &pok_mu);
+            if r1_digests_by_node.insert(p.node_id, digest_hex).is_some() {
+                return (
+                    400,
+                    json!({ "error": "duplicate node_id in DKG round1_packages" }),
+                );
+            }
             r1_packages.push(FrostDkgRound1Package {
                 node_id: p.node_id,
                 commitments,
@@ -827,6 +1436,12 @@ impl MonarchFrostState {
             });
         }
 
+        let peer_identities_snapshot = self
+            .dkg_peer_identities
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
         let popped = {
             let mut sessions = self.dkg_sessions.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -834,14 +1449,78 @@ impl MonarchFrostState {
             sessions.remove(&sid)
         };
         let Some(sess) = popped else {
-            return (410, json!({ "error": "DKG session unknown, expired, or already finalized" }));
+            return (
+                410,
+                json!({ "error": "DKG session unknown, expired, or already finalized" }),
+            );
         };
 
         let mut received_shares = Vec::with_capacity(req.received_shares.len());
         for s in &req.received_shares {
             let Ok(sender_pk) = decode_32_hex(&s.sender_transport_pubkey_hex) else {
-                return (400, json!({ "error": "invalid sender_transport_pubkey_hex" }));
+                return (
+                    400,
+                    json!({ "error": "invalid sender_transport_pubkey_hex" }),
+                );
             };
+            let Ok(sender_sig) = decode_fixed_hex::<64>(&s.sender_transport_pubkey_sig_hex) else {
+                return (
+                    400,
+                    json!({ "error": "invalid sender_transport_pubkey_sig_hex" }),
+                );
+            };
+            let Some(sender_id_pk) = peer_identities_snapshot.get(&s.sender_id) else {
+                return (
+                    403,
+                    json!({
+                        "error": "DKG share sender has no registered Ed25519 identity key (fail-closed)",
+                        "sender_id": s.sender_id,
+                    }),
+                );
+            };
+            let Some(r1_digest_hex) = r1_digests_by_node.get(&s.sender_id) else {
+                return (
+                    400,
+                    json!({
+                        "error": "DKG share sender missing from round1_packages",
+                        "sender_id": s.sender_id,
+                    }),
+                );
+            };
+            let sender_pk_hex = HEXLOWER.encode(&sender_pk);
+            let canonical = canonical_dkg_transport_attestation_payload(
+                &sess.key_id,
+                &sess.ceremony_id,
+                s.sender_id,
+                sess.secret.threshold,
+                sess.secret.max_signers,
+                sess.secret.is_refresh,
+                &sender_pk_hex,
+                r1_digest_hex,
+            );
+            // Authenticate sender_transport_pubkey_hex BEFORE decrypting the X25519 share!
+            if verify_ed25519_strict_bytes(sender_id_pk, canonical.as_bytes(), &sender_sig).is_err()
+            {
+                return (
+                    403,
+                    json!({
+                        "error": "DKG sender_transport_pubkey signature invalid (possible coordinator MITM)",
+                        "sender_id": s.sender_id,
+                    }),
+                );
+            }
+            if let Some((r2_pk, r2_digest)) = sess.verified_peer_transport_pks.get(&s.sender_id)
+                && (r2_pk != &sender_pk || r2_digest != r1_digest_hex)
+            {
+                return (
+                    403,
+                    json!({
+                        "error": "DKG sender_transport_pubkey or round1 commitments diverged from Round 2",
+                        "sender_id": s.sender_id,
+                    }),
+                );
+            }
+
             let Ok(nonce) = decode_fixed_hex::<FROST_DKG_SHARE_NONCE_LEN>(&s.nonce_hex) else {
                 return (400, json!({ "error": "invalid DKG share nonce_hex" }));
             };
@@ -874,7 +1553,10 @@ impl MonarchFrostState {
                 keys.get(&sess.key_id).cloned()
             };
             let Some(existing) = existing else {
-                return (404, json!({ "error": "active FROST key vanished during refresh" }));
+                return (
+                    404,
+                    json!({ "error": "active FROST key vanished during refresh" }),
+                );
             };
             match frost_refresh_finalize(&existing, sess.secret, &r1_packages, &received_shares) {
                 Ok((ks, _deltas)) => {
@@ -904,7 +1586,10 @@ impl MonarchFrostState {
         {
             let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
             if !keys.contains_key(&sess.key_id) && keys.len() >= MAX_FROST_KEYS {
-                return (400, json!({ "error": "maximum number of loaded FROST keys reached" }));
+                return (
+                    400,
+                    json!({ "error": "maximum number of loaded FROST keys reached" }),
+                );
             }
             keys.insert(sess.key_id.clone(), Arc::new(final_share));
         }
@@ -939,7 +1624,12 @@ impl MonarchFrostState {
         zeroize_with_fence(body);
         let req = match parsed {
             Ok(r) => r,
-            Err(_) => return (400, json!({ "error": "invalid JSON body for frost commit" })),
+            Err(_) => {
+                return (
+                    400,
+                    json!({ "error": "invalid JSON body for frost commit" }),
+                );
+            }
         };
         if !self.rate_limiter.try_acquire(1) {
             return (429, json!({ "error": "rate limit exceeded" }));
@@ -954,7 +1644,10 @@ impl MonarchFrostState {
             keys.get(key_id).cloned()
         };
         let Some(key_share) = key_share else {
-            return (404, json!({ "error": "FROST key_id not unsealed on this node" }));
+            return (
+                404,
+                json!({ "error": "FROST key_id not unsealed on this node" }),
+            );
         };
 
         let (nonces, commitment) = match frost_commit(&key_share) {
@@ -1029,6 +1722,10 @@ impl MonarchFrostState {
             commitments: Vec<CommitmentWire>,
             #[serde(default)]
             requester_node_id: Option<String>,
+            #[serde(default)]
+            requester_ts: Option<u64>,
+            #[serde(default)]
+            requester_sig_hex: Option<String>,
         }
         let parsed: Result<SignReq, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -1046,14 +1743,24 @@ impl MonarchFrostState {
 
         let nonce_id_vec = match HEXLOWER_PERMISSIVE.decode(req.nonce_id.trim().as_bytes()) {
             Ok(v) if v.len() == 16 => v,
-            _ => return (400, json!({ "error": "invalid nonce_id (expected 32 hex chars)" })),
+            _ => {
+                return (
+                    400,
+                    json!({ "error": "invalid nonce_id (expected 32 hex chars)" }),
+                );
+            }
         };
         let mut nonce_id = [0u8; 16];
         nonce_id.copy_from_slice(&nonce_id_vec);
 
         let message = match BASE64.decode(req.message_b64.trim().as_bytes()) {
             Ok(m) if m.len() <= MAX_FROST_MESSAGE_BYTES => m,
-            Ok(_) => return (413, json!({ "error": "message exceeds 64 KiB FROST limit" })),
+            Ok(_) => {
+                return (
+                    413,
+                    json!({ "error": "message exceeds 64 KiB FROST limit" }),
+                );
+            }
             Err(_) => return (400, json!({ "error": "invalid base64 message_b64" })),
         };
 
@@ -1079,7 +1786,10 @@ impl MonarchFrostState {
             keys.get(req.key_id.trim()).cloned()
         };
         let Some(key_share) = key_share else {
-            return (404, json!({ "error": "FROST key_id not unsealed on this node" }));
+            return (
+                404,
+                json!({ "error": "FROST key_id not unsealed on this node" }),
+            );
         };
 
         // Atomically pop nonce_id from RAM before signing so it can NEVER be reused.
@@ -1090,10 +1800,16 @@ impl MonarchFrostState {
             store.remove(&nonce_id)
         };
         let Some(entry) = popped else {
-            return (410, json!({ "error": "ephemeral FROST nonce unknown, expired, or already spent" }));
+            return (
+                410,
+                json!({ "error": "ephemeral FROST nonce unknown, expired, or already spent" }),
+            );
         };
         if entry.key_id != req.key_id.trim() {
-            return (400, json!({ "error": "nonce_id does not belong to requested key_id" }));
+            return (
+                400,
+                json!({ "error": "nonce_id does not belong to requested key_id" }),
+            );
         }
 
         // Enforce per-key_id payload format policy on runtime signing.
@@ -1104,9 +1820,28 @@ impl MonarchFrostState {
             );
         }
 
+        // Edge control-plane (`edge_cp` / `edge_cp_*`): require canonical domain-separated
+        // payload prefix so an allowlisted caller cannot sign arbitrary non-edge bytes.
+        if (key_id == "edge_cp" || key_id.starts_with("edge_cp_"))
+            && !message.starts_with(b"elektrine-edge-")
+        {
+            return (
+                400,
+                json!({ "error": "edge_cp signing policy requires elektrine-edge-* domain-separated payload" }),
+            );
+        }
+
+        // DKIM (`dkim` / `dkim_*`): RFC 8463 Ed25519-SHA256 signs a 32-byte SHA-256 digest.
+        if (key_id == "dkim" || key_id.starts_with("dkim_")) && message.len() != 32 {
+            return (
+                400,
+                json!({ "error": "dkim signing policy requires exact 32-byte SHA-256 signing digest" }),
+            );
+        }
+
         // Threshold-TLS (`tls_cert` / `tls_cert_*`): only sign valid RFC 8446 server
-        // CertificateVerify preimages and immediately deny any node quarantined by
-        // Monarch Boot-Gate (unexpected reboot or CHIP_ID mismatch).
+        // CertificateVerify preimages and require cryptographically authenticated
+        // Monarch Boot-Gate requester verification when Boot-Gate is enforcing.
         if key_id == "tls_cert" || key_id.starts_with("tls_cert_") {
             if !is_valid_tls13_server_cert_verify_preimage(&message) {
                 return (
@@ -1114,56 +1849,77 @@ impl MonarchFrostState {
                     json!({ "error": "tls_cert signing policy requires valid RFC 8446 server CertificateVerify preimage" }),
                 );
             }
-            if let (Some(bg), Some(req_node)) = (
-                boot_gate,
-                req.requester_node_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty()),
-            ) && bg.is_node_quarantined(req_node)
-            {
-                return (
-                    403,
-                    json!({
-                        "error": "tls_cert signing denied: requester node is quarantined by Monarch boot-gate",
-                        "node_id": req_node,
-                        "reason": bg.quarantine_reason(req_node),
-                    }),
-                );
+            if let Some(bg) = boot_gate {
+                let ctx_digest = frost_tls_context_digest_hex(key_id, &nonce_id, &message);
+                if let Err(resp) = bg.verify_threshold_tls_requester(
+                    "frost_tls_cert",
+                    req.requester_node_id.as_deref(),
+                    req.requester_ts,
+                    req.requester_sig_hex.as_deref(),
+                    &ctx_digest,
+                    peer_is_control,
+                ) {
+                    return resp;
+                }
             }
         }
 
         // DNSSEC core-record policy gate (`dnssec` / `dnssec_*`): enforce valid RFC 4034
-        // RRSIG signing preimage and protect locked apex/infrastructure RRsets (NS, MX,
-        // DS, DNSKEY) from non-control modification.
+        // RRSIG signing preimage (header + full canonical wire RRset). Non-control callers
+        // default CLOSED and require explicit zone approval in MONARCH_FROST_DNSSEC_ALLOWED_DOMAINS
+        // while also blocking critical RRsets on locked domains.
         if key_id == "dnssec" || key_id.starts_with("dnssec_") {
-            let Some((rr_type, signer_name)) = parse_rfc4034_rrsig_header(&message) else {
+            let Some(parsed_rrsig) = parse_rfc4034_rrsig_preimage(&message) else {
                 return (
                     400,
-                    json!({ "error": "dnssec signing policy requires valid RFC 4034 RRSIG preimage" }),
+                    json!({ "error": "dnssec signing policy requires valid RFC 4034 RRSIG preimage and canonical RRset" }),
                 );
             };
-            let is_core_rrset = matches!(rr_type, 2 | 15 | 43 | 48);
-            if is_core_rrset
-                && !peer_is_control
-                && self.locked_dnssec_domains.contains(&signer_name)
-            {
-                return (
-                    403,
-                    json!({
-                        "error": "dnssec policy gate blocked non-control signing of locked core RRset",
-                        "signer_name": signer_name,
-                        "rr_type": rr_type,
-                    }),
+            if !peer_is_control {
+                if !self.is_allowed_dnssec_domain(&parsed_rrsig.signer_name)
+                    || !self.is_allowed_dnssec_domain(&parsed_rrsig.owner_name)
+                {
+                    return (
+                        403,
+                        json!({
+                            "error": "dnssec policy gate defaults closed: zone not explicitly permitted by MONARCH_FROST_DNSSEC_ALLOWED_DOMAINS",
+                            "signer_name": parsed_rrsig.signer_name,
+                            "owner_name": parsed_rrsig.owner_name,
+                        }),
+                    );
+                }
+                // Protect A(1), NS(2), CNAME(5), SOA(6), MX(15), TXT(16), AAAA(28),
+                // DS(43), DNSKEY(48), TLSA(52), SVCB(64), HTTPS(65), and CAA(257) on locked domains.
+                let is_protected_rrset = matches!(
+                    parsed_rrsig.type_covered,
+                    1 | 2 | 5 | 6 | 15 | 16 | 28 | 43 | 48 | 52 | 64 | 65 | 257
                 );
+                if is_protected_rrset
+                    && (self.is_locked_dnssec_domain(&parsed_rrsig.signer_name)
+                        || self.is_locked_dnssec_domain(&parsed_rrsig.owner_name))
+                {
+                    return (
+                        403,
+                        json!({
+                            "error": "dnssec policy gate blocked non-control signing of locked RRset",
+                            "signer_name": parsed_rrsig.signer_name,
+                            "owner_name": parsed_rrsig.owner_name,
+                            "rr_type": parsed_rrsig.type_covered,
+                        }),
+                    );
+                }
             }
         }
 
         // Enforce kt_log anti-rollback and anti-equivocation policy atomically across
         // concurrent signing requests (covers KT heads, C2SP checkpoints, DSSE PAE,
-        // and SMT directory roots). Unrecognized kt_log payloads fail closed, and
-        // key-rotation endorsements (`elektrine-kt-endorse-v1`) require admin control peer.
+        // and SMT directory roots). Persistence MUST be configured and HMAC-authenticated
+        // (fails closed on missing persistence or tampered state file). Unrecognized
+        // kt_log payloads fail closed, and key-rotation endorsements require admin control.
         if key_id == "kt_log" {
+            if let Err(err_resp) = self.ensure_kt_persistence_ready() {
+                return err_resp;
+            }
             if let Some((tree_size, root_hash)) = extract_kt_tree_state(&message) {
                 let mut guard = self.kt_state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(prev) = *guard {
@@ -1187,26 +1943,26 @@ impl MonarchFrostState {
                         );
                     }
                 }
+                let new_state = Some(KtMonotonicState {
+                    last_tree_size: tree_size,
+                    last_root_hash: root_hash,
+                });
+                let smt_copy = *self.smt_state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(msg) = self.persist_kt_states(new_state, smt_copy) {
+                    return (500, json!({ "error": msg }));
+                }
+                *guard = new_state;
                 return match frost_sign_share(&key_share, entry.nonces, &commitments, &message) {
-                    Ok(sig_share) => {
-                        let new_state = Some(KtMonotonicState {
-                            last_tree_size: tree_size,
-                            last_root_hash: root_hash,
-                        });
-                        *guard = new_state;
-                        let smt_copy = *self.smt_state.lock().unwrap_or_else(|e| e.into_inner());
-                        self.persist_kt_states(new_state, smt_copy);
-                        (
-                            200,
-                            json!({
-                                "ok": true,
-                                "key_id": key_id,
-                                "node_id": sig_share.node_id,
-                                "sig_share_hex": HEXLOWER.encode(&sig_share.share),
-                                "group_pubkey_hex": HEXLOWER.encode(&key_share.group_public_key_bytes()),
-                            }),
-                        )
-                    }
+                    Ok(sig_share) => (
+                        200,
+                        json!({
+                            "ok": true,
+                            "key_id": key_id,
+                            "node_id": sig_share.node_id,
+                            "sig_share_hex": HEXLOWER.encode(&sig_share.share),
+                            "group_pubkey_hex": HEXLOWER.encode(&key_share.group_public_key_bytes()),
+                        }),
+                    ),
                     Err(e) => (400, json!({ "error": e.to_string() })),
                 };
             } else if let Some((smt_size, smt_root)) = extract_kt_smt_state(&message) {
@@ -1232,26 +1988,26 @@ impl MonarchFrostState {
                         );
                     }
                 }
+                let new_smt = Some(KtMonotonicState {
+                    last_tree_size: smt_size,
+                    last_root_hash: smt_root,
+                });
+                let kt_copy = *self.kt_state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(msg) = self.persist_kt_states(kt_copy, new_smt) {
+                    return (500, json!({ "error": msg }));
+                }
+                *guard = new_smt;
                 return match frost_sign_share(&key_share, entry.nonces, &commitments, &message) {
-                    Ok(sig_share) => {
-                        let new_smt = Some(KtMonotonicState {
-                            last_tree_size: smt_size,
-                            last_root_hash: smt_root,
-                        });
-                        *guard = new_smt;
-                        let kt_copy = *self.kt_state.lock().unwrap_or_else(|e| e.into_inner());
-                        self.persist_kt_states(kt_copy, new_smt);
-                        (
-                            200,
-                            json!({
-                                "ok": true,
-                                "key_id": key_id,
-                                "node_id": sig_share.node_id,
-                                "sig_share_hex": HEXLOWER.encode(&sig_share.share),
-                                "group_pubkey_hex": HEXLOWER.encode(&key_share.group_public_key_bytes()),
-                            }),
-                        )
-                    }
+                    Ok(sig_share) => (
+                        200,
+                        json!({
+                            "ok": true,
+                            "key_id": key_id,
+                            "node_id": sig_share.node_id,
+                            "sig_share_hex": HEXLOWER.encode(&sig_share.share),
+                            "group_pubkey_hex": HEXLOWER.encode(&key_share.group_public_key_bytes()),
+                        }),
+                    ),
                     Err(e) => (400, json!({ "error": e.to_string() })),
                 };
             } else if !is_allowed_non_tree_kt_message(&message, peer_is_control) {
@@ -1335,18 +2091,63 @@ pub fn extract_kt_smt_state(message: &[u8]) -> Option<(u64, [u8; 32])> {
     None
 }
 
-/// Explicit allowlist of non-tree Key Transparency messages permitted under
-/// `kt_log`: VRF key endorsements, 32-byte BLAKE3 leaf digests, and (ONLY for
-/// admin control peers) key rotation endorsements.
+pub fn frost_tls_context_digest_hex(key_id: &str, nonce_id: &[u8; 16], message: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(key_id.as_bytes());
+    h.update(b"\0");
+    h.update(nonce_id);
+    h.update(b"\0");
+    h.update(message);
+    HEXLOWER.encode(&h.finalize())
+}
+
+/// Explicit allowlist of non-tree Key Transparency messages permitted under `kt_log`:
+/// - `elektrine-kt-vrf-key-v1` || 32B VRF pubkey (admin control peer ONLY)
+/// - `elektrine-kt-endorse-v1` || 32B next log pubkey (admin control peer ONLY)
+/// - `elektrine-kt-merkle-leaf-v1:` || 32B BLAKE3 leaf digest (or without colon)
+/// - `elektrine-boot-transparency-v1\0<count>\0<head_hash_hex>\0<unix_ts>`
+///
+/// Bare 32-byte messages without an explicit domain-separated prefix are REJECTED.
 pub fn is_allowed_non_tree_kt_message(message: &[u8], peer_is_control: bool) -> bool {
     const VRF_ENDORSE: &[u8] = b"elektrine-kt-vrf-key-v1";
     const KEY_ENDORSE: &[u8] = b"elektrine-kt-endorse-v1";
+    const LEAF_PREFIX_COLON: &[u8] = b"elektrine-kt-merkle-leaf-v1:";
+    const LEAF_PREFIX: &[u8] = b"elektrine-kt-merkle-leaf-v1";
+    const BOOT_TRANSPARENCY_PREFIX: &[u8] = b"elektrine-boot-transparency-v1\0";
 
-    (message.len() == VRF_ENDORSE.len() + 32 && message.starts_with(VRF_ENDORSE))
-        || (peer_is_control
-            && message.len() == KEY_ENDORSE.len() + 32
-            && message.starts_with(KEY_ENDORSE))
-        || message.len() == 32
+    if peer_is_control
+        && ((message.len() == VRF_ENDORSE.len() + 32 && message.starts_with(VRF_ENDORSE))
+            || (message.len() == KEY_ENDORSE.len() + 32 && message.starts_with(KEY_ENDORSE)))
+    {
+        return true;
+    }
+
+    if (message.len() == LEAF_PREFIX_COLON.len() + 32 && message.starts_with(LEAF_PREFIX_COLON))
+        || (message.len() == LEAF_PREFIX.len() + 32 && message.starts_with(LEAF_PREFIX))
+    {
+        return true;
+    }
+
+    if let Some(rest) = message.strip_prefix(BOOT_TRANSPARENCY_PREFIX)
+        && let Ok(text) = std::str::from_utf8(rest)
+    {
+        let parts: Vec<&str> = text.split('\0').collect();
+        if parts.len() == 3 {
+            let count_ok = !parts[0].is_empty()
+                && parts[0].len() <= 20
+                && parts[0].bytes().all(|b| b.is_ascii_digit());
+            let hash_ok = parts[1].is_empty()
+                || (parts[1].len() == 64 && parts[1].bytes().all(|b| b.is_ascii_hexdigit()));
+            let ts_ok = !parts[2].is_empty()
+                && parts[2].len() <= 20
+                && parts[2].bytes().all(|b| b.is_ascii_digit());
+            if count_ok && hash_ok && ts_ok {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn parse_c2sp_checkpoint_body(bytes: &[u8]) -> Option<(u64, [u8; 32])> {
@@ -1381,34 +2182,130 @@ fn parse_c2sp_checkpoint_body(bytes: &[u8]) -> Option<(u64, [u8; 32])> {
     Some((tree_size, root))
 }
 
-fn parse_rfc4034_rrsig_header(message: &[u8]) -> Option<(u16, String)> {
-    // RFC 4034 Section 3.1 RRSIG RDATA wire format:
-    //   type_covered(2) | algorithm(1) | labels(1) | orig_ttl(4) |
-    //   sig_exp(4) | sig_inc(4) | key_tag(2) | signer_name(wire labels ending in 0x00) | RR(1)...
-    if message.len() < 19 {
-        return None;
-    }
-    let type_covered = u16::from_be_bytes([message[0], message[1]]);
-    let mut idx = 18usize;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedRrsigPreimage {
+    type_covered: u16,
+    signer_name: String,
+    owner_name: String,
+}
+
+fn parse_wire_domain_name(buf: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut idx = start;
     let mut labels = Vec::new();
-    while idx < message.len() {
-        let len = message[idx] as usize;
+    let mut wire_len = 0usize;
+    while idx < buf.len() {
+        let len = buf[idx] as usize;
         idx += 1;
-        if len == 0 {
-            if idx >= message.len() {
-                // Must have at least one RRset byte following the RRSIG RDATA header.
-                return None;
-            }
-            return Some((type_covered, labels.join(".")));
-        }
-        if len > 63 || idx + len > message.len() {
+        wire_len += 1;
+        if wire_len > 255 {
             return None;
         }
-        let label = std::str::from_utf8(&message[idx..idx + len]).ok()?;
+        if len == 0 {
+            return Some((labels.join("."), idx));
+        }
+        // Reject compression pointers (top 2 bits non-zero) and overlong labels.
+        if len > 63 || idx + len > buf.len() {
+            return None;
+        }
+        wire_len += len;
+        if wire_len > 255 {
+            return None;
+        }
+        let raw_label = &buf[idx..idx + len];
+        if !raw_label.iter().all(|&b| (0x21..=0x7E).contains(&b)) {
+            return None;
+        }
+        let label = std::str::from_utf8(raw_label).ok()?;
         labels.push(label.to_ascii_lowercase());
         idx += len;
     }
     None
+}
+
+/// Strictly parses and validates an RFC 4034 Section 6.2 RRSIG signing preimage:
+/// RRSIG RDATA header (excluding signature field) followed by one or more canonical
+/// wire-format RRs sharing the same owner name, `rr_type == type_covered`, `class == IN(1)`,
+/// `ttl == orig_ttl`, and exact `rdlength` boundaries consuming the full buffer.
+fn parse_rfc4034_rrsig_preimage(message: &[u8]) -> Option<ParsedRrsigPreimage> {
+    if message.len() < 19 {
+        return None;
+    }
+    let type_covered = u16::from_be_bytes([message[0], message[1]]);
+    if type_covered == 0 {
+        return None;
+    }
+    let algorithm = message[2];
+    if !matches!(algorithm, 13 | 14 | 15 | 16) {
+        return None;
+    }
+    let labels = message[3];
+    if labels > 127 {
+        return None;
+    }
+    let orig_ttl = u32::from_be_bytes(message[4..8].try_into().ok()?);
+    let sig_exp = u32::from_be_bytes(message[8..12].try_into().ok()?);
+    let sig_inc = u32::from_be_bytes(message[12..16].try_into().ok()?);
+    if sig_exp <= sig_inc {
+        return None;
+    }
+
+    let (signer_name, mut idx) = parse_wire_domain_name(message, 18)?;
+    if signer_name.is_empty() || idx >= message.len() {
+        return None;
+    }
+
+    let mut rr_count = 0usize;
+    let mut canonical_owner: Option<String> = None;
+
+    while idx < message.len() {
+        let (owner, next_idx) = parse_wire_domain_name(message, idx)?;
+        if owner.is_empty() {
+            return None;
+        }
+        // Owner must belong to signer_name zone (exact match or subdomain).
+        let in_zone = owner == signer_name
+            || (owner.len() > signer_name.len()
+                && owner.ends_with(signer_name.as_str())
+                && owner.as_bytes()[owner.len() - signer_name.len() - 1] == b'.');
+        if !in_zone {
+            return None;
+        }
+        if let Some(ref first_owner) = canonical_owner {
+            if *first_owner != owner {
+                return None;
+            }
+        } else {
+            canonical_owner = Some(owner);
+        }
+
+        // Fixed RR header after owner: TYPE(2) + CLASS(2) + TTL(4) + RDLENGTH(2) = 10 bytes.
+        if next_idx + 10 > message.len() {
+            return None;
+        }
+        let rr_type = u16::from_be_bytes([message[next_idx], message[next_idx + 1]]);
+        let rr_class = u16::from_be_bytes([message[next_idx + 2], message[next_idx + 3]]);
+        let rr_ttl = u32::from_be_bytes(message[next_idx + 4..next_idx + 8].try_into().ok()?);
+        let rdlength = u16::from_be_bytes([message[next_idx + 8], message[next_idx + 9]]) as usize;
+        if rr_type != type_covered || rr_class != 1 || rr_ttl != orig_ttl {
+            return None;
+        }
+        let rdata_start = next_idx + 10;
+        let rdata_end = rdata_start.checked_add(rdlength)?;
+        if rdata_end > message.len() {
+            return None;
+        }
+        idx = rdata_end;
+        rr_count += 1;
+    }
+
+    if rr_count == 0 || idx != message.len() {
+        return None;
+    }
+    Some(ParsedRrsigPreimage {
+        type_covered,
+        signer_name,
+        owner_name: canonical_owner?,
+    })
 }
 
 fn decode_fixed_hex<const N: usize>(s: &str) -> Result<[u8; N], &'static str> {
@@ -1452,16 +2349,61 @@ mod tests {
     use super::*;
     use elektrine_core::{FrostSignatureShare, frost_aggregate};
 
+    fn temp_kt_state_path(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "monarch-kt-state-{label}-{}-{nanos}.json",
+            std::process::id()
+        ))
+    }
+
+    fn frost_state_with_temp_kt(label: &str) -> (MonarchFrostState, PathBuf) {
+        let path = temp_kt_state_path(label);
+        let _ = fs::remove_file(&path);
+        let key = Zeroizing::new([0x7Au8; 32]);
+        let st = MonarchFrostState::new_with_kt_state_persistence(
+            DEFAULT_BLIND_ORACLE_RPS,
+            DEFAULT_BLIND_ORACLE_BURST,
+            path.clone(),
+            key,
+        );
+        (st, path)
+    }
+
+    fn register_dkg_cluster_identities(nodes: &[MonarchFrostState]) {
+        let pks: Vec<(u16, [u8; 32])> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| ((i + 1) as u16, n.dkg_identity_pubkey_bytes()))
+            .collect();
+        for node in nodes {
+            for &(nid, pk) in &pks {
+                node.register_dkg_peer_identity(nid, pk);
+            }
+        }
+    }
+
     #[test]
     fn frost_state_two_round_sign_burns_nonce_and_produces_valid_signature() {
         let ceremony = generate_frost_ceremony("edge_cp", 2, 3).expect("ceremony");
-        let n1 = MonarchFrostState::default();
-        let n2 = MonarchFrostState::default();
-        let n3 = MonarchFrostState::default();
+        let mut n1 = MonarchFrostState::default();
+        let mut n2 = MonarchFrostState::default();
+        let mut n3 = MonarchFrostState::default();
 
         n1.unseal_token(&ceremony.node_tokens[0].1, false).unwrap();
         n2.unseal_token(&ceremony.node_tokens[1].1, false).unwrap();
         n3.unseal_token(&ceremony.node_tokens[2].1, false).unwrap();
+
+        // edge_cp defaults CLOSED on the oracle plane unless explicitly allowlisted.
+        let mut blocked_r1 = serde_json::to_vec(&json!({"key_id": "edge_cp"})).unwrap();
+        assert_eq!(n1.handle_commit(&mut blocked_r1, false).0, 403);
+
+        n1.set_allowed_oracle_keys(&["edge_cp"]);
+        n2.set_allowed_oracle_keys(&["edge_cp"]);
+        n3.set_allowed_oracle_keys(&["edge_cp"]);
 
         // Round 1 on nodes 1 and 3 (simulating Servury + Onidel while VPSBG reboots).
         let mut r1_body_a = serde_json::to_vec(&json!({"key_id": "edge_cp"})).unwrap();
@@ -1566,19 +2508,20 @@ mod tests {
 
     #[test]
     fn zero_dealer_dkg_and_live_refresh_over_daemon_handlers() {
-        let nodes = [
-            MonarchFrostState::default(),
-            MonarchFrostState::default(),
-            MonarchFrostState::default(),
-        ];
+        let (n1, p1) = frost_state_with_temp_kt("dkg-1");
+        let (n2, p2) = frost_state_with_temp_kt("dkg-2");
+        let (n3, p3) = frost_state_with_temp_kt("dkg-3");
+        let nodes = [n1, n2, n3];
+        register_dkg_cluster_identities(&nodes);
 
-        // Phase 1: Zero-dealer 2-of-3 DKG across 3 independent nodes with X25519-sealed Round-2 shares.
+        // Phase 1: Zero-dealer 2-of-3 DKG across 3 independent nodes with authenticated X25519-sealed Round-2 shares.
         let mut sids = Vec::new();
         let mut r1_pkgs = Vec::new();
         let mut peer_tpks = Vec::new();
         for (idx, node) in nodes.iter().enumerate() {
             let mut body = serde_json::to_vec(&json!({
                 "key_id": "kt_log",
+                "ceremony_id": "ceremony-init-001",
                 "node_id": (idx + 1) as u16,
                 "threshold": 2,
                 "max_signers": 3,
@@ -1591,6 +2534,8 @@ mod tests {
             peer_tpks.push(json!({
                 "node_id": (idx + 1) as u16,
                 "transport_pubkey_hex": resp["transport_pubkey_hex"].as_str().unwrap(),
+                "transport_pubkey_sig_hex": resp["transport_pubkey_sig_hex"].as_str().unwrap(),
+                "commitments_digest_hex": resp["commitments_digest_hex"].as_str().unwrap(),
             }));
             r1_pkgs.push(resp["round1_package"].clone());
         }
@@ -1605,8 +2550,12 @@ mod tests {
             let (st, resp) = node.handle_dkg_round2(&mut body, true);
             assert_eq!(st, 200);
             for sh in resp["shares"].as_array().unwrap() {
-                assert!(sh.get("share_hex").is_none(), "must never emit plaintext share_hex");
+                assert!(
+                    sh.get("share_hex").is_none(),
+                    "must never emit plaintext share_hex"
+                );
                 assert!(sh.get("encrypted_share_hex").is_some());
+                assert!(sh.get("sender_transport_pubkey_sig_hex").is_some());
             }
             all_shares.extend(resp["shares"].as_array().unwrap().iter().cloned());
         }
@@ -1639,6 +2588,7 @@ mod tests {
         for (idx, node) in nodes.iter().enumerate() {
             let mut body = serde_json::to_vec(&json!({
                 "key_id": "kt_log",
+                "ceremony_id": "ceremony-refresh-002",
                 "node_id": (idx + 1) as u16,
                 "threshold": 2,
                 "max_signers": 3,
@@ -1651,6 +2601,8 @@ mod tests {
             rpeer_tpks.push(json!({
                 "node_id": (idx + 1) as u16,
                 "transport_pubkey_hex": resp["transport_pubkey_hex"].as_str().unwrap(),
+                "transport_pubkey_sig_hex": resp["transport_pubkey_sig_hex"].as_str().unwrap(),
+                "commitments_digest_hex": resp["commitments_digest_hex"].as_str().unwrap(),
             }));
             rr1_pkgs.push(resp["round1_package"].clone());
         }
@@ -1752,13 +2704,17 @@ mod tests {
         let sig = frost_aggregate(&group_pk, &refreshed_vs, &coms, msg, &shares)
             .expect("zero-dealer DKG + live refresh signature verifies");
         assert_eq!(sig.len(), 64);
+
+        let _ = fs::remove_file(&p1);
+        let _ = fs::remove_file(&p2);
+        let _ = fs::remove_file(&p3);
     }
 
     #[test]
     fn kt_log_policy_rejects_rollback_and_split_view_equivocation() {
         let ceremony = generate_frost_ceremony("kt_log", 2, 3).unwrap();
-        let n1 = MonarchFrostState::default();
-        let n2 = MonarchFrostState::default();
+        let (n1, p1) = frost_state_with_temp_kt("kt-pol-1");
+        let (n2, p2) = frost_state_with_temp_kt("kt-pol-2");
         n1.unseal_token(&ceremony.node_tokens[0].1, false).unwrap();
         n2.unseal_token(&ceremony.node_tokens[1].1, false).unwrap();
 
@@ -1799,14 +2755,25 @@ mod tests {
 
         // 3. Matching DSSE PAE wrapping checkpoint at tree_size=10, root_a -> ALLOWED
         let ptype = "application/vnd.elektrine.kt.checkpoint+text";
-        let dsse_10_a = format!("DSSEv1 {} {} {} {}", ptype.len(), ptype, cp_10_a.len(), cp_10_a);
+        let dsse_10_a = format!(
+            "DSSEv1 {} {} {} {}",
+            ptype.len(),
+            ptype,
+            cp_10_a.len(),
+            cp_10_a
+        );
         assert_eq!(sign_on_n1(dsse_10_a.as_bytes()).0, 200);
 
         // 4. Split-view equivocation: tree_size=10 with DIFFERENT root_b -> 409 REJECTED!
         let cp_10_b = format!("elektrine.com/kt/v1\n10\n{}\n", BASE64.encode(&root_b));
         let (eq_st, eq_resp) = sign_on_n1(cp_10_b.as_bytes());
         assert_eq!(eq_st, 409);
-        assert!(eq_resp["error"].as_str().unwrap().contains("anti-equivocation"));
+        assert!(
+            eq_resp["error"]
+                .as_str()
+                .unwrap()
+                .contains("anti-equivocation")
+        );
 
         // 5. Rollback to tree_size=9 -> 409 REJECTED!
         let cp_9 = format!("elektrine.com/kt/v1\n9\n{}\n", BASE64.encode(&root_a));
@@ -1855,24 +2822,71 @@ mod tests {
 
         // 11. Control-only keys ("release", "continuity") reject non-control oracle signing.
         let rel_ceremony = generate_frost_ceremony("release", 2, 3).unwrap();
-        n1.unseal_token(&rel_ceremony.node_tokens[0].1, false).unwrap();
+        n1.unseal_token(&rel_ceremony.node_tokens[0].1, false)
+            .unwrap();
         let mut rel_c = serde_json::to_vec(&json!({"key_id": "release"})).unwrap();
         assert_eq!(n1.handle_commit(&mut rel_c, false).0, 403);
         let mut rel_c_admin = serde_json::to_vec(&json!({"key_id": "release"})).unwrap();
         assert_eq!(n1.handle_commit(&mut rel_c_admin, true).0, 200);
 
-        // 12. Allowlisted non-tree KT messages (VRF key endorsement, 32-byte leaf digest) -> ALLOWED
-        assert_eq!(sign_on_n1(&[0x42u8; 32]).0, 200);
+        // 12. Bare 32-byte arbitrary messages and non-control VRF endorsements MUST be rejected!
+        assert_eq!(sign_on_n1(&[0x42u8; 32]).0, 400);
         let mut vrf_endorse = b"elektrine-kt-vrf-key-v1".to_vec();
         vrf_endorse.extend_from_slice(&[0x77u8; 32]);
-        assert_eq!(sign_on_n1(&vrf_endorse).0, 200);
+        assert_eq!(sign_on_n1(&vrf_endorse).0, 400);
+
+        // Domain-separated leaf digest and boot-transparency payloads are allowed on oracle signing;
+        // VRF key endorsement is allowed ONLY on admin control peer.
+        let mut leaf_msg = b"elektrine-kt-merkle-leaf-v1:".to_vec();
+        leaf_msg.extend_from_slice(&[0x42u8; 32]);
+        assert_eq!(sign_on_n1(&leaf_msg).0, 200);
+        let bt_msg = format!(
+            "elektrine-boot-transparency-v1\012\0{}\01700000000",
+            "a".repeat(64)
+        );
+        assert_eq!(sign_on_n1(bt_msg.as_bytes()).0, 200);
+
+        // Control peer can sign VRF endorsement.
+        let mut c1_ctrl = serde_json::to_vec(&json!({"key_id": "kt_log"})).unwrap();
+        let (_, c1_c) = n1.handle_commit(&mut c1_ctrl, true);
+        let mut c2_ctrl = serde_json::to_vec(&json!({"key_id": "kt_log"})).unwrap();
+        let (_, c2_c) = n2.handle_commit(&mut c2_ctrl, true);
+        let wire_ctrl = json!([
+            {"node_id": c1_c["node_id"], "hiding_hex": c1_c["hiding_hex"], "binding_hex": c1_c["binding_hex"]},
+            {"node_id": c2_c["node_id"], "hiding_hex": c2_c["hiding_hex"], "binding_hex": c2_c["binding_hex"]}
+        ]);
+        let mut vrf_ctrl_b = serde_json::to_vec(&json!({
+            "key_id": "kt_log",
+            "nonce_id": c1_c["nonce_id"],
+            "message_b64": BASE64.encode(&vrf_endorse),
+            "commitments": wire_ctrl
+        }))
+        .unwrap();
+        assert_eq!(n1.handle_sign(&mut vrf_ctrl_b, true).0, 200);
+
         let mut status = json!({});
         n1.populate_status_fields(&mut status);
         assert_eq!(status["kt_log_high_water_tree_size"], 11);
+        let _ = fs::remove_file(&p1);
+        let _ = fs::remove_file(&p2);
     }
 
     #[test]
     fn frost_tls_cert_policy_and_boot_gate_quarantine_enforcement() {
+        use elektrine_core::{frost_commit, frost_keygen_dealer, frost_sign_share};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let sign_1of1 = |share: &elektrine_core::FrostKeyShare, msg: &[u8]| -> String {
+            let (nonce, com) = frost_commit(share).unwrap();
+            let coms = vec![com];
+            let sh = frost_sign_share(share, nonce, &coms, msg).unwrap();
+            let mut vs = BTreeMap::new();
+            vs.insert(1, share.verifying_share_bytes());
+            let sig =
+                frost_aggregate(&share.group_public_key_bytes(), &vs, &coms, msg, &[sh]).unwrap();
+            HEXLOWER.encode(&sig)
+        };
+
         let ceremony = generate_frost_ceremony("tls_cert", 2, 3).unwrap();
         let n1 = MonarchFrostState::default();
         let n2 = MonarchFrostState::default();
@@ -1880,16 +2894,58 @@ mod tests {
         n2.unseal_token(&ceremony.node_tokens[1].1, false).unwrap();
 
         let op = frost_keygen_dealer(1, 1).unwrap();
-        let boot_gate = crate::boot_gate::MonarchBootGateState::new(Some(op.group_public_key), None);
+        let boot_gate =
+            crate::boot_gate::MonarchBootGateState::new(Some(op.group_public_key), None)
+                .with_require_sev_report(false);
+        let chip = HEXLOWER.encode(&[0x11u8; 64]);
+        let meas = HEXLOWER.encode(&[0xAAu8; 48]);
+        let node_key = "per-node-secret-frost-nl-edge-01";
         let mut reg = serde_json::to_vec(&json!({
             "node_id": "nl-edge-01",
             "unseal_half_hex": HEXLOWER.encode(&[0x33u8; 32]),
-            "pinned_chip_id_hex": HEXLOWER.encode(&[0x11u8; 64]),
+            "pinned_chip_id_hex": chip,
+            "node_api_key": node_key,
         }))
         .unwrap();
         assert_eq!(boot_gate.handle_register(&mut reg, true).0, 200);
 
-        let sign_tls = |msg: &[u8], requester: Option<&str>| -> (u16, JsonValue) {
+        // Perform authorized boot so nl-edge-01 gets an active_boot_pubkey_hex and fresh heartbeat.
+        let boot_kp = frost_keygen_dealer(1, 1).unwrap();
+        let boot_share = &boot_kp.key_shares[0];
+        let enclave_x = FrostDkgTransportKeypair::generate().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let nonce_hex = HEXLOWER.encode(&[0x77u8; 16]);
+        let expires_at = now + 300;
+        let t_msg = crate::boot_gate::MonarchBootGateState::canonical_boot_ticket_payload(
+            "nl-edge-01",
+            &meas,
+            &chip,
+            &nonce_hex,
+            expires_at,
+        );
+        let mut unseal = serde_json::to_vec(&json!({
+            "node_id": "nl-edge-01",
+            "measurement_hex": meas,
+            "chip_id_hex": chip,
+            "boot_pubkey_hex": HEXLOWER.encode(&boot_kp.group_public_key),
+            "x25519_pubkey_hex": HEXLOWER.encode(&enclave_x.public_key_bytes()),
+            "node_api_key": node_key,
+            "ticket": {
+                "nonce_hex": nonce_hex,
+                "expires_at": expires_at,
+                "signature_hex": sign_1of1(&op.key_shares[0], t_msg.as_bytes()),
+            }
+        }))
+        .unwrap();
+        assert_eq!(boot_gate.handle_unseal(&mut unseal).0, 200);
+
+        let sign_tls = |msg: &[u8],
+                        requester: Option<&str>,
+                        sign_with_boot_key: bool|
+         -> (u16, JsonValue) {
             let mut r1_a = serde_json::to_vec(&json!({"key_id": "tls_cert"})).unwrap();
             let (_, c1) = n1.handle_commit(&mut r1_a, false);
             let mut r1_b = serde_json::to_vec(&json!({"key_id": "tls_cert"})).unwrap();
@@ -1898,72 +2954,113 @@ mod tests {
                 {"node_id": c1["node_id"], "hiding_hex": c1["hiding_hex"], "binding_hex": c1["binding_hex"]},
                 {"node_id": c2["node_id"], "hiding_hex": c2["hiding_hex"], "binding_hex": c2["binding_hex"]}
             ]);
-            let mut body = serde_json::to_vec(&json!({
+            let mut payload = json!({
                 "key_id": "tls_cert",
                 "nonce_id": c1["nonce_id"],
                 "message_b64": BASE64.encode(msg),
                 "commitments": coms,
                 "requester_node_id": requester,
-            }))
-            .unwrap();
+            });
+            if sign_with_boot_key && let Some(nid) = requester {
+                let nonce_bytes = decode_16_hex(c1["nonce_id"].as_str().unwrap()).unwrap();
+                let ctx = frost_tls_context_digest_hex("tls_cert", &nonce_bytes, msg);
+                let auth_msg =
+                    crate::boot_gate::MonarchBootGateState::canonical_requester_auth_payload(
+                        "frost_tls_cert",
+                        nid,
+                        now,
+                        &ctx,
+                    );
+                payload["requester_ts"] = json!(now);
+                payload["requester_sig_hex"] = json!(sign_1of1(boot_share, auth_msg.as_bytes()));
+            }
+            let mut body = serde_json::to_vec(&payload).unwrap();
             n1.handle_sign_with_boot_gate(&mut body, false, Some(&boot_gate))
         };
 
         // 1. Arbitrary non-TLS message is rejected with 400.
-        assert_eq!(sign_tls(b"not a tls certificate verify", Some("nl-edge-01")).0, 400);
+        assert_eq!(
+            sign_tls(b"not a tls certificate verify", Some("nl-edge-01"), true).0,
+            400
+        );
 
-        // 2. Valid RFC 8446 server CertificateVerify preimage succeeds for a healthy node.
+        // 2. Valid RFC 8446 server CertificateVerify preimage WITHOUT boot-key signature is REJECTED (403)!
         let transcript_hash = [0x5Au8; 32];
         let preimage =
             elektrine_core::build_tls13_server_cert_verify_preimage(&transcript_hash).unwrap();
-        assert_eq!(sign_tls(&preimage, Some("nl-edge-01")).0, 200);
+        assert_eq!(sign_tls(&preimage, Some("nl-edge-01"), false).0, 403);
 
-        // 3. Trigger an unexpected reboot (missing boot ticket) -> quarantines nl-edge-01.
+        // 3. Valid RFC 8446 server CertificateVerify preimage WITH valid boot-key signature succeeds (200).
+        assert_eq!(sign_tls(&preimage, Some("nl-edge-01"), true).0, 200);
+
+        // 4. Trigger an unexpected reboot (missing boot ticket from authenticated node) -> quarantines nl-edge-01.
         let mut bare_boot = serde_json::to_vec(&json!({
             "node_id": "nl-edge-01",
-            "measurement_hex": HEXLOWER.encode(&[0xAAu8; 48]),
-            "chip_id_hex": HEXLOWER.encode(&[0x11u8; 64]),
+            "measurement_hex": meas,
+            "chip_id_hex": chip,
             "boot_pubkey_hex": HEXLOWER.encode(&[0x22u8; 32]),
             "x25519_pubkey_hex": HEXLOWER.encode(&[0x44u8; 32]),
+            "node_api_key": node_key,
         }))
         .unwrap();
         assert_eq!(boot_gate.handle_unseal(&mut bare_boot).0, 403);
         assert!(boot_gate.is_node_quarantined("nl-edge-01"));
 
-        // 4. Quarantined node is IMMEDIATELY denied Threshold-TLS signing (403)!
-        let (st, resp) = sign_tls(&preimage, Some("nl-edge-01"));
+        // 5. Quarantined node AND omitted requester_node_id are IMMEDIATELY denied (403).
+        let (st, resp) = sign_tls(&preimage, Some("nl-edge-01"), true);
         assert_eq!(st, 403);
         assert_eq!(resp["reason"], "unexpected_reboot_without_boot_ticket");
+        assert_eq!(sign_tls(&preimage, None, false).0, 403);
     }
 
     #[test]
-    fn frost_dnssec_policy_gate_blocks_non_control_core_rrsets() {
+    fn frost_dnssec_policy_gate_validates_full_rrset_and_blocks_locked_rrsets() {
         let ceremony = generate_frost_ceremony("dnssec", 2, 3).unwrap();
         let mut n1 = MonarchFrostState::default();
-        let n2 = MonarchFrostState::default();
+        let mut n2 = MonarchFrostState::default();
         n1.set_locked_dnssec_domains(&["elektrine.com"]);
         n1.unseal_token(&ceremony.node_tokens[0].1, false).unwrap();
         n2.unseal_token(&ceremony.node_tokens[1].1, false).unwrap();
 
-        let make_rrsig_preimage = |rr_type: u16| -> Vec<u8> {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(&rr_type.to_be_bytes()); // type_covered
-            buf.push(15); // Ed25519
-            buf.push(2); // labels
-            buf.extend_from_slice(&300u32.to_be_bytes()); // orig_ttl
-            buf.extend_from_slice(&1_800_000_000u32.to_be_bytes()); // sig_exp
-            buf.extend_from_slice(&1_700_000_000u32.to_be_bytes()); // sig_inc
-            buf.extend_from_slice(&12345u16.to_be_bytes()); // key_tag
-            // signer_name = elektrine.com.
-            buf.push(9);
-            buf.extend_from_slice(b"elektrine");
-            buf.push(3);
-            buf.extend_from_slice(b"com");
-            buf.push(0);
-            // dummy RRset wire bytes
-            buf.extend_from_slice(b"\x01\x02\x03\x04");
-            buf
+        // dnssec defaults CLOSED on oracle plane before explicit allowlist.
+        let mut blocked_c = serde_json::to_vec(&json!({"key_id": "dnssec"})).unwrap();
+        assert_eq!(n1.handle_commit(&mut blocked_c, false).0, 403);
+
+        n1.set_allowed_oracle_keys(&["dnssec"]);
+        n2.set_allowed_oracle_keys(&["dnssec"]);
+        n1.set_allowed_dnssec_domains(&["example.org", "elektrine.com"]);
+        n2.set_allowed_dnssec_domains(&["example.org", "elektrine.com"]);
+
+        let encode_name = |domain: &str| -> Vec<u8> {
+            let mut out = Vec::new();
+            for label in domain.split('.').filter(|s| !s.is_empty()) {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+            out
         };
+
+        let make_rrsig_preimage =
+            |signer: &str, owner: &str, rr_type: u16, alg: u8, exp: u32, inc: u32| -> Vec<u8> {
+                let mut buf = Vec::new();
+                buf.extend_from_slice(&rr_type.to_be_bytes());
+                buf.push(alg);
+                buf.push(2);
+                buf.extend_from_slice(&300u32.to_be_bytes()); // orig_ttl
+                buf.extend_from_slice(&exp.to_be_bytes());
+                buf.extend_from_slice(&inc.to_be_bytes());
+                buf.extend_from_slice(&12345u16.to_be_bytes());
+                buf.extend_from_slice(&encode_name(signer));
+                // Canonical RR: owner | type | class(1) | ttl(300) | rdlength(4) | rdata(4B)
+                buf.extend_from_slice(&encode_name(owner));
+                buf.extend_from_slice(&rr_type.to_be_bytes());
+                buf.extend_from_slice(&1u16.to_be_bytes());
+                buf.extend_from_slice(&300u32.to_be_bytes());
+                buf.extend_from_slice(&4u16.to_be_bytes());
+                buf.extend_from_slice(&[192, 0, 2, 1]);
+                buf
+            };
 
         let sign_dns = |msg: &[u8], control: bool| -> u16 {
             let mut r1_a = serde_json::to_vec(&json!({"key_id": "dnssec"})).unwrap();
@@ -1984,13 +3081,395 @@ mod tests {
             n1.handle_sign(&mut body, control).0
         };
 
-        // Invalid non-RFC4034 payload fails closed (400).
+        // Invalid / malformed payloads fail closed (400).
         assert_eq!(sign_dns(b"short", false), 400);
-        // Non-control signing of TXT (type 16) on elektrine.com is allowed (ACME/DKIM).
-        assert_eq!(sign_dns(&make_rrsig_preimage(16), false), 200);
-        // Non-control signing of MX (type 15) on locked elektrine.com is BLOCKED (403).
-        assert_eq!(sign_dns(&make_rrsig_preimage(15), false), 403);
-        // Admin control peer signing of MX (type 15) is allowed (200).
-        assert_eq!(sign_dns(&make_rrsig_preimage(15), true), 200);
+        // Unsupported algorithm (e.g. 5 = RSASHA1) rejected (400).
+        assert_eq!(
+            sign_dns(
+                &make_rrsig_preimage(
+                    "example.org",
+                    "example.org",
+                    1,
+                    5,
+                    1_800_000_000,
+                    1_700_000_000
+                ),
+                false
+            ),
+            400
+        );
+        // sig_exp <= sig_inc rejected (400).
+        assert_eq!(
+            sign_dns(
+                &make_rrsig_preimage(
+                    "example.org",
+                    "example.org",
+                    1,
+                    15,
+                    1_700_000_000,
+                    1_700_000_000
+                ),
+                false
+            ),
+            400
+        );
+        // Trailing garbage after canonical RRset rejected (400).
+        let mut with_garbage = make_rrsig_preimage(
+            "example.org",
+            "example.org",
+            1,
+            15,
+            1_800_000_000,
+            1_700_000_000,
+        );
+        with_garbage.push(0xFF);
+        assert_eq!(sign_dns(&with_garbage, false), 400);
+        // Root signer_name "" rejected (400).
+        assert_eq!(
+            sign_dns(
+                &make_rrsig_preimage("", "example.org", 1, 15, 1_800_000_000, 1_700_000_000),
+                false
+            ),
+            400
+        );
+
+        // Unlocked domain valid canonical RRset succeeds for non-control peer (200).
+        assert_eq!(
+            sign_dns(
+                &make_rrsig_preimage(
+                    "example.org",
+                    "example.org",
+                    1,
+                    15,
+                    1_800_000_000,
+                    1_700_000_000
+                ),
+                false
+            ),
+            200
+        );
+
+        // Locked domain blocks non-control signing of A(1), NS(2), CNAME(5), SOA(6), MX(15), TXT(16), AAAA(28), SVCB(64), HTTPS(65), etc.
+        for rr_type in [1u16, 2, 5, 6, 15, 16, 28, 43, 48, 52, 64, 65, 257] {
+            assert_eq!(
+                sign_dns(
+                    &make_rrsig_preimage(
+                        "elektrine.com",
+                        "elektrine.com",
+                        rr_type,
+                        15,
+                        1_800_000_000,
+                        1_700_000_000
+                    ),
+                    false
+                ),
+                403,
+                "expected locked domain RR type {rr_type} to be blocked for non-control caller"
+            );
+        }
+        // Subdomain of locked domain is also blocked for non-control caller.
+        assert_eq!(
+            sign_dns(
+                &make_rrsig_preimage(
+                    "sub.elektrine.com",
+                    "sub.elektrine.com",
+                    1,
+                    15,
+                    1_800_000_000,
+                    1_700_000_000
+                ),
+                false
+            ),
+            403
+        );
+        // Admin control peer signing of MX(15) and A(1) on locked domain is allowed (200).
+        assert_eq!(
+            sign_dns(
+                &make_rrsig_preimage(
+                    "elektrine.com",
+                    "elektrine.com",
+                    15,
+                    15,
+                    1_800_000_000,
+                    1_700_000_000
+                ),
+                true
+            ),
+            200
+        );
+        assert_eq!(
+            sign_dns(
+                &make_rrsig_preimage(
+                    "elektrine.com",
+                    "elektrine.com",
+                    1,
+                    15,
+                    1_800_000_000,
+                    1_700_000_000
+                ),
+                true
+            ),
+            200
+        );
+        // Unlisted zone not in allowed_dnssec_domains fails closed for non-control caller (403).
+        assert_eq!(
+            sign_dns(
+                &make_rrsig_preimage(
+                    "unlisted.net",
+                    "unlisted.net",
+                    1,
+                    15,
+                    1_800_000_000,
+                    1_700_000_000
+                ),
+                false
+            ),
+            403
+        );
+    }
+
+    #[test]
+    fn dkg_rejects_coordinator_mitm_transport_pubkey_substitution_in_round2_and_finalize() {
+        let nodes = [
+            MonarchFrostState::default(),
+            MonarchFrostState::default(),
+            MonarchFrostState::default(),
+        ];
+
+        // 1. Without registered peer identities, Round 2 MUST fail closed (403).
+        let mut sids = Vec::new();
+        let mut r1_pkgs = Vec::new();
+        let mut peer_tpks = Vec::new();
+        for (idx, node) in nodes.iter().enumerate() {
+            let mut body = serde_json::to_vec(&json!({
+                "key_id": "edge_cp",
+                "ceremony_id": "mitm-test-1",
+                "node_id": (idx + 1) as u16,
+                "threshold": 2,
+                "max_signers": 3,
+                "refresh": false
+            }))
+            .unwrap();
+            let (st, resp) = node.handle_dkg_round1(&mut body, true);
+            assert_eq!(st, 200);
+            sids.push(resp["session_id"].as_str().unwrap().to_string());
+            peer_tpks.push(json!({
+                "node_id": (idx + 1) as u16,
+                "transport_pubkey_hex": resp["transport_pubkey_hex"].as_str().unwrap(),
+                "transport_pubkey_sig_hex": resp["transport_pubkey_sig_hex"].as_str().unwrap(),
+                "commitments_digest_hex": resp["commitments_digest_hex"].as_str().unwrap(),
+            }));
+            r1_pkgs.push(resp["round1_package"].clone());
+        }
+
+        let mut unreg_r2 = serde_json::to_vec(&json!({
+            "session_id": sids[0],
+            "peer_transport_pubkeys": peer_tpks,
+        }))
+        .unwrap();
+        assert_eq!(nodes[0].handle_dkg_round2(&mut unreg_r2, true).0, 403);
+
+        // Register all 3 real peer identities across the cluster.
+        register_dkg_cluster_identities(&nodes);
+
+        // 2. Compromised coordinator substituting its own X25519 key in Round 2 MUST fail (403).
+        let evil_kp = FrostDkgTransportKeypair::generate().unwrap();
+        let evil_pk_hex = HEXLOWER.encode(&evil_kp.public_key_bytes());
+        let mut mitm_peer_tpks = peer_tpks.clone();
+        mitm_peer_tpks[1]["transport_pubkey_hex"] = json!(evil_pk_hex);
+        let mut mitm_r2 = serde_json::to_vec(&json!({
+            "session_id": sids[0],
+            "peer_transport_pubkeys": mitm_peer_tpks,
+        }))
+        .unwrap();
+        assert_eq!(nodes[0].handle_dkg_round2(&mut mitm_r2, true).0, 403);
+
+        // Run honest Round 2 on all 3 nodes.
+        let mut all_shares = Vec::new();
+        for (idx, node) in nodes.iter().enumerate() {
+            let mut body = serde_json::to_vec(&json!({
+                "session_id": sids[idx],
+                "peer_transport_pubkeys": peer_tpks,
+            }))
+            .unwrap();
+            let (st, resp) = node.handle_dkg_round2(&mut body, true);
+            assert_eq!(st, 200);
+            all_shares.extend(resp["shares"].as_array().unwrap().iter().cloned());
+        }
+
+        // 3. Compromised coordinator forging an X25519 share to node 1 in Finalize
+        //    under its own `sender_transport_pubkey_hex` MUST fail closed (403) BEFORE decryption!
+        let mut mine_for_1: Vec<JsonValue> = all_shares
+            .iter()
+            .filter(|s| s["recipient_id"].as_u64() == Some(1))
+            .cloned()
+            .collect();
+        let node1_tpk =
+            decode_32_hex(peer_tpks[0]["transport_pubkey_hex"].as_str().unwrap()).unwrap();
+        let (forged_nonce, forged_ct) =
+            frost_dkg_seal_share(&evil_kp, &node1_tpk, "edge_cp", 2, 1, &[0x11u8; 32]).unwrap();
+        for sh in &mut mine_for_1 {
+            if sh["sender_id"].as_u64() == Some(2) {
+                sh["sender_transport_pubkey_hex"] = json!(evil_pk_hex);
+                sh["nonce_hex"] = json!(HEXLOWER.encode(&forged_nonce));
+                sh["encrypted_share_hex"] = json!(HEXLOWER.encode(&forged_ct));
+            }
+        }
+        let mut mitm_fin = serde_json::to_vec(&json!({
+            "session_id": sids[0],
+            "round1_packages": r1_pkgs,
+            "received_shares": mine_for_1,
+        }))
+        .unwrap();
+        let (fst, fresp) = nodes[0].handle_dkg_finalize(&mut mitm_fin, true);
+        assert_eq!(fst, 403);
+        assert!(fresp["error"].as_str().unwrap().contains("MITM"));
+    }
+
+    #[test]
+    fn frost_policy_defaults_closed_and_kt_log_persists_authenticated_anti_rollback_state() {
+        // 1. Default MonarchFrostState denies oracle signing for edge_cp, dkim, dnssec, and unknown keys.
+        let default_node = MonarchFrostState::default();
+        for key_id in ["edge_cp", "dkim", "dnssec", "custom_unlisted"] {
+            let cer = generate_frost_ceremony(key_id, 2, 3).unwrap();
+            default_node
+                .unseal_token(&cer.node_tokens[0].1, false)
+                .unwrap();
+            let mut body = serde_json::to_vec(&json!({"key_id": key_id})).unwrap();
+            assert_eq!(
+                default_node.handle_commit(&mut body, false).0,
+                403,
+                "expected {key_id} to default closed on oracle plane"
+            );
+        }
+
+        // 2. Payload validation on explicitly allowlisted edge_cp and dkim.
+        let mut strict_node = MonarchFrostState::default();
+        let mut peer_node = MonarchFrostState::default();
+        strict_node.set_allowed_oracle_keys(&["edge_cp", "dkim"]);
+        peer_node.set_allowed_oracle_keys(&["edge_cp", "dkim"]);
+        for key_id in ["edge_cp", "dkim"] {
+            let cer = generate_frost_ceremony(key_id, 2, 3).unwrap();
+            strict_node
+                .unseal_token(&cer.node_tokens[0].1, false)
+                .unwrap();
+            peer_node
+                .unseal_token(&cer.node_tokens[1].1, false)
+                .unwrap();
+        }
+        let sign_once = |kid: &str, msg: &[u8]| -> u16 {
+            let mut b1 = serde_json::to_vec(&json!({"key_id": kid})).unwrap();
+            let (_, c1) = strict_node.handle_commit(&mut b1, false);
+            let mut b2 = serde_json::to_vec(&json!({"key_id": kid})).unwrap();
+            let (_, c2) = peer_node.handle_commit(&mut b2, false);
+            let coms = json!([
+                {"node_id": c1["node_id"], "hiding_hex": c1["hiding_hex"], "binding_hex": c1["binding_hex"]},
+                {"node_id": c2["node_id"], "hiding_hex": c2["hiding_hex"], "binding_hex": c2["binding_hex"]}
+            ]);
+            let mut s = serde_json::to_vec(&json!({
+                "key_id": kid,
+                "nonce_id": c1["nonce_id"],
+                "message_b64": BASE64.encode(msg),
+                "commitments": coms,
+            }))
+            .unwrap();
+            strict_node.handle_sign(&mut s, false).0
+        };
+        assert_eq!(sign_once("edge_cp", b"arbitrary-unprefixed-payload"), 400);
+        assert_eq!(sign_once("edge_cp", b"elektrine-edge-bundle-v1:test"), 200);
+        assert_eq!(sign_once("dkim", b"not-32-bytes"), 400);
+        assert_eq!(sign_once("dkim", &[0x5Au8; 32]), 200);
+
+        // 3. kt_log FAILS CLOSED (503) when persistence is not configured.
+        let kt_cer = generate_frost_ceremony("kt_log", 2, 3).unwrap();
+        let volatile_n1 = MonarchFrostState::default();
+        let volatile_n2 = MonarchFrostState::default();
+        volatile_n1
+            .unseal_token(&kt_cer.node_tokens[0].1, false)
+            .unwrap();
+        volatile_n2
+            .unseal_token(&kt_cer.node_tokens[1].1, false)
+            .unwrap();
+        let mut vc1_b = serde_json::to_vec(&json!({"key_id": "kt_log"})).unwrap();
+        let (_, vc1) = volatile_n1.handle_commit(&mut vc1_b, false);
+        let mut vc2_b = serde_json::to_vec(&json!({"key_id": "kt_log"})).unwrap();
+        let (_, vc2) = volatile_n2.handle_commit(&mut vc2_b, false);
+        let cp_1 = format!("elektrine.com/kt/v1\n1\n{}\n", BASE64.encode(&[0x11u8; 32]));
+        let mut vs_b = serde_json::to_vec(&json!({
+            "key_id": "kt_log",
+            "nonce_id": vc1["nonce_id"],
+            "message_b64": BASE64.encode(cp_1.as_bytes()),
+            "commitments": [
+                {"node_id": vc1["node_id"], "hiding_hex": vc1["hiding_hex"], "binding_hex": vc1["binding_hex"]},
+                {"node_id": vc2["node_id"], "hiding_hex": vc2["hiding_hex"], "binding_hex": vc2["binding_hex"]}
+            ],
+        }))
+        .unwrap();
+        assert_eq!(volatile_n1.handle_sign(&mut vs_b, false).0, 503);
+
+        // 4. Authenticated kt_log state persists across restart and rejects rollback AND tampering!
+        let state_path = temp_kt_state_path("persist-tamper");
+        let _ = fs::remove_file(&state_path);
+        let hmac_key = Zeroizing::new([0x3Cu8; 32]);
+
+        let make_persisted = || {
+            let n = MonarchFrostState::new_with_kt_state_persistence(
+                DEFAULT_BLIND_ORACLE_RPS,
+                DEFAULT_BLIND_ORACLE_BURST,
+                state_path.clone(),
+                hmac_key.clone(),
+            );
+            n.unseal_token(&kt_cer.node_tokens[0].1, false).unwrap();
+            n
+        };
+        let sign_kt = |node: &MonarchFrostState, msg: &[u8]| -> u16 {
+            let mut b1 = serde_json::to_vec(&json!({"key_id": "kt_log"})).unwrap();
+            let (_, c1) = node.handle_commit(&mut b1, false);
+            let mut b2 = serde_json::to_vec(&json!({"key_id": "kt_log"})).unwrap();
+            let (_, c2) = volatile_n2.handle_commit(&mut b2, false);
+            let mut s = serde_json::to_vec(&json!({
+                "key_id": "kt_log",
+                "nonce_id": c1["nonce_id"],
+                "message_b64": BASE64.encode(msg),
+                "commitments": [
+                    {"node_id": c1["node_id"], "hiding_hex": c1["hiding_hex"], "binding_hex": c1["binding_hex"]},
+                    {"node_id": c2["node_id"], "hiding_hex": c2["hiding_hex"], "binding_hex": c2["binding_hex"]}
+                ],
+            }))
+            .unwrap();
+            node.handle_sign(&mut s, false).0
+        };
+
+        let first_boot = make_persisted();
+        let cp_10 = format!(
+            "elektrine.com/kt/v1\n10\n{}\n",
+            BASE64.encode(&[0xAAu8; 32])
+        );
+        assert_eq!(sign_kt(&first_boot, cp_10.as_bytes()), 200);
+
+        // Simulated restart with same authenticated state file: tree_size=9 MUST be rejected (409)!
+        let second_boot = make_persisted();
+        let cp_9 = format!("elektrine.com/kt/v1\n9\n{}\n", BASE64.encode(&[0xBBu8; 32]));
+        assert_eq!(sign_kt(&second_boot, cp_9.as_bytes()), 409);
+        let cp_11 = format!(
+            "elektrine.com/kt/v1\n11\n{}\n",
+            BASE64.encode(&[0xCCu8; 32])
+        );
+        assert_eq!(sign_kt(&second_boot, cp_11.as_bytes()), 200);
+
+        // Tampering with the persisted file (lowering tree_size without valid HMAC) MUST fail closed (500)!
+        let mut raw_val: JsonValue =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        raw_val["kt_state"]["last_tree_size"] = json!(1);
+        fs::write(&state_path, serde_json::to_vec(&raw_val).unwrap()).unwrap();
+
+        let tampered_boot = make_persisted();
+        let cp_12 = format!(
+            "elektrine.com/kt/v1\n12\n{}\n",
+            BASE64.encode(&[0xDDu8; 32])
+        );
+        assert_eq!(sign_kt(&tampered_boot, cp_12.as_bytes()), 500);
+
+        let _ = fs::remove_file(&state_path);
     }
 }

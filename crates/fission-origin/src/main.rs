@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process;
@@ -31,7 +32,8 @@ fn print_usage() {
              --listen <ADDR>                 Bind address (default: 0.0.0.0:8080, env: FISSION_LISTEN)\n\
              --upstream <HOST:PORT>          Local customer backend (default: 127.0.0.1:3000, env: FISSION_UPSTREAM)\n\
              --shares <M>                    Minimum distinct XOR shares m (2..=16, default: 2, env: FISSION_SHARES)\n\
-             --origin-auth-secret <SECRET>   HMAC secret matching Elektrine Origin Auth (env: FISSION_ORIGIN_AUTH_SECRET)\n\
+             --origin-auth-secret <SECRET>   Master HMAC secret for per-edge HKDF auth (env: FISSION_ORIGIN_AUTH_SECRET)\n\
+             --edge-auth-secrets <MAP>       Explicit per-edge secrets JSON or CSV edge1=sec1,edge2=sec2 (env: FISSION_EDGE_AUTH_SECRETS)\n\
              --allowed-origins <CSV>         Allowed CORS origins, e.g. https://customer.com (env: FISSION_ALLOWED_ORIGINS)\n\
              --protect <CSV>                 Strict-mode path prefixes (default: /login,/api/, env: FISSION_PROTECT_PREFIXES)\n\
              --no-strict                     Allow non-XOR requests to protected prefixes\n\
@@ -75,6 +77,40 @@ fn split_csv(val: &str) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+fn parse_edge_auth_secrets(raw: &str) -> HashMap<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return HashMap::new();
+    }
+    if trimmed.starts_with('{')
+        && let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        return map
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let k = k.trim().to_string();
+                let v = v.as_str()?.trim().to_string();
+                if !k.is_empty() && !v.is_empty() {
+                    Some((k, v))
+                } else {
+                    None
+                }
+            })
+            .collect();
+    }
+    let mut out = HashMap::new();
+    for pair in trimmed.split(',') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if !k.is_empty() && !v.is_empty() {
+                out.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn run_sri_html(args: &[String]) {
@@ -144,6 +180,9 @@ async fn run_serve(args: &[String]) {
         .and_then(|v| v.parse().ok())
         .unwrap_or(2);
     let origin_auth_secret = flag_val(args, "--origin-auth-secret", Some("FISSION_ORIGIN_AUTH_SECRET"));
+    let edge_auth_secrets = flag_val(args, "--edge-auth-secrets", Some("FISSION_EDGE_AUTH_SECRETS"))
+        .map(|v| parse_edge_auth_secrets(&v))
+        .unwrap_or_default();
     let allowed_origins = flag_val(args, "--allowed-origins", Some("FISSION_ALLOWED_ORIGINS"))
         .map(|v| split_csv(&v))
         .unwrap_or_default();
@@ -191,6 +230,7 @@ async fn run_serve(args: &[String]) {
         upstream_addr: upstream.clone(),
         required_shares: shares,
         origin_auth_secret,
+        edge_auth_secrets,
         allowed_origins,
         strict,
         protected_prefixes,

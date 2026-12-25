@@ -69,11 +69,8 @@ const_monty_params!(
 );
 
 /// Canonical RSA-2048 unknown-order modulus as a `crypto_bigint::U2048`.
-pub const VDF_RSA_2048_MODULUS: U2048 = *crypto_bigint::modular::ConstMontyForm::<
-    VdfRsa2048Params,
-    { U2048::LIMBS },
->::MODULUS
-.as_ref();
+pub const VDF_RSA_2048_MODULUS: U2048 =
+    *crypto_bigint::modular::ConstMontyForm::<VdfRsa2048Params, { U2048::LIMBS }>::MODULUS.as_ref();
 
 /// Alias for the 2048-bit unsigned big integer used throughout VDF operations.
 pub type VdfUint = U2048;
@@ -280,8 +277,7 @@ fn valid_base_element(x: &U2048, modulus: &U2048) -> bool {
 /// `[2, modulus - 2]`.
 pub fn solve_vdf(x: &U2048, t: u64, modulus: &U2048) -> (U2048, U2048) {
     assert!(t >= 1, "VDF difficulty t must be at least 1");
-    let odd_mod = validate_modulus_odd(modulus)
-        .expect("VDF modulus must be an odd integer >= 5");
+    let odd_mod = validate_modulus_odd(modulus).expect("VDF modulus must be an odd integer >= 5");
     assert!(
         valid_base_element(x, modulus),
         "VDF base x must lie strictly within [2, modulus - 2]"
@@ -360,7 +356,11 @@ pub fn verify_vdf(x: &U2048, y: &U2048, pi: &U2048, t: u64, modulus: &U2048) -> 
     let x_r = x_mont.pow(&U128::from_u128(r));
     let lhs = (pi_l * x_r).retrieve();
 
-    bool::from(lhs.to_be_bytes().as_slice().ct_eq(y.to_be_bytes().as_slice()))
+    bool::from(
+        lhs.to_be_bytes()
+            .as_slice()
+            .ct_eq(y.to_be_bytes().as_slice()),
+    )
 }
 
 /// Convenience helper: derives `x` from `seed` under the canonical RSA-2048
@@ -474,12 +474,36 @@ mod tests {
         // Degenerate / out-of-range x, y, pi, modulus
         let n_minus_1 = VDF_RSA_2048_MODULUS.wrapping_sub(&U2048::ONE);
         assert!(!verify_vdf(&U2048::ZERO, &y, &pi, t, &VDF_RSA_2048_MODULUS));
-        assert!(!verify_vdf(&U2048::ONE, &U2048::ONE, &U2048::ONE, t, &VDF_RSA_2048_MODULUS));
-        assert!(!verify_vdf(&n_minus_1, &U2048::ONE, &U2048::ONE, t, &VDF_RSA_2048_MODULUS));
+        assert!(!verify_vdf(
+            &U2048::ONE,
+            &U2048::ONE,
+            &U2048::ONE,
+            t,
+            &VDF_RSA_2048_MODULUS
+        ));
+        assert!(!verify_vdf(
+            &n_minus_1,
+            &U2048::ONE,
+            &U2048::ONE,
+            t,
+            &VDF_RSA_2048_MODULUS
+        ));
         assert!(!verify_vdf(&x, &U2048::ZERO, &pi, t, &VDF_RSA_2048_MODULUS));
-        assert!(!verify_vdf(&x, &VDF_RSA_2048_MODULUS, &pi, t, &VDF_RSA_2048_MODULUS));
+        assert!(!verify_vdf(
+            &x,
+            &VDF_RSA_2048_MODULUS,
+            &pi,
+            t,
+            &VDF_RSA_2048_MODULUS
+        ));
         assert!(!verify_vdf(&x, &y, &U2048::ZERO, t, &VDF_RSA_2048_MODULUS));
-        assert!(!verify_vdf(&x, &y, &VDF_RSA_2048_MODULUS, t, &VDF_RSA_2048_MODULUS));
+        assert!(!verify_vdf(
+            &x,
+            &y,
+            &VDF_RSA_2048_MODULUS,
+            t,
+            &VDF_RSA_2048_MODULUS
+        ));
 
         // Even modulus rejected
         let even_mod = VDF_RSA_2048_MODULUS.wrapping_sub(&U2048::ONE);

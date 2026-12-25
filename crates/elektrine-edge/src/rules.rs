@@ -202,6 +202,15 @@ impl EdgeRateLimiter {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WafRequestContext<'a> {
+    pub headers: &'a [(String, String)],
+    pub body: Option<&'a [u8]>,
+}
+
+const MAX_WAF_PERCENT_DECODE_ROUNDS: usize = 4;
+const MAX_WAF_INSPECT_BODY_BYTES: usize = 64 * 1024;
+
 pub fn evaluate_rules(
     rules: &[EdgeRuleEntry],
     rate_limiter: &EdgeRateLimiter,
@@ -210,6 +219,29 @@ pub fn evaluate_rules(
     path_with_query: &str,
     source_key: &str,
     now_secs: u64,
+) -> RuleOutcome {
+    evaluate_rules_with_context(
+        rules,
+        rate_limiter,
+        host,
+        method,
+        path_with_query,
+        source_key,
+        now_secs,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_rules_with_context(
+    rules: &[EdgeRuleEntry],
+    rate_limiter: &EdgeRateLimiter,
+    host: &str,
+    method: &str,
+    path_with_query: &str,
+    source_key: &str,
+    now_secs: u64,
+    waf_ctx: Option<&WafRequestContext<'_>>,
 ) -> RuleOutcome {
     let bare_host = normalize_host(host);
     let is_platform_host = matches!(
@@ -262,22 +294,21 @@ pub fn evaluate_rules(
                 }
             }
             "waf_basic" => {
-                let mut matched = has_suspicious_path_pattern(path_with_query);
-                if !matched
-                    && let Some(patterns) = rule
-                        .action
-                        .get("patterns")
-                        .or_else(|| rule.action.get("block_patterns"))
-                        .and_then(|v| v.as_array())
-                {
-                    let hay = path_with_query.to_ascii_lowercase();
-                    matched = patterns.iter().any(|p| {
-                        p.as_str()
+                let custom_patterns: Vec<String> = rule
+                    .action
+                    .get("patterns")
+                    .or_else(|| rule.action.get("block_patterns"))
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| p.as_str())
                             .filter(|s| !s.is_empty())
-                            .is_some_and(|pat| hay.contains(&pat.to_ascii_lowercase()))
-                    });
-                }
-                if matched {
+                            .map(|s| s.to_ascii_lowercase())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if waf_basic_matches(path_with_query, waf_ctx, &custom_patterns) {
                     return RuleOutcome::Deny {
                         status: 403,
                         message: "Forbidden\n",
@@ -483,12 +514,124 @@ fn valid_redirect_location(location: &str) -> bool {
         || location.starts_with("http://")
 }
 
-fn has_suspicious_path_pattern(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("..")
-        || lower.contains("%2e%2e")
-        || lower.contains("%00")
-        || lower.contains('\0')
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(input: &str, plus_as_space: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Iteratively decodes percent-encoding (up to `MAX_WAF_PERCENT_DECODE_ROUNDS`) and
+/// returns each distinct lowercased decoding layer so single-, double-, and
+/// triple-encoded payloads are all inspected.
+fn decode_waf_layers(input: &str, plus_as_space: bool) -> Vec<String> {
+    let mut layers = Vec::with_capacity(MAX_WAF_PERCENT_DECODE_ROUNDS + 1);
+    let mut cur = input.to_string();
+    layers.push(cur.to_ascii_lowercase());
+    for _ in 0..MAX_WAF_PERCENT_DECODE_ROUNDS {
+        let next = percent_decode_once(&cur, plus_as_space);
+        if next == cur {
+            break;
+        }
+        layers.push(next.to_ascii_lowercase());
+        cur = next;
+    }
+    layers
+}
+
+pub fn has_suspicious_path_pattern(path: &str) -> bool {
+    let has_query = path.contains('?');
+    for layer in decode_waf_layers(path, has_query) {
+        let normalized = layer.replace('\\', "/");
+        if normalized.contains("..")
+            || normalized.contains("%2e%2e")
+            || normalized.contains("%00")
+            || normalized.contains('\0')
+            || normalized.contains('\r')
+            || normalized.contains('\n')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn waf_text_matches_patterns(input: &str, plus_as_space: bool, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    for layer in decode_waf_layers(input, plus_as_space) {
+        if patterns.iter().any(|pat| layer.contains(pat.as_str())) {
+            return true;
+        }
+    }
+    false
+}
+
+fn waf_basic_matches(
+    path_with_query: &str,
+    waf_ctx: Option<&WafRequestContext<'_>>,
+    custom_patterns: &[String],
+) -> bool {
+    if has_suspicious_path_pattern(path_with_query) {
+        return true;
+    }
+    let has_query = path_with_query.contains('?');
+    if waf_text_matches_patterns(path_with_query, has_query, custom_patterns) {
+        return true;
+    }
+    if let Some(ctx) = waf_ctx {
+        for (name, val) in ctx.headers {
+            if val.contains('\0')
+                || name.contains('\0')
+                || waf_text_matches_patterns(val, false, custom_patterns)
+            {
+                return true;
+            }
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "referer" | "x-original-url" | "x-rewrite-url"
+            ) && has_suspicious_path_pattern(val)
+            {
+                return true;
+            }
+        }
+        if let Some(body) = ctx.body
+            && !body.is_empty()
+        {
+            let slice = &body[..body.len().min(MAX_WAF_INSPECT_BODY_BYTES)];
+            let body_str = String::from_utf8_lossy(slice);
+            if waf_text_matches_patterns(&body_str, true, custom_patterns) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn normalize_host(host: &str) -> String {
@@ -572,13 +715,66 @@ mod tests {
             }
         );
 
-        // 2. WAF blocks pattern on apex/subdomains
-        assert!(!matches!(
+        // 2. WAF blocks raw, single-encoded, double-encoded, and plus-encoded patterns on apex/subdomains
+        assert!(matches!(
             evaluate_rules(&rules, &rl, "example.com", "GET", "/search?q=union%20select", "ua", 100),
             RuleOutcome::Deny { status: 403, .. }
         ));
         assert!(matches!(
+            evaluate_rules(&rules, &rl, "example.com", "GET", "/search?q=union%2520select", "ua", 100),
+            RuleOutcome::Deny { status: 403, .. }
+        ));
+        assert!(matches!(
+            evaluate_rules(&rules, &rl, "example.com", "GET", "/search?q=union+select", "ua", 100),
+            RuleOutcome::Deny { status: 403, .. }
+        ));
+        assert!(matches!(
             evaluate_rules(&rules, &rl, "example.com", "GET", "/search?q=union select", "ua", 100),
+            RuleOutcome::Deny { status: 403, .. }
+        ));
+        // Double-encoded path traversal and backslash traversal are blocked.
+        assert!(matches!(
+            evaluate_rules(&rules, &rl, "example.com", "GET", "/%252e%252e%252fetc/passwd", "ua", 100),
+            RuleOutcome::Deny { status: 403, .. }
+        ));
+        assert!(matches!(
+            evaluate_rules(&rules, &rl, "example.com", "GET", "/%2e%2e%5csecret", "ua", 100),
+            RuleOutcome::Deny { status: 403, .. }
+        ));
+        // Header and body inspection catches patterns hidden outside the URL path.
+        let bad_headers = vec![("x-custom".to_string(), "foo union%20select bar".to_string())];
+        let hdr_ctx = WafRequestContext {
+            headers: &bad_headers,
+            body: None,
+        };
+        assert!(matches!(
+            evaluate_rules_with_context(
+                &rules,
+                &rl,
+                "example.com",
+                "GET",
+                "/clean",
+                "ua",
+                100,
+                Some(&hdr_ctx),
+            ),
+            RuleOutcome::Deny { status: 403, .. }
+        ));
+        let body_ctx = WafRequestContext {
+            headers: &[],
+            body: Some(b"query=1+UNION%2520SELECT+password"),
+        };
+        assert!(matches!(
+            evaluate_rules_with_context(
+                &rules,
+                &rl,
+                "example.com",
+                "POST",
+                "/clean",
+                "ua",
+                100,
+                Some(&body_ctx),
+            ),
             RuleOutcome::Deny { status: 403, .. }
         ));
 

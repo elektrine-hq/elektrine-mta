@@ -519,7 +519,10 @@ mod tests {
             max_files: 32,
         })
         .unwrap_err();
-        assert!(err.contains("refused or failed to open directory component"), "{err}");
+        assert!(
+            err.contains("refused or failed to open directory component"),
+            "{err}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

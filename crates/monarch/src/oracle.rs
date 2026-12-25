@@ -87,7 +87,9 @@ fn capture_sev_snp_report(_report_data: &[u8; 64]) -> Option<String> {
     None
 }
 
-fn capture_monarch_sev_snp_report_for_key(r255_key: Option<&Arc<RistrettoOracleNodeKey>>) -> Option<String> {
+fn capture_monarch_sev_snp_report_for_key(
+    r255_key: Option<&Arc<RistrettoOracleNodeKey>>,
+) -> Option<String> {
     let rk = r255_key?;
     let pubkey_hex = HEXLOWER.encode(rk.public_key_bytes());
     let report_data = monarch_sev_snp_report_data(&pubkey_hex);

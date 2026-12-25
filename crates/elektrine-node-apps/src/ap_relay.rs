@@ -46,14 +46,9 @@ impl ApRelayRuntime {
         let bearer_token = std::env::var("AP_RELAY_TOKEN")
             .or_else(|_| std::env::var("NODE_API_KEY"))
             .unwrap_or_default();
-        let sev_snp_attested = std::path::Path::new("/dev/sev-guest").exists()
-            || matches!(
-                std::env::var("NODE_SEV_SNP_ATTESTED")
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "1" | "true"
-            );
+        let sev_snp_attested = crate::sev_snp::is_sev_snp_hardware_attested(&format!(
+            "elektrine-ap-relay-v1:{hostname}"
+        ));
         Self {
             hostname,
             bearer_token,

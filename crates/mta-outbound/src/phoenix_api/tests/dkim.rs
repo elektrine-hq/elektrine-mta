@@ -129,7 +129,9 @@ async fn primary_domain_dkim_protection_and_atomic_0600_persist() {
         std::env::temp_dir().join(format!("elektrine-dkim-sync-test-{}", uuid::Uuid::new_v4()));
     let mut cfg = base_test_outbound_cfg("dkim-sync-api-key");
     cfg.dkim_dir = Some(tmp_dkim.clone());
-    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+    let srv = PhoenixOutboundServer::new(cfg)
+        .unwrap()
+        .with_allow_plaintext_dkim_for_dev(true);
 
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_addr = http_listener.local_addr().unwrap();
@@ -248,7 +250,9 @@ async fn dkim_upsert_delete_never_diverges_ram_and_disk() {
     ));
     let mut cfg = base_test_outbound_cfg("dkim-persist-api-key");
     cfg.dkim_dir = Some(tmp_dkim.clone());
-    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+    let srv = PhoenixOutboundServer::new(cfg)
+        .unwrap()
+        .with_allow_plaintext_dkim_for_dev(true);
     let rsa_pem = generate_test_rsa_pem();
 
     for _ in 0..80 {
@@ -725,26 +729,43 @@ async fn stealth_send_defers_dkim_quantizes_date_and_returns_stealth_metadata() 
             ..
         }
     ));
-    assert_eq!(srv.metrics.stealth_deferred_total.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        srv.metrics.stealth_deferred_total.load(Ordering::Relaxed),
+        1
+    );
 
     let ring = srv.deferral_ring.lock().await;
     assert_eq!(ring.items.len(), 1);
     let item = &ring.items[0];
-    assert!(item.needs_dkim_sign, "stealth items must defer DKIM signing until batch release");
+    assert!(
+        item.needs_dkim_sign,
+        "stealth items must defer DKIM signing until batch release"
+    );
     let (_env, stored_bytes) = ring.decrypt_item_for_inspection(item).unwrap();
     let stored_str = String::from_utf8(stored_bytes.to_vec()).unwrap();
-    assert!(!stored_str.contains("DKIM-Signature:"), "DKIM must not be signed before release");
+    assert!(
+        !stored_str.contains("DKIM-Signature:"),
+        "DKIM must not be signed before release"
+    );
     let date_val = extract_header_value(stored_str.as_bytes(), "date").unwrap();
     // 15-minute UTC alignment means minutes are one of :00, :15, :30, :45 and seconds :00
-    assert!(date_val.ends_with(":00 +0000"), "unexpected stealth date format: {date_val}");
+    assert!(
+        date_val.ends_with(":00 +0000"),
+        "unexpected stealth date format: {date_val}"
+    );
     let time_part = date_val.split_whitespace().nth(4).unwrap();
     let mins: u32 = time_part.split(':').nth(1).unwrap().parse().unwrap();
-    assert_eq!(mins % 15, 0, "15m stealth Date minute not aligned: {date_val}");
+    assert_eq!(
+        mins % 15,
+        0,
+        "15m stealth Date minute not aligned: {date_val}"
+    );
 }
 
 #[tokio::test]
 async fn enclave_generate_dkim_endpoint_seals_at_rest_reloads_and_omits_private_key() {
-    let tmp_dkim = std::env::temp_dir().join(format!("elektrine-dkim-enclave-{}", uuid::Uuid::new_v4()));
+    let tmp_dkim =
+        std::env::temp_dir().join(format!("elektrine-dkim-enclave-{}", uuid::Uuid::new_v4()));
     let _ = fs::remove_dir_all(&tmp_dkim);
 
     let seal_key = [0xA5u8; 32];
@@ -803,7 +824,10 @@ async fn enclave_generate_dkim_endpoint_seals_at_rest_reloads_and_omits_private_
     let _ = server_task.await;
 
     let resp_str = String::from_utf8(raw_resp).unwrap();
-    assert!(resp_str.starts_with("HTTP/1.1 200"), "unexpected response: {resp_str}");
+    assert!(
+        resp_str.starts_with("HTTP/1.1 200"),
+        "unexpected response: {resp_str}"
+    );
     let json_body = resp_str.split("\r\n\r\n").nth(1).unwrap();
     let parsed: JsonValue = serde_json::from_str(json_body).unwrap();
 
@@ -813,8 +837,18 @@ async fn enclave_generate_dkim_endpoint_seals_at_rest_reloads_and_omits_private_
     assert_eq!(parsed["host"], json!("tee1._domainkey.sealed.example"));
     assert_eq!(parsed["enclave_generated"], json!(true));
     assert_eq!(parsed["sealed_at_rest"], json!(true));
-    assert!(parsed["value"].as_str().unwrap().starts_with("v=DKIM1; k=rsa; p="));
-    assert!(parsed["public_key"].as_str().unwrap().contains("BEGIN PUBLIC KEY"));
+    assert!(
+        parsed["value"]
+            .as_str()
+            .unwrap()
+            .starts_with("v=DKIM1; k=rsa; p=")
+    );
+    assert!(
+        parsed["public_key"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN PUBLIC KEY")
+    );
     assert!(
         parsed.get("private_key").is_none(),
         "private_key must never be returned from enclave generate endpoint"
@@ -824,7 +858,10 @@ async fn enclave_generate_dkim_endpoint_seals_at_rest_reloads_and_omits_private_
     let enc_path = tmp_dkim.join("sealed.example").join("dkim.enc");
     let plain_path = tmp_dkim.join("sealed.example").join("dkim.json");
     assert!(enc_path.is_file(), "dkim.enc must be persisted");
-    assert!(!plain_path.exists(), "plaintext dkim.json must not exist when sealed");
+    assert!(
+        !plain_path.exists(),
+        "plaintext dkim.json must not exist when sealed"
+    );
     let enc_bytes = fs::read(&enc_path).unwrap();
     assert_eq!(&enc_bytes[..8], DKIM_SEAL_MAGIC);
     assert!(
@@ -834,14 +871,28 @@ async fn enclave_generate_dkim_endpoint_seals_at_rest_reloads_and_omits_private_
 
     // Reloading with the matching seal key restores the exact DKIM key.
     let mut reloaded = HashMap::new();
-    load_dkim_directory(&tmp_dkim, "elektrine.com", "default", Some(&seal_key), &mut reloaded);
-    let restored = reloaded.get("sealed.example").expect("sealed DKIM must reload");
+    load_dkim_directory(
+        &tmp_dkim,
+        "elektrine.com",
+        "default",
+        Some(&seal_key),
+        &mut reloaded,
+    );
+    let restored = reloaded
+        .get("sealed.example")
+        .expect("sealed DKIM must reload");
     assert_eq!(restored.selector, "tee1");
     assert_eq!(restored.dns_txt_value, parsed["value"].as_str().unwrap());
 
     // Reloading with a wrong seal key fails closed.
     let mut wrong_reload = HashMap::new();
-    load_dkim_directory(&tmp_dkim, "elektrine.com", "default", Some(&[0x00u8; 32]), &mut wrong_reload);
+    load_dkim_directory(
+        &tmp_dkim,
+        "elektrine.com",
+        "default",
+        Some(&[0x00u8; 32]),
+        &mut wrong_reload,
+    );
     assert!(!wrong_reload.contains_key("sealed.example"));
 
     let _ = fs::remove_dir_all(&tmp_dkim);
@@ -849,10 +900,8 @@ async fn enclave_generate_dkim_endpoint_seals_at_rest_reloads_and_omits_private_
 
 #[tokio::test]
 async fn dedicated_mode_allows_enclave_rotation_and_delete_of_primary_domain_dkim() {
-    let tmp_dkim = std::env::temp_dir().join(format!(
-        "elektrine-dkim-dedicated-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let tmp_dkim =
+        std::env::temp_dir().join(format!("elektrine-dkim-dedicated-{}", uuid::Uuid::new_v4()));
     let _ = fs::remove_dir_all(&tmp_dkim);
 
     let mut cfg = base_test_outbound_cfg("dedicated-dkim-key");
@@ -860,6 +909,7 @@ async fn dedicated_mode_allows_enclave_rotation_and_delete_of_primary_domain_dki
     cfg.dkim_dir = Some(tmp_dkim.clone());
     let srv = PhoenixOutboundServer::new(cfg)
         .unwrap()
+        .with_dkim_seal_key([0x5au8; 32])
         .with_dedicated_mode(true);
 
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -931,7 +981,8 @@ async fn raw_base64_rejects_mismatched_multiple_missing_from_and_missing_sender_
     let srv = PhoenixOutboundServer::new(base_test_outbound_cfg("from-align-key")).unwrap();
 
     // 1. Mismatched From domain vs envelope sender domain -> 400
-    let raw_mismatch = b"From: ceo@victim.example\r\nTo: bob@external.org\r\nSubject: Spoof\r\n\r\nhi\r\n";
+    let raw_mismatch =
+        b"From: ceo@victim.example\r\nTo: bob@external.org\r\nSubject: Spoof\r\n\r\nhi\r\n";
     let p_mismatch = Zeroizing::new(
         json!({
             "from": "alice@elektrine.com",
@@ -942,7 +993,10 @@ async fn raw_base64_rejects_mismatched_multiple_missing_from_and_missing_sender_
         .to_string()
         .into_bytes(),
     );
-    let err = srv.handle_send_payload_outcome(p_mismatch).await.unwrap_err();
+    let err = srv
+        .handle_send_payload_outcome(p_mismatch)
+        .await
+        .unwrap_err();
     assert_eq!(err.0, 400);
 
     // 2. Multiple top-level From headers -> 400
@@ -957,7 +1011,10 @@ async fn raw_base64_rejects_mismatched_multiple_missing_from_and_missing_sender_
         .to_string()
         .into_bytes(),
     );
-    let err = srv.handle_send_payload_outcome(p_multi_hdr).await.unwrap_err();
+    let err = srv
+        .handle_send_payload_outcome(p_multi_hdr)
+        .await
+        .unwrap_err();
     assert_eq!(err.0, 400);
 
     // 3. Multiple comma-separated addresses inside single From header -> 400
@@ -972,7 +1029,10 @@ async fn raw_base64_rejects_mismatched_multiple_missing_from_and_missing_sender_
         .to_string()
         .into_bytes(),
     );
-    let err = srv.handle_send_payload_outcome(p_multi_addr).await.unwrap_err();
+    let err = srv
+        .handle_send_payload_outcome(p_multi_addr)
+        .await
+        .unwrap_err();
     assert_eq!(err.0, 400);
 
     // 4. Missing top-level From header -> 400
@@ -987,11 +1047,15 @@ async fn raw_base64_rejects_mismatched_multiple_missing_from_and_missing_sender_
         .to_string()
         .into_bytes(),
     );
-    let err = srv.handle_send_payload_outcome(p_no_from).await.unwrap_err();
+    let err = srv
+        .handle_send_payload_outcome(p_no_from)
+        .await
+        .unwrap_err();
     assert_eq!(err.0, 400);
 
     // 5. Empty/missing envelope sender/from must refuse silent primary_domain fallback -> 400
-    let raw_ok_body = b"From: alice@elektrine.com\r\nTo: bob@external.org\r\nSubject: NoEnv\r\n\r\nhi\r\n";
+    let raw_ok_body =
+        b"From: alice@elektrine.com\r\nTo: bob@external.org\r\nSubject: NoEnv\r\n\r\nhi\r\n";
     let p_no_env = Zeroizing::new(
         json!({
             "to": ["bob@external.org"],
@@ -1043,4 +1107,84 @@ fn frost_ed25519_dkim_produces_rfc8463_header_verified_by_ed25519_dalek() {
     );
     assert!(header.contains("d=elektrine.com"), "got: {header}");
     assert!(header.contains("s=ed25519"), "got: {header}");
+}
+
+#[tokio::test]
+async fn dkim_fails_closed_against_silent_plaintext_dkim_json_fallback() {
+    let tmp_dkim = std::env::temp_dir().join(format!(
+        "elektrine-dkim-failclosed-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dkim);
+
+    let mut cfg = base_test_outbound_cfg("failclosed-dkim-key");
+    cfg.dkim_dir = Some(tmp_dkim.clone());
+    // Default server has no dkim_seal_key and allow_plaintext_dkim_dev = false -> MUST fail closed!
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+
+    // 1. generate_enclave_dkim_domain refuses plaintext dkim.json write
+    let gen_err = srv
+        .generate_enclave_dkim_domain("noleak.example", Some("tee1"))
+        .await
+        .err()
+        .expect("enclave DKIM generate must fail closed without dkim_seal_key");
+    assert!(matches!(gen_err, DkimDomainError::Forbidden(_)));
+    assert!(!tmp_dkim.join("noleak.example").join("dkim.json").exists());
+
+    // 2. upsert_dkim_domain refuses plaintext dkim.json write
+    let rsa_pem = generate_test_rsa_pem();
+    let upsert_err = srv
+        .upsert_dkim_domain("noleak.example", "default", &rsa_pem)
+        .await
+        .err()
+        .expect("upsert DKIM to disk must fail closed without dkim_seal_key");
+    assert!(matches!(upsert_err, DkimDomainError::Forbidden(_)));
+    assert!(!tmp_dkim.join("noleak.example").join("dkim.json").exists());
+
+    // 3. load_dkim_directory refuses to fall back to plaintext dkim.json when seal_key is configured
+    //    OR when plaintext dev opt-in is false!
+    persist_dkim_key_on_disk_with_policy(
+        &tmp_dkim,
+        "legacyplain.example",
+        "default",
+        &rsa_pem,
+        None,
+        true,
+    )
+    .expect("explicit dev policy writes fixture dkim.json");
+    assert!(
+        tmp_dkim
+            .join("legacyplain.example")
+            .join("dkim.json")
+            .is_file()
+    );
+
+    let seal_key = [0x99u8; 32];
+    let mut loaded_with_seal = HashMap::new();
+    load_dkim_directory(
+        &tmp_dkim,
+        "elektrine.com",
+        "default",
+        Some(&seal_key),
+        &mut loaded_with_seal,
+    );
+    assert!(
+        !loaded_with_seal.contains_key("legacyplain.example"),
+        "load_dkim_directory must NOT fall back to plaintext dkim.json when seal_key is set"
+    );
+
+    let mut loaded_without_dev_optin = HashMap::new();
+    load_dkim_directory(
+        &tmp_dkim,
+        "elektrine.com",
+        "default",
+        None,
+        &mut loaded_without_dev_optin,
+    );
+    assert!(
+        !loaded_without_dev_optin.contains_key("legacyplain.example"),
+        "load_dkim_directory must NOT load plaintext dkim.json without explicit dev opt-in"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dkim);
 }

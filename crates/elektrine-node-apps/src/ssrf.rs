@@ -109,6 +109,12 @@ pub fn parse_https_url(raw: &str) -> Result<ParsedUrl, String> {
         return Err("disallowed target host".to_string());
     }
 
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && !is_public_unicast_ip(ip)
+    {
+        return Err("disallowed private or reserved IP address".to_string());
+    }
+
     if port != 443 && port != 8443 {
         return Err("only ports 443 and 8443 are permitted".to_string());
     }

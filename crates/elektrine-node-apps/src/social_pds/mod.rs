@@ -101,14 +101,9 @@ impl SocialPdsRuntime {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(5000)
             .clamp(280, 50_000);
-        let sev_snp_attested = std::path::Path::new("/dev/sev-guest").exists()
-            || matches!(
-                std::env::var("NODE_SEV_SNP_ATTESTED")
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "1" | "true"
-            );
+        let sev_snp_attested = crate::sev_snp::is_sev_snp_hardware_attested(&format!(
+            "elektrine-social-pds-v1:{domain}"
+        ));
         let store = SealedStoreConfig::from_env("social-pds");
         let env_theme = ThemeConfig::from_env();
 
@@ -938,15 +933,67 @@ impl SocialPdsRuntime {
         note
     }
 
+    /// Validates that a candidate ActivityPub inbox URL is HTTPS, passes SSRF URL
+    /// policy (no private/loopback/link-local/metadata IP literals or disallowed
+    /// hosts/ports), and belongs strictly to `expected_host` (preventing cross-host
+    /// inbox SSRF).
+    pub(crate) fn validate_same_host_inbox_url(
+        candidate: &str,
+        expected_host: &str,
+    ) -> Result<String, String> {
+        let parsed = parse_https_url(candidate)?;
+        if !parsed.host.eq_ignore_ascii_case(expected_host) {
+            return Err("cross-host inbox URL disallowed".to_string());
+        }
+        Ok(candidate.trim().to_string())
+    }
+
+    /// Extracts and validates same-host `(inbox, sharedInbox)` URLs from a remote
+    /// ActivityPub actor document. Rejects cross-host, non-HTTPS, or private/reserved
+    /// inbox targets instead of allowing an attacker's actor JSON to redirect POSTs
+    /// to another host or internal address.
+    pub(crate) fn extract_validated_actor_inboxes(
+        actor_uri: &str,
+        doc: &serde_json::Value,
+    ) -> Result<(String, Option<String>), String> {
+        let trimmed = actor_uri.trim().trim_end_matches('/');
+        let actor_parsed = parse_https_url(trimmed)?;
+        if let Some(doc_id) = doc["id"].as_str() {
+            let id_parsed = parse_https_url(doc_id)?;
+            if !id_parsed.host.eq_ignore_ascii_case(&actor_parsed.host) {
+                return Err("actor document id host mismatch".to_string());
+            }
+        }
+        let inbox = match doc["inbox"].as_str() {
+            Some(raw_inbox) => Self::validate_same_host_inbox_url(raw_inbox, &actor_parsed.host)?,
+            None => format!("{trimmed}/inbox"),
+        };
+        let shared = match doc["endpoints"]["sharedInbox"].as_str() {
+            Some(raw_shared) => {
+                Self::validate_same_host_inbox_url(raw_shared, &actor_parsed.host).ok()
+            }
+            None => None,
+        };
+        Ok((inbox, shared))
+    }
+
     pub async fn resolve_remote_actor_inbox(
         &self,
         actor_uri: &str,
         prefer_shared: bool,
     ) -> Option<String> {
-        let trimmed = actor_uri.trim_end_matches('/');
-        if !trimmed.starts_with("https://") {
+        let trimmed = actor_uri.trim().trim_end_matches('/');
+        let actor_parsed = parse_https_url(trimmed).ok()?;
+
+        // DNS rebinding & SSRF pre-check: ensure the actor host resolves strictly to
+        // public unicast IPs before returning cached or fallback inbox URLs.
+        if crate::ssrf::resolve_and_validate_host(&actor_parsed.host)
+            .await
+            .is_err()
+        {
             return None;
         }
+
         let cached = self
             .state
             .read()
@@ -955,10 +1002,14 @@ impl SocialPdsRuntime {
             .get(trimmed)
             .cloned();
         if let Some((inbox, shared)) = cached {
+            let valid_inbox = Self::validate_same_host_inbox_url(&inbox, &actor_parsed.host).ok()?;
+            let valid_shared = shared
+                .as_deref()
+                .and_then(|s| Self::validate_same_host_inbox_url(s, &actor_parsed.host).ok());
             return Some(if prefer_shared {
-                shared.unwrap_or(inbox)
+                valid_shared.unwrap_or(valid_inbox)
             } else {
-                inbox
+                valid_inbox
             });
         }
 
@@ -978,15 +1029,7 @@ impl SocialPdsRuntime {
         let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&resp.body) else {
             return Some(fallback);
         };
-        let inbox = doc["inbox"]
-            .as_str()
-            .filter(|u| parse_https_url(u).is_ok())
-            .map(String::from)
-            .unwrap_or(fallback);
-        let shared = doc["endpoints"]["sharedInbox"]
-            .as_str()
-            .filter(|u| parse_https_url(u).is_ok())
-            .map(String::from);
+        let (inbox, shared) = Self::extract_validated_actor_inboxes(trimmed, &doc).ok()?;
         {
             let mut st = self.state.write().unwrap();
             if st.cached_actor_inboxes.len() < 4096

@@ -31,7 +31,8 @@ use crate::masque::{bridge_capsule_udp_stream, parse_masque_udp_path, MasqueConf
 use crate::attested_rln::{AttestedRlnVerifier, EdgeRlnOutcome};
 use crate::privacy_pass::{build_www_authenticate_header, PrivacyPassVerifier};
 use crate::rules::{
-    evaluate_rules, EdgeRateLimiter, EdgeRuleEntry, HeaderRewrites, RuleOutcome,
+    evaluate_rules_with_context, has_suspicious_path_pattern, EdgeRateLimiter, EdgeRuleEntry,
+    HeaderRewrites, RuleOutcome, WafRequestContext,
 };
 use crate::source_token::{
     ConnProto, ConnSourceMap, EdgeSourceHasher, EDGE_LOCAL_PORT_HEADER, EDGE_LOCAL_PROTO_HEADER,
@@ -41,8 +42,11 @@ use crate::ssrf;
 use crate::unfurl::{self, UnfurlConfig, UnfurlRequest, MAX_UNFURL_REQ_BYTES};
 
 const MAX_HTTP_HEAD_BYTES: usize = 32 * 1024;
-const MAX_CLIENT_HTTP_HEAD_BYTES: usize = 224 * 1024;
+const MAX_CLIENT_HTTP_HEAD_BYTES: usize = 448 * 1024;
 const MAX_OHTTP_BODY_BYTES: usize = 512 * 1024;
+const MAX_SPLIT_XOR_BODY_BYTES: usize = 8 * 1024 * 1024 + 65_536;
+const EMPTY_BODY_SHA256_HEX: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const EDGE_SPLIT_TAG_HEADER: &str = "x-elektrine-split-edge";
 const EDGE_SPLIT_TAG_AUTH_HEADER: &str = "x-elektrine-split-edge-auth";
 const MAX_FORM_BODY_BYTES: usize = 8 * 1024;
@@ -75,9 +79,10 @@ mod preview;
 mod tls;
 
 pub use http::{forward_http, forward_http_with_timeouts, strip_client_ip_headers};
+pub use preview::IpCidr;
 pub use tls::{
-    build_insecure_tls_connector, build_tls_connector, sign_origin_auth_header,
-    sign_split_edge_auth_header,
+    build_insecure_tls_connector, build_tls_connector, derive_split_edge_key,
+    sign_origin_auth_header, sign_split_edge_auth_header, sign_split_edge_auth_header_with_nonce,
 };
 
 use http::*;
@@ -110,6 +115,7 @@ const IP_STRIP_HEADERS: &[&str] = &[
     EDGE_LOCAL_PORT_HEADER,
     EDGE_LOCAL_PROTO_HEADER,
     EDGE_SPLIT_TAG_HEADER,
+    EDGE_SPLIT_TAG_AUTH_HEADER,
 ];
 
 /// Browser fingerprinting headers stripped on Elektrine platform traffic before
@@ -159,6 +165,7 @@ const UNTRUSTED_ROUTING_HEADERS: &[&str] = &[
     EDGE_LOCAL_PORT_HEADER,
     EDGE_LOCAL_PROTO_HEADER,
     EDGE_SPLIT_TAG_HEADER,
+    EDGE_SPLIT_TAG_AUTH_HEADER,
 ];
 
 /// Universal RFC / edge-plumbing / syndication feed paths exempted from Atomine JS PoW across all origins.
@@ -294,6 +301,8 @@ pub struct EdgeProxyState {
     pub cache: Arc<EdgeResponseCache>,
     pub cache_enabled: bool,
     pub h3_enabled: bool,
+    pub threshold_tls_active: bool,
+    pub verified_crawler_cidrs: Vec<IpCidr>,
     pub source_hasher: Arc<EdgeSourceHasher>,
     pub conn_sources: Arc<ConnSourceMap>,
     pub unfurl_config: UnfurlConfig,
@@ -353,6 +362,8 @@ impl EdgeProxyState {
             cache: Arc::new(EdgeResponseCache::new(DEFAULT_CACHE_MAX_BYTES)),
             cache_enabled: true,
             h3_enabled: true,
+            threshold_tls_active: false,
+            verified_crawler_cidrs: Vec::new(),
             source_hasher: Arc::new(EdgeSourceHasher::generate(None)),
             conn_sources: Arc::new(ConnSourceMap::default()),
             unfurl_config: UnfurlConfig::default(),
@@ -375,6 +386,16 @@ impl EdgeProxyState {
 
     pub fn with_h3_enabled(mut self, enabled: bool) -> Self {
         self.h3_enabled = enabled;
+        self
+    }
+
+    pub fn with_threshold_tls_active(mut self, active: bool) -> Self {
+        self.threshold_tls_active = active;
+        self
+    }
+
+    pub fn with_verified_crawler_cidrs(mut self, cidrs: Vec<IpCidr>) -> Self {
+        self.verified_crawler_cidrs = cidrs;
         self
     }
 
@@ -642,6 +663,7 @@ pub async fn handle_stream_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
             match read_http_head(&mut stream, MAX_CLIENT_HTTP_HEAD_BYTES, head_timeout).await {
                 Ok(pair) => pair,
                 Err(()) => {
+                    // Clean client EOF / idle timeout after serving >= 1 request is normal.
                     if req_idx == 0 {
                         res = Err(());
                     }
@@ -682,7 +704,7 @@ async fn handle_single_request<S: AsyncRead + AsyncWrite + Unpin>(
                 "site_name": identity.site_name,
                 "ram_only": identity.ram_only,
                 "sev_snp_report_present": identity.sev_snp_report_b64.is_some(),
-                "ech_present": identity.ech_config_list_b64.is_some(),
+                "ech_present": !state.threshold_tls_active && identity.ech_config_list_b64.is_some(),
                 "uki_mount_status": uki_mount_status,
                 "metrics": state.metrics.snapshot(),
             });
@@ -720,11 +742,9 @@ async fn handle_single_request<S: AsyncRead + AsyncWrite + Unpin>(
         ("GET", "/_edge/tls/allow") => handle_tls_allow(stream, peer_ip, state, head)
             .await
             .map(|_| false),
-        ("POST", "/_edge/unfurl") => {
-            handle_direct_unfurl_connection(stream, peer_ip, state, head, leftover)
-                .await
-                .map(|_| false)
-        }
+        ("POST", "/_edge/unfurl") => handle_direct_unfurl_connection(stream, peer_ip, state, head, leftover)
+            .await
+            .map(|_| false),
         ("OPTIONS", "/ohttp/relay") => {
             state.metrics.record_response(204, 0);
             write_ohttp_preflight_response(stream, "POST, OPTIONS")
@@ -759,7 +779,7 @@ async fn handle_single_request<S: AsyncRead + AsyncWrite + Unpin>(
                 .await?;
             let (source_token, _) = resolve_source_token(peer_ip, &head.headers, state);
             let (status, content_type, resp_body) =
-                handle_ohttp_request(state, &source_token, &body).await;
+                handle_ohttp_request(state, peer_ip, &head.headers, &source_token, &body).await;
             write_ohttp_cors_response(
                 stream,
                 status,
@@ -801,7 +821,8 @@ async fn handle_single_request<S: AsyncRead + AsyncWrite + Unpin>(
                 if head.method != "HEAD" {
                     stream.write_all(bytes).await.map_err(|_| ())?;
                 }
-                stream.flush().await.map_err(|_| ()).map(|_| keep)
+                stream.flush().await.map_err(|_| ())?;
+                Ok(keep)
             } else {
                 Ok(false)
             }
@@ -1175,9 +1196,13 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let now = AtomineEdgeGate::unix_now();
 
     // Evaluate pre-origin Edge Rules (redirects, WAF, rate limits, rewrites, cache opt-in, gate).
+    let waf_ctx = WafRequestContext {
+        headers: &head.headers,
+        body: (!leftover.is_empty()).then_some(leftover.as_slice()),
+    };
     let (rewrites, cache_rule, force_gate, bypass_gate, rule_difficulty) =
         if !rules_snapshot.is_empty() {
-            match evaluate_rules(
+            match evaluate_rules_with_context(
                 &rules_snapshot,
                 &state.rate_limiter,
                 host,
@@ -1185,6 +1210,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 &head.path,
                 &source_token,
                 now,
+                Some(&waf_ctx),
             ) {
                 RuleOutcome::Redirect { status, location } => {
                     state.metrics.record_response(status, 0);
@@ -1299,7 +1325,12 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         && !force_gate
         && adaptive_diff.is_none()
         && !is_auth_or_write_entry
-        && is_seo_crawler_request(&head.method, &head.headers);
+        && is_verified_seo_crawler_request(
+            peer_ip,
+            &head.method,
+            &head.headers,
+            &state.verified_crawler_cidrs,
+        );
     if seo_crawler_exempt
         && !state.rate_limiter.check_and_increment(
             RL_RULE_SEO_CRAWLER,
@@ -1342,7 +1373,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         .map(|_| false);
     }
     if gate_active && !gate_exempt && !seo_crawler_exempt {
-        match evaluate_atomine_gate(state, host, ua, &head.headers, now) {
+        match evaluate_atomine_gate(state, host, &head.method, &head.path, ua, &head.headers, now).await {
             AtomineGateVerdict::Pass {
                 consumed_edge_auth: consumed,
             } => {
@@ -1523,7 +1554,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         .as_deref()
         .map(|sec| sign_origin_auth_header(sec, &head.method, forward_host, &head.path, now));
 
-    let upstream_headers: Vec<(String, String)> = if consumed_edge_auth {
+    let mut upstream_headers: Vec<(String, String)> = if consumed_edge_auth {
         strip_consumed_edge_auth_headers(&head.headers)
     } else {
         head.headers.clone()
@@ -1535,7 +1566,49 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         req_path_only,
         "/api/split-xor/v1/exchange" | "/api/split-xor/v1/ws"
     );
+    let mut buffered_split_body: Option<Vec<u8>> = None;
+    let mut leftover = leftover;
     if matches!(origin.origin_type.as_str(), "platform" | "public") && is_split_xor_path {
+        let body_sha256_hex = if is_ws_upgrade {
+            EMPTY_BODY_SHA256_HEX.to_string()
+        } else {
+            let body_bytes = match read_framed_request_body(
+                client,
+                std::mem::take(&mut leftover),
+                request_framing,
+                MAX_SPLIT_XOR_BODY_BYTES,
+                state.stream_idle_timeout,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(status) => {
+                    let msg = if status == 413 {
+                        b"Payload Too Large\n".as_slice()
+                    } else {
+                        b"Bad Request\n".as_slice()
+                    };
+                    state.metrics.record_response(status, msg.len());
+                    return write_http_response(client, status, "text/plain", msg)
+                        .await
+                        .map(|_| false);
+                }
+            };
+            let digest = crate::attest::sha256_hex(&body_bytes);
+            // Normalize body framing headers to match the exact buffered bytes whose digest is signed.
+            upstream_headers.retain(|(k, _)| {
+                !k.eq_ignore_ascii_case("transfer-encoding")
+                    && !k.eq_ignore_ascii_case("content-length")
+            });
+            if !body_bytes.is_empty()
+                || matches!(head.method.as_str(), "POST" | "PUT" | "PATCH")
+            {
+                upstream_headers.push(("Content-Length".to_string(), body_bytes.len().to_string()));
+            }
+            buffered_split_body = Some(body_bytes);
+            digest
+        };
+
         let site_name = state
             .identity
             .read()
@@ -1543,15 +1616,21 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             .unwrap_or_default();
         if !site_name.is_empty() {
             effective_request_rewrites.push((EDGE_SPLIT_TAG_HEADER.to_string(), site_name.clone()));
-            if let Some(sec) = origin.origin_auth_secret.as_deref() {
-                let split_auth = sign_split_edge_auth_header(
+            let split_secret = origin
+                .split_edge_auth_key
+                .as_deref()
+                .or(origin.origin_auth_secret.as_deref());
+            if let Some(sec) = split_secret
+                && let Some(split_auth) = sign_split_edge_auth_header(
                     sec,
                     &site_name,
                     &head.method,
                     forward_host,
                     &head.path,
+                    &body_sha256_hex,
                     now,
-                );
+                )
+            {
                 effective_request_rewrites
                     .push((EDGE_SPLIT_TAG_AUTH_HEADER.to_string(), split_auth));
             }
@@ -1648,7 +1727,19 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             .map(|_| false);
     }
 
-    if stream_request_body(
+    if let Some(body_bytes) = buffered_split_body {
+        if !body_bytes.is_empty()
+            && timeout(state.stream_idle_timeout, upstream.write_all(&body_bytes))
+                .await
+                .map_err(|_| ())
+                .and_then(|r| r.map_err(|_| ()))
+                .is_err()
+        {
+            return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
+                .await
+                .map(|_| false);
+        }
+    } else if stream_request_body(
         client,
         &mut upstream,
         leftover,
@@ -2106,6 +2197,18 @@ fn lookup_origin_and_rules(
     Ok(Some((entry, matching_rules)))
 }
 
+fn lookup_rules_for_host(origins: &SharedOriginTable, host: &str) -> Vec<EdgeRuleEntry> {
+    let Ok(guard) = origins.read() else {
+        return Vec::new();
+    };
+    guard
+        .rules()
+        .iter()
+        .filter(|r| r.zone_domain.is_empty() || host_in_zone(host, &r.zone_domain))
+        .cloned()
+        .collect()
+}
+
 fn host_in_zone(host: &str, zone_domain: &str) -> bool {
     let bare = ssrf::normalize_host(host.split(':').next().unwrap_or(""));
     let zone = zone_domain.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -2184,9 +2287,11 @@ enum AtomineGateVerdict {
     },
 }
 
-fn evaluate_atomine_gate(
+async fn evaluate_atomine_gate(
     state: &EdgeProxyState,
     host: &str,
+    method: &str,
+    path: &str,
     ua: &str,
     headers: &[(String, String)],
     now: u64,
@@ -2215,7 +2320,15 @@ fn evaluate_atomine_gate(
     let attested_rln_ok = if !privacy_pass_ok && is_explicit_rln_scheme {
         match state
             .attested_rln
-            .verify_authorization_header(auth_hdr, host, &rln_keys, now)
+            .verify_authorization_header_async(
+                auth_hdr.to_string(),
+                host.to_string(),
+                method.to_string(),
+                path.to_string(),
+                rln_keys,
+                now,
+            )
+            .await
         {
             EdgeRlnOutcome::Allowed { .. } => true,
             EdgeRlnOutcome::Slashed {
@@ -2348,6 +2461,92 @@ fn inspect_body_framing(headers: &[(String, String)]) -> Result<BodyFraming, ()>
         Some(len) if len > MAX_PROXY_BODY_BYTES => Err(()),
         Some(len) if len > 0 => Ok(BodyFraming::ContentLength(len)),
         _ => Ok(BodyFraming::None),
+    }
+}
+
+async fn read_framed_request_body<S: AsyncRead + Unpin>(
+    client: &mut S,
+    leftover: Vec<u8>,
+    framing: BodyFraming,
+    max_bytes: usize,
+    idle_timeout: Duration,
+) -> Result<Vec<u8>, u16> {
+    match framing {
+        BodyFraming::None => Ok(Vec::new()),
+        BodyFraming::ContentLength(total_len) => {
+            if total_len > max_bytes {
+                return Err(413);
+            }
+            let mut out = Vec::with_capacity(total_len);
+            let take = leftover.len().min(total_len);
+            out.extend_from_slice(&leftover[..take]);
+            let mut buf = [0u8; 8192];
+            while out.len() < total_len {
+                let want = (total_len - out.len()).min(buf.len());
+                let n = timeout(idle_timeout, client.read(&mut buf[..want]))
+                    .await
+                    .map_err(|_| 400u16)?
+                    .map_err(|_| 400u16)?;
+                if n == 0 {
+                    return Err(400);
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Ok(out)
+        }
+        BodyFraming::Chunked => {
+            let mut buf = leftover;
+            let mut out = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                let line_end = loop {
+                    if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                        break pos;
+                    }
+                    if buf.len() > 4096 {
+                        return Err(400);
+                    }
+                    let n = timeout(idle_timeout, client.read(&mut tmp))
+                        .await
+                        .map_err(|_| 400u16)?
+                        .map_err(|_| 400u16)?;
+                    if n == 0 {
+                        return Err(400);
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let size_line = std::str::from_utf8(&buf[..line_end]).map_err(|_| 400u16)?;
+                let size_hex = size_line.split(';').next().unwrap_or("").trim();
+                if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(400);
+                }
+                let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| 400u16)?;
+                buf.drain(..line_end + 2);
+                if chunk_len == 0 {
+                    return Ok(out);
+                }
+                let next_total = out.len().checked_add(chunk_len).ok_or(413u16)?;
+                if next_total > max_bytes {
+                    return Err(413);
+                }
+                let need = chunk_len.checked_add(2).ok_or(413u16)?;
+                while buf.len() < need {
+                    let n = timeout(idle_timeout, client.read(&mut tmp))
+                        .await
+                        .map_err(|_| 400u16)?
+                        .map_err(|_| 400u16)?;
+                    if n == 0 {
+                        return Err(400);
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                if &buf[chunk_len..need] != b"\r\n" {
+                    return Err(400);
+                }
+                out.extend_from_slice(&buf[..chunk_len]);
+                buf.drain(..need);
+            }
+        }
     }
 }
 
@@ -2596,11 +2795,11 @@ fn is_atomine_exempt_for_origin(
         {
             return true;
         }
-        // Content-negotiated ActivityPub requests (e.g. Mastodon resolving
-        // `https://elektrine.com/maxfield` or profile subdomains with
-        // `Accept: application/activity+json`) must reach origin directly
-        // rather than getting trapped by the HTML link-preview handler or PoW gate.
+        // Content-negotiated ActivityPub requests are exempted ONLY on explicit
+        // ActivityPub actor, object, activity, outbox, inbox, webfinger, and
+        // nodeinfo endpoints (never arbitrary GET/HEAD routes).
         if (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+            && is_activitypub_endpoint_path(bare)
             && is_activitypub_accept_header(headers)
         {
             return true;
@@ -2616,6 +2815,41 @@ fn is_atomine_exempt_for_origin(
         }
     }
 
+    false
+}
+
+fn is_activitypub_endpoint_path(bare: &str) -> bool {
+    if matches!(
+        bare,
+        "/inbox"
+            | "/outbox"
+            | "/relay"
+            | "/.well-known/webfinger"
+            | "/.well-known/host-meta"
+            | "/.well-known/nodeinfo"
+    ) {
+        return true;
+    }
+    if bare.starts_with("/users/")
+        || bare.starts_with("/actors/")
+        || bare.starts_with("/objects/")
+        || bare.starts_with("/activities/")
+        || bare.starts_with("/contexts/")
+        || bare.starts_with("/relay/")
+        || bare.starts_with("/tags/")
+        || bare.starts_with("/nodeinfo/")
+    {
+        return !bare.contains("..");
+    }
+    if let Some(after_at) = bare.strip_prefix("/@") {
+        let handle = after_at.split('/').next().unwrap_or("");
+        return !handle.is_empty()
+            && handle.len() <= 128
+            && !bare.contains("..")
+            && handle
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    }
     false
 }
 

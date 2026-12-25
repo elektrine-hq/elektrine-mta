@@ -311,10 +311,7 @@ pub fn export_acme_leaf(src_path: &Path, out_dir: &Path) -> Result<(), String> {
 }
 
 fn validate_platform_domain(raw_domain: &str) -> Result<String, String> {
-    let domain = raw_domain
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let domain = raw_domain.trim().trim_end_matches('.').to_ascii_lowercase();
     if matches!(
         domain.as_str(),
         "elektrine.com" | "elektrine.net" | "elektrine.org"
@@ -347,9 +344,12 @@ pub fn sync_edge_platform_tls(
     // Check if elektrine-edge has provisioned an enclave-generated TLS pair
     // (regular files only, O_NOFOLLOW, PEM-validated). Otherwise use ACME-in-RAM.
     let enclave_pair_tag = open_dir_nofollow(cert_dir).ok().and_then(|dir_fd| {
-        let cert_bytes =
-            read_regular_at_bounded(&dir_fd, "platform-enclave.fullchain.pem", MAX_PEM_FILE_BYTES)
-                .ok()?;
+        let cert_bytes = read_regular_at_bounded(
+            &dir_fd,
+            "platform-enclave.fullchain.pem",
+            MAX_PEM_FILE_BYTES,
+        )
+        .ok()?;
         let key_bytes =
             read_regular_at_bounded(&dir_fd, "platform-enclave.key.pem", MAX_PEM_FILE_BYTES)
                 .ok()?;
@@ -371,10 +371,11 @@ pub fn sync_edge_platform_tls(
         let cert_dir_str = cert_dir
             .to_str()
             .ok_or_else(|| "non-UTF-8 cert_dir path".to_string())?;
-        if cert_dir_str
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b'"' | b'\''))
-        {
+        if cert_dir_str.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'{' | b'}' | b'"' | b'\'')
+        }) {
             return Err("disallowed characters in cert_dir path".to_string());
         }
         format!(
@@ -468,7 +469,11 @@ fn read_env_key(env_path: &Path, target_key: &str) -> Result<Option<String>, Str
             let unquoted = trimmed
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
                 .unwrap_or(trimmed);
             return Ok(Some(unquoted.to_string()));
         }
@@ -509,10 +514,7 @@ pub fn acme_dns(action: &str, fqdn: &str, value: &str, env_path: &Path) -> Resul
         Duration::from_secs(20),
     )?;
     if !(200..300).contains(&resp.status) {
-        return Err(format!(
-            "ACME DNS {action} failed: HTTP {}",
-            resp.status
-        ));
+        return Err(format!("ACME DNS {action} failed: HTTP {}", resp.status));
     }
     Ok(())
 }
@@ -606,7 +608,8 @@ mod tests {
 
     #[test]
     fn sync_edge_platform_tls_ignores_untrusted_caddyfile_and_renders_fixed_templates() {
-        let dir = std::env::temp_dir().join(format!("uki-platform-tls-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("uki-platform-tls-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let cert_dir = dir.join("edge-certs");
         let caddy_dir = dir.join("caddy-out");

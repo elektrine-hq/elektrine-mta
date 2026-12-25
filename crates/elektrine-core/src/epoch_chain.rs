@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{
-    AEAD_TAG_LEN, CoreError, MLKEM768_EK_LEN, MLKEM768_SEED_LEN, X25519_KEY_LEN,
-    XCHACHA_NONCE_LEN, XWING_CIPHERTEXT_LEN, XWING_PUBLIC_KEY_LEN, XWingSecretKey, fill_random,
+    AEAD_TAG_LEN, CoreError, MLKEM768_EK_LEN, MLKEM768_SEED_LEN, X25519_KEY_LEN, XCHACHA_NONCE_LEN,
+    XWING_CIPHERTEXT_LEN, XWING_PUBLIC_KEY_LEN, XWingSecretKey, fill_random,
     hybrid::{HybridPublicKeyBundle, HybridSecretKeyBundle},
     vault::KeyEpoch,
     xwing_encapsulate, zeroize_with_fence,
@@ -320,7 +320,10 @@ impl EpochKeyChain {
 
     /// Recovers the independent keypair for `target_epoch` by walking backward through
     /// wrapped links from `current_epoch`. Fails closed if `target_epoch` was pruned.
-    pub fn unwrap_epoch(&self, target_epoch: KeyEpoch) -> Result<IndependentEpochKeypair, CoreError> {
+    pub fn unwrap_epoch(
+        &self,
+        target_epoch: KeyEpoch,
+    ) -> Result<IndependentEpochKeypair, CoreError> {
         if target_epoch == self.current.epoch() {
             return self.current.clone_keypair();
         }
@@ -407,7 +410,10 @@ mod tests {
 
         // Pruning links before epoch 2 permanently prevents recovering epoch 1 even with epoch 3.
         assert_eq!(chain.prune_before(e2), 1);
-        assert_eq!(chain.unwrap_epoch(e1).unwrap_err(), CoreError::KeyUnwrapFailed);
+        assert_eq!(
+            chain.unwrap_epoch(e1).unwrap_err(),
+            CoreError::KeyUnwrapFailed
+        );
         assert!(chain.unwrap_epoch(e2).is_ok());
         assert!(chain.unwrap_epoch(e3).is_ok());
     }
@@ -416,8 +422,10 @@ mod tests {
     fn wrapped_epoch_link_rejects_tampered_ciphertext_and_epoch_mismatch() {
         let e1 = KeyEpoch::INITIAL;
         let e2 = e1.next().unwrap();
-        let kp1 = IndependentEpochKeypair::from_entropy(e1, &[0x44u8; EPOCH_SECRET_RAW_LEN]).unwrap();
-        let kp2 = IndependentEpochKeypair::from_entropy(e2, &[0x55u8; EPOCH_SECRET_RAW_LEN]).unwrap();
+        let kp1 =
+            IndependentEpochKeypair::from_entropy(e1, &[0x44u8; EPOCH_SECRET_RAW_LEN]).unwrap();
+        let kp2 =
+            IndependentEpochKeypair::from_entropy(e2, &[0x55u8; EPOCH_SECRET_RAW_LEN]).unwrap();
 
         let mut link = wrap_epoch_secret(&kp1, &kp2).unwrap();
         assert_eq!(link.sealed_secret_blob.len(), WRAPPED_EPOCH_BLOB_LEN);

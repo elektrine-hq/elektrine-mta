@@ -90,7 +90,8 @@ async fn phoenix_api_status_metrics_dkim_and_starttls_send_e2e() {
         bind_ipv6: None,
         smtp_port_override: Some(mx_port),
     })
-    .unwrap();
+    .unwrap()
+    .with_dkim_seal_key([0x3cu8; 32]);
 
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_addr = http_listener.local_addr().unwrap();
@@ -383,7 +384,8 @@ async fn phoenix_api_send_flushes_large_html_over_starttls() {
         bind_ipv6: None,
         smtp_port_override: Some(mx_port),
     })
-    .unwrap();
+    .unwrap()
+    .with_dkim_seal_key([0x3cu8; 32]);
 
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_addr = http_listener.local_addr().unwrap();
@@ -1292,11 +1294,20 @@ fn dane_dnssec_proof_secure_and_ehlo_starttls() {
     use hickory_resolver::net::{DnsError, NetError, NoRecords};
     use hickory_resolver::proto::op::{Query, ResponseCode};
     use hickory_resolver::proto::rr::rdata::SOA;
-    let query = Query::query(Name::from_ascii("implicit.example.").unwrap(), RecordType::MX);
+    let query = Query::query(
+        Name::from_ascii("implicit.example.").unwrap(),
+        RecordType::MX,
+    );
     let mut nr = NoRecords::new(query.clone(), ResponseCode::NoError);
     let unsigned_err = NetError::from(DnsError::NoRecordsFound(nr.clone()));
-    assert!(!implicit_mx_absence_dnssec_authenticated(&unsigned_err, false));
-    assert!(!implicit_mx_absence_dnssec_authenticated(&unsigned_err, true));
+    assert!(!implicit_mx_absence_dnssec_authenticated(
+        &unsigned_err,
+        false
+    ));
+    assert!(!implicit_mx_absence_dnssec_authenticated(
+        &unsigned_err,
+        true
+    ));
 
     let mut secure_soa = Record::from_rdata(
         Name::from_ascii("implicit.example.").unwrap(),
@@ -1315,7 +1326,10 @@ fn dane_dnssec_proof_secure_and_ehlo_starttls() {
     nr.soa = Some(Box::new(secure_soa));
     let proven_err = NetError::from(DnsError::NoRecordsFound(nr));
     assert!(implicit_mx_absence_dnssec_authenticated(&proven_err, true));
-    assert!(!implicit_mx_absence_dnssec_authenticated(&proven_err, false));
+    assert!(!implicit_mx_absence_dnssec_authenticated(
+        &proven_err,
+        false
+    ));
 }
 
 #[tokio::test]
@@ -2285,7 +2299,9 @@ fn stealth_release_plan_aligns_utc_epochs_and_pop_due_eligible_shuffles_batch() 
     let mut first_popped = HashSet::new();
     for _ in 0..32 {
         let mut ring = HttpRamDeferralRing::new().unwrap();
-        let mime = ring.encrypt_shared_mime(b"Subject: Batch\r\n\r\nhi\r\n").unwrap();
+        let mime = ring
+            .encrypt_shared_mime(b"Subject: Batch\r\n\r\nhi\r\n")
+            .unwrap();
         for i in 0..8 {
             ring.push_with_shared_mime(
                 "a@elektrine.com".to_string(),
@@ -2335,8 +2351,14 @@ async fn http_send_stealth_returns_202_stealth_metadata_and_metrics() {
         .as_secs()
         .to_string();
     let nonce1 = "stealth-http-nonce-1";
-    let sig1 =
-        compute_http_hmac_sha256_hex(secret.as_bytes(), "POST", "/api/v1/send", &now_ts, nonce1, &body);
+    let sig1 = compute_http_hmac_sha256_hex(
+        secret.as_bytes(),
+        "POST",
+        "/api/v1/send",
+        &now_ts,
+        nonce1,
+        &body,
+    );
     let req1 = format!(
         "POST /api/v1/send HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nX-API-Key: {secret}\r\nX-Elektrine-Timestamp: {now_ts}\r\n\
@@ -2350,7 +2372,10 @@ async fn http_send_stealth_returns_202_stealth_metadata_and_metrics() {
     let mut resp = Vec::new();
     sock.read_to_end(&mut resp).await.unwrap();
     let resp_str = String::from_utf8_lossy(&resp);
-    assert!(resp_str.starts_with("HTTP/1.1 202 "), "expected 202, got: {resp_str}");
+    assert!(
+        resp_str.starts_with("HTTP/1.1 202 "),
+        "expected 202, got: {resp_str}"
+    );
     let body_str = resp_str.split("\r\n\r\n").nth(1).unwrap();
     let parsed: JsonValue = serde_json::from_str(body_str).unwrap();
     assert_eq!(parsed["success"], true);
@@ -2360,7 +2385,8 @@ async fn http_send_stealth_returns_202_stealth_metadata_and_metrics() {
 
     // Check /metrics exposes elektrine_http_api_stealth_deferred_total 1
     let nonce2 = "stealth-http-nonce-2";
-    let sig2 = compute_http_hmac_sha256_hex(secret.as_bytes(), "GET", "/metrics", &now_ts, nonce2, b"");
+    let sig2 =
+        compute_http_hmac_sha256_hex(secret.as_bytes(), "GET", "/metrics", &now_ts, nonce2, b"");
     let req2 = format!(
         "GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {secret}\r\n\
          X-Elektrine-Timestamp: {now_ts}\r\nX-Elektrine-Nonce: {nonce2}\r\n\
@@ -2476,7 +2502,9 @@ async fn deferred_drop_posts_hmac_signed_provider_event_and_skips_cover_traffic(
         let mut buf = vec![0u8; 4096];
         let n = sock.read(&mut buf).await.unwrap();
         let _ = sock
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+            )
             .await;
         String::from_utf8_lossy(&buf[..n]).to_string()
     });
@@ -2557,7 +2585,10 @@ async fn deferred_drop_posts_hmac_signed_provider_event_and_skips_cover_traffic(
 
     let mut signing_input = format!("POST\n/api/mta/provider-event\n{ts}\n{nonce}\n").into_bytes();
     signing_input.extend_from_slice(body_part.as_bytes());
-    let expected_sig = HEXLOWER.encode(&hmac_sha256_bytes(webhook_secret.as_bytes(), &signing_input));
+    let expected_sig = HEXLOWER.encode(&hmac_sha256_bytes(
+        webhook_secret.as_bytes(),
+        &signing_input,
+    ));
     assert_eq!(sig, expected_sig);
 
     let payload: JsonValue = serde_json::from_str(body_part).unwrap();

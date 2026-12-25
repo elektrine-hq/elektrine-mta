@@ -136,8 +136,64 @@ impl VaultDomain {
     }
 }
 
-/// Hardens the `uki-seal` process against core dumps and ptrace memory inspection.
-pub fn harden_process_memory() {
+/// Honest runtime status of process memory hardening probes.
+/// Never fabricates `true` when a kernel check fails or is unsupported on the host OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessMemoryHardeningStatus {
+    pub rlimit_core_zero: bool,
+    pub dumpable_disabled: bool,
+    pub mlockall_active: bool,
+}
+
+/// Probes current process memory-hardening state using real OS syscalls and `/proc/self/status`.
+/// Reports `false` for any invariant that cannot be proven.
+pub fn probe_process_memory_hardening() -> ProcessMemoryHardeningStatus {
+    #[cfg(unix)]
+    let rlimit_core_zero = {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: `getrlimit(RLIMIT_CORE, &mut rlim)` writes into a valid `libc::rlimit`.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut rlim) };
+        rc == 0 && rlim.rlim_cur == 0 && rlim.rlim_max == 0
+    };
+    #[cfg(not(unix))]
+    let rlimit_core_zero = false;
+
+    #[cfg(target_os = "linux")]
+    let dumpable_disabled = {
+        // SAFETY: `prctl(PR_GET_DUMPABLE)` takes scalar zero arguments.
+        unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) == 0 }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let dumpable_disabled = false;
+
+    #[cfg(target_os = "linux")]
+    let mlockall_active = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|line| {
+                line.strip_prefix("VmLck:")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|num| num.parse::<u64>().ok())
+            })
+        })
+        .is_some_and(|kb| kb > 0);
+    #[cfg(not(target_os = "linux"))]
+    let mlockall_active = false;
+
+    ProcessMemoryHardeningStatus {
+        rlimit_core_zero,
+        dumpable_disabled,
+        mlockall_active,
+    }
+}
+
+/// Hardens the `uki-seal` process against core dumps, ptrace memory inspection,
+/// and swapping, returning an honest `ProcessMemoryHardeningStatus` verified
+/// directly from kernel state (never fabricating `true` on failure).
+pub fn harden_process_memory_checked() -> ProcessMemoryHardeningStatus {
     #[cfg(unix)]
     {
         let rlim = libc::rlimit {
@@ -145,13 +201,36 @@ pub fn harden_process_memory() {
             rlim_max: 0,
         };
         // SAFETY: `setrlimit(RLIMIT_CORE, 0)` takes a valid POD `libc::rlimit`.
-        let _ = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &rlim) };
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &rlim) } != 0 {
+            eprintln!(
+                "uki-seal warning: setrlimit(RLIMIT_CORE=0) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
     }
     #[cfg(target_os = "linux")]
     {
         // SAFETY: `prctl(PR_SET_DUMPABLE, 0)` takes plain scalar arguments.
-        let _ = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            eprintln!(
+                "uki-seal warning: prctl(PR_SET_DUMPABLE, 0) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        // SAFETY: Locking current and future pages into RAM prevents key paging to swap.
+        if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) } != 0 {
+            eprintln!(
+                "uki-seal warning: mlockall(MCL_CURRENT | MCL_FUTURE) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
     }
+    probe_process_memory_hardening()
+}
+
+/// Hardens the `uki-seal` process against core dumps and ptrace memory inspection.
+pub fn harden_process_memory() {
+    let _ = harden_process_memory_checked();
 }
 /// Minimum plausible Unix wall-clock epoch (2026-12-01T00:00:00Z, matching the
 /// pinned UKI Debian snapshot). Defeats hypervisor virtual-RTC rollback before
@@ -705,7 +784,9 @@ pub fn decrypt_payload_with_key_domain_seq_and_binding(
     let header_domain_tag = header[10];
     let header_flags = header[11];
     if header_flags != 0 && header_flags != VAULT_FLAG_SEQ_BOUND {
-        return Err(format!("unsupported vault header flags 0x{header_flags:02x}"));
+        return Err(format!(
+            "unsupported vault header flags 0x{header_flags:02x}"
+        ));
     }
     let is_seq_bound = header_flags == VAULT_FLAG_SEQ_BOUND;
     if require_seq_bound && !is_seq_bound {
@@ -746,9 +827,7 @@ pub fn decrypt_payload_with_key_domain_seq_and_binding(
 
     let mut aad = Vec::with_capacity(VAULT_HEADER_LEN + 16);
     aad.extend_from_slice(&header);
-    if is_seq_bound
-        && let Some(seq) = expected_raw_seq
-    {
+    if is_seq_bound && let Some(seq) = expected_raw_seq {
         aad.extend_from_slice(SEQ_AAD_DOMAIN);
         aad.extend_from_slice(&seq.to_le_bytes());
     }
@@ -1218,7 +1297,14 @@ pub fn unseal_bytes_to_directory_with_key_and_domain(
     hw: &HardwareSealingKey,
     expected_domain: VaultDomain,
 ) -> Result<usize, String> {
-    unseal_bytes_to_directory_with_key_domain_and_seq(raw, dest_dir, hw, expected_domain, None, false)
+    unseal_bytes_to_directory_with_key_domain_and_seq(
+        raw,
+        dest_dir,
+        hw,
+        expected_domain,
+        None,
+        false,
+    )
 }
 
 pub fn unseal_bytes_to_directory_with_key_domain_and_seq(
@@ -1774,10 +1860,8 @@ mod tests {
 
     #[test]
     fn load_caddy_wrap_secret_prefers_dedicated_key_and_rejects_symlinks() {
-        let dir = std::env::temp_dir().join(format!(
-            "uki-seal-wrap-env-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("uki-seal-wrap-env-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -1906,5 +1990,25 @@ mod tests {
         .unwrap();
         assert_eq!(opened.files.len(), 1);
         assert_eq!(opened.files[0].path, "etc/elektrine-edge/env");
+    }
+
+    #[test]
+    fn process_memory_hardening_probes_report_honest_kernel_state() {
+        let status = harden_process_memory_checked();
+        #[cfg(unix)]
+        assert!(status.rlimit_core_zero);
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(
+                !status.dumpable_disabled,
+                "must never fabricate dumpable_disabled=true on non-Linux"
+            );
+            assert!(
+                !status.mlockall_active,
+                "must never fabricate mlockall_active=true on non-Linux"
+            );
+        }
+        let re_probed = probe_process_memory_hardening();
+        assert_eq!(re_probed, status);
     }
 }

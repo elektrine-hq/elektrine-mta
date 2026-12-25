@@ -20,7 +20,10 @@ pub struct HttpResponse {
 
 fn parse_url(url: &str) -> Result<(&str, &str, u16, &str), String> {
     let trimmed = url.trim();
-    if trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return Err("URL contains disallowed whitespace or control characters".to_string());
     }
     let (scheme, rest) = trimmed
@@ -105,7 +108,10 @@ pub fn validate_loopback_url(url: &str) -> Result<(), String> {
     Err(format!("disallowed non-loopback URL: {url}"))
 }
 
-fn read_response<R: Read>(stream: &mut R, deadline: std::time::Instant) -> Result<HttpResponse, String> {
+fn read_response<R: Read>(
+    stream: &mut R,
+    deadline: std::time::Instant,
+) -> Result<HttpResponse, String> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let mut saw_unexpected_eof = false;
@@ -179,7 +185,10 @@ fn read_response<R: Read>(stream: &mut R, deadline: std::time::Instant) -> Resul
         }
         raw_body[..expected_len].to_vec()
     } else if saw_unexpected_eof && !matches!(status, 204 | 304) {
-        return Err("truncated TLS response (UnexpectedEof without Content-Length or chunked framing)".to_string());
+        return Err(
+            "truncated TLS response (UnexpectedEof without Content-Length or chunked framing)"
+                .to_string(),
+        );
     } else {
         raw_body.to_vec()
     };
@@ -327,8 +336,7 @@ pub fn http_request(
             tcp.write_all(body)
                 .map_err(|e| format!("TCP body write failed: {e}"))?;
         }
-        tcp.flush()
-            .map_err(|e| format!("TCP flush failed: {e}"))?;
+        tcp.flush().map_err(|e| format!("TCP flush failed: {e}"))?;
         read_response(&mut tcp, deadline)
     }
 }
@@ -342,7 +350,10 @@ mod tests {
         assert!(decode_chunked(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n").is_err());
         assert!(decode_chunked(b"fffffffffffffffe\r\nabc\r\n0\r\n\r\n").is_err());
         assert!(decode_chunked(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
-        assert_eq!(decode_chunked(b"5\r\nhello\r\n0\r\n\r\n").unwrap(), b"hello");
+        assert_eq!(
+            decode_chunked(b"5\r\nhello\r\n0\r\n\r\n").unwrap(),
+            b"hello"
+        );
     }
 
     struct UnexpectedEofReader<'a> {

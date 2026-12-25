@@ -113,7 +113,10 @@ fn build_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
     #[repr(C)]
     struct SockFprog {
@@ -241,97 +244,92 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         cert_resolver,
         split_mx_cert_source,
     ) = if enclave_tls_mode {
-            let seal_path =
-                first_non_empty_env(&["ELEKTRINE_MX_TLS_SEAL_PATH"]).map(std::path::PathBuf::from);
-            let cert_out_path = first_non_empty_env(&["ELEKTRINE_MX_TLS_CERT_OUT_PATH"])
-                .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    seal_path
-                        .as_ref()
-                        .and_then(|p| p.parent())
-                        .map(|dir| dir.join("mx-enclave-fullchain.pem"))
-                });
-            let seal_key: Option<[u8; 32]> = first_non_empty_env(&[
-                "ELEKTRINE_MX_TLS_SEAL_KEY_HEX",
-                "ELEKTRINE_STATE_SEAL_KEY_HEX",
-            ])
-            .map(|hex_str| -> Result<[u8; 32], Box<dyn std::error::Error>> {
-                let raw = data_encoding::HEXLOWER_PERMISSIVE
-                    .decode(hex_str.as_bytes())
-                    .map_err(|_| "invalid hex in ELEKTRINE_MX_TLS_SEAL_KEY_HEX")?;
-                raw.try_into()
-                    .map_err(|_| "ELEKTRINE_MX_TLS_SEAL_KEY_HEX must be 32 bytes".into())
+        let seal_path =
+            first_non_empty_env(&["ELEKTRINE_MX_TLS_SEAL_PATH"]).map(std::path::PathBuf::from);
+        let cert_out_path = first_non_empty_env(&["ELEKTRINE_MX_TLS_CERT_OUT_PATH"])
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                seal_path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(|dir| dir.join("mx-enclave-fullchain.pem"))
+            });
+        let seal_key: Option<[u8; 32]> = first_non_empty_env(&[
+            "ELEKTRINE_MX_TLS_SEAL_KEY_HEX",
+            "ELEKTRINE_STATE_SEAL_KEY_HEX",
+        ])
+        .map(|hex_str| -> Result<[u8; 32], Box<dyn std::error::Error>> {
+            let raw = data_encoding::HEXLOWER_PERMISSIVE
+                .decode(hex_str.as_bytes())
+                .map_err(|_| "invalid hex in ELEKTRINE_MX_TLS_SEAL_KEY_HEX")?;
+            raw.try_into()
+                .map_err(|_| "ELEKTRINE_MX_TLS_SEAL_KEY_HEX must be 32 bytes".into())
+        })
+        .transpose()?;
+
+        let optional_ca_chain = cert_out_path
+            .as_ref()
+            .and_then(|p| fs::read(p).ok())
+            .or_else(|| first_non_empty_env(&["ELEKTRINE_TLS_CERT"]).and_then(|p| fs::read(p).ok()))
+            .and_then(|bytes| {
+                CertificateDer::pem_reader_iter(&mut BufReader::new(&bytes[..]))
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()
             })
-            .transpose()?;
+            .filter(|v| !v.is_empty());
 
-            let optional_ca_chain = cert_out_path
-                .as_ref()
-                .and_then(|p| fs::read(p).ok())
-                .or_else(|| {
-                    first_non_empty_env(&["ELEKTRINE_TLS_CERT"]).and_then(|p| fs::read(p).ok())
-                })
-                .and_then(|bytes| {
-                    CertificateDer::pem_reader_iter(&mut BufReader::new(&bytes[..]))
-                        .collect::<Result<Vec<_>, _>>()
-                        .ok()
-                })
-                .filter(|v| !v.is_empty());
-
-            let mat = load_or_generate_enclave_tls(
-                &mx_hostname,
-                seal_path.as_deref(),
-                seal_key.as_ref(),
-                optional_ca_chain,
-            )?;
-            let resolver = Arc::new(
-                DynamicEnclaveCertResolver::new(
-                    mat.certs,
-                    mat.priv_key,
-                    mat.spki_sha256_hex.clone(),
-                    cert_out_path,
-                )
-                .map_err(|e| format!("failed to build enclave cert resolver: {e}"))?,
-            );
-            let acceptor = build_mx_tls_acceptor_with_resolver(resolver.clone())?;
-            let resolver_for_split = Arc::clone(&resolver);
-            let split_cert_src: mta_inbound::phoenix_bridge::SplitMxCertSource =
-                Arc::new(move || resolver_for_split.active_certified_key());
-            (
-                acceptor,
-                mat.spki_sha256_hex,
-                mat.enclave_generated,
-                Some(mat.csr_pem),
-                Some(resolver),
-                split_cert_src,
+        let mat = load_or_generate_enclave_tls(
+            &mx_hostname,
+            seal_path.as_deref(),
+            seal_key.as_ref(),
+            optional_ca_chain,
+        )?;
+        let resolver = Arc::new(
+            DynamicEnclaveCertResolver::new(
+                mat.certs,
+                mat.priv_key,
+                mat.spki_sha256_hex.clone(),
+                cert_out_path,
             )
-        } else {
-            let cert_path = env::var("ELEKTRINE_TLS_CERT")
-                .unwrap_or_else(|_| "/etc/elektrine/tls/fullchain.pem".into());
-            let key_path = env::var("ELEKTRINE_TLS_KEY")
-                .unwrap_or_else(|_| "/etc/elektrine/tls/privkey.pem".into());
+            .map_err(|e| format!("failed to build enclave cert resolver: {e}"))?,
+        );
+        let acceptor = build_mx_tls_acceptor_with_resolver(resolver.clone())?;
+        let resolver_for_split = Arc::clone(&resolver);
+        let split_cert_src: mta_inbound::phoenix_bridge::SplitMxCertSource =
+            Arc::new(move || resolver_for_split.active_certified_key());
+        (
+            acceptor,
+            mat.spki_sha256_hex,
+            mat.enclave_generated,
+            Some(mat.csr_pem),
+            Some(resolver),
+            split_cert_src,
+        )
+    } else {
+        let cert_path = env::var("ELEKTRINE_TLS_CERT")
+            .unwrap_or_else(|_| "/etc/elektrine/tls/fullchain.pem".into());
+        let key_path = env::var("ELEKTRINE_TLS_KEY")
+            .unwrap_or_else(|_| "/etc/elektrine/tls/privkey.pem".into());
 
-            let cert_bytes = fs::read(&cert_path)?;
-            let certs: Vec<CertificateDer<'static>> =
-                CertificateDer::pem_reader_iter(&mut BufReader::new(&cert_bytes[..]))
-                    .collect::<Result<Vec<_>, _>>()?;
-            let key_bytes = Zeroizing::new(fs::read(&key_path)?);
-            let priv_key = PrivateKeyDer::from_pem_slice(&key_bytes)?;
-            let priv_key_for_split = PrivateKeyDer::from_pem_slice(&key_bytes)?;
-            let signing_key =
-                rustls::crypto::ring::sign::any_supported_type(&priv_key_for_split)?;
-            let static_certified = Arc::new(rustls::sign::CertifiedKey::new(
-                certs.clone(),
-                signing_key,
-            ));
-            let split_cert_src: mta_inbound::phoenix_bridge::SplitMxCertSource =
-                Arc::new(move || Arc::clone(&static_certified));
-            let spki = certs
-                .first()
-                .and_then(|leaf| extract_der_spki_sha256_hex(leaf.as_ref()).ok())
-                .unwrap_or_default();
-            let acceptor = build_mx_tls_acceptor(certs, priv_key)?;
-            (acceptor, spki, false, None, None, split_cert_src)
-        };
+        let cert_bytes = fs::read(&cert_path)?;
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_reader_iter(&mut BufReader::new(&cert_bytes[..]))
+                .collect::<Result<Vec<_>, _>>()?;
+        let key_bytes = Zeroizing::new(fs::read(&key_path)?);
+        let priv_key = PrivateKeyDer::from_pem_slice(&key_bytes)?;
+        let priv_key_for_split = PrivateKeyDer::from_pem_slice(&key_bytes)?;
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&priv_key_for_split)?;
+        let static_certified =
+            Arc::new(rustls::sign::CertifiedKey::new(certs.clone(), signing_key));
+        let split_cert_src: mta_inbound::phoenix_bridge::SplitMxCertSource =
+            Arc::new(move || Arc::clone(&static_certified));
+        let spki = certs
+            .first()
+            .and_then(|leaf| extract_der_spki_sha256_hex(leaf.as_ref()).ok())
+            .unwrap_or_default();
+        let acceptor = build_mx_tls_acceptor(certs, priv_key)?;
+        (acceptor, spki, false, None, None, split_cert_src)
+    };
 
     let resolved_phoenix_url = first_non_empty_env(&["PHOENIX_BASE_URL"]).or_else(|| {
         first_non_empty_env(&["MTA_WEBHOOK_URL"]).map(|u| {
@@ -360,12 +358,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .unwrap_or_else(|| tls_spki_sha256.clone());
     let attested_tls_enclave_generated = tls_key_enclave_generated
-        || split_mx_env
-            .as_ref()
-            .is_some_and(|cfg| {
-                cfg.role == mta_inbound::split_mx::SplitMxRole::Primary
-                    && cfg.threshold_tls.is_some()
-            });
+        || split_mx_env.as_ref().is_some_and(|cfg| {
+            cfg.role == mta_inbound::split_mx::SplitMxRole::Primary && cfg.threshold_tls.is_some()
+        });
 
     let mx_role = first_non_empty_env(&["ELEKTRINE_MX_ROLE"]).unwrap_or_default();
     let mx_country = first_non_empty_env(&["ELEKTRINE_MX_COUNTRY"]);
@@ -374,7 +369,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             mx_hostname.clone(),
             mx_role,
             mx_country,
-            cfg!(target_os = "linux"),
+            mta_inbound::attestation::probe_mlockall_active(),
         )?
         .with_tls_identity(attested_tls_spki, attested_tls_enclave_generated),
     );
@@ -394,10 +389,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let builtin_filter = if filter_cfg.mode == mta_filter::FilterMode::Off {
         None
     } else {
-        Some(Arc::new(
-            mta_filter::MailFilter::new(filter_cfg)
-                .map_err(|e| format!("failed to initialize builtin mta-filter: {e}"))?,
-        ))
+        Some(Arc::new(mta_filter::MailFilter::new(filter_cfg).map_err(
+            |e| format!("failed to initialize builtin mta-filter: {e}"),
+        )?))
     };
 
     let control_api_key = first_non_empty_env(&[
@@ -544,10 +538,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             let split_listener = TcpListener::bind(listen_addr)
                 .await
                 .map_err(|e| format!("failed to bind SPLIT_MX_LISTEN_ADDR {listen_addr}: {e}"))?;
-            let peer_srv = Arc::new(mta_inbound::split_mx::SplitMxPeerServer::new_with_threshold_tls(
-                split_cfg.hmac_key.to_vec(),
-                split_cfg.threshold_tls.clone(),
-            ));
+            let peer_srv = Arc::new(
+                mta_inbound::split_mx::SplitMxPeerServer::new_with_threshold_tls(
+                    split_cfg.hmac_key.to_vec(),
+                    split_cfg.threshold_tls.clone(),
+                ),
+            );
             let cert_mode = if split_cfg.threshold_tls.is_some() {
                 "2-of-2 threshold CertVerify"
             } else {

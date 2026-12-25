@@ -13,7 +13,7 @@ use std::sync::Arc;
 use elektrine_core::{
     build_tls13_hkdf_expand_payload, build_tls13_server_cert_verify_preimage, hmac_sha256_slices,
 };
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
+use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rustls::SignatureScheme;
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::CertificateDer;
@@ -22,7 +22,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::split_mx::{BlindDataRecordOutput, SplitMxPeerClient, SplitMxThresholdCertBundle};
+use crate::split_mx::{
+    BlindDataRecordOutput, SplitMxBlindMacs, SplitMxPeerClient, SplitMxThresholdCertBundle,
+};
 
 #[derive(Clone)]
 pub enum SplitMxServerIdentity {
@@ -47,7 +49,10 @@ pub enum SplitTlsAcceptOutcome<S> {
     Accepted(SplitMxTls13Session<S>),
     /// Sender did not offer TLS 1.3 + AES_128_GCM_SHA256 + X25519; replay these
     /// exact bytes into the standard `rustls::TlsAcceptor`.
-    Fallback { stream: S, peeked: Vec<u8> },
+    Fallback {
+        stream: S,
+        peeked: Vec<u8>,
+    },
 }
 
 pub struct SplitMxTls13Session<S> {
@@ -96,8 +101,9 @@ fn parse_client_hello(handshake_msg: &[u8]) -> Option<ParsedClientHello> {
     if handshake_msg.len() < 4 || handshake_msg[0] != 0x01 {
         return None;
     }
-    let body_len =
-        ((handshake_msg[1] as usize) << 16) | ((handshake_msg[2] as usize) << 8) | (handshake_msg[3] as usize);
+    let body_len = ((handshake_msg[1] as usize) << 16)
+        | ((handshake_msg[2] as usize) << 8)
+        | (handshake_msg[3] as usize);
     if handshake_msg.len() != 4 + body_len || body_len < 38 {
         return None;
     }
@@ -311,7 +317,9 @@ fn decrypt_tls13_record_local(
     Ok((inner_type, plain[..end - 1].to_vec()))
 }
 
-async fn read_tls_record<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(u8, [u8; 5], Vec<u8>), String> {
+async fn read_tls_record<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<(u8, [u8; 5], Vec<u8>), String> {
     let mut hdr = [0u8; 5];
     stream
         .read_exact(&mut hdr)
@@ -331,10 +339,8 @@ async fn read_tls_record<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(u8, [u
 
 /// RFC 8446 Section 4.1.3 special SHA-256("HelloRetryRequest") random value.
 const TLS13_HRR_RANDOM: [u8; 32] = [
-    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
-    0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
-    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
-    0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
 
 fn build_hello_retry_request(session_id: &[u8]) -> Vec<u8> {
@@ -486,15 +492,24 @@ pub async fn accept_split_mx_tls13<S: AsyncRead + AsyncWrite + Unpin>(
     // Handle RFC 8446 HelloRetryRequest if client offered X25519 in supported_groups
     // but sent another key_share (e.g., X25519MLKEM768 from OpenSSL 3.5+ / modern MTAs).
     let mut transcript = Sha256::new();
+    let mut transcript_before_sh = Vec::new();
     let sent_hrr = ch.client_x25519_u.is_none();
     let (ch, client_x25519_u) = if let Some(u) = ch.client_x25519_u {
         transcript.update(&ch.raw_handshake_msg);
+        transcript_before_sh.extend_from_slice(&ch.raw_handshake_msg);
         (ch, u)
     } else {
         let ch1_hash: [u8; 32] = Sha256::digest(&ch.raw_handshake_msg).into();
         let hrr_msg = build_hello_retry_request(&ch.legacy_session_id);
         let mut hrr_flight = wrap_tls_record(TLS_CONTENT_HANDSHAKE, &hrr_msg);
-        hrr_flight.extend_from_slice(&[TLS_CONTENT_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        hrr_flight.extend_from_slice(&[
+            TLS_CONTENT_CHANGE_CIPHER_SPEC,
+            0x03,
+            0x03,
+            0x00,
+            0x01,
+            0x01,
+        ]);
         stream
             .write_all(&hrr_flight)
             .await
@@ -510,7 +525,9 @@ pub async fn accept_split_mx_tls13<S: AsyncRead + AsyncWrite + Unpin>(
                 continue;
             }
             if ctype != TLS_CONTENT_HANDSHAKE {
-                return Err(format!("expected ClientHello2 after HRR, got 0x{ctype:02x}"));
+                return Err(format!(
+                    "expected ClientHello2 after HRR, got 0x{ctype:02x}"
+                ));
             }
             break body;
         };
@@ -524,6 +541,9 @@ pub async fn accept_split_mx_tls13<S: AsyncRead + AsyncWrite + Unpin>(
         transcript.update(&msg_hash);
         transcript.update(&hrr_msg);
         transcript.update(&ch2.raw_handshake_msg);
+        transcript_before_sh.extend_from_slice(&msg_hash);
+        transcript_before_sh.extend_from_slice(&hrr_msg);
+        transcript_before_sh.extend_from_slice(&ch2.raw_handshake_msg);
         (ch2, u2)
     };
 
@@ -564,7 +584,16 @@ pub async fn accept_split_mx_tls13<S: AsyncRead + AsyncWrite + Unpin>(
 
     let cv_msg = match &server_identity {
         SplitMxServerIdentity::Threshold(bundle) => {
-            let (scheme, sig) = peer.sign_cert_verify(&bundle.identity, &th_cert).await?;
+            let (scheme, sig) = peer
+                .sign_cert_verify(
+                    &bundle.identity,
+                    &transcript_before_sh,
+                    &sh_msg,
+                    &ee_msg,
+                    &cert_msg,
+                    &th_cert,
+                )
+                .await?;
             wrap_certificate_verify_msg(scheme, &sig)
         }
         SplitMxServerIdentity::Local(cert_key) => {
@@ -580,9 +609,8 @@ pub async fn accept_split_mx_tls13<S: AsyncRead + AsyncWrite + Unpin>(
     transcript.update(&srv_fin_msg);
     let th_sf: [u8; 32] = transcript.finalize().into();
 
-    let mut flight2_plain = Vec::with_capacity(
-        ee_msg.len() + cert_msg.len() + cv_msg.len() + srv_fin_msg.len(),
-    );
+    let mut flight2_plain =
+        Vec::with_capacity(ee_msg.len() + cert_msg.len() + cv_msg.len() + srv_fin_msg.len());
     flight2_plain.extend_from_slice(&ee_msg);
     flight2_plain.extend_from_slice(&cert_msg);
     flight2_plain.extend_from_slice(&cv_msg);
@@ -623,7 +651,9 @@ pub async fn accept_split_mx_tls13<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(format!("TLS client sent alert: {body:?}"));
         }
         if ctype != TLS_CONTENT_APPLICATION_DATA {
-            return Err(format!("unexpected TLS record type 0x{ctype:02x} awaiting Finished"));
+            return Err(format!(
+                "unexpected TLS record type 0x{ctype:02x} awaiting Finished"
+            ));
         }
         let (inner_type, plain) =
             decrypt_tls13_record_local(&cli_hs_key, &cli_hs_iv, &mut cli_hs_seq, &aad, &body)?;
@@ -721,14 +751,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SplitMxTls13Session<S> {
         x25519_pub: &[u8; 32],
         mlkem768_ek: &[u8; 1184],
     ) -> Result<(JsonValue, JsonValue), String> {
-        self.peer
-            .enter_blind_data(epoch, x25519_pub, mlkem768_ek)
+        self.enter_blind_data_with_kt(epoch, x25519_pub, mlkem768_ek, None)
             .await
     }
 
-    /// Reads encrypted SMTP `DATA` TLS 1.3 records directly into double-masked ciphertext
-    /// (`Plaintext ^ mask_a ^ mask_b`) until the 1-bit 2PC `\r\n.\r\n` detector triggers.
-    /// Neither `mx-1` nor `mx-2` ever holds a single byte of email plaintext!
+    /// Permanently latches the session into `BlindDataMode` while forwarding the
+    /// recipient's Key Transparency proof so `mx-2` independently authenticates
+    /// the recipient's PQ public key before sealing `eph_b`.
+    pub async fn enter_blind_data_with_kt(
+        &mut self,
+        epoch: u32,
+        x25519_pub: &[u8; 32],
+        mlkem768_ek: &[u8; 1184],
+        kt_proof: Option<&JsonValue>,
+    ) -> Result<(JsonValue, JsonValue), String> {
+        self.peer
+            .enter_blind_data_with_kt(epoch, x25519_pub, mlkem768_ek, kt_proof)
+            .await
+    }
+
+    /// Executes the final dual-MAC authentication round with `mx-2` so both
+    /// `eph_a` and `eph_b` authenticate `kind || sealed_eph_a || sealed_eph_b || ciphertext`.
+    pub async fn commit_blind_data_macs(
+        &mut self,
+        ciphertext: &[u8],
+    ) -> Result<SplitMxBlindMacs, String> {
+        self.peer.commit_blind_data_macs(ciphertext).await
+    }
+
     pub async fn read_blind_data_to_eod(&mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
         let mut combined = Vec::new();
         loop {
@@ -839,8 +889,7 @@ mod tests {
 
         // 2. Generate MX enclave TLS certificate (ECDSA P-384)
         let mat = load_or_generate_enclave_tls("mx.elektrine.com", None, None, None).unwrap();
-        let signing_key =
-            rustls::crypto::ring::sign::any_supported_type(&mat.priv_key).unwrap();
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&mat.priv_key).unwrap();
         let cert_key = Arc::new(CertifiedKey::new(mat.certs, signing_key));
 
         // 3. Generate recipient's Hybrid PQ V4 (X25519 + ML-KEM-768) mailbox keypair
@@ -863,8 +912,7 @@ mod tests {
                 &hmac_key,
             )
             .await
-            .expect("2PC-TLS 1.3 handshake must succeed with real rustls client")
-            else {
+            .expect("2PC-TLS 1.3 handshake must succeed with real rustls client") else {
                 panic!("expected 2PC-TLS 1.3 acceptance, not fallback");
             };
 
@@ -891,6 +939,7 @@ mod tests {
                 .unwrap();
 
             let double_masked = tls.read_blind_data_to_eod(1024 * 1024).await.unwrap();
+            let macs = tls.commit_blind_data_macs(&double_masked).await.unwrap();
             tls.write_server_app(b"250 2.0.0 Ok: 2PC split-MX sealed\r\n")
                 .await
                 .unwrap();
@@ -906,7 +955,7 @@ mod tests {
             );
 
             tls.close().await;
-            (sealed_a, sealed_b, double_masked)
+            (sealed_a, sealed_b, double_masked, macs)
         });
 
         // 5. Connect a REAL third-party rustls TLS 1.3 client!
@@ -945,18 +994,20 @@ mod tests {
         let n = cli_tls.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"250 2.0.0 Ok: 2PC split-MX sealed\r\n");
 
-        let (sealed_a, sealed_b, double_masked) = mx1_task.await.unwrap();
+        let (sealed_a, sealed_b, double_masked, macs) = mx1_task.await.unwrap();
         srv_handle.abort();
 
         // 6. Verify double_masked does NOT equal plaintext (blinded by BOTH mx-1 and mx-2!)
         assert_ne!(double_masked.as_slice(), expected_email.as_slice());
 
-        // 7. Recipient unseals eph_a and eph_b with their private PQ vault key and recovers exact email!
+        // 7. Recipient unseals eph_a and eph_b with their private PQ vault key, verifies
+        //    both mac_a and mac_b, and recovers the exact email!
         let unseal = |env: &JsonValue, kind: &str| -> [u8; 32] {
             let blob = data_encoding::BASE64
                 .decode(env["blob"].as_str().unwrap().as_bytes())
                 .unwrap();
-            let plain = unseal_mailbox_hybrid_v4(recipient_kp.secret_bundle(), &blob, kind).unwrap();
+            let plain =
+                unseal_mailbox_hybrid_v4(recipient_kp.secret_bundle(), &blob, kind).unwrap();
             let parsed: JsonValue = serde_json::from_slice(&plain).unwrap();
             data_encoding::BASE64
                 .decode(parsed["eph_b64"].as_str().unwrap().as_bytes())
@@ -967,6 +1018,54 @@ mod tests {
 
         let eph_a = unseal(&sealed_a, "split_mx_eph_a");
         let eph_b = unseal(&sealed_b, "split_mx_eph_b");
+        let digest_a = crate::split_mx::canonical_sealed_eph_digest(&sealed_a).unwrap();
+        let digest_b = crate::split_mx::canonical_sealed_eph_digest(&sealed_b).unwrap();
+        assert_eq!(
+            macs.mac_a_message,
+            crate::split_mx::compute_split_mx_mac(
+                &eph_a,
+                b"mx1",
+                "message",
+                &digest_a,
+                &digest_b,
+                &double_masked
+            )
+        );
+        assert_eq!(
+            macs.mac_b_message,
+            crate::split_mx::compute_split_mx_mac(
+                &eph_b,
+                b"mx2",
+                "message",
+                &digest_a,
+                &digest_b,
+                &double_masked
+            )
+        );
+        assert_eq!(
+            macs.mac_a_preview,
+            crate::split_mx::compute_split_mx_mac(
+                &eph_a,
+                b"mx1",
+                "preview",
+                &digest_a,
+                &digest_b,
+                &double_masked
+            )
+        );
+        assert_eq!(
+            macs.mac_b_preview,
+            crate::split_mx::compute_split_mx_mac(
+                &eph_b,
+                b"mx2",
+                "preview",
+                &digest_a,
+                &digest_b,
+                &double_masked
+            )
+        );
+        assert_ne!(macs.mac_a_message, macs.mac_a_preview);
+        assert_ne!(macs.mac_b_message, macs.mac_b_preview);
         let mask_a = derive_recipient_mask_stream_at(&eph_a, b"mx1", 0, double_masked.len());
         let mask_b = derive_recipient_mask_stream_at(&eph_b, b"mx2", 0, double_masked.len());
         let recovered: Vec<u8> = (0..double_masked.len())
@@ -983,10 +1082,10 @@ mod tests {
         let hmac_key = b"split-mx-threshold-certverify-key-32b".to_vec();
         let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_addr = peer_listener.local_addr().unwrap().to_string();
-        let peer_srv = Arc::new(SplitMxPeerServer::new_with_threshold_tls(
-            hmac_key.clone(),
-            Some(mx2_id),
-        ));
+        let peer_srv = Arc::new(
+            SplitMxPeerServer::new_with_threshold_tls(hmac_key.clone(), Some(mx2_id))
+                .with_require_kt(false),
+        );
         let srv_handle = tokio::spawn(async move {
             let _ = peer_srv.serve(peer_listener).await;
         });
@@ -1015,8 +1114,7 @@ mod tests {
                 &hmac_key,
             )
             .await
-            .expect("2-of-2 threshold CertVerify handshake must succeed")
-            else {
+            .expect("2-of-2 threshold CertVerify handshake must succeed") else {
                 panic!("expected 2PC-TLS 1.3 acceptance");
             };
 
@@ -1081,7 +1179,8 @@ mod tests {
             let blob = data_encoding::BASE64
                 .decode(env["blob"].as_str().unwrap().as_bytes())
                 .unwrap();
-            let plain = unseal_mailbox_hybrid_v4(recipient_kp.secret_bundle(), &blob, kind).unwrap();
+            let plain =
+                unseal_mailbox_hybrid_v4(recipient_kp.secret_bundle(), &blob, kind).unwrap();
             let parsed: JsonValue = serde_json::from_slice(&plain).unwrap();
             data_encoding::BASE64
                 .decode(parsed["eph_b64"].as_str().unwrap().as_bytes())
@@ -1101,7 +1200,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_rustls_tls13_client_verifies_2of2_threshold_ecdsa_p256_certverify_with_zero_full_tls_key()
-    {
+     {
         use crate::enclave_tls::{
             assemble_x509_v3_der, build_p256_spki_der, build_x509_v3_tbs_der,
             ecdsa_sha256_sig_alg_der,
@@ -1114,16 +1213,22 @@ mod tests {
         P256ThresholdKeyShare::verify_dkg_pok(&qa, &ra, &za).unwrap();
         P256ThresholdKeyShare::verify_dkg_pok(&qb, &rb, &zb).unwrap();
 
-        let key_a =
-            Arc::new(P256ThresholdKeyShare::from_share_and_peer_pubkey(PartyId::A, &da, &qb).unwrap());
-        let key_b =
-            Arc::new(P256ThresholdKeyShare::from_share_and_peer_pubkey(PartyId::B, &db, &qa).unwrap());
+        let key_a = Arc::new(
+            P256ThresholdKeyShare::from_share_and_peer_pubkey(PartyId::A, &da, &qb).unwrap(),
+        );
+        let key_b = Arc::new(
+            P256ThresholdKeyShare::from_share_and_peer_pubkey(PartyId::B, &db, &qa).unwrap(),
+        );
 
         let spki = build_p256_spki_der(key_a.group_pubkey()).unwrap();
         let sig_alg = ecdsa_sha256_sig_alg_der();
         let tbs = build_x509_v3_tbs_der("mx.elektrine.com", &spki, &sig_alg).unwrap();
         // Self-signed test cert uses placeholder DER sig (AcceptTestCert verifies TLS 1.3 CertVerify strictly against leaf SPKI)
-        let cert_der = assemble_x509_v3_der(&tbs, &sig_alg, &[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]);
+        let cert_der = assemble_x509_v3_der(
+            &tbs,
+            &sig_alg,
+            &[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+        );
 
         run_threshold_rustls_e2e_test(
             SplitMxThresholdTlsIdentity::P256(key_a),
@@ -1135,7 +1240,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_rustls_tls13_client_verifies_2of2_frost_ed25519_certverify_with_zero_full_tls_key()
-    {
+     {
         use crate::enclave_tls::{
             assemble_x509_v3_der, build_ed25519_spki_der, build_x509_v3_tbs_der,
             ed25519_sig_alg_der,
@@ -1183,7 +1288,7 @@ mod tests {
 
     #[tokio::test]
     async fn malicious_mx1_cannot_bypass_mx2_unilateral_data_ratchet_or_decrypt_headers_in_envelope()
-    {
+     {
         let hmac_key = b"split-mx-adversarial-ratchet-key-32b".to_vec();
         let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_addr = peer_listener.local_addr().unwrap().to_string();
@@ -1213,8 +1318,7 @@ mod tests {
                 &hmac_c,
             )
             .await
-            .unwrap()
-            else {
+            .unwrap() else {
                 panic!("expected 2PC-TLS 1.3");
             };
             tls.write_server_app(b"220 mx\r\n").await.unwrap();
@@ -1237,8 +1341,7 @@ mod tests {
                 &hmac_key,
             )
             .await
-            .unwrap()
-            else {
+            .unwrap() else {
                 panic!("expected 2PC-TLS 1.3");
             };
             tls2.write_server_app(b"220 mx\r\n").await.unwrap();
@@ -1292,6 +1395,257 @@ mod tests {
         c2.flush().await.unwrap();
 
         mx1_case1.await.unwrap();
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mx2_verifies_recipient_kt_proof_on_enter_blind_data_and_strips_tls13_zero_padding() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let kt_signing = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let kt_verifying = kt_signing.verifying_key();
+
+        let recipient_kp = IndependentEpochKeypair::generate(KeyEpoch::new(5).unwrap()).unwrap();
+        let recipient_xpub = recipient_kp.public_bundle().x25519_pk;
+        let recipient_ek = recipient_kp.public_bundle().mlkem768_ek;
+
+        let attacker_kp = IndependentEpochKeypair::generate(KeyEpoch::new(5).unwrap()).unwrap();
+        let attacker_xpub = attacker_kp.public_bundle().x25519_pk;
+        let attacker_ek = attacker_kp.public_bundle().mlkem768_ek;
+
+        let mut combined_pk = Vec::with_capacity(32 + 1184);
+        combined_pk.extend_from_slice(&recipient_xpub);
+        combined_pk.extend_from_slice(&recipient_ek);
+        let fp: [u8; 32] = Sha256::digest(&combined_pk).into();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let addr_hash: [u8; 32] = Sha256::digest(b"elektrine-kt:bob@elektrine.com").into();
+        let mut leaf = Vec::new();
+        leaf.push(2u8);
+        leaf.extend_from_slice(&addr_hash);
+        leaf.push(3u8);
+        leaf.push(5u8);
+        leaf.push(fp.len() as u8);
+        leaf.extend_from_slice(&fp);
+        leaf.extend_from_slice(&now_ms.to_be_bytes());
+        let mut leaf_hasher = Sha256::new();
+        leaf_hasher.update([0x00u8]);
+        leaf_hasher.update(&leaf);
+        let root: [u8; 32] = leaf_hasher.finalize().into();
+
+        let mut sth_msg = Vec::new();
+        sth_msg.extend_from_slice(b"elektrine-kt-head-v1");
+        sth_msg.extend_from_slice(&1u64.to_be_bytes());
+        sth_msg.extend_from_slice(&root);
+        sth_msg.extend_from_slice(&now_ms.to_be_bytes());
+        let sig = kt_signing.sign(&sth_msg);
+
+        let valid_kt_proof = serde_json::json!({
+            "epoch": 5,
+            "head": {
+                "size": 1,
+                "timestamp": now_ms,
+                "root": data_encoding::BASE64.encode(&root),
+                "signature": data_encoding::BASE64.encode(&sig.to_bytes()),
+            },
+            "proof": {
+                "epoch": 5,
+                "leaf": data_encoding::BASE64.encode(&leaf),
+                "position": 0,
+                "path": [],
+            }
+        });
+
+        let hmac_key = b"split-mx-kt-and-padding-test-key-32b".to_vec();
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        let peer_srv =
+            Arc::new(SplitMxPeerServer::new(hmac_key.clone()).with_kt_verifying_key(kt_verifying));
+        let srv_handle = tokio::spawn(async move {
+            let _ = peer_srv.serve(peer_listener).await;
+        });
+
+        let mat = load_or_generate_enclave_tls("mx.elektrine.com", None, None, None).unwrap();
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&mat.priv_key).unwrap();
+        let cert_key = Arc::new(CertifiedKey::new(mat.certs, signing_key));
+
+        let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_addr = smtp_listener.local_addr().unwrap();
+
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.cipher_suites = vec![rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256];
+        let cli_cfg = Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptTestCert))
+                .with_no_client_auth(),
+        );
+        let connector = TlsConnector::from(cli_cfg);
+
+        // Case 1: Compromised mx-1 tries to substitute attacker's PQ key with bob's KT proof -> REJECTED!
+        let peer_addr_1 = peer_addr.clone();
+        let hmac_1 = hmac_key.clone();
+        let ck_1 = Arc::clone(&cert_key);
+        let kt_1 = valid_kt_proof.clone();
+        let mx1_forged = tokio::spawn(async move {
+            let (tcp, _) = smtp_listener.accept().await.unwrap();
+            let SplitTlsAcceptOutcome::Accepted(mut tls) = accept_split_mx_tls13(
+                tcp,
+                SplitMxServerIdentity::Local(ck_1),
+                &peer_addr_1,
+                &hmac_1,
+            )
+            .await
+            .unwrap() else {
+                panic!("expected 2PC-TLS 1.3");
+            };
+            tls.write_server_app(b"220 mx\r\n").await.unwrap();
+            assert_eq!(
+                tls.read_envelope_app().await.unwrap().unwrap(),
+                b"MAIL FROM:<alice@gmail.com>\r\n"
+            );
+            assert_eq!(
+                tls.read_envelope_app().await.unwrap().unwrap(),
+                b"RCPT TO:<bob@elektrine.com>\r\n"
+            );
+            assert_eq!(tls.read_envelope_app().await.unwrap().unwrap(), b"DATA\r\n");
+            let forged_res = tls
+                .enter_blind_data_with_kt(5, &attacker_xpub, &attacker_ek, Some(&kt_1))
+                .await;
+            assert!(
+                forged_res.is_err(),
+                "mx-2 must reject attacker-substituted PQ key when KT key is configured"
+            );
+        });
+
+        let mut c1 = connector
+            .connect(
+                ServerName::try_from("mx.elektrine.com").unwrap(),
+                TcpStream::connect(smtp_addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let _ = c1.read(&mut buf).await.unwrap();
+        c1.write_all(b"MAIL FROM:<alice@gmail.com>\r\n")
+            .await
+            .unwrap();
+        c1.flush().await.unwrap();
+        c1.write_all(b"RCPT TO:<bob@elektrine.com>\r\n")
+            .await
+            .unwrap();
+        c1.flush().await.unwrap();
+        c1.write_all(b"DATA\r\n").await.unwrap();
+        c1.flush().await.unwrap();
+        mx1_forged.await.unwrap();
+
+        // Case 2: Valid KT proof succeeds AND decrypt_blind_data_record strips RFC 8446 trailing 0x00 padding!
+        let peer_addr_2 = peer_addr.clone();
+        let hmac_2 = hmac_key.clone();
+        let ck_2 = Arc::clone(&cert_key);
+        let kt_2 = valid_kt_proof.clone();
+        let smtp_listener_2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_addr_2 = smtp_listener_2.local_addr().unwrap();
+        let expected_body = b"Subject: Padded\r\n\r\nHello with RFC 8446 padding!\r\n.\r\n";
+
+        let mx1_valid = tokio::spawn(async move {
+            let (tcp, _) = smtp_listener_2.accept().await.unwrap();
+            let SplitTlsAcceptOutcome::Accepted(mut tls) = accept_split_mx_tls13(
+                tcp,
+                SplitMxServerIdentity::Local(ck_2),
+                &peer_addr_2,
+                &hmac_2,
+            )
+            .await
+            .unwrap() else {
+                panic!("expected 2PC-TLS 1.3");
+            };
+            tls.write_server_app(b"220 mx\r\n").await.unwrap();
+            assert_eq!(
+                tls.read_envelope_app().await.unwrap().unwrap(),
+                b"MAIL FROM:<alice@gmail.com>\r\n"
+            );
+            assert_eq!(
+                tls.read_envelope_app().await.unwrap().unwrap(),
+                b"RCPT TO:<bob@elektrine.com>\r\n"
+            );
+            assert_eq!(tls.read_envelope_app().await.unwrap().unwrap(), b"DATA\r\n");
+            let (sealed_a, sealed_b) = tls
+                .enter_blind_data_with_kt(5, &recipient_xpub, &recipient_ek, Some(&kt_2))
+                .await
+                .expect("valid KT proof for bob@elektrine.com must pass mx-2 verification");
+            tls.write_server_app(b"354 Go\r\n").await.unwrap();
+            let double_masked = tls.read_blind_data_to_eod(1024 * 1024).await.unwrap();
+            let macs = tls.commit_blind_data_macs(&double_masked).await.unwrap();
+            tls.write_server_app(b"250 Ok\r\n").await.unwrap();
+            tls.close().await;
+            (sealed_a, sealed_b, double_masked, macs)
+        });
+
+        let mut c2 = connector
+            .connect(
+                ServerName::try_from("mx.elektrine.com").unwrap(),
+                TcpStream::connect(smtp_addr_2).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = c2.read(&mut buf).await.unwrap();
+        c2.write_all(b"MAIL FROM:<alice@gmail.com>\r\n")
+            .await
+            .unwrap();
+        c2.flush().await.unwrap();
+        c2.write_all(b"RCPT TO:<bob@elektrine.com>\r\n")
+            .await
+            .unwrap();
+        c2.flush().await.unwrap();
+        c2.write_all(b"DATA\r\n").await.unwrap();
+        c2.flush().await.unwrap();
+        let _ = c2.read(&mut buf).await.unwrap();
+        c2.write_all(expected_body).await.unwrap();
+        c2.flush().await.unwrap();
+        let n = c2.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"250 Ok\r\n");
+
+        let (sealed_a, sealed_b, double_masked, macs) = mx1_valid.await.unwrap();
+        let unseal = |env: &JsonValue, kind: &str| -> [u8; 32] {
+            let blob = data_encoding::BASE64
+                .decode(env["blob"].as_str().unwrap().as_bytes())
+                .unwrap();
+            let plain =
+                unseal_mailbox_hybrid_v4(recipient_kp.secret_bundle(), &blob, kind).unwrap();
+            let parsed: JsonValue = serde_json::from_slice(&plain).unwrap();
+            data_encoding::BASE64
+                .decode(parsed["eph_b64"].as_str().unwrap().as_bytes())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let eph_a = unseal(&sealed_a, "split_mx_eph_a");
+        let eph_b = unseal(&sealed_b, "split_mx_eph_b");
+        let digest_a = crate::split_mx::canonical_sealed_eph_digest(&sealed_a).unwrap();
+        let digest_b = crate::split_mx::canonical_sealed_eph_digest(&sealed_b).unwrap();
+        assert_eq!(
+            macs.mac_b_message,
+            crate::split_mx::compute_split_mx_mac(
+                &eph_b,
+                b"mx2",
+                "message",
+                &digest_a,
+                &digest_b,
+                &double_masked
+            )
+        );
+        let mask_a = derive_recipient_mask_stream_at(&eph_a, b"mx1", 0, double_masked.len());
+        let mask_b = derive_recipient_mask_stream_at(&eph_b, b"mx2", 0, double_masked.len());
+        let recovered: Vec<u8> = (0..double_masked.len())
+            .map(|i| double_masked[i] ^ mask_a[i] ^ mask_b[i])
+            .collect();
+        assert_eq!(recovered.as_slice(), expected_body.as_slice());
+
         srv_handle.abort();
     }
 }

@@ -96,6 +96,10 @@ pub struct OriginEntry {
     /// Optional per-origin secret for Authenticated Origin Pulls (`X-Elektrine-Origin-Auth`).
     #[serde(default)]
     pub origin_auth_secret: Option<String>,
+    /// Optional per-edge key for Fission Split-Edge auth (`X-Elektrine-Split-Edge-Auth`),
+    /// either an arbitrary per-edge secret or an `"edgek2:<64-hex>"` HKDF-derived 32-byte key.
+    #[serde(default)]
+    pub split_edge_auth_key: Option<String>,
     /// Optional 64-hex SHA-256 leaf SPKI pin verified during edge -> origin TLS handshakes.
     #[serde(default)]
     pub origin_tls_spki_sha256: Option<String>,
@@ -134,6 +138,7 @@ impl Default for OriginEntry {
             origin_tls_verify: true,
             send_edge_source_token: false,
             origin_auth_secret: None,
+            split_edge_auth_key: None,
             origin_tls_spki_sha256: None,
             backup_origin_urls: Vec::new(),
             cache_epoch: 0,
@@ -155,6 +160,14 @@ fn default_mode() -> String {
 
 fn default_stale_if_error_secs() -> u64 {
     DEFAULT_STALE_IF_ERROR_SECS
+}
+
+fn sanitize_auth_secret(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| {
+            s.len() >= 16 && s.len() <= 256 && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        })
+        .map(str::to_string)
 }
 
 fn sanitize_atomine_exempt_list(raw: &[String]) -> Vec<String> {
@@ -241,9 +254,14 @@ impl OriginTable {
                 || lower_host.ends_with(".elektrine.com")
                 || lower_host.ends_with(".elektrine.net")
                 || lower_host.ends_with(".elektrine.org");
+            sanitized.origin_auth_secret =
+                sanitize_auth_secret(sanitized.origin_auth_secret.as_deref());
+            sanitized.split_edge_auth_key =
+                sanitize_auth_secret(sanitized.split_edge_auth_key.as_deref());
             if is_platform {
                 // Platform privacy, TLS, and routing invariants cannot be downgraded or
-                // redirected dynamically by a signed ConfigBundle.
+                // redirected dynamically by a signed ConfigBundle. Retain origin_auth_secret
+                // and split_edge_auth_key so platform origins authenticate split requests.
                 sanitized.origin_type = "platform".to_string();
                 sanitized.origin_scheme = Some("https".to_string());
                 sanitized.origin_host = None;
@@ -251,20 +269,9 @@ impl OriginTable {
                 sanitized.origin_host_header = None;
                 sanitized.strip_client_ip = true;
                 sanitized.origin_tls_verify = true;
-                sanitized.origin_auth_secret = None;
                 sanitized.origin_tls_spki_sha256 = None;
                 sanitized.backup_origin_urls.clear();
             } else {
-                sanitized.origin_auth_secret = sanitized
-                    .origin_auth_secret
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| {
-                        s.len() >= 16
-                            && s.len() <= 256
-                            && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
-                    })
-                    .map(str::to_string);
                 sanitized.origin_tls_spki_sha256 = sanitized
                     .origin_tls_spki_sha256
                     .as_deref()
@@ -1253,5 +1260,61 @@ mod tests {
 
         assert!(write_platform_acme_caddy_snippet(&tmp, "evil.example").is_err());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn platform_origins_retain_auth_secrets_while_enforcing_routing_invariants() {
+        let edge_key = format!("edgek2:{}", "ab".repeat(32));
+        let bundle = ConfigBundle {
+            site_id: 3,
+            exp: "2099-01-01T00:00:00Z".to_string(),
+            etag: "sha256-plat".to_string(),
+            edge_ips: EdgeIps::default(),
+            atomine_secret_hex: None,
+            privacy_pass_keys: Vec::new(),
+            attested_rln_keys: Vec::new(),
+            wasm_integrity_json: None,
+            ohttp_relays: Vec::new(),
+            rules: Vec::new(),
+            origins: vec![
+                OriginEntry {
+                    host: "elektrine.com".to_string(),
+                    origin_type: "platform".to_string(),
+                    origin_scheme: Some("http".to_string()),
+                    origin_host: Some("203.0.113.1".to_string()),
+                    origin_port: Some(80),
+                    strip_client_ip: false,
+                    origin_tls_verify: false,
+                    origin_auth_secret: Some("  platform-origin-auth-secret-1234  ".to_string()),
+                    split_edge_auth_key: Some(edge_key.clone()),
+                    ..OriginEntry::default()
+                },
+                OriginEntry {
+                    host: "short.elektrine.com".to_string(),
+                    origin_type: "platform".to_string(),
+                    origin_auth_secret: Some("too-short".to_string()),
+                    split_edge_auth_key: Some("bad\nsecret-value-123456".to_string()),
+                    ..OriginEntry::default()
+                },
+            ],
+        };
+
+        let table = OriginTable::from_bundle(&bundle);
+        let plat = table.lookup("elektrine.com").expect("platform origin");
+        assert_eq!(plat.origin_type, "platform");
+        assert_eq!(plat.origin_scheme.as_deref(), Some("https"));
+        assert_eq!(plat.origin_host, None);
+        assert_eq!(plat.origin_port, None);
+        assert!(plat.strip_client_ip);
+        assert!(plat.origin_tls_verify);
+        assert_eq!(
+            plat.origin_auth_secret.as_deref(),
+            Some("platform-origin-auth-secret-1234")
+        );
+        assert_eq!(plat.split_edge_auth_key.as_deref(), Some(edge_key.as_str()));
+
+        let bad = table.lookup("short.elektrine.com").expect("short origin");
+        assert_eq!(bad.origin_auth_secret, None);
+        assert_eq!(bad.split_edge_auth_key, None);
     }
 }

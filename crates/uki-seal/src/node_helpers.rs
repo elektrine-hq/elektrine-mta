@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+#[cfg(test)]
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -100,7 +101,9 @@ pub fn generate_uuid_v4() -> Result<String, String> {
 }
 
 /// Returns `true` iff at least one managed Elektrine daemon is present in
-/// `proc_root` and every found managed daemon has `VmLck > 0 kB`.
+/// `proc_root` and every found managed daemon explicitly reports `VmLck > 0 kB`.
+/// Fails closed (`false`) if `proc_root` is unreadable, no managed daemon is
+/// found, or any managed daemon has missing/zero `VmLck`.
 pub fn detect_managed_daemons_mlockall(proc_root: &Path) -> bool {
     let Ok(entries) = fs::read_dir(proc_root) else {
         return false;
@@ -119,7 +122,7 @@ pub fn detect_managed_daemons_mlockall(proc_root: &Path) -> bool {
             continue;
         };
         let mut proc_name = "";
-        let mut vmlck_kb: u64 = 0;
+        let mut vmlck_kb: Option<u64> = None;
         for line in content.lines() {
             if let Some(rest) = line.strip_prefix("Name:") {
                 proc_name = rest.trim();
@@ -127,12 +130,12 @@ pub fn detect_managed_daemons_mlockall(proc_root: &Path) -> bool {
                 && let Some(num) = rest.split_whitespace().next()
                 && let Ok(val) = num.parse::<u64>()
             {
-                vmlck_kb = val;
+                vmlck_kb = Some(val);
             }
         }
         if is_managed_daemon(proc_name) {
             found += 1;
-            if vmlck_kb == 0 {
+            if !matches!(vmlck_kb, Some(val) if val > 0) {
                 all_locked = false;
             }
         }
@@ -153,42 +156,42 @@ fn limits_core_is_zero(limits_path: &Path) -> Option<bool> {
     None
 }
 
-/// Returns `"true"`, `"false"`, or `"unknown"`.
+/// Returns `"true"` iff at least one managed Elektrine daemon is present in
+/// `proc_root` and every found managed daemon explicitly reports `Max core file size 0 0`.
+/// Never fabricates `"true"` from `/proc/self/limits` when no managed daemons are found
+/// or when `proc_root` is unreadable; fails closed (`"false"`).
 pub fn detect_rlimit_core_zero(proc_root: &Path) -> &'static str {
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return "false";
+    };
     let mut found = 0usize;
     let mut all_zero = true;
-    if let Ok(entries) = fs::read_dir(proc_root) {
-        for entry in entries.flatten() {
-            let name_os = entry.file_name();
-            let Some(name_str) = name_os.to_str() else {
-                continue;
-            };
-            if !name_str.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(content) = fs::read_to_string(entry.path().join("status")) else {
-                continue;
-            };
-            let proc_name = content
-                .lines()
-                .find_map(|l| l.strip_prefix("Name:").map(str::trim))
-                .unwrap_or("");
-            if is_managed_daemon(proc_name) {
-                found += 1;
-                if limits_core_is_zero(&entry.path().join("limits")) != Some(true) {
-                    all_zero = false;
-                }
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name_str) = name_os.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        let proc_name = content
+            .lines()
+            .find_map(|l| l.strip_prefix("Name:").map(str::trim))
+            .unwrap_or("");
+        if is_managed_daemon(proc_name) {
+            found += 1;
+            if limits_core_is_zero(&entry.path().join("limits")) != Some(true) {
+                all_zero = false;
             }
         }
     }
-    if found > 0 {
-        if all_zero { "true" } else { "false" }
+    if found > 0 && all_zero {
+        "true"
     } else {
-        match limits_core_is_zero(&proc_root.join("self").join("limits")) {
-            Some(true) => "true",
-            Some(false) => "false",
-            None => "unknown",
-        }
+        "false"
     }
 }
 
@@ -197,7 +200,10 @@ fn env_var(key: &str) -> String {
 }
 
 fn to_bool(val: &str) -> bool {
-    matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "1" | "on")
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "on"
+    )
 }
 
 fn is_valid_hex64(s: &str) -> bool {
@@ -208,47 +214,62 @@ fn is_valid_onion(s: &str) -> bool {
     let Some(stem) = s.strip_suffix(".onion") else {
         return false;
     };
-    stem.len() == 56
-        && stem
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+    stem.len() == 56 && stem.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
 }
 
-fn collect_runtime_invariants_from_env() -> Option<RuntimeInvariants> {
-    let on_sealed_uki = Path::new("/etc/elektrine-uki-native").exists();
-    let mounts_path = if on_sealed_uki {
-        "/proc/mounts".to_string()
-    } else {
-        let v = env_var("NODE_ATT_PROC_MOUNTS_FILE");
-        if v.is_empty() { "/proc/mounts".to_string() } else { v }
-    };
-    let meminfo_path = if on_sealed_uki {
-        "/proc/meminfo".to_string()
-    } else {
-        let v = env_var("NODE_ATT_PROC_MEMINFO_FILE");
-        if v.is_empty() { "/proc/meminfo".to_string() } else { v }
-    };
-    let proc_net_dir = if on_sealed_uki {
-        "/proc/net".to_string()
-    } else {
-        let v = env_var("NODE_ATT_PROC_NET_DIR");
-        if v.is_empty() { "/proc/net".to_string() } else { v }
-    };
-    let shell_root = if on_sealed_uki {
-        String::new()
-    } else {
-        env_var("NODE_ATT_SHELL_ROOT")
-    };
+fn resolve_runtime_invariant_paths() -> (String, String, String, String) {
+    #[cfg(test)]
+    {
+        let mounts_path = {
+            let v = env_var("NODE_ATT_PROC_MOUNTS_FILE");
+            if v.is_empty() {
+                "/proc/mounts".to_string()
+            } else {
+                v
+            }
+        };
+        let meminfo_path = {
+            let v = env_var("NODE_ATT_PROC_MEMINFO_FILE");
+            if v.is_empty() {
+                "/proc/meminfo".to_string()
+            } else {
+                v
+            }
+        };
+        let proc_net_dir = {
+            let v = env_var("NODE_ATT_PROC_NET_DIR");
+            if v.is_empty() {
+                "/proc/net".to_string()
+            } else {
+                v
+            }
+        };
+        let shell_root = env_var("NODE_ATT_SHELL_ROOT");
+        (mounts_path, meminfo_path, proc_net_dir, shell_root)
+    }
+    #[cfg(not(test))]
+    {
+        (
+            "/proc/mounts".to_string(),
+            "/proc/meminfo".to_string(),
+            "/proc/net".to_string(),
+            String::new(),
+        )
+    }
+}
 
-    let proc_mounts = fs::read_to_string(&mounts_path).ok()?;
-    let proc_meminfo = fs::read_to_string(&meminfo_path).unwrap_or_else(|_| {
-        let swap_kb = env_var("NODE_ATT_SWAP_BYTES")
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(0)
-            / 1024;
-        format!("SwapTotal: {swap_kb} kB\n")
-    });
+fn collect_runtime_invariants_from_paths(
+    mounts_path: &str,
+    meminfo_path: &str,
+    proc_net_dir: &str,
+    shell_root: &str,
+) -> Option<RuntimeInvariants> {
+    let proc_mounts = fs::read_to_string(mounts_path).ok()?;
+    // Fail closed if /proc/meminfo cannot be read or lacks SwapTotal (never fabricate 0 swap).
+    let proc_meminfo = match fs::read_to_string(meminfo_path) {
+        Ok(content) if content.contains("SwapTotal:") => content,
+        _ => format!("SwapTotal: {} kB\n", u64::MAX),
+    };
 
     let mut present_shells: Vec<&'static str> = Vec::new();
     for &sp in FORBIDDEN_SHELL_PATHS {
@@ -263,17 +284,25 @@ fn collect_runtime_invariants_from_env() -> Option<RuntimeInvariants> {
     }
 
     let mut net_tables: Vec<String> = Vec::new();
-    for name in ["tcp", "tcp6", "udp", "udp6"] {
-        let p = Path::new(&proc_net_dir).join(name);
-        if let Ok(text) = fs::read_to_string(&p) {
-            net_tables.push(text);
+    let mut required_net_failed = false;
+    for (name, required) in [
+        ("tcp", true),
+        ("tcp6", false),
+        ("udp", true),
+        ("udp6", false),
+    ] {
+        let p = Path::new(proc_net_dir).join(name);
+        match fs::read_to_string(&p) {
+            Ok(text) => net_tables.push(text),
+            Err(err) if !required && err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                required_net_failed = true;
+            }
         }
     }
-    // Fail closed if /proc/net/* tables cannot be read (matches elektrine-core & bash fallback).
-    if net_tables.is_empty() {
-        net_tables.push(
-            "   0: 00000000:0000 00000000:0202 01 0:0 0:0 0 0 0 0 1\n".to_string(),
-        );
+    // Fail closed if required /proc/net/* tables cannot be read (matches elektrine-core).
+    if required_net_failed || net_tables.is_empty() {
+        net_tables.push("   0: 00000000:0000 00000000:0202 01 0:0 0:0 0 0 0 0 1\n".to_string());
     }
     let net_refs: Vec<&str> = net_tables.iter().map(String::as_str).collect();
 
@@ -283,6 +312,11 @@ fn collect_runtime_invariants_from_env() -> Option<RuntimeInvariants> {
         &present_shells,
         &net_refs,
     ))
+}
+
+fn collect_runtime_invariants_from_env() -> Option<RuntimeInvariants> {
+    let (mounts_path, meminfo_path, proc_net_dir, shell_root) = resolve_runtime_invariant_paths();
+    collect_runtime_invariants_from_paths(&mounts_path, &meminfo_path, &proc_net_dir, &shell_root)
 }
 
 fn canonical_json_scalar(val: &Value) -> String {
@@ -299,7 +333,9 @@ fn canonical_json_scalar(val: &Value) -> String {
 pub fn build_attestation_json_from_env() -> Result<String, String> {
     let version = env_var("NODE_ATT_VERSION");
     let hostname = env_var("NODE_ATT_HOSTNAME");
-    let role_mask_digest = env_var("NODE_ATT_ROLE_MASK_DIGEST").trim().to_ascii_lowercase();
+    let role_mask_digest = env_var("NODE_ATT_ROLE_MASK_DIGEST")
+        .trim()
+        .to_ascii_lowercase();
     let boot_id = env_var("NODE_ATT_BOOT_ID");
     let key_pem_path = env_var("NODE_ATT_KEY_PEM");
     if version.is_empty() || hostname.is_empty() || key_pem_path.is_empty() {
@@ -357,18 +393,17 @@ pub fn build_attestation_json_from_env() -> Result<String, String> {
         }
     }
 
-    let on_sealed_uki = Path::new("/etc/elektrine-uki-native").exists();
-    let mut sev_report = if on_sealed_uki {
-        String::new()
-    } else {
-        env_var("NODE_ATT_SEV_REPORT_B64").trim().to_string()
-    };
+    #[cfg(test)]
+    let mut sev_report = env_var("NODE_ATT_SEV_REPORT_B64").trim().to_string();
+    #[cfg(not(test))]
+    let mut sev_report = String::new();
+
     if sev_report.is_empty() {
-        let sev_dev_env = if on_sealed_uki {
-            String::new()
-        } else {
-            env_var("NODE_ATT_SEV_GUEST_DEV")
-        };
+        #[cfg(test)]
+        let sev_dev_env = env_var("NODE_ATT_SEV_GUEST_DEV");
+        #[cfg(not(test))]
+        let sev_dev_env = String::new();
+
         let sev_dev = if sev_dev_env.is_empty() {
             "/dev/sev-guest"
         } else {
@@ -384,19 +419,48 @@ pub fn build_attestation_json_from_env() -> Result<String, String> {
     let mut measurements: BTreeMap<String, Value> = BTreeMap::new();
     measurements.insert("hostname".into(), Value::String(hostname));
     measurements.insert("role_mask_digest".into(), Value::String(role_mask_digest));
-    measurements.insert("ram_only".into(), Value::Bool(to_bool(&env_var("NODE_ATT_RAM_ONLY"))));
+    measurements.insert(
+        "ram_only".into(),
+        Value::Bool(to_bool(&env_var("NODE_ATT_RAM_ONLY"))),
+    );
     measurements.insert(
         "readonly_root".into(),
         Value::Bool(to_bool(&env_var("NODE_ATT_READONLY_ROOT"))),
     );
-    measurements.insert(
-        "mlockall_active".into(),
-        Value::Bool(to_bool(&env_var("NODE_ATT_MLOCKALL_ACTIVE"))),
-    );
-    measurements.insert(
-        "rlimit_core_zero".into(),
-        Value::Bool(to_bool(&env_var("NODE_ATT_RLIMIT_CORE_ZERO"))),
-    );
+    let mlockall_active = {
+        let env_flag = to_bool(&env_var("NODE_ATT_MLOCKALL_ACTIVE"));
+        #[cfg(all(not(test), target_os = "linux"))]
+        {
+            env_flag && detect_managed_daemons_mlockall(Path::new("/proc"))
+        }
+        #[cfg(all(not(test), not(target_os = "linux")))]
+        {
+            let _ = env_flag;
+            false
+        }
+        #[cfg(test)]
+        {
+            env_flag
+        }
+    };
+    let rlimit_core_zero = {
+        let env_flag = to_bool(&env_var("NODE_ATT_RLIMIT_CORE_ZERO"));
+        #[cfg(all(not(test), target_os = "linux"))]
+        {
+            env_flag && detect_rlimit_core_zero(Path::new("/proc")) == "true"
+        }
+        #[cfg(all(not(test), not(target_os = "linux")))]
+        {
+            let _ = env_flag;
+            false
+        }
+        #[cfg(test)]
+        {
+            env_flag
+        }
+    };
+    measurements.insert("mlockall_active".into(), Value::Bool(mlockall_active));
+    measurements.insert("rlimit_core_zero".into(), Value::Bool(rlimit_core_zero));
     let swap_bytes = env_var("NODE_ATT_SWAP_BYTES")
         .trim()
         .parse::<i64>()
@@ -448,10 +512,7 @@ pub fn build_attestation_json_from_env() -> Result<String, String> {
         .trim()
         .to_ascii_lowercase();
     if is_valid_hex64(&monarch_pub) {
-        measurements.insert(
-            "monarch_r255_pubkey_hex".into(),
-            Value::String(monarch_pub),
-        );
+        measurements.insert("monarch_r255_pubkey_hex".into(), Value::String(monarch_pub));
     }
 
     let tls_cert_sha = env_var("NODE_ATT_TLS_CERT_SHA256")
@@ -500,7 +561,9 @@ pub fn build_attestation_json_from_env() -> Result<String, String> {
         );
     }
 
-    if let Ok(apps_seq) = env_var("NODE_ATT_NODE_APPS_STATE_SEQ").trim().parse::<u64>()
+    if let Ok(apps_seq) = env_var("NODE_ATT_NODE_APPS_STATE_SEQ")
+        .trim()
+        .parse::<u64>()
         && apps_seq > 0
     {
         measurements.insert("node_apps_state_seq".into(), Value::Number(apps_seq.into()));
@@ -541,7 +604,17 @@ pub fn build_attestation_json_from_env() -> Result<String, String> {
 
 fn read_external_nic_bytes(net_dir: &Path) -> Option<(u64, u64)> {
     const SKIP_PREFIXES: &[&str] = &[
-        "lo", "wg", "tun", "tap", "veth", "docker", "br-", "virbr", "tailscale", "wt", "sit",
+        "lo",
+        "wg",
+        "tun",
+        "tap",
+        "veth",
+        "docker",
+        "br-",
+        "virbr",
+        "tailscale",
+        "wt",
+        "sit",
         "gre",
     ];
     let entries = fs::read_dir(net_dir).ok()?;
@@ -571,7 +644,11 @@ fn read_external_nic_bytes(net_dir: &Path) -> Option<(u64, u64)> {
             found = true;
         }
     }
-    if found { Some((rx_total, tx_total)) } else { None }
+    if found {
+        Some((rx_total, tx_total))
+    } else {
+        None
+    }
 }
 
 /// Builds dedicated-node heartbeat JSON from `NODE_HB_*` environment variables.
@@ -579,8 +656,19 @@ pub fn build_heartbeat_json_from_env() -> Result<String, String> {
     let roles = env_var("NODE_HB_ROLES");
     let uptime_secs = env_var("NODE_HB_UPTIME").trim().parse::<u64>().unwrap_or(0);
     let net_dir = {
-        let v = env_var("NODE_HB_NET_DIR");
-        if v.is_empty() { "/sys/class/net".to_string() } else { v }
+        #[cfg(test)]
+        {
+            let v = env_var("NODE_HB_NET_DIR");
+            if v.is_empty() {
+                "/sys/class/net".to_string()
+            } else {
+                v
+            }
+        }
+        #[cfg(not(test))]
+        {
+            "/sys/class/net".to_string()
+        }
     };
 
     let mut metrics = Map::new();
@@ -651,33 +739,44 @@ fn parse_pinned_ed25519_pubkeys(raw: &str) -> Result<Vec<VerifyingKey>, String> 
     Ok(keys)
 }
 
-fn load_bootstrap_control_plane_pubkeys(on_sealed_uki: bool) -> Result<Option<Vec<VerifyingKey>>, (u8, String)> {
-    if on_sealed_uki {
-        let raw = fs::read_to_string(CONTROL_PLANE_PUBKEY_PATH).map_err(|e| {
-            (
-                2u8,
-                format!("missing measured control-plane pubkey {CONTROL_PLANE_PUBKEY_PATH}: {e}"),
-            )
-        })?;
-        let keys = parse_pinned_ed25519_pubkeys(&raw)
-            .map_err(|e| (2u8, format!("invalid {CONTROL_PLANE_PUBKEY_PATH}: {e}")))?;
-        return Ok(Some(keys));
+fn load_bootstrap_control_plane_pubkeys() -> Result<Vec<VerifyingKey>, (u8, String)> {
+    #[cfg(test)]
+    {
+        let env_hex = env_var("NODE_BOOT_CONTROL_PLANE_PUBKEY_HEX");
+        if !env_hex.trim().is_empty() {
+            let keys = parse_pinned_ed25519_pubkeys(&env_hex).map_err(|e| {
+                (
+                    2u8,
+                    format!("invalid NODE_BOOT_CONTROL_PLANE_PUBKEY_HEX: {e}"),
+                )
+            })?;
+            return Ok(keys);
+        }
+        let env_file = env_var("NODE_BOOT_CONTROL_PLANE_PUBKEY_FILE");
+        if !env_file.trim().is_empty() {
+            let raw = fs::read_to_string(env_file.trim()).map_err(|e| {
+                (
+                    2u8,
+                    format!("failed reading NODE_BOOT_CONTROL_PLANE_PUBKEY_FILE: {e}"),
+                )
+            })?;
+            let keys = parse_pinned_ed25519_pubkeys(&raw).map_err(|e| {
+                (
+                    2u8,
+                    format!("invalid NODE_BOOT_CONTROL_PLANE_PUBKEY_FILE: {e}"),
+                )
+            })?;
+            return Ok(keys);
+        }
     }
-    let env_hex = env_var("NODE_BOOT_CONTROL_PLANE_PUBKEY_HEX");
-    if !env_hex.trim().is_empty() {
-        let keys = parse_pinned_ed25519_pubkeys(&env_hex)
-            .map_err(|e| (2u8, format!("invalid NODE_BOOT_CONTROL_PLANE_PUBKEY_HEX: {e}")))?;
-        return Ok(Some(keys));
-    }
-    let env_file = env_var("NODE_BOOT_CONTROL_PLANE_PUBKEY_FILE");
-    if !env_file.trim().is_empty() {
-        let raw = fs::read_to_string(env_file.trim())
-            .map_err(|e| (2u8, format!("failed reading NODE_BOOT_CONTROL_PLANE_PUBKEY_FILE: {e}")))?;
-        let keys = parse_pinned_ed25519_pubkeys(&raw)
-            .map_err(|e| (2u8, format!("invalid NODE_BOOT_CONTROL_PLANE_PUBKEY_FILE: {e}")))?;
-        return Ok(Some(keys));
-    }
-    Ok(None)
+    let raw = fs::read_to_string(CONTROL_PLANE_PUBKEY_PATH).map_err(|e| {
+        (
+            2u8,
+            format!("missing measured control-plane pubkey {CONTROL_PLANE_PUBKEY_PATH}: {e}"),
+        )
+    })?;
+    parse_pinned_ed25519_pubkeys(&raw)
+        .map_err(|e| (2u8, format!("invalid {CONTROL_PLANE_PUBKEY_PATH}: {e}")))
 }
 
 pub struct NodeBootstrapSignedBox<'a> {
@@ -693,7 +792,11 @@ pub fn build_node_bootstrap_signature_payload(signed: &NodeBootstrapSignedBox<'_
     let ct_hash = HEXLOWER.encode(&Sha256::digest(signed.ciphertext));
     format!(
         "elektrine-node-bootstrap-sig-v1\n{}\n{}\n{}\n{}\n{ct_hash}\n{}",
-        signed.node_id, signed.bootstrap_nonce, signed.server_pub_b64, signed.iv_b64, signed.tag_b64
+        signed.node_id,
+        signed.bootstrap_nonce,
+        signed.server_pub_b64,
+        signed.iv_b64,
+        signed.tag_b64
     )
 }
 
@@ -725,31 +828,28 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
     let endpoint = env_var("NODE_BOOT_ENDPOINT");
     let node_id = env_var("NODE_BOOT_NODE_ID");
     let bootstrap_nonce = env_var("NODE_BOOT_NONCE");
-    let on_sealed_uki = Path::new("/etc/elektrine-uki-native").exists();
     validate_control_plane_url(&endpoint).map_err(|e| (2u8, e))?;
-    let pinned_cp_keys = load_bootstrap_control_plane_pubkeys(on_sealed_uki)?;
-    let sev_dev = if on_sealed_uki {
-        String::new()
-    } else {
-        env_var("NODE_BOOT_SEV_DEV")
-    };
-    let sev_cmd = if on_sealed_uki {
-        String::new()
-    } else {
-        env_var("NODE_BOOT_SEV_CMD")
-    };
+    let pinned_cp_keys = load_bootstrap_control_plane_pubkeys()?;
+    #[cfg(test)]
+    let sev_dev = env_var("NODE_BOOT_SEV_DEV");
+    #[cfg(not(test))]
+    let sev_dev = String::new();
+    #[cfg(test)]
+    let sev_cmd = env_var("NODE_BOOT_SEV_CMD");
+    #[cfg(not(test))]
+    let sev_cmd = String::new();
 
     let mut guest_sk = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *guest_sk)
-        .map_err(|e| (2u8, format!("getrandom failed: {e}")))?;
+    getrandom::fill(&mut *guest_sk).map_err(|e| (2u8, format!("getrandom failed: {e}")))?;
     let guest_pub = x25519_public_key_from_secret(&guest_sk);
     let guest_pub_b64 = BASE64.encode(&guest_pub);
 
     let report_data =
         compute_node_bootstrap_report_data(&node_id, &bootstrap_nonce, &guest_pub_b64);
-    let report_data_hex = HEXLOWER.encode(&report_data);
 
+    #[cfg(test)]
     let sev_report_b64 = if !sev_cmd.trim().is_empty() {
+        let report_data_hex = HEXLOWER.encode(&report_data);
         let parts: Vec<&str> = sev_cmd.split_whitespace().collect();
         let (prog, rest) = parts
             .split_first()
@@ -772,13 +872,29 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
         }
         let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if raw.is_empty() || BASE64.decode(raw.as_bytes()).is_err() {
-            return Err((2, "invalid base64 SEV-SNP report from NODE_BOOT_SEV_CMD".to_string()));
+            return Err((
+                2,
+                "invalid base64 SEV-SNP report from NODE_BOOT_SEV_CMD".to_string(),
+            ));
         }
         raw
     } else {
-        let dev = if sev_dev.is_empty() { "/dev/sev-guest" } else { sev_dev.as_str() };
-        let (raw_report, _meas) = fetch_attestation_report_from_dev(Path::new(dev), &report_data)
-            .map_err(|e| (2u8, format!("SEV-SNP bootstrap report error: {e}")))?;
+        let dev = if sev_dev.is_empty() {
+            "/dev/sev-guest"
+        } else {
+            sev_dev.as_str()
+        };
+        let (raw_report, _meas) =
+            fetch_attestation_report_from_dev(Path::new(dev), &report_data)
+                .map_err(|e| (2u8, format!("SEV-SNP bootstrap report error: {e}")))?;
+        BASE64.encode(&raw_report)
+    };
+    #[cfg(not(test))]
+    let sev_report_b64 = {
+        let _ = (&sev_dev, &sev_cmd);
+        let (raw_report, _meas) =
+            fetch_attestation_report_from_dev(Path::new("/dev/sev-guest"), &report_data)
+                .map_err(|e| (2u8, format!("SEV-SNP bootstrap report error: {e}")))?;
         BASE64.encode(&raw_report)
     };
 
@@ -792,7 +908,10 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
     let headers = vec![
         ("Content-Type".to_string(), "application/json".to_string()),
         ("Accept".to_string(), "application/json".to_string()),
-        ("User-Agent".to_string(), "elektrine-node-bootstrap/1".to_string()),
+        (
+            "User-Agent".to_string(),
+            "elektrine-node-bootstrap/1".to_string(),
+        ),
     ];
     let resp = http_request(
         "POST",
@@ -807,7 +926,10 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
         return Err((2, format!("attested bootstrap HTTP {}", resp.status)));
     }
     if !(200..300).contains(&resp.status) {
-        return Err((1, format!("attested bootstrap unexpected status {}", resp.status)));
+        return Err((
+            1,
+            format!("attested bootstrap unexpected status {}", resp.status),
+        ));
     }
 
     let data: Value = serde_json::from_slice(&resp.body)
@@ -860,35 +982,49 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
     let ciphertext = decode_b64("ciphertext", ct_b64)?;
     let tag = decode_b64("tag", tag_b64)?;
 
-    if let Some(ref keys) = pinned_cp_keys {
-        let sig_b64 = str_field("control_plane_signature")?;
-        let signed = NodeBootstrapSignedBox {
-            node_id: &node_id,
-            bootstrap_nonce: &bootstrap_nonce,
-            server_pub_b64,
-            iv_b64,
-            ciphertext: &ciphertext,
-            tag_b64,
-        };
-        verify_node_bootstrap_control_plane_signature(keys, &signed, sig_b64)
-            .map_err(|e| (2u8, e))?;
-    }
+    let sig_b64 = str_field("control_plane_signature")?;
+    let signed = NodeBootstrapSignedBox {
+        node_id: &node_id,
+        bootstrap_nonce: &bootstrap_nonce,
+        server_pub_b64,
+        iv_b64,
+        ciphertext: &ciphertext,
+        tag_b64,
+    };
+    verify_node_bootstrap_control_plane_signature(&pinned_cp_keys, &signed, sig_b64)
+        .map_err(|e| (2u8, e))?;
 
-    let server_pub: [u8; 32] = server_pub_vec
-        .try_into()
-        .map_err(|_| (2u8, "attested bootstrap invalid server X25519 public key".to_string()))?;
+    let server_pub: [u8; 32] = server_pub_vec.try_into().map_err(|_| {
+        (
+            2u8,
+            "attested bootstrap invalid server X25519 public key".to_string(),
+        )
+    })?;
     if server_pub.iter().all(|&b| b == 0) {
-        return Err((2, "attested bootstrap invalid server X25519 public key".to_string()));
+        return Err((
+            2,
+            "attested bootstrap invalid server X25519 public key".to_string(),
+        ));
     }
-    let nonce_arr: [u8; 12] = nonce_vec
-        .try_into()
-        .map_err(|_| (2u8, "attested bootstrap invalid AES-GCM nonce/tag/ciphertext".to_string()))?;
+    let nonce_arr: [u8; 12] = nonce_vec.try_into().map_err(|_| {
+        (
+            2u8,
+            "attested bootstrap invalid AES-GCM nonce/tag/ciphertext".to_string(),
+        )
+    })?;
     if tag.len() != 16 || ciphertext.is_empty() {
-        return Err((2, "attested bootstrap invalid AES-GCM nonce/tag/ciphertext".to_string()));
+        return Err((
+            2,
+            "attested bootstrap invalid AES-GCM nonce/tag/ciphertext".to_string(),
+        ));
     }
 
-    let shared = x25519_diffie_hellman(&guest_sk, &server_pub)
-        .map_err(|_| (2u8, "attested bootstrap rejected low-order X25519 shared secret".to_string()))?;
+    let shared = x25519_diffie_hellman(&guest_sk, &server_pub).map_err(|_| {
+        (
+            2u8,
+            "attested bootstrap rejected low-order X25519 shared secret".to_string(),
+        )
+    })?;
 
     let aad = format!("elektrine-node-bootstrap-v1:{node_id}:{bootstrap_nonce}");
     let salt = Sha256::digest(aad.as_bytes());
@@ -902,8 +1038,12 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
     expand.update(b"elektrine-node-bootstrap-env-v1\x01");
     let aes_key = Zeroizing::new(expand.finalize().into_bytes());
 
-    let cipher = Aes256Gcm::new_from_slice(aes_key.as_slice())
-        .map_err(|_| (2u8, "attested bootstrap invalid AES-256 key length".to_string()))?;
+    let cipher = Aes256Gcm::new_from_slice(aes_key.as_slice()).map_err(|_| {
+        (
+            2u8,
+            "attested bootstrap invalid AES-256 key length".to_string(),
+        )
+    })?;
     let mut ct_and_tag = Vec::with_capacity(ciphertext.len() + tag.len());
     ct_and_tag.extend_from_slice(&ciphertext);
     ct_and_tag.extend_from_slice(&tag);
@@ -916,13 +1056,25 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
                     aad: aad.as_bytes(),
                 },
             )
-            .map_err(|_| (2u8, "attested bootstrap AES-256-GCM decryption failed".to_string()))?,
+            .map_err(|_| {
+                (
+                    2u8,
+                    "attested bootstrap AES-256-GCM decryption failed".to_string(),
+                )
+            })?,
     );
 
-    let node_env = std::str::from_utf8(&plaintext)
-        .map_err(|_| (2u8, "attested bootstrap decrypted payload is not valid UTF-8".to_string()))?;
+    let node_env = std::str::from_utf8(&plaintext).map_err(|_| {
+        (
+            2u8,
+            "attested bootstrap decrypted payload is not valid UTF-8".to_string(),
+        )
+    })?;
     if node_env.trim().is_empty() || node_env.contains('\0') {
-        return Err((2, "attested bootstrap decrypted empty or NUL node_env".to_string()));
+        return Err((
+            2,
+            "attested bootstrap decrypted empty or NUL node_env".to_string(),
+        ));
     }
     Ok(node_env.trim_end_matches(['\r', '\n']).to_string())
 }
@@ -1033,7 +1185,10 @@ pub fn fetch_node_state_floor(
 ) -> Result<NodeStateFloor, String> {
     validate_control_plane_url(url)?;
     let headers = vec![
-        ("Authorization".to_string(), format!("Bearer {bearer_token}")),
+        (
+            "Authorization".to_string(),
+            format!("Bearer {bearer_token}"),
+        ),
         ("Accept".to_string(), "application/json".to_string()),
     ];
     let resp = http_request(
@@ -1057,11 +1212,23 @@ pub fn post_json_bearer(
 ) -> Result<(), String> {
     validate_control_plane_url(url)?;
     let headers = vec![
-        ("Authorization".to_string(), format!("Bearer {bearer_token}")),
+        (
+            "Authorization".to_string(),
+            format!("Bearer {bearer_token}"),
+        ),
         ("Content-Type".to_string(), "application/json".to_string()),
-        ("User-Agent".to_string(), "elektrine-node-bootstrap/1".to_string()),
+        (
+            "User-Agent".to_string(),
+            "elektrine-node-bootstrap/1".to_string(),
+        ),
     ];
-    let resp = http_request("POST", url, &headers, body, Duration::from_secs(timeout_secs))?;
+    let resp = http_request(
+        "POST",
+        url,
+        &headers,
+        body,
+        Duration::from_secs(timeout_secs),
+    )?;
     if (200..300).contains(&resp.status) {
         Ok(())
     } else {
@@ -1075,12 +1242,8 @@ mod tests {
 
     #[test]
     fn report_data_hashes_match_known_formulas() {
-        let rd = compute_dedicated_node_report_data(
-            "AAAA",
-            "Node.Example.COM.",
-            "boot-1",
-            "ABCDEF",
-        );
+        let rd =
+            compute_dedicated_node_report_data("AAAA", "Node.Example.COM.", "boot-1", "ABCDEF");
         let expected = Sha512::digest(
             b"elektrine-dedicated-node-sev-snp-v1\0AAAA\0node.example.com\0boot-1\0abcdef",
         );
@@ -1107,12 +1270,16 @@ mod tests {
         assert_eq!(ok.min_seq, 12);
         assert_eq!(ok.state_sha256.len(), 64);
 
-        let zero = parse_state_floor_response(br#"{"ok":true,"min_seq":0,"state_sha256":null}"#).unwrap();
+        let zero =
+            parse_state_floor_response(br#"{"ok":true,"min_seq":0,"state_sha256":null}"#).unwrap();
         assert_eq!(zero.min_seq, 0);
         assert!(zero.state_sha256.is_empty());
 
         assert!(parse_state_floor_response(br#"{"ok":false,"min_seq":5}"#).is_err());
-        assert!(parse_state_floor_response(br#"{"ok":true,"min_seq":5,"state_sha256":"nothex"}"#).is_err());
+        assert!(
+            parse_state_floor_response(br#"{"ok":true,"min_seq":5,"state_sha256":"nothex"}"#)
+                .is_err()
+        );
         assert!(parse_state_floor_response(br#"{"ok":true}"#).is_err());
     }
 
@@ -1121,7 +1288,11 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("uki-node-proc-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("101")).unwrap();
-        fs::write(tmp.join("101/status"), "Name:\telektrine-edge\nVmLck:\t  4096 kB\n").unwrap();
+        fs::write(
+            tmp.join("101/status"),
+            "Name:\telektrine-edge\nVmLck:\t  4096 kB\n",
+        )
+        .unwrap();
         fs::write(
             tmp.join("101/limits"),
             "Limit                     Soft Limit           Hard Limit           Units\nMax core file size        0                    0                    bytes\n",
@@ -1130,14 +1301,92 @@ mod tests {
         assert!(detect_managed_daemons_mlockall(&tmp));
         assert_eq!(detect_rlimit_core_zero(&tmp), "true");
 
-        fs::write(tmp.join("101/status"), "Name:\telektrine-edge\nVmLck:\t     0 kB\n").unwrap();
+        fs::write(
+            tmp.join("101/status"),
+            "Name:\telektrine-edge\nVmLck:\t     0 kB\n",
+        )
+        .unwrap();
         assert!(!detect_managed_daemons_mlockall(&tmp));
 
         // Standalone node-apps (Linux 15-char TASK_COMM_LEN truncation) and elektrined must be tracked.
-        fs::write(tmp.join("101/status"), "Name:\telektrine-node-\nVmLck:\t  8192 kB\n").unwrap();
+        fs::write(
+            tmp.join("101/status"),
+            "Name:\telektrine-node-\nVmLck:\t  8192 kB\n",
+        )
+        .unwrap();
         assert!(detect_managed_daemons_mlockall(&tmp));
-        fs::write(tmp.join("101/status"), "Name:\telektrined\nVmLck:\t  8192 kB\n").unwrap();
+        fs::write(
+            tmp.join("101/status"),
+            "Name:\telektrined\nVmLck:\t  8192 kB\n",
+        )
+        .unwrap();
         assert!(detect_managed_daemons_mlockall(&tmp));
+
+        // Missing VmLck line MUST fail closed (false).
+        fs::write(
+            tmp.join("101/status"),
+            "Name:\telektrined\nVmRSS:\t  8192 kB\n",
+        )
+        .unwrap();
+        assert!(!detect_managed_daemons_mlockall(&tmp));
+
+        // Missing limits file or non-zero core limit MUST return "false".
+        fs::remove_file(tmp.join("101/limits")).unwrap();
+        assert_eq!(detect_rlimit_core_zero(&tmp), "false");
+        fs::write(
+            tmp.join("101/limits"),
+            "Limit                     Soft Limit           Hard Limit           Units\nMax core file size        0                    unlimited            bytes\n",
+        )
+        .unwrap();
+        assert_eq!(detect_rlimit_core_zero(&tmp), "false");
+
+        // When NO managed daemons exist, NEVER fabricate "true" from /proc/self/limits!
+        let empty_proc = tmp.join("empty_proc");
+        fs::create_dir_all(empty_proc.join("self")).unwrap();
+        fs::write(
+            empty_proc.join("self/limits"),
+            "Limit                     Soft Limit           Hard Limit           Units\nMax core file size        0                    0                    bytes\n",
+        )
+        .unwrap();
+        assert!(!detect_managed_daemons_mlockall(&empty_proc));
+        assert_eq!(detect_rlimit_core_zero(&empty_proc), "false");
+
+        // Unreadable/non-existent proc root MUST fail closed ("false").
+        assert!(!detect_managed_daemons_mlockall(
+            &tmp.join("does_not_exist")
+        ));
+        assert_eq!(
+            detect_rlimit_core_zero(&tmp.join("does_not_exist")),
+            "false"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn runtime_invariants_fail_closed_when_meminfo_or_proc_net_unreadable() {
+        let tmp = std::env::temp_dir().join(format!("uki-node-inv-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("net")).unwrap();
+        let mounts_file = tmp.join("mounts");
+        fs::write(
+            &mounts_file,
+            "tmpfs /run tmpfs rw,nosuid,nodev 0 0\n/dev/loop0 /ro squashfs ro 0 0\n",
+        )
+        .unwrap();
+        // Missing meminfo MUST fail closed (zero_swap=false, all_passed=false), never fabricate 0 swap.
+        let inv = collect_runtime_invariants_from_paths(
+            mounts_file.to_str().unwrap(),
+            tmp.join("missing_meminfo").to_str().unwrap(),
+            tmp.join("net").to_str().unwrap(),
+            tmp.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(!inv.zero_swap);
+        assert!(!inv.zero_unauthorized_outbound_sockets);
+        assert!(!inv.all_passed);
+        assert!(inv.verify_digest());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 

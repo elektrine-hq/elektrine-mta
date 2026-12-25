@@ -71,6 +71,10 @@ pub struct KtMonotonicState {
 }
 
 impl KtMonotonicState {
+    pub(crate) fn is_recipient_pinned(&self, kt_target_addr: &str) -> bool {
+        self.recipient_pins.contains_key(kt_target_addr)
+    }
+
     pub(crate) fn check_and_record(
         &mut self,
         kt_target_addr: &str,
@@ -270,7 +274,9 @@ impl PhoenixBridgeConfig {
         };
 
         let kt_witness_pubkeys = parse_kt_witness_pubkeys_env(
-            std::env::var("ELEKTRINE_KT_WITNESS_PUBKEYS").ok().as_deref(),
+            std::env::var("ELEKTRINE_KT_WITNESS_PUBKEYS")
+                .ok()
+                .as_deref(),
         )?;
         let kt_witness_quorum = match std::env::var("ELEKTRINE_KT_WITNESS_QUORUM").ok() {
             Some(v) if !v.trim().is_empty() => v.trim().parse::<usize>().map_err(|_| {
@@ -974,9 +980,9 @@ pub fn verify_edge_seal_kt_witness_cosignatures(
             ))
         })?;
 
-    let (body_part, sig_part) = checkpoint.split_once("\n\n").ok_or_else(|| {
-        AirlockError::Io(io::Error::other("malformed C2SP checkpoint note"))
-    })?;
+    let (body_part, sig_part) = checkpoint
+        .split_once("\n\n")
+        .ok_or_else(|| AirlockError::Io(io::Error::other("malformed C2SP checkpoint note")))?;
     let body_with_nl = format!("{body_part}\n");
     let body_lines: Vec<&str> = body_part.lines().collect();
     if body_lines.len() < 3 {
@@ -990,9 +996,10 @@ pub fn verify_edge_seal_kt_witness_cosignatures(
             "C2SP checkpoint origin mismatch: got '{cp_origin}', expected '{expected_origin}'"
         ))));
     }
-    let cp_size: u64 = body_lines[1].trim().parse().map_err(|_| {
-        AirlockError::Io(io::Error::other("invalid tree size in C2SP checkpoint"))
-    })?;
+    let cp_size: u64 = body_lines[1]
+        .trim()
+        .parse()
+        .map_err(|_| AirlockError::Io(io::Error::other("invalid tree size in C2SP checkpoint")))?;
     let cp_root = body_lines[2].trim();
     if cp_size != expected_size || cp_root != expected_root {
         return Err(AirlockError::Io(io::Error::other(
@@ -1027,7 +1034,11 @@ pub fn verify_edge_seal_kt_witness_cosignatures(
             continue;
         }
         let ts_ms = ts.saturating_mul(1_000);
-        if ts_ms > freshness.now_ms.saturating_add(freshness.max_future_skew_ms) {
+        if ts_ms
+            > freshness
+                .now_ms
+                .saturating_add(freshness.max_future_skew_ms)
+        {
             continue;
         }
         if freshness.now_ms > ts_ms.saturating_add(freshness.max_past_age_ms) {
@@ -1195,10 +1206,18 @@ impl PhoenixBridgeConfig {
         .await?;
 
         let verified = parse_verify_recipient_response(status, &resp)?;
-        if verified.exists && self.require_edge_seal && verified.edge_seal.is_none() {
-            return Err(AirlockError::Io(io::Error::other(
-                "edge_seal required for recipient but server omitted it",
-            )));
+        if verified.exists && verified.edge_seal.is_none() {
+            let normalized = email.trim().to_ascii_lowercase();
+            let previously_pinned = self
+                .kt_monotonic_state
+                .lock()
+                .map(|st| st.is_recipient_pinned(&normalized))
+                .unwrap_or(false);
+            if self.require_edge_seal || previously_pinned {
+                return Err(AirlockError::Io(io::Error::other(
+                    "edge_seal required for recipient (or previously pinned in KT) but server omitted it",
+                )));
+            }
         }
         if let (Some(kt_key), Some(edge_seal)) =
             (self.kt_verify_pubkey.as_ref(), verified.edge_seal.as_ref())

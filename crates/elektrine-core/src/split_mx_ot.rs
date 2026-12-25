@@ -13,11 +13,17 @@ use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;
 use sha2::{Digest, Sha256};
+use subtle::{Choice as SubtleChoice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{BeaverTripleShareU8, CoreError, fill_random, split_mx_2pc::gf128_mul};
+use crate::{BeaverTripleShareU8, CoreError, fill_random, split_mx_gmw::gf128_mul};
 
 pub const IKNP_KAPPA: usize = 128;
+/// KOS15 active-security consistency check padding (256 random check OTs = 32 bytes,
+/// giving >= 128-bit statistical security against selective-failure `delta` extraction).
+pub const KOS15_CHECK_BITS: usize = 256;
+const KOS15_CHECK_BYTES: usize = KOS15_CHECK_BITS / 8;
+const KOS15_PROOF_BYTES: usize = 32; // x_check (16B) || t_check (16B)
 
 // ----------------------------------------------------------------------------
 // Chou-Orlandi Simplest 1-out-of-2 Random OT on Ristretto255 (128 instances)
@@ -47,24 +53,53 @@ pub struct BaseOtReceiverKeys {
 impl BaseOtSender {
     pub fn start() -> Result<(Self, [u8; 32]), CoreError> {
         let mut wide = Zeroizing::new([0u8; 64]);
-        fill_random(&mut *wide)?;
-        let y = Scalar::from_bytes_mod_order_wide(&wide);
-        let s_point = y * RISTRETTO_BASEPOINT_POINT;
-        let t_point = y * s_point;
-        let s_bytes = s_point.compress().to_bytes();
-        Ok((Self { y, s_point, t_point }, s_bytes))
+        for _ in 0..16 {
+            fill_random(&mut *wide)?;
+            let y = Scalar::from_bytes_mod_order_wide(&wide);
+            if y == Scalar::ZERO {
+                continue;
+            }
+            let s_point = y * RISTRETTO_BASEPOINT_POINT;
+            let s_bytes = s_point.compress().to_bytes();
+            if bool::from(s_bytes.ct_eq(&[0u8; 32])) || s_point == RistrettoPoint::default() {
+                continue;
+            }
+            let t_point = y * s_point;
+            return Ok((
+                Self {
+                    y,
+                    s_point,
+                    t_point,
+                },
+                s_bytes,
+            ));
+        }
+        Err(CoreError::EntropyUnavailable)
     }
 
-    pub fn finish(&self, receiver_points: &[[u8; 32]; IKNP_KAPPA]) -> Result<BaseOtSenderKeys, CoreError> {
+    pub fn finish(
+        &self,
+        receiver_points: &[[u8; 32]; IKNP_KAPPA],
+    ) -> Result<BaseOtSenderKeys, CoreError> {
         let s_bytes = self.s_point.compress().to_bytes();
         let mut k0 = [[0u8; 32]; IKNP_KAPPA];
         let mut k1 = [[0u8; 32]; IKNP_KAPPA];
 
         for i in 0..IKNP_KAPPA {
             let r_bytes = receiver_points[i];
+            if bool::from(r_bytes.ct_eq(&[0u8; 32])) {
+                return Err(CoreError::FrostError(
+                    "identity base-OT receiver Ristretto point",
+                ));
+            }
             let r_point = CompressedRistretto(r_bytes)
                 .decompress()
                 .ok_or(CoreError::FrostError("invalid base-OT Ristretto point"))?;
+            if r_point == RistrettoPoint::default() || r_point == self.s_point {
+                return Err(CoreError::FrostError(
+                    "degenerate base-OT receiver Ristretto point",
+                ));
+            }
             let yr = self.y * r_point;
             let p0 = yr.compress().to_bytes();
             let p1 = (yr - self.t_point).compress().to_bytes();
@@ -80,29 +115,62 @@ pub fn base_ot_receiver_respond(
     s_bytes: &[u8; 32],
     choices: [u8; 16],
 ) -> Result<(BaseOtReceiverKeys, [[u8; 32]; IKNP_KAPPA]), CoreError> {
+    if bool::from(s_bytes.ct_eq(&[0u8; 32])) {
+        return Err(CoreError::FrostError(
+            "identity base-OT sender Ristretto point",
+        ));
+    }
     let s_point = CompressedRistretto(*s_bytes)
         .decompress()
-        .ok_or(CoreError::FrostError("invalid base-OT sender Ristretto point"))?;
+        .ok_or(CoreError::FrostError(
+            "invalid base-OT sender Ristretto point",
+        ))?;
+    if s_point == RistrettoPoint::default() {
+        return Err(CoreError::FrostError(
+            "identity base-OT sender Ristretto point",
+        ));
+    }
     let mut r_out = [[0u8; 32]; IKNP_KAPPA];
     let mut chosen_keys = [[0u8; 32]; IKNP_KAPPA];
     let mut wide = Zeroizing::new([0u8; 64]);
 
     for i in 0..IKNP_KAPPA {
-        fill_random(&mut *wide)?;
-        let x = Scalar::from_bytes_mod_order_wide(&wide);
         let choice_bit = (choices[i / 8] >> (i % 8)) & 1;
-        let r_point = if choice_bit == 1 {
-            x * RISTRETTO_BASEPOINT_POINT + s_point
-        } else {
-            x * RISTRETTO_BASEPOINT_POINT
+        let (x, r_point, r_bytes) = loop {
+            fill_random(&mut *wide)?;
+            let x = Scalar::from_bytes_mod_order_wide(&wide);
+            if x == Scalar::ZERO {
+                continue;
+            }
+            let base_x = x * RISTRETTO_BASEPOINT_POINT;
+            let with_s = base_x + s_point;
+            let r_point = RistrettoPoint::conditional_select(
+                &base_x,
+                &with_s,
+                SubtleChoice::from(choice_bit),
+            );
+            let r_bytes = r_point.compress().to_bytes();
+            if bool::from(r_bytes.ct_eq(&[0u8; 32]))
+                || r_point == RistrettoPoint::default()
+                || r_point == s_point
+            {
+                continue;
+            }
+            break (x, r_point, r_bytes);
         };
-        let r_bytes = r_point.compress().to_bytes();
+        let _ = r_point;
         let shared = (x * s_point).compress().to_bytes();
         r_out[i] = r_bytes;
         chosen_keys[i] = hash_base_ot(i as u16, s_bytes, &r_bytes, &shared);
     }
 
-    Ok((BaseOtReceiverKeys { choices, chosen_keys }, r_out))
+    Ok((
+        BaseOtReceiverKeys {
+            choices,
+            chosen_keys,
+        },
+        r_out,
+    ))
 }
 
 fn hash_base_ot(idx: u16, s: &[u8; 32], r: &[u8; 32], p: &[u8; 32]) -> [u8; 32] {
@@ -169,34 +237,81 @@ impl IknpSender {
     }
 
     pub fn process_matrix(&mut self, msg: &IknpExtMatrix) -> Result<IknpSenderBatch, CoreError> {
-        let col_bytes = msg.num_ots.div_ceil(8);
-        if msg.u_columns.len() != IKNP_KAPPA * col_bytes {
-            return Err(CoreError::FrostError("IKNP matrix size mismatch"));
+        let base_col_bytes = msg.num_ots.div_ceil(8);
+        let ext_col_bytes = base_col_bytes
+            .checked_add(KOS15_CHECK_BYTES)
+            .ok_or(CoreError::FrostError("IKNP matrix size overflow"))?;
+        let ext_ots = ext_col_bytes
+            .checked_mul(8)
+            .ok_or(CoreError::FrostError("IKNP OT count overflow"))?;
+        let matrix_bytes = IKNP_KAPPA
+            .checked_mul(ext_col_bytes)
+            .ok_or(CoreError::FrostError("IKNP matrix byte size overflow"))?;
+        let expected_len = matrix_bytes
+            .checked_add(KOS15_PROOF_BYTES)
+            .ok_or(CoreError::FrostError("IKNP KOS15 wire length overflow"))?;
+        if msg.u_columns.len() != expected_len {
+            return Err(CoreError::FrostError("IKNP KOS15 matrix size mismatch"));
         }
         if msg.batch_id < self.next_batch_id {
             return Err(CoreError::FrostError("IKNP batch_id replay"));
         }
         self.next_batch_id = msg.batch_id.saturating_add(1);
 
-        let mut q_cols = vec![0u8; IKNP_KAPPA * col_bytes];
+        let u_matrix = &msg.u_columns[..matrix_bytes];
+        let mut x_check = [0u8; 16];
+        let mut t_check = [0u8; 16];
+        x_check.copy_from_slice(&msg.u_columns[matrix_bytes..matrix_bytes + 16]);
+        t_check.copy_from_slice(&msg.u_columns[matrix_bytes + 16..expected_len]);
+
+        let mut q_cols = vec![0u8; matrix_bytes];
         for col in 0..IKNP_KAPPA {
-            let offset = col * col_bytes;
-            expand_prg(&self.seeds[col], msg.batch_id, &mut q_cols[offset..offset + col_bytes]);
-            let d_bit = (self.delta[col / 8] >> (col % 8)) & 1;
-            if d_bit == 1 {
-                let u_slice = &msg.u_columns[offset..offset + col_bytes];
-                let q_slice = &mut q_cols[offset..offset + col_bytes];
-                for i in 0..col_bytes {
-                    q_slice[i] ^= u_slice[i];
-                }
+            let offset = col * ext_col_bytes;
+            expand_prg(
+                &self.seeds[col],
+                msg.batch_id,
+                &mut q_cols[offset..offset + ext_col_bytes],
+            );
+            let d_mask = 0u8.wrapping_sub((self.delta[col / 8] >> (col % 8)) & 1);
+            let u_slice = &u_matrix[offset..offset + ext_col_bytes];
+            let q_slice = &mut q_cols[offset..offset + ext_col_bytes];
+            for i in 0..ext_col_bytes {
+                q_slice[i] ^= u_slice[i] & d_mask;
             }
         }
 
-        let rows_q = transpose_128_by_m(&q_cols, col_bytes, msg.num_ots);
+        let mut rows_q_ext = transpose_128_by_m(&q_cols, ext_col_bytes, ext_ots);
         q_cols.zeroize();
+
+        // KOS15 active-security consistency check in GF(2^128):
+        // Verify sum_j (q_j * chi_j) == t_check ^ (x_check * delta).
+        let mut chi_reader = kos15_challenge_xof(msg.batch_id, msg.num_ots, u_matrix);
+        let mut q_check = [0u8; 16];
+        let mut chi_j = [0u8; 16];
+        for row in &rows_q_ext {
+            chi_reader.fill(&mut chi_j);
+            let term = gf128_mul(row, &chi_j);
+            for k in 0..16 {
+                q_check[k] ^= term[k];
+            }
+        }
+        let delta_x = gf128_mul(&self.delta, &x_check);
+        let mut expected = [0u8; 16];
+        for k in 0..16 {
+            expected[k] = t_check[k] ^ delta_x[k];
+        }
+        if !bool::from(q_check.ct_eq(&expected)) {
+            rows_q_ext.zeroize();
+            return Err(CoreError::FrostError("KOS15 OT consistency check failed"));
+        }
+
+        for extra in &mut rows_q_ext[msg.num_ots..] {
+            extra.zeroize();
+        }
+        rows_q_ext.truncate(msg.num_ots);
         Ok(IknpSenderBatch {
             batch_id: msg.batch_id,
-            rows_q,
+            rows_q: rows_q_ext,
             delta: self.delta,
         })
     }
@@ -211,37 +326,77 @@ impl IknpReceiver {
         }
     }
 
-    /// Generates an IKNP extension request for `num_ots` choice bits packed LSB-first in `choice_bits`.
+    /// Generates an actively-secure KOS15-checked IKNP extension request for `num_ots`
+    /// choice bits packed LSB-first in `choice_bits`.
     pub fn extend(
         &mut self,
         choice_bits: &[u8],
         num_ots: usize,
     ) -> Result<(IknpExtMatrix, IknpReceiverBatch), CoreError> {
-        let col_bytes = num_ots.div_ceil(8);
-        if choice_bits.len() < col_bytes {
+        let base_col_bytes = num_ots.div_ceil(8);
+        if choice_bits.len() < base_col_bytes {
             return Err(CoreError::FrostError("IKNP choice_bits buffer too short"));
         }
+        let ext_col_bytes = base_col_bytes
+            .checked_add(KOS15_CHECK_BYTES)
+            .ok_or(CoreError::FrostError("IKNP matrix size overflow"))?;
+        let ext_ots = ext_col_bytes
+            .checked_mul(8)
+            .ok_or(CoreError::FrostError("IKNP OT count overflow"))?;
+        let matrix_bytes = IKNP_KAPPA
+            .checked_mul(ext_col_bytes)
+            .ok_or(CoreError::FrostError("IKNP matrix byte size overflow"))?;
         let batch_id = self.next_batch_id;
         self.next_batch_id = self.next_batch_id.saturating_add(1);
 
-        let mut t_cols = vec![0u8; IKNP_KAPPA * col_bytes];
-        let mut g_col = vec![0u8; col_bytes];
-        let mut u_columns = vec![0u8; IKNP_KAPPA * col_bytes];
+        let mut ext_choices = Zeroizing::new(vec![0u8; ext_col_bytes]);
+        ext_choices[..base_col_bytes].copy_from_slice(&choice_bits[..base_col_bytes]);
+        if !num_ots.is_multiple_of(8) && base_col_bytes > 0 {
+            let tail_mask = (1u8 << (num_ots % 8)) - 1;
+            ext_choices[base_col_bytes - 1] &= tail_mask;
+        }
+        fill_random(&mut ext_choices[base_col_bytes..])?;
+
+        let mut t_cols = vec![0u8; matrix_bytes];
+        let mut g_col = vec![0u8; ext_col_bytes];
+        let mut u_columns = vec![0u8; matrix_bytes + KOS15_PROOF_BYTES];
 
         for col in 0..IKNP_KAPPA {
-            let offset = col * col_bytes;
-            let t_slice = &mut t_cols[offset..offset + col_bytes];
+            let offset = col * ext_col_bytes;
+            let t_slice = &mut t_cols[offset..offset + ext_col_bytes];
             expand_prg(&self.seeds0[col], batch_id, t_slice);
             expand_prg(&self.seeds1[col], batch_id, &mut g_col);
-            let u_slice = &mut u_columns[offset..offset + col_bytes];
-            for i in 0..col_bytes {
-                u_slice[i] = t_slice[i] ^ g_col[i] ^ choice_bits[i];
+            let u_slice = &mut u_columns[offset..offset + ext_col_bytes];
+            for i in 0..ext_col_bytes {
+                u_slice[i] = t_slice[i] ^ g_col[i] ^ ext_choices[i];
             }
         }
 
-        let rows_t = transpose_128_by_m(&t_cols, col_bytes, num_ots);
+        let mut rows_t_ext = transpose_128_by_m(&t_cols, ext_col_bytes, ext_ots);
         t_cols.zeroize();
         g_col.zeroize();
+
+        // Compute KOS15 GF(2^128) consistency check (x_check, t_check) over all ext_ots rows.
+        let mut chi_reader = kos15_challenge_xof(batch_id, num_ots, &u_columns[..matrix_bytes]);
+        let mut x_check = [0u8; 16];
+        let mut t_check = [0u8; 16];
+        let mut chi_j = [0u8; 16];
+        for (j, row) in rows_t_ext.iter().enumerate() {
+            chi_reader.fill(&mut chi_j);
+            let c_mask = 0u8.wrapping_sub((ext_choices[j / 8] >> (j % 8)) & 1);
+            let t_term = gf128_mul(row, &chi_j);
+            for k in 0..16 {
+                x_check[k] ^= chi_j[k] & c_mask;
+                t_check[k] ^= t_term[k];
+            }
+        }
+        u_columns[matrix_bytes..matrix_bytes + 16].copy_from_slice(&x_check);
+        u_columns[matrix_bytes + 16..matrix_bytes + 32].copy_from_slice(&t_check);
+
+        for extra in &mut rows_t_ext[num_ots..] {
+            extra.zeroize();
+        }
+        rows_t_ext.truncate(num_ots);
 
         Ok((
             IknpExtMatrix {
@@ -249,7 +404,10 @@ impl IknpReceiver {
                 num_ots,
                 u_columns,
             },
-            IknpReceiverBatch { batch_id, rows_t },
+            IknpReceiverBatch {
+                batch_id,
+                rows_t: rows_t_ext,
+            },
         ))
     }
 }
@@ -313,6 +471,15 @@ fn expand_prg(seed: &[u8; 32], batch_id: u64, out: &mut [u8]) {
     reader.fill(out);
 }
 
+fn kos15_challenge_xof(batch_id: u64, num_ots: usize, u_matrix: &[u8]) -> blake3::OutputReader {
+    let mut h = Blake3Hasher::new();
+    h.update(b"elektrine-kos15-chi-v1\0");
+    h.update(&batch_id.to_le_bytes());
+    h.update(&(num_ots as u64).to_le_bytes());
+    h.update(u_matrix);
+    h.finalize_xof()
+}
+
 fn hash_iknp_row(batch_id: u64, idx: u64, row: &[u8; 16]) -> [u8; 32] {
     let mut h = Blake3Hasher::new();
     h.update(b"elektrine-iknp-crh-v1\0");
@@ -326,21 +493,13 @@ fn transpose_128_by_m(cols: &[u8], col_bytes: usize, num_ots: usize) -> Vec<[u8;
     let mut rows = vec![[0u8; 16]; num_ots];
     for col in 0..IKNP_KAPPA {
         let dst_byte = col / 8;
-        let dst_mask = 1u8 << (col % 8);
+        let dst_shift = col % 8;
         let col_slice = &cols[col * col_bytes..(col + 1) * col_bytes];
         for (byte_i, &b) in col_slice.iter().enumerate() {
-            if b == 0 {
-                continue;
-            }
             let base = byte_i * 8;
-            let mut rem = b;
-            while rem != 0 {
-                let bit = rem.trailing_zeros() as usize;
-                let row = base + bit;
-                if row < num_ots {
-                    rows[row][dst_byte] |= dst_mask;
-                }
-                rem &= rem - 1;
+            let bits_in_byte = (num_ots - base).min(8);
+            for bit in 0..bits_in_byte {
+                rows[base + bit][dst_byte] |= ((b >> bit) & 1) << dst_shift;
             }
         }
     }
@@ -360,7 +519,9 @@ pub fn ot_bool_cross_sender(
 ) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
     let n = u_sender.len();
     if batch.rows_q.len() != n * 8 {
-        return Err(CoreError::FrostError("OT bool cross-term batch length mismatch"));
+        return Err(CoreError::FrostError(
+            "OT bool cross-term batch length mismatch",
+        ));
     }
     let mut share_out = vec![0u8; n];
     let mut corr_out = vec![0u8; n];
@@ -389,7 +550,9 @@ pub fn ot_bool_cross_receiver(
 ) -> Result<Vec<u8>, CoreError> {
     let n = v_receiver.len();
     if corr_bytes.len() != n || batch.rows_t.len() != n * 8 {
-        return Err(CoreError::FrostError("OT bool cross-term receiver length mismatch"));
+        return Err(CoreError::FrostError(
+            "OT bool cross-term receiver length mismatch",
+        ));
     }
     let mut share_out = vec![0u8; n];
     for byte_i in 0..n {
@@ -418,7 +581,9 @@ pub fn assemble_bool_beaver_triples(
 ) -> Result<Vec<BeaverTripleShareU8>, CoreError> {
     let n = u.len();
     if v.len() != n || cross_out.len() != n || cross_in.len() != n {
-        return Err(CoreError::FrostError("Beaver triple vector length mismatch"));
+        return Err(CoreError::FrostError(
+            "Beaver triple vector length mismatch",
+        ));
     }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -473,7 +638,9 @@ pub fn ot_gf128_cross_sender(
 ) -> Result<(Vec<[u8; 16]>, Vec<[u8; 16]>), CoreError> {
     let count = u_sender.len();
     if batch.rows_q.len() != count * 128 {
-        return Err(CoreError::FrostError("OT GF128 sender batch length mismatch"));
+        return Err(CoreError::FrostError(
+            "OT GF128 sender batch length mismatch",
+        ));
     }
     let mut shares = Vec::with_capacity(count);
     let mut corrections = Vec::with_capacity(count * 128);
@@ -513,16 +680,10 @@ pub fn ot_gf128_cross_receiver(
         for k in 0..128 {
             let idx = elem_idx * 128 + k;
             let pr = batch.hash_chosen_16(idx);
-            let bit = (v[k / 8] >> (7 - (k % 8))) & 1;
-            if bit == 1 {
-                let c = &corrections[idx];
-                for j in 0..16 {
-                    acc[j] ^= pr[j] ^ c[j];
-                }
-            } else {
-                for j in 0..16 {
-                    acc[j] ^= pr[j];
-                }
+            let mask = 0u8.wrapping_sub((v[k / 8] >> (7 - (k % 8))) & 1);
+            let c = &corrections[idx];
+            for j in 0..16 {
+                acc[j] ^= pr[j] ^ (c[j] & mask);
             }
         }
         shares.push(acc);
@@ -600,27 +761,29 @@ impl Fe25519 {
         )))
     }
 
-    fn reduce_u256(mut x: U256) -> Self {
-        while x >= FIELD_P_25519 {
-            x = x.wrapping_sub(&FIELD_P_25519);
-        }
-        Self(x)
+    fn reduce_u256(x: U256) -> Self {
+        Self(U256::rem_wide(
+            (x, U256::ZERO),
+            &NonZero::new(FIELD_P_25519).unwrap(),
+        ))
     }
 
     pub fn add(self, rhs: Self) -> Self {
-        Self(self.0.add_mod(&rhs.0, &NonZero::new(FIELD_P_25519).unwrap()))
+        Self(
+            self.0
+                .add_mod(&rhs.0, &NonZero::new(FIELD_P_25519).unwrap()),
+        )
     }
 
     pub fn sub(self, rhs: Self) -> Self {
-        Self(self.0.sub_mod(&rhs.0, &NonZero::new(FIELD_P_25519).unwrap()))
+        Self(
+            self.0
+                .sub_mod(&rhs.0, &NonZero::new(FIELD_P_25519).unwrap()),
+        )
     }
 
     pub fn neg(self) -> Self {
-        if self.0 == U256::ZERO {
-            Self::ZERO
-        } else {
-            Self(FIELD_P_25519.wrapping_sub(&self.0))
-        }
+        Self::ZERO.sub(self)
     }
 
     pub fn mul(self, rhs: Self) -> Self {
@@ -631,24 +794,35 @@ impl Fe25519 {
         ))
     }
 
-    /// Computes `self^(p - 2) mod p` via square-and-multiply (returns 0 for 0).
+    #[inline]
+    fn sq(self) -> Self {
+        self.mul(self)
+    }
+
+    fn pow2k(mut self, k: usize) -> Self {
+        for _ in 0..k {
+            self = self.sq();
+        }
+        self
+    }
+
+    /// Computes `self^(p - 2) mod p` (`p - 2 = 2^255 - 21`) using a fixed
+    /// constant-time Fermat addition chain with zero secret-dependent branches
+    /// (maps 0 to 0 automatically).
     pub fn invert(self) -> Self {
-        if self.0 == U256::ZERO {
-            return Self::ZERO;
-        }
-        let exp = FIELD_P_25519.wrapping_sub(&U256::from_u8(2));
-        let exp_bytes = exp.to_le_bytes();
-        let mut res = Self::ONE;
-        let mut base = self;
-        for byte in exp_bytes.as_ref() {
-            for bit in 0..8 {
-                if ((byte >> bit) & 1) == 1 {
-                    res = res.mul(base);
-                }
-                base = base.mul(base);
-            }
-        }
-        res
+        let t0 = self.sq(); // x^2
+        let t1 = t0.sq().sq(); // x^8
+        let t2 = t1.mul(self); // x^9
+        let t3 = t2.mul(t0); // x^11
+        let t4 = t3.sq().mul(t2); // x^31 = x^(2^5 - 1)
+        let t5 = t4.pow2k(5).mul(t4); // x^(2^10 - 1)
+        let t6 = t5.pow2k(10).mul(t5); // x^(2^20 - 1)
+        let t7 = t6.pow2k(20).mul(t6); // x^(2^40 - 1)
+        let t8 = t7.pow2k(10).mul(t5); // x^(2^50 - 1)
+        let t9 = t8.pow2k(50).mul(t8); // x^(2^100 - 1)
+        let t10 = t9.pow2k(100).mul(t9); // x^(2^200 - 1)
+        let t11 = t10.pow2k(50).mul(t8); // x^(2^250 - 1)
+        t11.pow2k(5).mul(t3) // x^(2^255 - 21)
     }
 
     pub fn bit(&self, k: usize) -> u8 {
@@ -663,11 +837,8 @@ pub fn mta_pack_choice_bits(elements: &[Fe25519]) -> Vec<u8> {
     let mut out = vec![0u8; total_bits.div_ceil(8)];
     for (e_idx, y) in elements.iter().enumerate() {
         for k in 0..255 {
-            let bit = y.bit(k);
-            if bit == 1 {
-                let flat = e_idx * 255 + k;
-                out[flat / 8] |= 1u8 << (flat % 8);
-            }
+            let flat = e_idx * 255 + k;
+            out[flat / 8] |= (y.bit(k) & 1) << (flat % 8);
         }
     }
     out
@@ -726,15 +897,12 @@ pub fn ot_mta_mod_p_receiver(
         for k in 0..255 {
             let idx = e_idx * 255 + k;
             let mr = batch.hash_chosen_32(idx);
-            let t_k = if y.bit(k) == 1 {
-                let mut plain = [0u8; 32];
-                for j in 0..32 {
-                    plain[j] = mr[j] ^ cts[idx][j];
-                }
-                Fe25519::from_le_bytes_mod_p(&plain)
-            } else {
-                Fe25519::from_le_bytes_mod_p(&mr)
-            };
+            let mask = 0u8.wrapping_sub(y.bit(k) & 1);
+            let mut chosen = [0u8; 32];
+            for j in 0..32 {
+                chosen[j] = mr[j] ^ (cts[idx][j] & mask);
+            }
+            let t_k = Fe25519::from_le_bytes_mod_p(&chosen);
             sum_t = sum_t.add(t_k);
         }
         b_shares.push(sum_t);
@@ -880,5 +1048,55 @@ mod tests {
         for i in 0..xs.len() {
             assert_eq!(a_shares[i].add(b_shares[i]), xs[i].mul(ys[i]));
         }
+    }
+
+    #[test]
+    fn chou_orlandi_rejects_identity_and_degenerate_points() {
+        let mut delta = [0u8; 16];
+        fill_random(&mut delta).unwrap();
+        // Reject identity sender point S = [0u8; 32]
+        assert!(base_ot_receiver_respond(&[0u8; 32], delta).is_err());
+
+        // Reject identity receiver point R_i = [0u8; 32] or R_i == S
+        let (base_sender, s_bytes) = BaseOtSender::start().unwrap();
+        let (_, mut r_pts) = base_ot_receiver_respond(&s_bytes, delta).unwrap();
+        r_pts[0] = [0u8; 32];
+        assert!(base_sender.finish(&r_pts).is_err());
+
+        r_pts[0] = s_bytes;
+        assert!(base_sender.finish(&r_pts).is_err());
+    }
+
+    #[test]
+    fn kos15_rejects_inconsistent_columns_and_forged_check_proof() {
+        let (mut sender, mut receiver) = setup_iknp_pair();
+        let num_ots = 256;
+        let mut choices = vec![0u8; num_ots / 8];
+        fill_random(&mut choices).unwrap();
+
+        let (msg, _rb) = receiver.extend(&choices, num_ots).unwrap();
+
+        // Malicious receiver flips 1 bit in a single column of u_columns
+        // (selective-failure attack trying to extract 1 bit of delta).
+        let mut bad_col = msg.clone();
+        bad_col.u_columns[0] ^= 0x01;
+        assert!(sender.process_matrix(&bad_col).is_err());
+
+        // Malicious receiver tampers with the KOS15 check tag (x_check / t_check).
+        let (mut sender2, mut receiver2) = setup_iknp_pair();
+        let (msg2, _) = receiver2.extend(&choices, num_ots).unwrap();
+        let mut bad_tag = msg2.clone();
+        let last = bad_tag.u_columns.len() - 1;
+        bad_tag.u_columns[last] ^= 0x80;
+        assert!(sender2.process_matrix(&bad_tag).is_err());
+
+        // Legacy unverified matrix (missing KOS15 check columns/proof) is rejected.
+        let (mut sender3, _) = setup_iknp_pair();
+        let legacy = IknpExtMatrix {
+            batch_id: 1,
+            num_ots,
+            u_columns: vec![0u8; IKNP_KAPPA * (num_ots / 8)],
+        };
+        assert!(sender3.process_matrix(&legacy).is_err());
     }
 }

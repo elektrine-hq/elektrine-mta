@@ -11,7 +11,10 @@ use monarch::{
 use tokio::net::{TcpListener, UnixListener};
 use zeroize::Zeroizing;
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
     #[repr(C)]
     struct SockFprog {
@@ -86,7 +89,10 @@ fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
     ))
 }
 
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
     Ok(())
 }

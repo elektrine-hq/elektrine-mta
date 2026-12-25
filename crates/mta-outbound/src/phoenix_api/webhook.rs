@@ -283,9 +283,7 @@ impl PhoenixOutboundServer {
         match post_signed_phoenix_provider_event(&cfg, &JsonValue::Object(payload)).await {
             Ok(status) if (200..300).contains(&status) => {}
             Ok(status) => {
-                eprintln!(
-                    "mta-outbound warning: provider-event webhook returned HTTP {status}"
-                );
+                eprintln!("mta-outbound warning: provider-event webhook returned HTTP {status}");
             }
             Err(err) => {
                 eprintln!("mta-outbound warning: provider-event webhook failed: {err}");

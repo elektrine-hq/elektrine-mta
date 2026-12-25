@@ -89,11 +89,7 @@ fn netmask_to_prefix(mask_str: &str) -> Option<u8> {
     if let Ok(ip4) = trimmed.parse::<Ipv4Addr>() {
         let bits = u32::from(ip4);
         let ones = bits.leading_ones() as u8;
-        let expected = if ones == 0 {
-            0
-        } else {
-            !0u32 << (32 - ones)
-        };
+        let expected = if ones == 0 { 0 } else { !0u32 << (32 - ones) };
         if bits == expected {
             return Some(ones);
         }
@@ -442,11 +438,7 @@ fn parse_systemd_network_unit_text(stem: &str, text: &str) -> Option<InterfaceCo
     };
     cfg.name = iface_name;
     cfg.mac = match_mac;
-    if cfg.has_content() {
-        Some(cfg)
-    } else {
-        None
-    }
+    if cfg.has_content() { Some(cfg) } else { None }
 }
 
 fn gateway_needs_onlink(gw_str: &str, addresses: &[String], on_link_hint: bool) -> bool {

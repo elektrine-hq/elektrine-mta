@@ -163,6 +163,8 @@ pub(super) fn is_allowed_default_ohttp_authority(inner_authority: &str, default_
 
 pub(super) async fn handle_ohttp_request(
     state: &EdgeProxyState,
+    peer_ip: IpAddr,
+    outer_headers: &[(String, String)],
     source_token: &str,
     enc_req: &[u8],
 ) -> (u16, &'static str, Vec<u8>) {
@@ -315,7 +317,23 @@ pub(super) async fn handle_ohttp_request(
     } else if inner.method.eq_ignore_ascii_case("POST")
         && bare_inner_path == "/_edge/unfurl"
     {
-        if !state.rate_limiter.check_and_increment(
+        let proxied_external = is_proxied_external_request(outer_headers);
+        let direct_internal =
+            (peer_ip.is_loopback() || is_wg_cgnat_ip(peer_ip)) && !proxied_external;
+        let token_authed = has_valid_site_bearer_token(&inner.headers, state.site_token.as_ref())
+            || has_valid_site_bearer_token(outer_headers, state.site_token.as_ref());
+        if !direct_internal && !token_authed {
+            let err = br#"{"error":"unfurl_forbidden"}"#;
+            state.metrics.record_response(403, err.len());
+            BhttpResponse {
+                status: 403,
+                headers: vec![
+                    ("content-type".to_string(), "application/json".to_string()),
+                    ("cache-control".to_string(), "no-store".to_string()),
+                ],
+                body: err.to_vec(),
+            }
+        } else if !state.rate_limiter.check_and_increment(
             RL_RULE_UNFURL,
             "_edge/unfurl",
             source_token,
@@ -353,151 +371,18 @@ pub(super) async fn handle_ohttp_request(
                 body: b"Misdirected Request\n".to_vec(),
             }
         } else {
-            let (rule_blocked, force_gate, bypass_gate) = if !rules_snapshot.is_empty() {
-                match evaluate_rules(
-                    &rules_snapshot,
-                    &state.rate_limiter,
-                    &inner.authority,
-                    &inner.method,
-                    &inner.path,
-                    source_token,
-                    now,
-                ) {
-                    RuleOutcome::Redirect { status, location } => (
-                        Some(BhttpResponse {
-                            status,
-                            headers: vec![
-                                ("location".to_string(), location),
-                                ("cache-control".to_string(), "no-store".to_string()),
-                            ],
-                            body: Vec::new(),
-                        }),
-                        false,
-                        false,
-                    ),
-                    RuleOutcome::Deny { status, message } => (
-                        Some(BhttpResponse {
-                            status,
-                            headers: vec![("content-type".to_string(), "text/plain".to_string())],
-                            body: message.as_bytes().to_vec(),
-                        }),
-                        false,
-                        false,
-                    ),
-                    RuleOutcome::RateLimited { retry_after_secs } => (
-                        Some(BhttpResponse {
-                            status: 429,
-                            headers: vec![
-                                ("content-type".to_string(), "text/plain".to_string()),
-                                ("retry-after".to_string(), retry_after_secs.to_string()),
-                            ],
-                            body: b"Too Many Requests\n".to_vec(),
-                        }),
-                        false,
-                        false,
-                    ),
-                    RuleOutcome::Allow {
-                        force_atomine_gate,
-                        bypass_atomine_gate,
-                        ..
-                    } => (None, force_atomine_gate, bypass_atomine_gate),
-                }
-            } else {
-                (None, false, false)
-            };
+            let (blocked_resp, consumed_edge_auth) = evaluate_ohttp_origin_policy_and_gate(
+                state,
+                &origin,
+                &rules_snapshot,
+                &inner,
+                source_token,
+                now,
+                false,
+            )
+            .await;
 
-            let mut consumed_edge_auth = false;
-            let gate_blocked = if rule_blocked.is_none()
-                && matches!(origin.origin_type.as_str(), "public" | "platform")
-                && state.atomine_gate_enabled
-                && (origin.atomine_gate || force_gate)
-                && !is_atomine_exempt_for_origin(
-                    &origin,
-                    &inner.method,
-                    &inner.path,
-                    &inner.headers,
-                    bypass_gate,
-                )
-            {
-                let ua = first_header(&inner.headers, "user-agent").unwrap_or("");
-                match evaluate_atomine_gate(state, &inner.authority, ua, &inner.headers, now) {
-                    AtomineGateVerdict::Pass {
-                        consumed_edge_auth: consumed,
-                    } => {
-                        consumed_edge_auth = consumed;
-                        state
-                            .metrics
-                            .atomine_passed
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        None
-                    }
-                    AtomineGateVerdict::RlnSlashed {
-                        slashed_commitment_hex,
-                    } => {
-                        state
-                            .metrics
-                            .atomine_blocked
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let body = serde_json::json!({
-                            "error": "rln_slashed",
-                            "slashed_commitment_hex": slashed_commitment_hex,
-                        })
-                        .to_string();
-                        Some(BhttpResponse {
-                            status: 403,
-                            headers: vec![
-                                ("content-type".to_string(), "application/json".to_string()),
-                                ("cache-control".to_string(), "no-store".to_string()),
-                            ],
-                            body: body.into_bytes(),
-                        })
-                    }
-                    AtomineGateVerdict::RlnRejected { reason } => {
-                        state
-                            .metrics
-                            .atomine_blocked
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let body = serde_json::json!({
-                            "error": "rln_rejected",
-                            "reason": reason,
-                        })
-                        .to_string();
-                        Some(BhttpResponse {
-                            status: 403,
-                            headers: vec![
-                                ("content-type".to_string(), "application/json".to_string()),
-                                ("cache-control".to_string(), "no-store".to_string()),
-                            ],
-                            body: body.into_bytes(),
-                        })
-                    }
-                    AtomineGateVerdict::Challenge { pp_first_b64, .. } => {
-                        state
-                            .metrics
-                            .atomine_blocked
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let mut hdrs = vec![
-                            ("content-type".to_string(), "text/plain".to_string()),
-                            ("cache-control".to_string(), "no-store".to_string()),
-                        ];
-                        if let Some(key_b64) = pp_first_b64.as_deref() {
-                            hdrs.push((
-                                "www-authenticate".to_string(),
-                                build_www_authenticate_header(&inner.authority, key_b64),
-                            ));
-                        }
-                        Some(BhttpResponse {
-                            status: 403,
-                            headers: hdrs,
-                            body: b"Verification Failed\n".to_vec(),
-                        })
-                    }
-                }
-            } else {
-                None
-            };
-
-            if let Some(blocked_resp) = rule_blocked.or(gate_blocked) {
+            if let Some(blocked_resp) = blocked_resp {
                 blocked_resp
             } else if origin.origin_type == "public" {
                 let host = origin.origin_host.as_deref().unwrap_or(&origin.host);
@@ -579,24 +464,46 @@ pub(super) async fn handle_ohttp_request(
     } else if let Some(ref upstream) = state.default_ohttp_upstream
         && is_allowed_default_ohttp_authority(&inner.authority, upstream)
     {
-        let scrubbed = prepare_ohttp_upstream_headers(&inner.headers, false, true);
-        match forward_http(
-            &state.tls_connector,
-            upstream,
-            &inner.method,
-            &inner.path,
-            &inner.authority,
-            &scrubbed,
-            &inner.body,
+        let default_origin = OriginEntry {
+            host: normalize_authority_host(&inner.authority),
+            origin_type: "platform".to_string(),
+            atomine_gate: true,
+            ..OriginEntry::default()
+        };
+        let rules_snapshot = lookup_rules_for_host(&state.origins, &inner.authority);
+        let (blocked_resp, consumed_edge_auth) = evaluate_ohttp_origin_policy_and_gate(
+            state,
+            &default_origin,
+            &rules_snapshot,
+            &inner,
+            source_token,
+            now,
+            true,
         )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => BhttpResponse {
-                status: 502,
-                headers: vec![],
-                body: b"Upstream unreachable".to_vec(),
-            },
+        .await;
+        if let Some(blocked_resp) = blocked_resp {
+            blocked_resp
+        } else {
+            let scrubbed =
+                prepare_ohttp_upstream_headers(&inner.headers, consumed_edge_auth, true);
+            match forward_http(
+                &state.tls_connector,
+                upstream,
+                &inner.method,
+                &inner.path,
+                &inner.authority,
+                &scrubbed,
+                &inner.body,
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => BhttpResponse {
+                    status: 502,
+                    headers: vec![],
+                    body: b"Upstream unreachable".to_vec(),
+                },
+            }
         }
     } else {
         BhttpResponse {
@@ -624,6 +531,192 @@ pub(super) async fn handle_ohttp_request(
 
     state.metrics.record_response(200, enc_res.len());
     (200, "message/ohttp-res", enc_res)
+}
+
+async fn evaluate_ohttp_origin_policy_and_gate(
+    state: &EdgeProxyState,
+    origin: &OriginEntry,
+    rules_snapshot: &[EdgeRuleEntry],
+    inner: &elektrine_core::ohttp::BhttpRequest,
+    source_token: &str,
+    now: u64,
+    enforce_baseline_waf: bool,
+) -> (Option<BhttpResponse>, bool) {
+    if enforce_baseline_waf && has_suspicious_path_pattern(&inner.path) {
+        return (
+            Some(BhttpResponse {
+                status: 403,
+                headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                body: b"Forbidden\n".to_vec(),
+            }),
+            false,
+        );
+    }
+
+    let waf_ctx = WafRequestContext {
+        headers: &inner.headers,
+        body: (!inner.body.is_empty()).then_some(inner.body.as_slice()),
+    };
+
+    let (rule_blocked, force_gate, bypass_gate) = if !rules_snapshot.is_empty() {
+        match evaluate_rules_with_context(
+            rules_snapshot,
+            &state.rate_limiter,
+            &inner.authority,
+            &inner.method,
+            &inner.path,
+            source_token,
+            now,
+            Some(&waf_ctx),
+        ) {
+            RuleOutcome::Redirect { status, location } => (
+                Some(BhttpResponse {
+                    status,
+                    headers: vec![
+                        ("location".to_string(), location),
+                        ("cache-control".to_string(), "no-store".to_string()),
+                    ],
+                    body: Vec::new(),
+                }),
+                false,
+                false,
+            ),
+            RuleOutcome::Deny { status, message } => (
+                Some(BhttpResponse {
+                    status,
+                    headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                    body: message.as_bytes().to_vec(),
+                }),
+                false,
+                false,
+            ),
+            RuleOutcome::RateLimited { retry_after_secs } => (
+                Some(BhttpResponse {
+                    status: 429,
+                    headers: vec![
+                        ("content-type".to_string(), "text/plain".to_string()),
+                        ("retry-after".to_string(), retry_after_secs.to_string()),
+                    ],
+                    body: b"Too Many Requests\n".to_vec(),
+                }),
+                false,
+                false,
+            ),
+            RuleOutcome::Allow {
+                force_atomine_gate,
+                bypass_atomine_gate,
+                ..
+            } => (None, force_atomine_gate, bypass_atomine_gate),
+        }
+    } else {
+        (None, false, false)
+    };
+
+    if rule_blocked.is_some() {
+        return (rule_blocked, false);
+    }
+
+    let mut consumed_edge_auth = false;
+    let gate_blocked = if matches!(origin.origin_type.as_str(), "public" | "platform")
+        && state.atomine_gate_enabled
+        && (origin.atomine_gate || force_gate)
+        && !is_atomine_exempt_for_origin(
+            origin,
+            &inner.method,
+            &inner.path,
+            &inner.headers,
+            bypass_gate,
+        )
+    {
+        let ua = first_header(&inner.headers, "user-agent").unwrap_or("");
+        match evaluate_atomine_gate(
+            state,
+            &inner.authority,
+            &inner.method,
+            &inner.path,
+            ua,
+            &inner.headers,
+            now,
+        )
+        .await
+        {
+            AtomineGateVerdict::Pass {
+                consumed_edge_auth: consumed,
+            } => {
+                consumed_edge_auth = consumed;
+                state
+                    .metrics
+                    .atomine_passed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+            AtomineGateVerdict::RlnSlashed {
+                slashed_commitment_hex,
+            } => {
+                state
+                    .metrics
+                    .atomine_blocked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let body = serde_json::json!({
+                    "error": "rln_slashed",
+                    "slashed_commitment_hex": slashed_commitment_hex,
+                })
+                .to_string();
+                Some(BhttpResponse {
+                    status: 403,
+                    headers: vec![
+                        ("content-type".to_string(), "application/json".to_string()),
+                        ("cache-control".to_string(), "no-store".to_string()),
+                    ],
+                    body: body.into_bytes(),
+                })
+            }
+            AtomineGateVerdict::RlnRejected { reason } => {
+                state
+                    .metrics
+                    .atomine_blocked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let body = serde_json::json!({
+                    "error": "rln_rejected",
+                    "reason": reason,
+                })
+                .to_string();
+                Some(BhttpResponse {
+                    status: 403,
+                    headers: vec![
+                        ("content-type".to_string(), "application/json".to_string()),
+                        ("cache-control".to_string(), "no-store".to_string()),
+                    ],
+                    body: body.into_bytes(),
+                })
+            }
+            AtomineGateVerdict::Challenge { pp_first_b64, .. } => {
+                state
+                    .metrics
+                    .atomine_blocked
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut hdrs = vec![
+                    ("content-type".to_string(), "text/plain".to_string()),
+                    ("cache-control".to_string(), "no-store".to_string()),
+                ];
+                if let Some(key_b64) = pp_first_b64.as_deref() {
+                    hdrs.push((
+                        "www-authenticate".to_string(),
+                        build_www_authenticate_header(&inner.authority, key_b64),
+                    ));
+                }
+                Some(BhttpResponse {
+                    status: 403,
+                    headers: hdrs,
+                    body: b"Verification Failed\n".to_vec(),
+                })
+            }
+        }
+    } else {
+        None
+    };
+
+    (gate_blocked, consumed_edge_auth)
 }
 
 pub(super) async fn read_bounded_upstream_response<R: AsyncRead + Unpin>(

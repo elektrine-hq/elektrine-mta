@@ -41,7 +41,10 @@ fn build_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn block_sev_snp_derived_key_ioctl() -> Result<(), String> {
     #[repr(C)]
     struct SockFprog {

@@ -23,10 +23,9 @@ use uki_seal::node_helpers::{
     run_node_attested_bootstrap_from_env,
 };
 use uki_seal::raw_store::{
-    RawNetworkUnit, RawNodeMeta, init_raw_store, is_valid_raw_node_id,
-    peek_raw_store_binding_mode, probe_raw_store, read_raw_meta,
-    seal_directory_to_raw_store_with_binding, unseal_from_raw_store_with_min_seq_and_binding,
-    write_raw_meta, write_seq_file,
+    RawNetworkUnit, RawNodeMeta, init_raw_store, is_valid_raw_node_id, peek_raw_store_binding_mode,
+    probe_raw_store, read_raw_meta, seal_directory_to_raw_store_with_binding,
+    unseal_from_raw_store_with_min_seq_and_binding, write_raw_meta, write_seq_file,
 };
 use uki_seal::sev_snp::{derive_hardware_sealing_key, derive_hardware_upgrade_wrap_key};
 use uki_seal::stage_tree::{StageTreeConfig, stage_tree};
@@ -45,8 +44,9 @@ fn usage() -> &'static str {
   uki-seal raw-init --device <dev> [--force]
   uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>] [--seq-file <path>] [--wrap-key-env <env_file>] [--monarch-half-file <path>]
   uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>] [--min-seq <u64>] [--seq-file <path>] [--wrap-key-env <env_file>] [--monarch-half-file <path>]
-  uki-seal boot-gate-unseal --node-id <id> --monarch-urls <csv> --api-key <key> --out-half-file <path> --out-boot-key-file <path> [--ticket-file <path>] [--quorum <n>]
-  uki-seal boot-gate-heartbeat --node-id <id> --monarch-urls <csv> --api-key <key> --boot-key-file <path>
+  uki-seal boot-gate-unseal --node-id <id> --monarch-urls <csv> --out-half-file <path> --out-boot-key-file <path> [--api-key-file <path>] [--ticket-file <path>] [--quorum <n>]  (reads MONARCH_BOOT_GATE_API_KEY env or --api-key-file)
+  uki-seal boot-gate-heartbeat --node-id <id> --monarch-urls <csv> --boot-key-file <path> [--api-key-file <path>]  (reads MONARCH_BOOT_GATE_API_KEY env or --api-key-file)
+  uki-seal hmac-sha256  (reads key from UKI_HMAC_KEY env and message from stdin)
   uki-seal raw-meta-get --device <dev> [--out-network-dir <dir>]
   uki-seal raw-meta-set --device <dev> [--node-id <id>] [--network-dir <dir>]
   uki-seal bootstrap-listen --node-id <id> --bootstrap-pubkey <path> --out-vault <vault_path> --dest-dir <dir> [--listen [::]:8449] [--timeout-secs 300]
@@ -63,9 +63,9 @@ fn usage() -> &'static str {
   uki-seal node-build-heartbeat
   uki-seal node-attested-bootstrap
   uki-seal node-fetch-kt-pubkey <url>
-  uki-seal node-fetch-monarch-pubkey <url> <api_key>
-  uki-seal node-fetch-state-floor <url> [bearer_token] [timeout_secs]
-  uki-seal node-http-post <url> <bearer_token> [timeout_secs]
+  uki-seal node-fetch-monarch-pubkey <url>  (reads NODE_HTTP_BEARER_TOKEN env)
+  uki-seal node-fetch-state-floor <url> [timeout_secs]  (reads NODE_HTTP_BEARER_TOKEN env)
+  uki-seal node-http-post <url> [timeout_secs]  (reads NODE_HTTP_BEARER_TOKEN env)
   uki-seal node-verify-env --input <path> [--require-digest]
   uki-seal stage-tree --src <dir> --dst <dir> [--only-file <name>] [--require-uid <uid>] [--max-depth <n>] [--max-file-bytes <n>] [--max-total-bytes <n>] [--max-files <n>]"
 }
@@ -104,6 +104,47 @@ fn take_flag(args: &[String], flag: &str) -> Result<PathBuf, String> {
 
 fn take_str_flag(args: &[String], flag: &str) -> Result<String, String> {
     take_optional_str_flag(args, flag)?.ok_or_else(|| format!("missing required flag {flag}"))
+}
+
+fn load_secret_from_env_or_file(
+    env_var: &str,
+    file_path: Option<&Path>,
+) -> Result<Zeroizing<String>, String> {
+    if let Some(path) = file_path {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("failed to stat secret file {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing non-regular secret file {}",
+                path.display()
+            ));
+        }
+        if meta.len() > 4096 {
+            return Err(format!("secret file {} exceeds 4096 bytes", path.display()));
+        }
+        let raw = Zeroizing::new(
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read secret file {}: {e}", path.display()))?,
+        );
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(format!("secret file {} is empty", path.display()));
+        }
+        return Ok(Zeroizing::new(trimmed));
+    }
+    let raw = Zeroizing::new(
+        std::env::var(env_var).map_err(|_| format!("missing {env_var} environment variable"))?,
+    );
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(format!("{env_var} environment variable is empty"));
+    }
+    Ok(Zeroizing::new(trimmed))
+}
+
+fn compute_hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    let mac = elektrine_core::hmac_sha256_slices(key, &[msg]);
+    HEXLOWER.encode(&mac)
 }
 
 #[derive(Deserialize)]
@@ -179,7 +220,8 @@ fn run() -> Result<(), (u8, String)> {
                 Some(raw) => VaultDomain::parse(&raw).map_err(map_err)?,
                 None => VaultDomain::Secrets,
             };
-            let (mut hw, binding_mode, binding_label) = if let Some(ref half_path) = monarch_half_file
+            let (mut hw, binding_mode, binding_label) = if let Some(ref half_path) =
+                monarch_half_file
             {
                 let mut base_hw = derive_hardware_sealing_key().map_err(map_err)?;
                 let monarch_half = load_monarch_unseal_half_file(half_path).map_err(map_err)?;
@@ -230,8 +272,13 @@ fn run() -> Result<(), (u8, String)> {
                 )
             };
             let prefix = HEXLOWER.encode(&hw.measurement[0..8]);
-            let res =
-                seal_directory_to_raw_store_with_binding(&src_dir, &device, &hw, domain, binding_mode);
+            let res = seal_directory_to_raw_store_with_binding(
+                &src_dir,
+                &device,
+                &hw,
+                domain,
+                binding_mode,
+            );
             hw.zeroize();
             let (count, seq) = res.map_err(map_err)?;
             if let Some(ref sf) = seq_file {
@@ -263,6 +310,18 @@ fn run() -> Result<(), (u8, String)> {
                 None => VaultDomain::Secrets,
             };
             let slot_binding = peek_raw_store_binding_mode(&device, domain).map_err(map_err)?;
+            if monarch_half_file.is_some()
+                && slot_binding != BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF
+            {
+                return Err((
+                    1,
+                    format!(
+                        "refusing raw vault downgrade for domain '{}': --monarch-half-file requires Mode 3 binding, found mode {}",
+                        domain.as_str(),
+                        slot_binding
+                    ),
+                ));
+            }
             let (mut hw, binding_mode, binding_label) = match slot_binding {
                 BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT => (
                     derive_hardware_sealing_key().map_err(map_err)?,
@@ -281,7 +340,8 @@ fn run() -> Result<(), (u8, String)> {
                     })?;
                     let monarch_half = load_monarch_unseal_half_file(half_path).map_err(map_err)?;
                     let mut base_hw = derive_hardware_sealing_key().map_err(map_err)?;
-                    let split_hw = derive_monarch_split_hardware_sealing_key(&base_hw, &monarch_half);
+                    let split_hw =
+                        derive_monarch_split_hardware_sealing_key(&base_hw, &monarch_half);
                     base_hw.zeroize();
                     drop(monarch_half);
                     (
@@ -346,9 +406,21 @@ fn run() -> Result<(), (u8, String)> {
             Ok(())
         }
         "boot-gate-unseal" => {
+            if rest
+                .iter()
+                .any(|a| a == "--api-key" || a.starts_with("--api-key="))
+            {
+                return Err((
+                    1,
+                    "passing --api-key on CLI argv is disallowed; set MONARCH_BOOT_GATE_API_KEY env var or pass --api-key-file".to_string(),
+                ));
+            }
             let node_id = take_str_flag(rest, "--node-id").map_err(map_err)?;
             let urls_csv = take_str_flag(rest, "--monarch-urls").map_err(map_err)?;
-            let api_key = take_str_flag(rest, "--api-key").map_err(map_err)?;
+            let api_key_file = take_optional_flag(rest, "--api-key-file").map_err(map_err)?;
+            let api_key =
+                load_secret_from_env_or_file("MONARCH_BOOT_GATE_API_KEY", api_key_file.as_deref())
+                    .map_err(map_err)?;
             let out_half = take_flag(rest, "--out-half-file").map_err(map_err)?;
             let out_boot_key = take_flag(rest, "--out-boot-key-file").map_err(map_err)?;
             let ticket_file = take_optional_flag(rest, "--ticket-file").map_err(map_err)?;
@@ -380,9 +452,21 @@ fn run() -> Result<(), (u8, String)> {
             Ok(())
         }
         "boot-gate-heartbeat" => {
+            if rest
+                .iter()
+                .any(|a| a == "--api-key" || a.starts_with("--api-key="))
+            {
+                return Err((
+                    1,
+                    "passing --api-key on CLI argv is disallowed; set MONARCH_BOOT_GATE_API_KEY env var or pass --api-key-file".to_string(),
+                ));
+            }
             let node_id = take_str_flag(rest, "--node-id").map_err(map_err)?;
             let urls_csv = take_str_flag(rest, "--monarch-urls").map_err(map_err)?;
-            let api_key = take_str_flag(rest, "--api-key").map_err(map_err)?;
+            let api_key_file = take_optional_flag(rest, "--api-key-file").map_err(map_err)?;
+            let api_key =
+                load_secret_from_env_or_file("MONARCH_BOOT_GATE_API_KEY", api_key_file.as_deref())
+                    .map_err(map_err)?;
             let boot_key_file = take_flag(rest, "--boot-key-file").map_err(map_err)?;
             let urls: Vec<String> = urls_csv
                 .split(',')
@@ -392,6 +476,26 @@ fn run() -> Result<(), (u8, String)> {
             let acks = run_boot_gate_heartbeat(&node_id, &urls, &api_key, &boot_key_file)
                 .map_err(map_err)?;
             println!("boot_gate_heartbeat=ok acks={acks} node_id={node_id}");
+            Ok(())
+        }
+        "hmac-sha256" => {
+            if !rest.is_empty() {
+                return Err((
+                    1,
+                    "usage: UKI_HMAC_KEY=<key> uki-seal hmac-sha256 < message (keys on CLI argv are disallowed)".to_string(),
+                ));
+            }
+            let key = load_secret_from_env_or_file("UKI_HMAC_KEY", None).map_err(map_err)?;
+            const MAX_HMAC_STDIN_BYTES: u64 = 1024 * 1024;
+            let mut msg = Zeroizing::new(Vec::new());
+            std::io::stdin()
+                .take(MAX_HMAC_STDIN_BYTES + 1)
+                .read_to_end(&mut msg)
+                .map_err(|e| (1, format!("failed to read stdin: {e}")))?;
+            if (msg.len() as u64) > MAX_HMAC_STDIN_BYTES {
+                return Err((1, "hmac-sha256 stdin exceeds 1 MiB limit".to_string()));
+            }
+            println!("{}", compute_hmac_sha256_hex(key.as_bytes(), &msg));
             Ok(())
         }
         "raw-meta-get" => {
@@ -484,8 +588,8 @@ fn run() -> Result<(), (u8, String)> {
             std::io::stdin()
                 .read_to_string(&mut raw)
                 .map_err(|e| (1, format!("failed to read stdin: {e}")))?;
-            let inp: BootstrapEncryptInput = serde_json::from_str(&raw)
-                .map_err(|e| (1, format!("invalid JSON input: {e}")))?;
+            let inp: BootstrapEncryptInput =
+                serde_json::from_str(&raw).map_err(|e| (1, format!("invalid JSON input: {e}")))?;
             let signing_key = parse_ed25519_signing_key(&inp.signing_key).map_err(map_err)?;
             let env = create_signed_bootstrap_envelope(
                 &inp.bundle,
@@ -544,7 +648,8 @@ fn run() -> Result<(), (u8, String)> {
             let out_dir = take_optional_flag(rest, "--out-dir")
                 .map_err(map_err)?
                 .unwrap_or_else(|| PathBuf::from("/run/elektrine/caddy"));
-            let changed = sync_edge_platform_tls(&cert_dir, &env_file, &out_dir).map_err(map_err)?;
+            let changed =
+                sync_edge_platform_tls(&cert_dir, &env_file, &out_dir).map_err(map_err)?;
             println!("changed={changed}");
             Ok(())
         }
@@ -649,15 +754,19 @@ fn run() -> Result<(), (u8, String)> {
             if rest.is_empty() {
                 return Err((
                     1,
-                    "usage: uki-seal node-fetch-monarch-pubkey <url> [api_key] (or NODE_HTTP_BEARER_TOKEN env)".to_string(),
+                    "usage: NODE_HTTP_BEARER_TOKEN=<key> uki-seal node-fetch-monarch-pubkey <url>"
+                        .to_string(),
                 ));
             }
-            let api_key = rest
-                .get(1)
-                .cloned()
-                .or_else(|| std::env::var("NODE_HTTP_BEARER_TOKEN").ok())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| (1, "missing api_key or NODE_HTTP_BEARER_TOKEN".to_string()))?;
+            if rest.len() > 1 {
+                return Err((
+                    1,
+                    "passing api_key on CLI argv is disallowed; set NODE_HTTP_BEARER_TOKEN env var"
+                        .to_string(),
+                ));
+            }
+            let api_key =
+                load_secret_from_env_or_file("NODE_HTTP_BEARER_TOKEN", None).map_err(map_err)?;
             let pk = fetch_monarch_r255_pubkey(&rest[0], &api_key).map_err(map_err)?;
             if !pk.is_empty() {
                 println!("{pk}");
@@ -668,69 +777,58 @@ fn run() -> Result<(), (u8, String)> {
             if rest.is_empty() {
                 return Err((
                     1,
-                    "usage: uki-seal node-fetch-state-floor <url> [bearer_token] [timeout_secs] (or NODE_HTTP_BEARER_TOKEN env)".to_string(),
+                    "usage: NODE_HTTP_BEARER_TOKEN=<token> uki-seal node-fetch-state-floor <url> [timeout_secs]".to_string(),
                 ));
             }
-            let (bearer, timeout) = if let Ok(env_tok) = std::env::var("NODE_HTTP_BEARER_TOKEN")
-                && !env_tok.is_empty()
-                && rest.len() <= 2
-                && rest.get(1).is_none_or(|s| s.parse::<u64>().is_ok())
-            {
-                let t = rest
-                    .get(1)
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(15);
-                (env_tok, t)
-            } else {
-                let tok = rest
-                    .get(1)
-                    .cloned()
-                    .or_else(|| std::env::var("NODE_HTTP_BEARER_TOKEN").ok())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        (1, "missing bearer_token or NODE_HTTP_BEARER_TOKEN".to_string())
-                    })?;
-                let t = rest
-                    .get(2)
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(15);
-                (tok, t)
+            if rest.len() > 2 {
+                return Err((
+                    1,
+                    "passing bearer_token on CLI argv is disallowed; set NODE_HTTP_BEARER_TOKEN env var".to_string(),
+                ));
+            }
+            let timeout = match rest.get(1) {
+                Some(raw) => raw.parse::<u64>().map_err(|_| {
+                    (
+                        1,
+                        "passing bearer_token on CLI argv is disallowed; second arg must be timeout_secs and token must be in NODE_HTTP_BEARER_TOKEN env var".to_string(),
+                    )
+                })?,
+                None => 15,
             };
+            let bearer =
+                load_secret_from_env_or_file("NODE_HTTP_BEARER_TOKEN", None).map_err(map_err)?;
             let floor = fetch_node_state_floor(&rest[0], &bearer, timeout).map_err(map_err)?;
-            println!("min_seq={} state_sha256={}", floor.min_seq, floor.state_sha256);
+            println!(
+                "min_seq={} state_sha256={}",
+                floor.min_seq, floor.state_sha256
+            );
             Ok(())
         }
         "node-http-post" => {
             if rest.is_empty() {
                 return Err((
                     1,
-                    "usage: uki-seal node-http-post <url> [bearer_token] [timeout_secs] (or NODE_HTTP_BEARER_TOKEN env)".to_string(),
+                    "usage: NODE_HTTP_BEARER_TOKEN=<token> uki-seal node-http-post <url> [timeout_secs]".to_string(),
                 ));
             }
-            let (bearer, timeout) = if let Ok(env_tok) = std::env::var("NODE_HTTP_BEARER_TOKEN")
-                && !env_tok.is_empty()
-                && rest.len() <= 2
-                && rest.get(1).is_none_or(|s| s.parse::<u64>().is_ok())
-            {
-                let t = rest
-                    .get(1)
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(20);
-                (env_tok, t)
-            } else {
-                let tok = rest
-                    .get(1)
-                    .cloned()
-                    .or_else(|| std::env::var("NODE_HTTP_BEARER_TOKEN").ok())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| (1, "missing bearer_token or NODE_HTTP_BEARER_TOKEN".to_string()))?;
-                let t = rest
-                    .get(2)
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(20);
-                (tok, t)
+            if rest.len() > 2 {
+                return Err((
+                    1,
+                    "passing bearer_token on CLI argv is disallowed; set NODE_HTTP_BEARER_TOKEN env var".to_string(),
+                ));
+            }
+            let timeout = match rest.get(1) {
+                Some(raw) => raw.parse::<u64>().map_err(|_| {
+                    (
+                        1,
+                        "passing bearer_token on CLI argv is disallowed; second arg must be timeout_secs and token must be in NODE_HTTP_BEARER_TOKEN env var".to_string(),
+                    )
+                })?,
+                None => 20,
             };
-            let mut body = Vec::new();
+            let bearer =
+                load_secret_from_env_or_file("NODE_HTTP_BEARER_TOKEN", None).map_err(map_err)?;
+            let mut body = Zeroizing::new(Vec::new());
             std::io::stdin()
                 .read_to_end(&mut body)
                 .map_err(|e| (1, format!("failed to read stdin: {e}")))?;
@@ -823,5 +921,19 @@ fn main() -> ExitCode {
             eprintln!("uki-seal: {err}");
             ExitCode::from(code)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_test_vector_2() {
+        let mac = compute_hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            mac,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
     }
 }

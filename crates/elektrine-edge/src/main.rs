@@ -11,10 +11,10 @@ use elektrine_edge::config_sync::{
     is_bundle_expired, verify_config_bundle_response_with_keys,
     write_platform_acme_caddy_snippet, ConfigBundle, EdgeMetrics, OriginTable,
 };
-use elektrine_edge::ech::load_validated_ech_b64;
+use elektrine_edge::ech::load_active_ech_b64;
 use elektrine_edge::enclave_tls::EdgeEnclaveTls;
 use elektrine_edge::masque::{serve_masque_udp_listener, MasqueConfig};
-use elektrine_edge::proxy::{build_tls_connector, forward_http, serve, EdgeProxyState};
+use elektrine_edge::proxy::{build_tls_connector, forward_http, serve, EdgeProxyState, IpCidr};
 use elektrine_edge::sni_router::{
     SniRouterState, ThresholdTlsRouter, serve_quic_udp_router, serve_sni_router,
 };
@@ -282,8 +282,10 @@ async fn async_main() {
     let ech_env_fallback = env::var("EDGE_ECH_CONFIG_LIST_B64")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let initial_ech_b64 =
-        load_validated_ech_b64(ech_config_file.as_deref(), ech_env_fallback.as_deref());
+    let verified_crawler_cidrs = env::var("EDGE_VERIFIED_CRAWLER_CIDRS")
+        .ok()
+        .map(|s| IpCidr::parse_list(&s))
+        .unwrap_or_default();
     let default_ohttp_upstream = env::var("EDGE_ORIGIN_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -563,6 +565,12 @@ async fn async_main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_SOURCE_TOKEN_EPOCH_SECS);
+    let threshold_tls_active = threshold_tls_resolver.is_some();
+    let initial_ech_b64 = load_active_ech_b64(
+        ech_config_file.as_deref(),
+        ech_env_fallback.as_deref(),
+        threshold_tls_active,
+    );
     let initial_tls_spki = threshold_tls_resolver
         .as_ref()
         .map(|r| r.spki_sha256_hex().to_string())
@@ -639,9 +647,10 @@ async fn async_main() {
 
             loop {
                 interval.tick().await;
-                let latest_ech = load_validated_ech_b64(
+                let latest_ech = load_active_ech_b64(
                     ech_file_cloned.as_deref(),
                     ech_env_cloned.as_deref(),
+                    threshold_tls_active,
                 );
                 let latest_tls_spki = threshold_tls_spki_pinned.clone().or_else(|| {
                     load_tls_spki_sha256(
@@ -1073,7 +1082,10 @@ async fn async_main() {
         .ok()
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
         .unwrap_or_else(|| threshold_tls_resolver.is_none());
-    let proxy_state = proxy_state.with_h3_enabled(h3_enabled);
+    let proxy_state = proxy_state
+        .with_h3_enabled(h3_enabled)
+        .with_threshold_tls_active(threshold_tls_active)
+        .with_verified_crawler_cidrs(verified_crawler_cidrs);
     if let Some(sni_addr) = sni_listen_addr {
         let sni_listener = bind_tcp_listener_with_v4_fallback(&sni_addr)
             .await

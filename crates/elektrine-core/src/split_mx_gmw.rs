@@ -15,12 +15,119 @@ use curve25519_dalek::scalar::Scalar;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::split_mx_2pc::{
-    BeaverTripleShareU8, aes_affine_linear, aes_mix_columns, aes_shift_rows, gf128_mul,
-    gf256_square, gf256_xtime,
-};
 use crate::split_mx_ot::{Fe25519, Gf128BeaverTripleShare};
 use crate::{CoreError, fill_random};
+
+/// RFC 8446 Section 4.4.3 context string for server TLS 1.3 `CertificateVerify`.
+pub const TLS13_SERVER_CERT_VERIFY_CONTEXT: &[u8] = b"TLS 1.3, server CertificateVerify\0";
+
+/// Builds the exact RFC 8446 Section 4.4.3 signing preimage for TLS 1.3 server
+/// `CertificateVerify`: 64 spaces (0x20) || context || transcript_hash (32B or 48B).
+pub fn build_tls13_server_cert_verify_preimage(
+    transcript_hash: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    if transcript_hash.len() != 32 && transcript_hash.len() != 48 {
+        return Err(CoreError::FrostError(
+            "TLS 1.3 transcript hash must be 32 (SHA-256) or 48 (SHA-384) bytes",
+        ));
+    }
+    let mut out =
+        Vec::with_capacity(64 + TLS13_SERVER_CERT_VERIFY_CONTEXT.len() + transcript_hash.len());
+    out.extend_from_slice(&[0x20u8; 64]);
+    out.extend_from_slice(TLS13_SERVER_CERT_VERIFY_CONTEXT);
+    out.extend_from_slice(transcript_hash);
+    Ok(out)
+}
+
+/// Validates that `message` is strictly a well-formed RFC 8446 Section 4.4.3
+/// TLS 1.3 server `CertificateVerify` preimage (used by Monarch `tls_cert` policy).
+pub fn is_valid_tls13_server_cert_verify_preimage(message: &[u8]) -> bool {
+    let prefix_len = 64 + TLS13_SERVER_CERT_VERIFY_CONTEXT.len();
+    let total = message.len();
+    (total == prefix_len + 32 || total == prefix_len + 48)
+        && message[..64].iter().all(|&b| b == 0x20)
+        && &message[64..prefix_len] == TLS13_SERVER_CERT_VERIFY_CONTEXT
+}
+
+/// Pre-correlated Beaver AND triple share for parallel 2PC AES-128 evaluation.
+/// For each bit position `j`: `(u_a[j] ^ u_b[j]) & (v_a[j] ^ v_b[j]) == (w_a[j] ^ w_b[j])`.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct BeaverTripleShareU8 {
+    pub u: u8,
+    pub v: u8,
+    pub w: u8,
+}
+
+/// Linear squaring in GF(2^8) (zero communication / zero AND gates, branchless).
+#[inline]
+pub(crate) fn gf256_square(x: u8) -> u8 {
+    const SQ_BASIS: [u8; 8] = [0x01, 0x04, 0x10, 0x40, 0x1b, 0x6c, 0xab, 0x9a];
+    let mut out = 0u8;
+    for (i, &basis) in SQ_BASIS.iter().enumerate() {
+        out ^= basis & 0u8.wrapping_sub((x >> i) & 1);
+    }
+    out
+}
+
+#[inline]
+pub(crate) fn gf256_xtime(x: u8) -> u8 {
+    let hi = (x >> 7) & 1;
+    (x << 1) ^ (0x1b * hi)
+}
+
+/// Linear AES S-box affine transform over GF(2) (applied locally to shares; constant
+/// `0x63` added only to Party A's share).
+#[inline]
+pub(crate) fn aes_affine_linear(x: u8) -> u8 {
+    x ^ x.rotate_left(1) ^ x.rotate_left(2) ^ x.rotate_left(3) ^ x.rotate_left(4)
+}
+
+pub(crate) fn aes_shift_rows(s: &mut [u8; 16]) {
+    let t = s[1];
+    s[1] = s[5];
+    s[5] = s[9];
+    s[9] = s[13];
+    s[13] = t;
+    s.swap(2, 10);
+    s.swap(6, 14);
+    let t = s[15];
+    s[15] = s[11];
+    s[11] = s[7];
+    s[7] = s[3];
+    s[3] = t;
+}
+
+pub(crate) fn aes_mix_columns(s: &mut [u8; 16]) {
+    for col in 0..4 {
+        let i = col * 4;
+        let a0 = s[i];
+        let a1 = s[i + 1];
+        let a2 = s[i + 2];
+        let a3 = s[i + 3];
+        let xor_all = a0 ^ a1 ^ a2 ^ a3;
+        s[i] = a0 ^ xor_all ^ gf256_xtime(a0 ^ a1);
+        s[i + 1] = a1 ^ xor_all ^ gf256_xtime(a1 ^ a2);
+        s[i + 2] = a2 ^ xor_all ^ gf256_xtime(a2 ^ a3);
+        s[i + 3] = a3 ^ xor_all ^ gf256_xtime(a3 ^ a0);
+    }
+}
+
+/// Constant-time NIST SP 800-38D GF(2^128) multiplication with reduction
+/// polynomial `x^128 + x^7 + x^2 + x + 1` (`R = 0xE1 || 0^120`).
+pub(crate) fn gf128_mul(x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
+    let x_u128 = u128::from_be_bytes(*x);
+    let mut v = u128::from_be_bytes(*y);
+    let mut z: u128 = 0;
+    const R_POLY: u128 = 0xE100_0000_0000_0000_0000_0000_0000_0000;
+
+    for i in 0..128 {
+        let bit_mask = 0u128.wrapping_sub((x_u128 >> (127 - i)) & 1);
+        z ^= v & bit_mask;
+        let lsb_mask = 0u128.wrapping_sub(v & 1);
+        v = (v >> 1) ^ (R_POLY & lsb_mask);
+    }
+    z.to_be_bytes()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartyId {
@@ -255,7 +362,10 @@ impl GmwAesSboxBatch {
         match self.step {
             0 => {
                 // prod = x^3 -> x^12 = sq(sq(x^3)), mul x^12 * x^3 -> x^15
-                self.x12 = prod.iter().map(|&b| gf256_square(gf256_square(b))).collect();
+                self.x12 = prod
+                    .iter()
+                    .map(|&b| gf256_square(gf256_square(b)))
+                    .collect();
                 let (next_mul, wire) = gmw_gf256_mul_batch_start(&self.x12, &prod, cursor)?;
                 self.mul = Some(next_mul);
                 self.step = 1;
@@ -471,8 +581,7 @@ impl GmwAes128Blocks {
                         next_flat.extend_from_slice(st);
                     }
                     self.round = r + 1;
-                    let (next_sbox, wire) =
-                        GmwAesSboxBatch::start(self.party, &next_flat, cursor)?;
+                    let (next_sbox, wire) = GmwAesSboxBatch::start(self.party, &next_flat, cursor)?;
                     next_flat.zeroize();
                     self.sbox = Some(next_sbox);
                     Ok(Err(wire))
@@ -581,7 +690,8 @@ pub struct GmwGhashTag {
 
 impl GmwGhashTag {
     pub fn build_ghash_blocks(aad: &[u8], ciphertext: &[u8]) -> Vec<[u8; 16]> {
-        let mut ghash_blocks = Vec::with_capacity(aad.len().div_ceil(16) + ciphertext.len().div_ceil(16) + 1);
+        let mut ghash_blocks =
+            Vec::with_capacity(aad.len().div_ceil(16) + ciphertext.len().div_ceil(16) + 1);
         for chunk in aad.chunks(16) {
             let mut blk = [0u8; 16];
             blk[..chunk.len()].copy_from_slice(chunk);
@@ -729,17 +839,24 @@ pub struct SplitMxX25519Share {
 impl SplitMxX25519Share {
     pub fn generate() -> Result<Self, CoreError> {
         let mut bytes = Zeroizing::new([0u8; 32]);
-        fill_random(&mut *bytes)?;
-        // Clamp low 3 bits to 0 (multiple of 8) and bit 254 to 0 so scalar is well below l.
-        bytes[0] &= 248;
-        bytes[31] &= 63;
-        bytes[31] |= 64;
-        let scalar = Scalar::from_bytes_mod_order(*bytes);
-        let pub_edwards = scalar * ED25519_BASEPOINT_POINT;
-        Ok(Self {
-            scalar,
-            pub_edwards,
-        })
+        for _ in 0..16 {
+            fill_random(&mut *bytes)?;
+            // Clamp low 3 bits to 0 (multiple of 8) and top 4 bits (bits 252..=255) to 0
+            // so the integer value is strictly < 2^252 < l and undergoes zero mod-l
+            // reduction (preserving exact divisibility by 8 to cancel Curve25519 cofactor).
+            bytes[0] &= 248;
+            bytes[31] &= 0x0f;
+            let scalar = Scalar::from_bytes_mod_order(*bytes);
+            if scalar == Scalar::ZERO {
+                continue;
+            }
+            let pub_edwards = scalar * ED25519_BASEPOINT_POINT;
+            return Ok(Self {
+                scalar,
+                pub_edwards,
+            });
+        }
+        Err(CoreError::EntropyUnavailable)
     }
 
     pub fn edwards_public_bytes(&self) -> [u8; 32] {
@@ -789,8 +906,9 @@ pub fn edwards_to_affine_fe(pt: &EdwardsPoint) -> Result<(Fe25519, Fe25519), Cor
     let den = Fe25519::D.mul(y2).add(Fe25519::ONE);
     let x2 = num.mul(den.invert());
 
-    let x = sqrt_mod_p_25519(x2)
-        .ok_or(CoreError::FrostError("Edwards point x-coordinate sqrt failed"))?;
+    let x = sqrt_mod_p_25519(x2).ok_or(CoreError::FrostError(
+        "Edwards point x-coordinate sqrt failed",
+    ))?;
     let x_final = if x.bit(0) != sign_bit { x.neg() } else { x };
     Ok((x_final, y))
 }
@@ -951,13 +1069,19 @@ impl GmwKoggeStoneAdd {
         cursor: &mut BoolTripleCursor,
     ) -> Result<(Self, Vec<u8>), CoreError> {
         if width == 0 || !width.is_power_of_two() || a_bits.len() != b_bits.len() {
-            return Err(CoreError::FrostError("invalid Kogge-Stone adder dimensions"));
+            return Err(CoreError::FrostError(
+                "invalid Kogge-Stone adder dimensions",
+            ));
         }
         let count = a_bits.len() / width;
         if a_bits.len() != count * width || cin_per_lane.len() != count {
             return Err(CoreError::FrostError("Kogge-Stone lane count mismatch"));
         }
-        let p_init: Vec<u8> = a_bits.iter().zip(b_bits.iter()).map(|(&a, &b)| (a ^ b) & 1).collect();
+        let p_init: Vec<u8> = a_bits
+            .iter()
+            .zip(b_bits.iter())
+            .map(|(&a, &b)| (a ^ b) & 1)
+            .collect();
         let (and_round, wire) = bit_and_start(a_bits, b_bits, cursor)?;
         Ok((
             Self {
@@ -1127,7 +1251,10 @@ impl GmwA2bModP25519 {
     ) -> Result<Result<[u8; 32], Vec<u8>>, CoreError> {
         match self.phase {
             0 => {
-                let adder = self.adder.as_mut().ok_or(CoreError::FrostError("A2B state"))?;
+                let adder = self
+                    .adder
+                    .as_mut()
+                    .ok_or(CoreError::FrostError("A2B state"))?;
                 match adder.advance(peer_wire, cursor)? {
                     Err(wire) => Ok(Err(wire)),
                     Ok((sum_bits, cout)) => {
@@ -1159,7 +1286,10 @@ impl GmwA2bModP25519 {
                 }
             }
             1 => {
-                let adder = self.adder.as_mut().ok_or(CoreError::FrostError("A2B state"))?;
+                let adder = self
+                    .adder
+                    .as_mut()
+                    .ok_or(CoreError::FrostError("A2B state"))?;
                 match adder.advance(peer_wire, cursor)? {
                     Err(wire) => Ok(Err(wire)),
                     Ok((sub_bits, cout2)) => {
@@ -1333,10 +1463,7 @@ impl GmwSha256Compress {
         let ks2 = GmwKoggeStoneAdd::triples_needed(32, count * 2);
         let ks8 = GmwKoggeStoneAdd::triples_needed(32, count * 8);
         let w_triples = 24 * (2 * (count * 2 * 31).div_ceil(8) + ks2);
-        let r_triples = 64
-            * ((count * 95).div_ceil(8)
-                + 2 * (count * 31).div_ceil(8)
-                + 2 * ks2);
+        let r_triples = 64 * ((count * 95).div_ceil(8) + 2 * (count * 31).div_ceil(8) + 2 * ks2);
         w_triples + r_triples + ks8 + 64
     }
 
@@ -1452,7 +1579,9 @@ impl GmwSha256Compress {
 
         for k in 0..self.count {
             let st = &self.state[k];
-            let (a, b, c, _d, e, f, g, h) = (&st[0], &st[1], &st[2], &st[3], &st[4], &st[5], &st[6], &st[7]);
+            let (a, b, c, _d, e, f, g, h) = (
+                &st[0], &st[1], &st[2], &st[3], &st[4], &st[5], &st[6], &st[7],
+            );
             // Ch
             for i in 0..32 {
                 ax.push(e[i]);
@@ -1485,7 +1614,10 @@ impl GmwSha256Compress {
         match self.phase {
             0 => {
                 // Finish CSA1(s1, w7, s0) -> (sum1, carry1), start CSA2(sum1, carry1, w16)
-                let round = self.and_round.take().ok_or(CoreError::FrostError("sha phase 0"))?;
+                let round = self
+                    .and_round
+                    .take()
+                    .ok_or(CoreError::FrostError("sha phase 0"))?;
                 let bits = bit_and_finish(self.party, round, peer_wire)?;
                 let lanes = self.count * 2;
                 let mut ax = Vec::with_capacity(lanes * 31);
@@ -1512,7 +1644,10 @@ impl GmwSha256Compress {
             }
             1 => {
                 // Finish CSA2 -> (u2, v2), start Kogge-Stone add(u2, v2)
-                let round = self.and_round.take().ok_or(CoreError::FrostError("sha phase 1"))?;
+                let round = self
+                    .and_round
+                    .take()
+                    .ok_or(CoreError::FrostError("sha phase 1"))?;
                 let bits = bit_and_finish(self.party, round, peer_wire)?;
                 let lanes = self.count * 2;
                 let mut a_flat = Vec::with_capacity(lanes * 32);
@@ -1536,7 +1671,10 @@ impl GmwSha256Compress {
             }
             2 => {
                 // Finish Kogge-Stone add for w[t], w[t+1]
-                let adder = self.adder.as_mut().ok_or(CoreError::FrostError("sha phase 2"))?;
+                let adder = self
+                    .adder
+                    .as_mut()
+                    .ok_or(CoreError::FrostError("sha phase 2"))?;
                 match adder.advance(peer_wire, cursor)? {
                     Err(wire) => Ok(Err(wire)),
                     Ok((sum_bits, _)) => {
@@ -1565,7 +1703,10 @@ impl GmwSha256Compress {
             3 => {
                 // Unpack Ch, Maj, CSA1(h, S1(e), W[r]) -> (s1, c1).
                 // Now collapse `t1 = s1 + c1 + Ch + K[r]` using CSA2(s1, c1, Ch) and `t2 = S0(a) + Maj`.
-                let round = self.and_round.take().ok_or(CoreError::FrostError("sha phase 3"))?;
+                let round = self
+                    .and_round
+                    .take()
+                    .ok_or(CoreError::FrostError("sha phase 3"))?;
                 let bits = bit_and_finish(self.party, round, peer_wire)?;
                 let stride = 32 + 32 + 31;
                 let mut ax = Vec::with_capacity(self.count * 31);
@@ -1589,7 +1730,8 @@ impl GmwSha256Compress {
                         ch[i] = (st[6][i] ^ ch_and[i]) & 1;
                         maj[i] = (st[2][i] ^ maj_and[i]) & 1;
                     }
-                    let (s1, c1) = csa_finish(&self.tmp_u[k], &self.tmp_v[k], &self.tmp_extra[k], csa1_and);
+                    let (s1, c1) =
+                        csa_finish(&self.tmp_u[k], &self.tmp_v[k], &self.tmp_extra[k], csa1_and);
                     let s0 = xor3_bits(
                         &rotr_bits(&st[0], 2),
                         &rotr_bits(&st[0], 13),
@@ -1610,7 +1752,10 @@ impl GmwSha256Compress {
             4 => {
                 // Finish CSA2(s1, c1, Ch) -> (s2, c2).
                 // Collapse `s2 + c2 + K[r]` via CSA3 -> (t1_x, t1_y)!
-                let round = self.and_round.take().ok_or(CoreError::FrostError("sha phase 4"))?;
+                let round = self
+                    .and_round
+                    .take()
+                    .ok_or(CoreError::FrostError("sha phase 4"))?;
                 let bits = bit_and_finish(self.party, round, peer_wire)?;
                 let kr_bits = if self.party == PartyId::A {
                     u32_to_bits_le(SHA256_K[self.round])
@@ -1644,7 +1789,10 @@ impl GmwSha256Compress {
                 // Now run 2 * count parallel 32-bit Kogge-Stone adds:
                 // lane 2k:   t1 = t1_x + t1_y
                 // lane 2k+1: t2 = s0 + maj
-                let round = self.and_round.take().ok_or(CoreError::FrostError("sha phase 5"))?;
+                let round = self
+                    .and_round
+                    .take()
+                    .ok_or(CoreError::FrostError("sha phase 5"))?;
                 let bits = bit_and_finish(self.party, round, peer_wire)?;
                 let kr_bits = if self.party == PartyId::A {
                     u32_to_bits_le(SHA256_K[self.round])
@@ -1677,7 +1825,10 @@ impl GmwSha256Compress {
                 // Finish t1 & t2 adds, then run 2 * count parallel adds:
                 // lane 2k:   new_e = d + t1
                 // lane 2k+1: new_a = t1 + t2
-                let adder = self.adder.as_mut().ok_or(CoreError::FrostError("sha phase 6"))?;
+                let adder = self
+                    .adder
+                    .as_mut()
+                    .ok_or(CoreError::FrostError("sha phase 6"))?;
                 match adder.advance(peer_wire, cursor)? {
                     Err(wire) => Ok(Err(wire)),
                     Ok((sum_bits, _)) => {
@@ -1695,12 +1846,7 @@ impl GmwSha256Compress {
                         }
                         let cins = vec![0u8; lanes];
                         let (adder2, wire) = GmwKoggeStoneAdd::start(
-                            self.party,
-                            32,
-                            &a_flat,
-                            &b_flat,
-                            &cins,
-                            cursor,
+                            self.party, 32, &a_flat, &b_flat, &cins, cursor,
                         )?;
                         self.adder = Some(adder2);
                         self.phase = 7;
@@ -1710,7 +1856,10 @@ impl GmwSha256Compress {
             }
             7 => {
                 // Finish new_e and new_a, rotate SHA-256 state!
-                let adder = self.adder.as_mut().ok_or(CoreError::FrostError("sha phase 7"))?;
+                let adder = self
+                    .adder
+                    .as_mut()
+                    .ok_or(CoreError::FrostError("sha phase 7"))?;
                 match adder.advance(peer_wire, cursor)? {
                     Err(wire) => Ok(Err(wire)),
                     Ok((sum_bits, _)) => {
@@ -1747,12 +1896,7 @@ impl GmwSha256Compress {
                             }
                             let cins = vec![0u8; lanes];
                             let (adder_fin, wire) = GmwKoggeStoneAdd::start(
-                                self.party,
-                                32,
-                                &a_flat,
-                                &b_flat,
-                                &cins,
-                                cursor,
+                                self.party, 32, &a_flat, &b_flat, &cins, cursor,
                             )?;
                             self.adder = Some(adder_fin);
                             self.phase = 8;
@@ -1762,7 +1906,10 @@ impl GmwSha256Compress {
                 }
             }
             8 => {
-                let adder = self.adder.as_mut().ok_or(CoreError::FrostError("sha phase 8"))?;
+                let adder = self
+                    .adder
+                    .as_mut()
+                    .ok_or(CoreError::FrostError("sha phase 8"))?;
                 match adder.advance(peer_wire, cursor)? {
                     Err(wire) => Ok(Err(wire)),
                     Ok((sum_bits, _)) => {
@@ -1771,7 +1918,9 @@ impl GmwSha256Compress {
                         for k in 0..self.count {
                             let mut digest = [0u8; 32];
                             for j in 0..8 {
-                                let w = bits_le_to_u32(&sum_bits[(k * 8 + j) * 32..(k * 8 + j + 1) * 32]);
+                                let w = bits_le_to_u32(
+                                    &sum_bits[(k * 8 + j) * 32..(k * 8 + j + 1) * 32],
+                                );
                                 digest[j * 4..(j + 1) * 4].copy_from_slice(&w.to_be_bytes());
                             }
                             out.push(digest);
@@ -1837,7 +1986,9 @@ pub fn hmac_key_pad_block(party: PartyId, key32_share: &[u8; 32], pad_byte: u8) 
 /// message length is `64 + payload.len()` and `payload.len() <= 55`.
 pub fn hmac_second_block(party: PartyId, payload_share: &[u8]) -> Result<[u8; 64], CoreError> {
     if payload_share.len() > 55 {
-        return Err(CoreError::FrostError("HMAC payload exceeds single SHA-256 block"));
+        return Err(CoreError::FrostError(
+            "HMAC payload exceeds single SHA-256 block",
+        ));
     }
     let mut blk = [0u8; 64];
     blk[..payload_share.len()].copy_from_slice(payload_share);
@@ -1952,7 +2103,10 @@ mod tests {
         fill_random(&mut d).unwrap();
         let (rk, rpts) = base_ot_receiver_respond(&s, d).unwrap();
         let sk = bs.finish(&rpts).unwrap();
-        (IknpSender::from_base_receiver(rk), IknpReceiver::from_base_sender(sk))
+        (
+            IknpSender::from_base_receiver(rk),
+            IknpReceiver::from_base_sender(sk),
+        )
     }
 
     fn make_bool_cursors(count: usize) -> (BoolTripleCursor, BoolTripleCursor) {
@@ -1993,11 +2147,15 @@ mod tests {
             fill_random(&mut ub[i]).unwrap();
             fill_random(&mut vb[i]).unwrap();
         }
-        let (m1, rb1) = br.extend(&gf128_pack_choice_bits(&vb), count * 128).unwrap();
+        let (m1, rb1) = br
+            .extend(&gf128_pack_choice_bits(&vb), count * 128)
+            .unwrap();
         let sb1 = as_.process_matrix(&m1).unwrap();
         let (s1a, c1) = ot_gf128_cross_sender(&ua, &sb1).unwrap();
         let s1b = ot_gf128_cross_receiver(&vb, &c1, &rb1).unwrap();
-        let (m2, rb2) = ar.extend(&gf128_pack_choice_bits(&va), count * 128).unwrap();
+        let (m2, rb2) = ar
+            .extend(&gf128_pack_choice_bits(&va), count * 128)
+            .unwrap();
         let sb2 = bs.process_matrix(&m2).unwrap();
         let (s2b, c2) = ot_gf128_cross_sender(&ub, &sb2).unwrap();
         let s2a = ot_gf128_cross_receiver(&va, &c2, &rb2).unwrap();
@@ -2013,7 +2171,9 @@ mod tests {
         sender: &mut IknpSender,
         receiver: &mut IknpReceiver,
     ) -> (Vec<Fe25519>, Vec<Fe25519>) {
-        let (m, rb) = receiver.extend(&mta_pack_choice_bits(ys), ys.len() * 255).unwrap();
+        let (m, rb) = receiver
+            .extend(&mta_pack_choice_bits(ys), ys.len() * 255)
+            .unwrap();
         let sb = sender.process_matrix(&m).unwrap();
         let (a, cts) = ot_mta_mod_p_sender(xs, &sb).unwrap();
         let b = ot_mta_mod_p_receiver(ys, &cts, &rb).unwrap();
@@ -2027,9 +2187,11 @@ mod tests {
 
         let mx1 = SplitMxX25519Share::generate().unwrap();
         let mx2 = SplitMxX25519Share::generate().unwrap();
-        let server_u =
-            SplitMxX25519Share::combine_to_x25519_public(&mx1.edwards_public_bytes(), &mx2.edwards_public_bytes())
-                .unwrap();
+        let server_u = SplitMxX25519Share::combine_to_x25519_public(
+            &mx1.edwards_public_bytes(),
+            &mx2.edwards_public_bytes(),
+        )
+        .unwrap();
 
         let mut client_sec_bytes = [0u8; 32];
         fill_random(&mut client_sec_bytes).unwrap();
@@ -2039,8 +2201,12 @@ mod tests {
             .diffie_hellman(&x25519_dalek::PublicKey::from(server_u))
             .to_bytes();
 
-        let (x1, y1) = mx1.compute_edwards_affine_share(client_pub.as_bytes()).unwrap();
-        let (x2, y2) = mx2.compute_edwards_affine_share(client_pub.as_bytes()).unwrap();
+        let (x1, y1) = mx1
+            .compute_edwards_affine_share(client_pub.as_bytes())
+            .unwrap();
+        let (x2, y2) = mx2
+            .compute_edwards_affine_share(client_pub.as_bytes())
+            .unwrap();
 
         // Round 1: 3 parallel MtAs
         let (r1_a, r1_b) = run_mta(
@@ -2076,7 +2242,10 @@ mod tests {
         let (mut st_a, mut wa) = GmwA2bModP25519::start(PartyId::A, u_a, &mut ca).unwrap();
         let (mut st_b, mut wb) = GmwA2bModP25519::start(PartyId::B, u_b, &mut cb).unwrap();
         let (za, zb) = loop {
-            match (st_a.advance(&wb, &mut ca).unwrap(), st_b.advance(&wa, &mut cb).unwrap()) {
+            match (
+                st_a.advance(&wb, &mut ca).unwrap(),
+                st_b.advance(&wa, &mut cb).unwrap(),
+            ) {
                 (Ok(a), Ok(b)) => break (a, b),
                 (Err(na), Err(nb)) => {
                     wa = na;
@@ -2109,22 +2278,32 @@ mod tests {
         let plaintext = b"From: alice@gmail.com\r\nSubject: Split-MX 2PC\r\n\r\nReal dealerless interactive GMW!\r\n.\r\n";
         let cipher = Aes128Gcm::new(&key.into());
         let ct_and_tag = cipher
-            .encrypt(&Nonce::from(iv), Payload { msg: plaintext, aad })
+            .encrypt(
+                &Nonce::from(iv),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
             .unwrap();
         let (ct, tag_slice) = ct_and_tag.split_at(ct_and_tag.len() - 16);
         let expected_tag: [u8; 16] = tag_slice.try_into().unwrap();
 
         let num_payload_blocks = ct.len().div_ceil(16);
         let total_aes_blocks = 2 + num_payload_blocks; // block 0 = 0^128 (H), block 1 = J0, 2.. = CTR
-        let triples_needed =
-            GmwAes128KeySchedule::triples_needed() + GmwAes128Blocks::triples_needed(total_aes_blocks) + 64;
+        let triples_needed = GmwAes128KeySchedule::triples_needed()
+            + GmwAes128Blocks::triples_needed(total_aes_blocks)
+            + 64;
         let (mut ca, mut cb) = make_bool_cursors(triples_needed);
 
         // 1. Interactive 2PC Key Schedule
         let (mut ksa, mut wa) = GmwAes128KeySchedule::start(PartyId::A, &key_a, &mut ca).unwrap();
         let (mut ksb, mut wb) = GmwAes128KeySchedule::start(PartyId::B, &key_b, &mut cb).unwrap();
         let (rka, rkb) = loop {
-            match (ksa.advance(&wb, &mut ca).unwrap(), ksb.advance(&wa, &mut cb).unwrap()) {
+            match (
+                ksa.advance(&wb, &mut ca).unwrap(),
+                ksb.advance(&wa, &mut cb).unwrap(),
+            ) {
                 (Ok(a), Ok(b)) => break (a, b),
                 (Err(na), Err(nb)) => {
                     wa = na;
@@ -2148,10 +2327,15 @@ mod tests {
             pub_blocks.push(ctr);
         }
 
-        let (mut ba, mut wa) = GmwAes128Blocks::start(PartyId::A, rka, &pub_blocks, &mut ca).unwrap();
-        let (mut bb, mut wb) = GmwAes128Blocks::start(PartyId::B, rkb, &pub_blocks, &mut cb).unwrap();
+        let (mut ba, mut wa) =
+            GmwAes128Blocks::start(PartyId::A, rka, &pub_blocks, &mut ca).unwrap();
+        let (mut bb, mut wb) =
+            GmwAes128Blocks::start(PartyId::B, rkb, &pub_blocks, &mut cb).unwrap();
         let (out_a, out_b) = loop {
-            match (ba.advance(&wb, &mut ca).unwrap(), bb.advance(&wa, &mut cb).unwrap()) {
+            match (
+                ba.advance(&wb, &mut ca).unwrap(),
+                bb.advance(&wa, &mut cb).unwrap(),
+            ) {
                 (Ok(a), Ok(b)) => break (a, b),
                 (Err(na), Err(nb)) => {
                     wa = na;
@@ -2189,7 +2373,11 @@ mod tests {
             share_a.push(c ^ out_a[blk][off]);
             share_b.push(out_b[blk][off]);
         }
-        let recovered: Vec<u8> = share_a.iter().zip(share_b.iter()).map(|(a, b)| a ^ b).collect();
+        let recovered: Vec<u8> = share_a
+            .iter()
+            .zip(share_b.iter())
+            .map(|(a, b)| a ^ b)
+            .collect();
         assert_eq!(recovered, plaintext);
 
         let tail_a: [u8; 5] = share_a[share_a.len() - 5..].try_into().unwrap();
@@ -2197,7 +2385,10 @@ mod tests {
         let (mut ea, mut wa) = GmwEodDetector::start(PartyId::A, &tail_a, &mut ca).unwrap();
         let (mut eb, mut wb) = GmwEodDetector::start(PartyId::B, &tail_b, &mut cb).unwrap();
         let (ba_bit, bb_bit) = loop {
-            match (ea.advance(&wb, &mut ca).unwrap(), eb.advance(&wa, &mut cb).unwrap()) {
+            match (
+                ea.advance(&wb, &mut ca).unwrap(),
+                eb.advance(&wa, &mut cb).unwrap(),
+            ) {
                 (Ok(a), Ok(b)) => break (a, b),
                 (Err(na), Err(nb)) => {
                     wa = na;
@@ -2267,17 +2458,58 @@ mod tests {
         let pay_b = vec![0u8; payload.len()];
         let blk_in_a = hmac_second_block(PartyId::A, &payload).unwrap();
         let blk_in_b = hmac_second_block(PartyId::B, &pay_b).unwrap();
-        let (in_a, in_b) = run_sha(&[st1_a[0]], &[blk_in_a], &[st1_b[0]], &[blk_in_b], &mut ca, &mut cb);
+        let (in_a, in_b) = run_sha(
+            &[st1_a[0]],
+            &[blk_in_a],
+            &[st1_b[0]],
+            &[blk_in_b],
+            &mut ca,
+            &mut cb,
+        );
 
         // Step 3: Outer hash of inner digest!
         let blk_out_a = hmac_second_block(PartyId::A, &in_a[0]).unwrap();
         let blk_out_b = hmac_second_block(PartyId::B, &in_b[0]).unwrap();
-        let (out_a, out_b) = run_sha(&[st1_a[1]], &[blk_out_a], &[st1_b[1]], &[blk_out_b], &mut ca, &mut cb);
+        let (out_a, out_b) = run_sha(
+            &[st1_a[1]],
+            &[blk_out_a],
+            &[st1_b[1]],
+            &[blk_out_b],
+            &mut ca,
+            &mut cb,
+        );
 
         let mut got = [0u8; 32];
         for i in 0..32 {
             got[i] = out_a[0][i] ^ out_b[0][i];
         }
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn split_mx_x25519_share_clamping_preserves_multiple_of_8_and_cancels_torsion() {
+        for _ in 0..100 {
+            let share = SplitMxX25519Share::generate().unwrap();
+            let raw = share.scalar.to_bytes();
+            assert_eq!(
+                raw[0] & 7,
+                0,
+                "X25519 share scalar must remain an exact multiple of 8 after Scalar::from_bytes_mod_order"
+            );
+            assert!(
+                raw[31] <= 0x0f,
+                "X25519 share scalar must stay strictly below 2^252 < l"
+            );
+            assert!(share.pub_edwards.is_torsion_free());
+        }
+        // Verify a pair of shares produces a valid torsion-free X25519 combined public key.
+        let s1 = SplitMxX25519Share::generate().unwrap();
+        let s2 = SplitMxX25519Share::generate().unwrap();
+        let combined = SplitMxX25519Share::combine_to_x25519_public(
+            &s1.edwards_public_bytes(),
+            &s2.edwards_public_bytes(),
+        )
+        .unwrap();
+        assert_ne!(combined, [0u8; 32]);
     }
 }

@@ -93,13 +93,17 @@ pub(crate) fn compute_stealth_release_plan(
         0
     } else {
         let mut rnd = [0u8; 8];
-        getrandom::fill(&mut rnd).map_err(|_| "CSPRNG failure planning stealth release".to_string())?;
+        getrandom::fill(&mut rnd)
+            .map_err(|_| "CSPRNG failure planning stealth release".to_string())?;
         u64::from_le_bytes(rnd) % (max_jitter_ms.saturating_add(1))
     };
 
-    let min_floor_ms = now_ms.saturating_add(min_delay_ms.unwrap_or(0).min(MAX_OUTBOUND_MIN_DELAY_MS));
+    let min_floor_ms =
+        now_ms.saturating_add(min_delay_ms.unwrap_or(0).min(MAX_OUTBOUND_MIN_DELAY_MS));
     let raw_release_ms = boundary_ms.saturating_add(jitter_ms).max(min_floor_ms);
-    let hold_ms = raw_release_ms.saturating_sub(now_ms).min(MAX_STEALTH_HOLD_MS);
+    let hold_ms = raw_release_ms
+        .saturating_sub(now_ms)
+        .min(MAX_STEALTH_HOLD_MS);
     let release_at_ms = now_ms.saturating_add(hold_ms);
 
     let window_secs = i64::try_from((window_ms / 1000).max(60)).unwrap_or(60);
@@ -127,7 +131,8 @@ pub(crate) fn build_stealth_cover_mime(
     let bucket = target_bucket_bytes.clamp(1024, 65_536).next_power_of_two();
     let mut id_bytes = [0u8; 16];
     getrandom::fill(&mut id_bytes).map_err(|_| "CSPRNG failure generating cover ID".to_string())?;
-    let from_domain = extract_email_domain(from_addr).unwrap_or_else(|| "elektrine.com".to_string());
+    let from_domain =
+        extract_email_domain(from_addr).unwrap_or_else(|| "elektrine.com".to_string());
     let msg_id = format!("<cover-{}@{}>", HEXUPPER.encode(&id_bytes), from_domain);
     let date_hdr = format_quantized_utc_date_secs(date_epoch_secs);
 

@@ -8,29 +8,27 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::{KeyInit, aead::Aead};
-use data_encoding::{BASE64, BASE64_MIME, HEXUPPER};
 #[cfg(test)]
 use data_encoding::HEXLOWER;
-use elektrine_core::{
-    OUTBOUND_XWING_SEAL_KEY_ALG, OutboundEphemeralSealKey, zeroize_with_fence,
-};
+use data_encoding::{BASE64, BASE64_MIME, HEXUPPER};
+use elektrine_core::{OUTBOUND_XWING_SEAL_KEY_ALG, OutboundEphemeralSealKey, zeroize_with_fence};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 #[cfg(test)]
 use hickory_resolver::proto::dnssec::Proof;
-use hickory_resolver::proto::rr::rdata::TLSA;
 #[cfg(test)]
 use hickory_resolver::proto::rr::Record;
+use hickory_resolver::proto::rr::rdata::TLSA;
 use hickory_resolver::proto::rr::{RData, RecordType};
 use mail_auth::crypto::{RsaKey, Sha256 as MailSha256};
+#[cfg(test)]
+use monarch::http::hmac_sha256_bytes;
 use monarch::http::{
     ControlPeerKind, HmacReplayVerifier, is_monarch_control_path,
     load_monarch_admin_allow_mesh_from_env, load_monarch_admin_api_key_from_env,
     peer_is_netbird_cgnat,
 };
-#[cfg(test)]
-use monarch::http::hmac_sha256_bytes;
 use rsa::PrivateKey as RsaPrivateKey;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
@@ -52,9 +50,9 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio_rustls::TlsConnector;
 use zeroize::{Zeroize, Zeroizing};
 
-pub use crate::tls_dane::is_public_routable_smtp_ip;
 #[cfg(test)]
 use crate::tls_dane::build_dot_stuffed_smtp_data;
+pub use crate::tls_dane::is_public_routable_smtp_ip;
 use crate::tls_dane::{
     DispatcherError, format_rfc5322_utc_at_secs, format_rfc5322_utc_now, strip_jpeg_exif_in_ram,
     verify_dane_tlsa_server_cert,
@@ -95,8 +93,8 @@ pub(crate) use mta_sts::*;
 pub use mta_sts::{MtaStsMode, MtaStsPolicy, parse_mta_sts_policy_body, parse_mta_sts_txt_record};
 pub(crate) use ram_ring::*;
 pub use send::{MAX_OUTBOUND_MIN_DELAY_MS, SendDispatchOutcome, SendHttpError};
-pub(crate) use smtp_delivery::*;
 pub use smtp_delivery::parse_dnssec_validate_env;
+pub(crate) use smtp_delivery::*;
 pub(crate) use webhook::*;
 
 #[derive(Default)]
@@ -149,6 +147,7 @@ pub struct PhoenixOutboundServer {
     pub metrics: HttpApiMetrics,
     dkim_dir: Option<PathBuf>,
     dkim_seal_key: Option<Zeroizing<[u8; 32]>>,
+    allow_plaintext_dkim_dev: bool,
     default_dkim_selector: String,
     dkim_keys: RwLock<HashMap<String, Arc<LoadedDomainDkim>>>,
     frost_dkim: RwLock<Option<Arc<dkim::FrostEd25519DkimConfig>>>,
@@ -177,8 +176,10 @@ pub struct PhoenixOutboundServer {
     pub oracle_only: bool,
     stealth_cover: StealthCoverConfig,
     stealth_cover_last_enqueued: Mutex<Option<Instant>>,
-    sealed_envelope_replay_cache:
-        std::sync::Mutex<(std::collections::HashSet<String>, std::collections::VecDeque<String>)>,
+    sealed_envelope_replay_cache: std::sync::Mutex<(
+        std::collections::HashSet<String>,
+        std::collections::VecDeque<String>,
+    )>,
     phoenix_webhook: std::sync::RwLock<Option<PhoenixWebhookConfig>>,
 }
 
@@ -298,23 +299,26 @@ impl PhoenixOutboundServer {
         };
 
         let dkim_seal_key = resolve_dkim_seal_key_from_env();
+        let allow_plaintext_dkim_dev = dkim::allow_plaintext_dkim_disk_for_dev();
         let mut initial_keys = HashMap::new();
         if !monarch.oracle_only {
             for legacy_dir in &cfg.legacy_dkim_dirs {
-                load_dkim_directory(
+                load_dkim_directory_with_policy(
                     legacy_dir,
                     &cfg.primary_domain,
                     &cfg.default_dkim_selector,
                     dkim_seal_key.as_deref(),
+                    allow_plaintext_dkim_dev,
                     &mut initial_keys,
                 );
             }
             if let Some(ref writable_dir) = cfg.dkim_dir {
-                load_dkim_directory(
+                load_dkim_directory_with_policy(
                     writable_dir,
                     &cfg.primary_domain,
                     &cfg.default_dkim_selector,
                     dkim_seal_key.as_deref(),
+                    allow_plaintext_dkim_dev,
                     &mut initial_keys,
                 );
             }
@@ -402,6 +406,7 @@ impl PhoenixOutboundServer {
             metrics: HttpApiMetrics::default(),
             dkim_dir: effective_dkim_dir,
             dkim_seal_key,
+            allow_plaintext_dkim_dev,
             default_dkim_selector: cfg.default_dkim_selector,
             dkim_keys: RwLock::new(initial_keys),
             frost_dkim: RwLock::new(frost_dkim_cfg),

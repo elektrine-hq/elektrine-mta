@@ -449,6 +449,58 @@ pub fn verify_franking_stamp(
     bool::from(payload_matches & mac_matches)
 }
 
+/// Hiding v2 message franking commitment: uses a per-message random 32-byte
+/// `commitment_key` (`BLAKE3-keyed`) so observing `payload_blake3` alone does
+/// not permit offline known-plaintext confirmation attacks, and binds
+/// `epoch_day` into the server HMAC.
+pub fn compute_hiding_franking_stamp(
+    server_ephemeral_hmac_key: &[u8; 32],
+    sender_origin_hash: &[u8; 32],
+    commitment_key: &[u8; 32],
+    epoch_day: u64,
+    plaintext_payload: &[u8],
+) -> FrankingStamp {
+    let payload_blake3 = *blake3::keyed_hash(commitment_key, plaintext_payload).as_bytes();
+    let mut mac = HmacSha256::new_from_slice(server_ephemeral_hmac_key)
+        .expect("HMAC-SHA256 accepts 32-byte keys");
+    mac.update(b"elektrine-franking-v2|");
+    mac.update(&epoch_day.to_be_bytes());
+    mac.update(&payload_blake3);
+    mac.update(sender_origin_hash);
+    let tag = mac.finalize().into_bytes();
+
+    let mut server_hmac_sha256 = [0u8; 32];
+    server_hmac_sha256.copy_from_slice(&tag);
+
+    FrankingStamp {
+        payload_blake3,
+        server_hmac_sha256,
+    }
+}
+
+pub fn verify_hiding_franking_stamp(
+    server_ephemeral_hmac_key: &[u8; 32],
+    sender_origin_hash: &[u8; 32],
+    commitment_key: &[u8; 32],
+    epoch_day: u64,
+    reported_payload: &[u8],
+    stamp: &FrankingStamp,
+) -> bool {
+    let recomputed_blake3 = *blake3::keyed_hash(commitment_key, reported_payload).as_bytes();
+    let payload_matches = recomputed_blake3.ct_eq(&stamp.payload_blake3);
+
+    let mut mac = HmacSha256::new_from_slice(server_ephemeral_hmac_key)
+        .expect("HMAC-SHA256 accepts 32-byte keys");
+    mac.update(b"elektrine-franking-v2|");
+    mac.update(&epoch_day.to_be_bytes());
+    mac.update(&recomputed_blake3);
+    mac.update(sender_origin_hash);
+    let expected_hmac = mac.finalize().into_bytes();
+
+    let mac_matches = expected_hmac.as_slice().ct_eq(&stamp.server_hmac_sha256);
+    bool::from(payload_matches & mac_matches)
+}
+
 pub const LOCAL_ENCLAVE_SQLITE_SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;

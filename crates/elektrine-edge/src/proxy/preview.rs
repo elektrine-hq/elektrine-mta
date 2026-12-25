@@ -132,6 +132,116 @@ pub(super) const SEO_EXCLUDED_AI_UA_TOKENS: &[&str] = &[
     "dataforseobot",
 ];
 
+/// An IPv4 or IPv6 CIDR prefix used to verify crawler source IPs before
+/// granting any SEO crawler exemption from Atomine PoW.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpCidr {
+    pub network: IpAddr,
+    pub prefix_len: u8,
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((ip_str, len_str)) = trimmed.split_once('/') {
+            let ip: IpAddr = ip_str.trim().parse().ok()?;
+            let prefix_len: u8 = len_str.trim().parse().ok()?;
+            let max_bits = match ip {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            if prefix_len > max_bits {
+                return None;
+            }
+            Some(Self {
+                network: ip,
+                prefix_len,
+            })
+        } else {
+            let ip: IpAddr = trimmed.parse().ok()?;
+            let prefix_len = match ip {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            Some(Self {
+                network: ip,
+                prefix_len,
+            })
+        }
+    }
+
+    pub fn parse_list(csv: &str) -> Vec<Self> {
+        csv.split(',')
+            .filter_map(Self::parse)
+            .collect()
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.network, ip) {
+            (IpAddr::V4(net), IpAddr::V4(cand)) => {
+                if self.prefix_len == 0 {
+                    return true;
+                }
+                let mask = u32::MAX << (32 - u32::from(self.prefix_len));
+                (u32::from(net) & mask) == (u32::from(cand) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(cand)) => {
+                if self.prefix_len == 0 {
+                    return true;
+                }
+                let mask = u128::MAX << (128 - u32::from(self.prefix_len));
+                (u128::from(net) & mask) == (u128::from(cand) & mask)
+            }
+            (IpAddr::V4(net), IpAddr::V6(cand)) => cand
+                .to_ipv4_mapped()
+                .is_some_and(|v4| Self {
+                    network: IpAddr::V4(net),
+                    prefix_len: self.prefix_len,
+                }
+                .contains(IpAddr::V4(v4))),
+            (IpAddr::V6(net), IpAddr::V4(cand)) => net
+                .to_ipv4_mapped()
+                .is_some_and(|v4| {
+                    let v4_prefix = self.prefix_len.saturating_sub(96).min(32);
+                    Self {
+                        network: IpAddr::V4(v4),
+                        prefix_len: v4_prefix,
+                    }
+                    .contains(IpAddr::V4(cand))
+                }),
+        }
+    }
+}
+
+/// Checks whether a request comes from an explicitly configured, verified
+/// crawler IP/CIDR allowlist AND matches a recognized search-engine crawler
+/// User-Agent (without credentials or AI-training bot tokens).
+///
+/// Requests are NEVER exempted from Atomine PoW solely by matching a
+/// `User-Agent` substring: if `verified_cidrs` is empty, or if `peer_ip` is
+/// a loopback reverse-proxy hop carrying external forwarded headers, this
+/// returns `false`.
+pub(super) fn is_verified_seo_crawler_request(
+    peer_ip: IpAddr,
+    method: &str,
+    headers: &[(String, String)],
+    verified_cidrs: &[IpCidr],
+) -> bool {
+    if verified_cidrs.is_empty() {
+        return false;
+    }
+    if peer_ip.is_loopback() && is_proxied_external_request(headers) {
+        return false;
+    }
+    if !verified_cidrs.iter().any(|cidr| cidr.contains(peer_ip)) {
+        return false;
+    }
+    is_seo_crawler_request(method, headers)
+}
+
 pub(super) fn is_seo_crawler_request(method: &str, headers: &[(String, String)]) -> bool {
     if !(method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")) {
         return false;
