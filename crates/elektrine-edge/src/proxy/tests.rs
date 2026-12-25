@@ -3305,3 +3305,179 @@ async fn keepalive_reuses_single_stream_and_emits_alt_svc_clear_when_h3_disabled
 
     assert!(server_task.await.unwrap().is_ok());
 }
+
+#[tokio::test]
+async fn platform_origin_reuses_keepalive_connection_for_cl_chunked_and_cache() {
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_bg = accept_count.clone();
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = origin_listener.accept().await {
+            accept_bg.fetch_add(1, Ordering::SeqCst);
+            let mut req_num = 0usize;
+            loop {
+                let Ok((head, _leftover)) =
+                    read_http_head(&mut s, 65536, Duration::from_secs(5)).await
+                else {
+                    break;
+                };
+                req_num += 1;
+                let conn_hdr = first_header(&head.headers, "connection").unwrap_or("");
+                assert!(
+                    conn_hdr.eq_ignore_ascii_case("keep-alive"),
+                    "platform origin must receive Connection: keep-alive, got {conn_hdr:?}"
+                );
+                let resp = match head.path.as_str() {
+                    "/cl" => {
+                        let body = format!("CL_OK_{req_num}");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    "/chunked" => {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5\r\nCHUNK\r\n3\r\n_OK\r\n0\r\n\r\n".to_string()
+                    }
+                    "/cached" => {
+                        let body = "CACHED_BODY";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: public, max-age=60\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    _ => {
+                        "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n".to_string()
+                    }
+                };
+                if s.write_all(resp.as_bytes()).await.is_err() {
+                    break;
+                }
+                if s.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut table = OriginTable::default();
+    let platform = OriginEntry {
+        host: "elektrine.test".to_string(),
+        origin_type: "platform".to_string(),
+        atomine_gate: false,
+        mode: "confidential_l7".to_string(),
+        strip_client_ip: true,
+        ..OriginEntry::default()
+    };
+    table.insert_for_test(platform);
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-pool", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://127.0.0.1:{}", origin_addr.port())),
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)));
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // 4 sequential requests across separate client connections should all reuse
+    // the SAME single upstream TCP socket to platform origin!
+    for (path, expected) in [
+        ("/cl", "CL_OK_1"),
+        ("/chunked", "CHUNK"),
+        ("/cached", "CACHED_BODY"),
+        ("/nocontent", "204 No Content"),
+    ] {
+        let mut c = TcpStream::connect(edge_addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: elektrine.test\r\nConnection: close\r\n\r\n");
+        c.write_all(req.as_bytes()).await.unwrap();
+        let raw = String::from_utf8_lossy(&read_raw_http_response(&mut c).await).into_owned();
+        assert!(raw.contains(expected), "path={path} expected {expected}, got: {raw}");
+    }
+
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        1,
+        "all 4 platform requests must reuse 1 pooled upstream connection"
+    );
+}
+
+#[tokio::test]
+async fn platform_origin_stale_pooled_socket_retries_transparently() {
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_bg = accept_count.clone();
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = origin_listener.accept().await {
+            let conn_id = accept_bg.fetch_add(1, Ordering::SeqCst) + 1;
+            let Ok((_head, _leftover)) =
+                read_http_head(&mut s, 65536, Duration::from_secs(5)).await
+            else {
+                continue;
+            };
+            let body = format!("CONN_{conn_id}");
+            // Lie and claim keep-alive, then immediately close the socket after flushing
+            // so the next pooled reuse sees an EOF/reset and must retry on a fresh dial.
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.flush().await;
+            let _ = s.shutdown().await;
+        }
+    });
+
+    let mut table = OriginTable::default();
+    let platform = OriginEntry {
+        host: "retry.test".to_string(),
+        origin_type: "platform".to_string(),
+        atomine_gate: false,
+        mode: "confidential_l7".to_string(),
+        strip_client_ip: true,
+        ..OriginEntry::default()
+    };
+    table.insert_for_test(platform);
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-retry", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://127.0.0.1:{}", origin_addr.port())),
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)));
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+    c1.write_all(b"GET /a HTTP/1.1\r\nHost: retry.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r1 = String::from_utf8_lossy(&read_raw_http_response(&mut c1).await).into_owned();
+    assert!(r1.contains("CONN_1"), "req 1: {r1}");
+
+    // Give the origin FIN time to arrive before req 2 pops the stale socket.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+    c2.write_all(b"GET /b HTTP/1.1\r\nHost: retry.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r2 = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
+    assert!(r2.contains("CONN_2"), "req 2 must transparently redial on stale socket: {r2}");
+    assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+}

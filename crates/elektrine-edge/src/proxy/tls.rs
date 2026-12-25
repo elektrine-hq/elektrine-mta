@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::time::Instant;
+
 use super::*;
 
 #[derive(Debug)]
@@ -82,6 +85,62 @@ pub fn build_insecure_tls_connector() -> TlsConnector {
 pub(super) enum UpstreamStream {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
+}
+
+const UPSTREAM_POOL_MAX_IDLE_PER_KEY: usize = 24;
+const UPSTREAM_POOL_IDLE_TTL: Duration = Duration::from_secs(25);
+
+#[derive(Default)]
+pub struct UpstreamConnPool {
+    idle: tokio::sync::Mutex<HashMap<String, Vec<(UpstreamStream, Instant)>>>,
+}
+
+impl UpstreamConnPool {
+    pub(super) async fn pop(&self, key: &str) -> Option<UpstreamStream> {
+        let mut guard = self.idle.lock().await;
+        let list = guard.get_mut(key)?;
+        let now = Instant::now();
+        while let Some((stream, inserted_at)) = list.pop() {
+            if now.saturating_duration_since(inserted_at) <= UPSTREAM_POOL_IDLE_TTL {
+                return Some(stream);
+            }
+        }
+        None
+    }
+
+    pub(super) async fn put(&self, key: String, stream: UpstreamStream) {
+        let mut guard = self.idle.lock().await;
+        let now = Instant::now();
+        let list = guard.entry(key).or_default();
+        list.retain(|(_, inserted_at)| {
+            now.saturating_duration_since(*inserted_at) <= UPSTREAM_POOL_IDLE_TTL
+        });
+        if list.len() < UPSTREAM_POOL_MAX_IDLE_PER_KEY {
+            list.push((stream, now));
+        }
+    }
+}
+
+pub(super) fn platform_upstream_pool_key(
+    state: &EdgeProxyState,
+    origin: &OriginEntry,
+    customer_host: &str,
+) -> Option<String> {
+    if origin.origin_type != "platform" {
+        return None;
+    }
+    let base_url = state.default_ohttp_upstream.as_deref()?;
+    let (scheme, host, port) = parse_base_url(base_url).ok()?;
+    let sni_target = if scheme == "https" {
+        if host.parse::<IpAddr>().is_ok() {
+            ssrf::normalize_host(customer_host)
+        } else {
+            host.to_string()
+        }
+    } else {
+        String::new()
+    };
+    Some(format!("{scheme}://{host}:{port}|{sni_target}"))
 }
 
 impl AsyncRead for UpstreamStream {

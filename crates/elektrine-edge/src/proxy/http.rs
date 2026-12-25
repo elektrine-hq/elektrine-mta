@@ -79,10 +79,43 @@ pub(super) fn build_upstream_request_head(
     edge_source: Option<(&str, &str)>,
     origin_auth: Option<&str>,
 ) -> String {
+    build_upstream_request_head_with_ka(
+        method,
+        path,
+        forward_host,
+        headers,
+        request_rewrites,
+        strip_client_ip,
+        mark_edge_proxy,
+        strip_fingerprint_headers,
+        is_ws_upgrade,
+        false,
+        edge_source,
+        origin_auth,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_upstream_request_head_with_ka(
+    method: &str,
+    path: &str,
+    forward_host: &str,
+    headers: &[(String, String)],
+    request_rewrites: &[(String, String)],
+    strip_client_ip: bool,
+    mark_edge_proxy: bool,
+    strip_fingerprint_headers: bool,
+    is_ws_upgrade: bool,
+    keep_alive_upstream: bool,
+    edge_source: Option<(&str, &str)>,
+    origin_auth: Option<&str>,
+) -> String {
     let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {forward_host}\r\n");
 
     if is_ws_upgrade {
         out.push_str("Connection: Upgrade\r\n");
+    } else if keep_alive_upstream {
+        out.push_str("Connection: keep-alive\r\n");
     } else {
         out.push_str("Connection: close\r\n");
     }

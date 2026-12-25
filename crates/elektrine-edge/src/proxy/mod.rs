@@ -308,6 +308,7 @@ pub struct EdgeProxyState {
     pub unfurl_config: UnfurlConfig,
     tls_connector: TlsConnector,
     insecure_tls_connector: TlsConnector,
+    upstream_pool: Arc<UpstreamConnPool>,
 }
 
 
@@ -369,6 +370,7 @@ impl EdgeProxyState {
             unfurl_config: UnfurlConfig::default(),
             tls_connector: build_tls_connector(),
             insecure_tls_connector: build_insecure_tls_connector(),
+            upstream_pool: Arc::new(UpstreamConnPool::default()),
         }
     }
 
@@ -1637,7 +1639,14 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
-    let out_head = build_upstream_request_head(
+    let upstream_pool_key = if !is_ws_upgrade {
+        platform_upstream_pool_key(state, &origin, host)
+    } else {
+        None
+    };
+    let use_upstream_ka = upstream_pool_key.is_some();
+
+    let out_head = build_upstream_request_head_with_ka(
         &head.method,
         &head.path,
         forward_host,
@@ -1647,6 +1656,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         matches!(origin.origin_type.as_str(), "public" | "platform"),
         origin.origin_type == "platform",
         is_ws_upgrade,
+        use_upstream_ka,
         edge_source_auth
             .as_ref()
             .map(|(tok, sig)| (*tok, sig.as_str())),
@@ -1666,9 +1676,143 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let can_keep_alive_req = allow_keep_alive && !is_ws_upgrade && req_body_clean_for_ka;
 
-    let mut upstream = match connect_origin_upstream(state, &origin, host, 0).await {
-        Ok(s) => s,
-        Err(_) => {
+    // A pooled idle socket can only be reused safely when the entire request
+    // body is already in memory (so a stale pooled socket closed by upstream
+    // can be retried transparently on a fresh connection without losing bytes).
+    let in_memory_body: Option<Vec<u8>> = if let Some(ref b) = buffered_split_body {
+        Some(b.clone())
+    } else {
+        match request_framing {
+            BodyFraming::None => Some(Vec::new()),
+            BodyFraming::ContentLength(len) if leftover.len() >= len => {
+                Some(leftover[..len].to_vec())
+            }
+            _ => None,
+        }
+    };
+
+    let (mut upstream, mut upstream_reused) = if let (Some(pkey), true) =
+        (&upstream_pool_key, in_memory_body.is_some())
+    {
+        if let Some(pooled) = state.upstream_pool.pop(pkey).await {
+            (pooled, true)
+        } else {
+            match connect_origin_upstream(state, &origin, host, 0).await {
+                Ok(s) => (s, false),
+                Err(_) => {
+                    if let Some((ref key, _)) = cache_lookup_key
+                        && let Some(stale) = state.cache.get_stale(key)
+                    {
+                        return write_cached_response_with_keep_alive(
+                            client,
+                            state,
+                            &head.method,
+                            stale,
+                            &rewrites,
+                            "STALE",
+                            can_keep_alive_req,
+                        )
+                        .await
+                        .map(|_| can_keep_alive_req);
+                    }
+                    return write_origin_error_response(
+                        client,
+                        state,
+                        &origin,
+                        502,
+                        b"Bad Gateway\n",
+                        None,
+                    )
+                    .await
+                    .map(|_| false);
+                }
+            }
+        }
+    } else {
+        match connect_origin_upstream(state, &origin, host, 0).await {
+            Ok(s) => (s, false),
+            Err(_) => {
+                if let Some((ref key, _)) = cache_lookup_key
+                    && let Some(stale) = state.cache.get_stale(key)
+                {
+                    return write_cached_response_with_keep_alive(
+                        client,
+                        state,
+                        &head.method,
+                        stale,
+                        &rewrites,
+                        "STALE",
+                        can_keep_alive_req,
+                    )
+                    .await
+                    .map(|_| can_keep_alive_req);
+                }
+                return write_origin_error_response(
+                    client,
+                    state,
+                    &origin,
+                    502,
+                    b"Bad Gateway\n",
+                    None,
+                )
+                .await
+                .map(|_| false);
+            }
+        }
+    };
+
+    let mut upstream_head = if let Some(ref body_bytes) = in_memory_body {
+        let mut attempt_result = Err(());
+        for attempt in 0..2 {
+            let write_ok = upstream.write_all(out_head.as_bytes()).await.is_ok()
+                && (body_bytes.is_empty()
+                    || timeout(state.stream_idle_timeout, upstream.write_all(body_bytes))
+                        .await
+                        .map_err(|_| ())
+                        .and_then(|r| r.map_err(|_| ()))
+                        .is_ok())
+                && upstream.flush().await.is_ok();
+            if write_ok {
+                if is_ws_upgrade {
+                    return proxy_websocket_handshake_and_tunnel(client, upstream, state)
+                        .await
+                        .map(|_| false);
+                }
+                match read_upstream_response_head(
+                    &mut upstream,
+                    MAX_HTTP_HEAD_BYTES,
+                    UPSTREAM_HEAD_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(resp_head) => {
+                        attempt_result = Ok(resp_head);
+                        break;
+                    }
+                    Err(_) if upstream_reused && attempt == 0 => {
+                        if let Ok(fresh) = connect_origin_upstream(state, &origin, host, 0).await {
+                            upstream = fresh;
+                            upstream_reused = false;
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            } else if upstream_reused && attempt == 0 {
+                if let Ok(fresh) = connect_origin_upstream(state, &origin, host, 0).await {
+                    upstream = fresh;
+                    upstream_reused = false;
+                    continue;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        attempt_result
+    } else {
+        if upstream.write_all(out_head.as_bytes()).await.is_err() {
             if let Some((ref key, _)) = cache_lookup_key
                 && let Some(stale) = state.cache.get_stale(key)
             {
@@ -1688,31 +1832,47 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 .await
                 .map(|_| false);
         }
-    };
 
-    if upstream.write_all(out_head.as_bytes()).await.is_err() {
-        if let Some((ref key, _)) = cache_lookup_key
-            && let Some(stale) = state.cache.get_stale(key)
-        {
-            return write_cached_response_with_keep_alive(
-                client,
-                state,
-                &head.method,
-                stale,
-                &rewrites,
-                "STALE",
-                can_keep_alive_req,
-            )
-            .await
-            .map(|_| can_keep_alive_req);
+        if is_ws_upgrade {
+            if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
+                return write_origin_error_response(
+                    client,
+                    state,
+                    &origin,
+                    502,
+                    b"Bad Gateway\n",
+                    None,
+                )
+                .await
+                .map(|_| false);
+            }
+            if upstream.flush().await.is_err() {
+                return write_origin_error_response(
+                    client,
+                    state,
+                    &origin,
+                    502,
+                    b"Bad Gateway\n",
+                    None,
+                )
+                .await
+                .map(|_| false);
+            }
+            return proxy_websocket_handshake_and_tunnel(client, upstream, state)
+                .await
+                .map(|_| false);
         }
-        return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
-            .await
-            .map(|_| false);
-    }
 
-    if is_ws_upgrade {
-        if !leftover.is_empty() && upstream.write_all(&leftover).await.is_err() {
+        if stream_request_body(
+            client,
+            &mut upstream,
+            leftover,
+            request_framing,
+            state.stream_idle_timeout,
+        )
+        .await
+        .is_err()
+        {
             return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
                 .await
                 .map(|_| false);
@@ -1722,46 +1882,10 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 .await
                 .map(|_| false);
         }
-        return proxy_websocket_handshake_and_tunnel(client, upstream, state)
-            .await
-            .map(|_| false);
-    }
 
-    if let Some(body_bytes) = buffered_split_body {
-        if !body_bytes.is_empty()
-            && timeout(state.stream_idle_timeout, upstream.write_all(&body_bytes))
-                .await
-                .map_err(|_| ())
-                .and_then(|r| r.map_err(|_| ()))
-                .is_err()
-        {
-            return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
-                .await
-                .map(|_| false);
-        }
-    } else if stream_request_body(
-        client,
-        &mut upstream,
-        leftover,
-        request_framing,
-        state.stream_idle_timeout,
-    )
-    .await
-    .is_err()
-    {
-        return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
-            .await
-            .map(|_| false);
-    }
-    if upstream.flush().await.is_err() {
-        return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
-            .await
-            .map(|_| false);
-    }
-
-    let mut upstream_head =
         read_upstream_response_head(&mut upstream, MAX_HTTP_HEAD_BYTES, UPSTREAM_HEAD_TIMEOUT)
-            .await;
+            .await
+    };
 
     // On idempotent requests, fail over to configured backup origins if primary
     // fails to respond or returns 502/503/504.
@@ -1850,6 +1974,12 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         || status == 204
         || status == 304
         || (100..200).contains(&status);
+    let upstream_wants_close = resp_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection")
+            && v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+    });
+    let can_reuse_upstream =
+        use_upstream_ka && !upstream_wants_close && !(100..200).contains(&status);
 
     let cache_miss_hdr = cache_lookup_key.is_some();
     let mut initial_body = resp_leftover;
@@ -1861,7 +1991,44 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     {
         let content_len_opt = first_header(&resp_headers, "content-length")
             .and_then(|v| v.trim().parse::<usize>().ok());
-        if content_len_opt.is_none_or(|len| len <= MAX_CACHE_ENTRY_BYTES) {
+        if let Some(cl) = content_len_opt.filter(|len| *len <= MAX_CACHE_ENTRY_BYTES)
+            && can_reuse_upstream
+        {
+            let (full_body, clean_boundary) = try_buffer_for_cache_exact(
+                &mut upstream,
+                &initial_body,
+                cl,
+                state.stream_idle_timeout,
+            )
+            .await?;
+            if clean_boundary && let Some(ref pkey) = upstream_pool_key {
+                state.upstream_pool.put(pkey.clone(), upstream).await;
+            }
+            state.cache.put_with_stale(
+                cache_key.clone(),
+                status,
+                reason.clone(),
+                resp_headers.clone(),
+                full_body.clone(),
+                ttl_seconds,
+                origin.stale_if_error_seconds,
+            );
+            return write_proxied_head_and_body_with_keep_alive(
+                client,
+                state,
+                status,
+                &reason,
+                &resp_headers,
+                &rewrites.response,
+                Some("MISS"),
+                &full_body,
+                can_keep_alive_req,
+            )
+            .await
+            .map(|_| can_keep_alive_req);
+        } else if !can_reuse_upstream
+            && content_len_opt.is_none_or(|len| len <= MAX_CACHE_ENTRY_BYTES)
+        {
             match try_buffer_for_cache(&mut upstream, &initial_body, state.stream_idle_timeout)
                 .await?
             {
@@ -1921,7 +2088,60 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut forwarded_bytes = 0usize;
     let mut copy_ok = true;
-    if !bodyless {
+    let mut return_upstream_to_pool = false;
+    if bodyless {
+        return_upstream_to_pool = can_reuse_upstream && initial_body.is_empty();
+    } else if can_reuse_upstream && has_chunked_te {
+        match copy_chunked_with_idle_timeout(
+            &mut upstream,
+            client,
+            &initial_body,
+            state.stream_idle_timeout,
+        )
+        .await
+        {
+            Ok((copied, clean_boundary)) => {
+                forwarded_bytes = copied;
+                return_upstream_to_pool = clean_boundary;
+            }
+            Err(_) => {
+                copy_ok = false;
+            }
+        }
+    } else if can_reuse_upstream
+        && let Some(cl) = expected_cl
+    {
+        let take = initial_body.len().min(cl);
+        if take > 0 {
+            if timeout(state.stream_idle_timeout, client.write_all(&initial_body[..take]))
+                .await
+                .is_err()
+            {
+                return Err(());
+            }
+            forwarded_bytes = take;
+        }
+        let remaining = cl.saturating_sub(take);
+        if remaining > 0 {
+            match copy_exact_with_idle_timeout(
+                &mut upstream,
+                client,
+                remaining,
+                state.stream_idle_timeout,
+            )
+            .await
+            {
+                Ok(copied) => {
+                    forwarded_bytes = forwarded_bytes.saturating_add(copied);
+                }
+                Err(_) => {
+                    copy_ok = false;
+                }
+            }
+        }
+        return_upstream_to_pool =
+            copy_ok && initial_body.len() <= cl && forwarded_bytes == cl;
+    } else {
         if !initial_body.is_empty() {
             forwarded_bytes = forwarded_bytes.saturating_add(initial_body.len());
             if timeout(state.stream_idle_timeout, client.write_all(&initial_body))
@@ -1942,6 +2162,10 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
+    if return_upstream_to_pool && let Some(ref pkey) = upstream_pool_key {
+        state.upstream_pool.put(pkey.clone(), upstream).await;
+    }
+
     state.metrics.record_response(status, forwarded_bytes);
     client.flush().await.map_err(|_| ())?;
     let keep_after = resp_keep_alive
@@ -1953,6 +2177,194 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
 enum CacheBufferOutcome {
     Complete(Vec<u8>),
     Overflow(Vec<u8>),
+}
+
+async fn try_buffer_for_cache_exact(
+    upstream: &mut UpstreamStream,
+    leftover: &[u8],
+    expected_len: usize,
+    idle_timeout: Duration,
+) -> Result<(Vec<u8>, bool), ()> {
+    if leftover.len() > expected_len {
+        return Ok((leftover[..expected_len].to_vec(), false));
+    }
+    let mut body = Vec::with_capacity(expected_len.min(64 * 1024));
+    body.extend_from_slice(leftover);
+    let mut chunk = [0u8; 8192];
+    while body.len() < expected_len {
+        let want = (expected_len - body.len()).min(chunk.len());
+        let n = timeout(idle_timeout, upstream.read(&mut chunk[..want]))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Ok((body, true))
+}
+
+async fn copy_exact_with_idle_timeout<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    expected_len: usize,
+    idle_timeout: Duration,
+) -> Result<usize, ()>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut buf = [0u8; 16 * 1024];
+    let mut copied = 0usize;
+    while copied < expected_len {
+        let want = (expected_len - copied).min(buf.len());
+        let n = timeout(idle_timeout, reader.read(&mut buf[..want]))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        timeout(idle_timeout, writer.write_all(&buf[..n]))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        copied = copied.saturating_add(n);
+    }
+    Ok(copied)
+}
+
+async fn copy_chunked_with_idle_timeout<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    leftover: &[u8],
+    idle_timeout: Duration,
+) -> Result<(usize, bool), ()>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut buf = leftover.to_vec();
+    let mut tmp = [0u8; 8192];
+    let mut forwarded = 0usize;
+
+    loop {
+        let line_end = loop {
+            if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                break pos;
+            }
+            if buf.len() > 4096 {
+                return Err(());
+            }
+            let n = timeout(idle_timeout, reader.read(&mut tmp))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            if n == 0 {
+                return Err(());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+
+        let size_line = std::str::from_utf8(&buf[..line_end]).map_err(|_| ())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(());
+        }
+        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| ())?;
+
+        timeout(idle_timeout, writer.write_all(&buf[..line_end + 2]))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        forwarded = forwarded.saturating_add(line_end + 2);
+        buf.drain(..line_end + 2);
+
+        if chunk_len == 0 {
+            loop {
+                if buf.starts_with(b"\r\n") {
+                    timeout(idle_timeout, writer.write_all(b"\r\n"))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    forwarded = forwarded.saturating_add(2);
+                    buf.drain(..2);
+                    return Ok((forwarded, buf.is_empty()));
+                }
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let end = pos + 4;
+                    timeout(idle_timeout, writer.write_all(&buf[..end]))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                    forwarded = forwarded.saturating_add(end);
+                    buf.drain(..end);
+                    return Ok((forwarded, buf.is_empty()));
+                }
+                if buf.len() > 16 * 1024 {
+                    return Err(());
+                }
+                let n = timeout(idle_timeout, reader.read(&mut tmp))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                if n == 0 {
+                    return Err(());
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+
+        let mut sent_payload = 0usize;
+        if !buf.is_empty() {
+            let take = buf.len().min(chunk_len);
+            timeout(idle_timeout, writer.write_all(&buf[..take]))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            buf.drain(..take);
+            sent_payload += take;
+            forwarded = forwarded.saturating_add(take);
+        }
+        while sent_payload < chunk_len {
+            let want = (chunk_len - sent_payload).min(tmp.len());
+            let n = timeout(idle_timeout, reader.read(&mut tmp[..want]))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            if n == 0 {
+                return Err(());
+            }
+            timeout(idle_timeout, writer.write_all(&tmp[..n]))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            sent_payload += n;
+            forwarded = forwarded.saturating_add(n);
+        }
+
+        while buf.len() < 2 {
+            let need_crlf = 2 - buf.len();
+            let n = timeout(idle_timeout, reader.read(&mut tmp[..need_crlf]))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+            if n == 0 {
+                return Err(());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        if &buf[..2] != b"\r\n" {
+            return Err(());
+        }
+        timeout(idle_timeout, writer.write_all(b"\r\n"))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        forwarded = forwarded.saturating_add(2);
+        buf.drain(..2);
+    }
 }
 
 async fn try_buffer_for_cache(
