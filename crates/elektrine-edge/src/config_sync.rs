@@ -224,6 +224,8 @@ pub struct ConfigBundle {
     pub wasm_integrity_json: Option<String>,
     #[serde(default)]
     pub ohttp_relays: Vec<OhttpRelayEntry>,
+    #[serde(default)]
+    pub threshold_tls_fullchain_pem: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -880,6 +882,7 @@ mod tests {
             attested_rln_keys: Vec::new(),
             wasm_integrity_json: None,
             ohttp_relays: Vec::new(),
+            threshold_tls_fullchain_pem: None,
             rules: Vec::new(),
             origins: vec![OriginEntry {
                 host: "app.example.com".to_string(),
@@ -938,6 +941,7 @@ mod tests {
             attested_rln_keys: Vec::new(),
             wasm_integrity_json: None,
             ohttp_relays: Vec::new(),
+            threshold_tls_fullchain_pem: None,
             rules: Vec::new(),
             origins: vec![OriginEntry {
                 host: "blind.example.com".to_string(),
@@ -1275,6 +1279,7 @@ mod tests {
             attested_rln_keys: Vec::new(),
             wasm_integrity_json: None,
             ohttp_relays: Vec::new(),
+            threshold_tls_fullchain_pem: None,
             rules: Vec::new(),
             origins: vec![
                 OriginEntry {

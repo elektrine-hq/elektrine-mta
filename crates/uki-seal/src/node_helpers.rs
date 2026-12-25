@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -218,7 +218,7 @@ fn is_valid_onion(s: &str) -> bool {
 }
 
 fn resolve_runtime_invariant_paths() -> (String, String, String, String) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         let mounts_path = {
             let v = env_var("NODE_ATT_PROC_MOUNTS_FILE");
@@ -247,7 +247,7 @@ fn resolve_runtime_invariant_paths() -> (String, String, String, String) {
         let shell_root = env_var("NODE_ATT_SHELL_ROOT");
         (mounts_path, meminfo_path, proc_net_dir, shell_root)
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     {
         (
             "/proc/mounts".to_string(),
@@ -393,15 +393,15 @@ pub fn build_attestation_json_from_env() -> Result<String, String> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let mut sev_report = env_var("NODE_ATT_SEV_REPORT_B64").trim().to_string();
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     let mut sev_report = String::new();
 
     if sev_report.is_empty() {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let sev_dev_env = env_var("NODE_ATT_SEV_GUEST_DEV");
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let sev_dev_env = String::new();
 
         let sev_dev = if sev_dev_env.is_empty() {
@@ -429,32 +429,32 @@ pub fn build_attestation_json_from_env() -> Result<String, String> {
     );
     let mlockall_active = {
         let env_flag = to_bool(&env_var("NODE_ATT_MLOCKALL_ACTIVE"));
-        #[cfg(all(not(test), target_os = "linux"))]
+        #[cfg(all(not(any(test, feature = "test-hooks")), target_os = "linux"))]
         {
             env_flag && detect_managed_daemons_mlockall(Path::new("/proc"))
         }
-        #[cfg(all(not(test), not(target_os = "linux")))]
+        #[cfg(all(not(any(test, feature = "test-hooks")), not(target_os = "linux")))]
         {
             let _ = env_flag;
             false
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             env_flag
         }
     };
     let rlimit_core_zero = {
         let env_flag = to_bool(&env_var("NODE_ATT_RLIMIT_CORE_ZERO"));
-        #[cfg(all(not(test), target_os = "linux"))]
+        #[cfg(all(not(any(test, feature = "test-hooks")), target_os = "linux"))]
         {
             env_flag && detect_rlimit_core_zero(Path::new("/proc")) == "true"
         }
-        #[cfg(all(not(test), not(target_os = "linux")))]
+        #[cfg(all(not(any(test, feature = "test-hooks")), not(target_os = "linux")))]
         {
             let _ = env_flag;
             false
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             env_flag
         }
@@ -656,7 +656,7 @@ pub fn build_heartbeat_json_from_env() -> Result<String, String> {
     let roles = env_var("NODE_HB_ROLES");
     let uptime_secs = env_var("NODE_HB_UPTIME").trim().parse::<u64>().unwrap_or(0);
     let net_dir = {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             let v = env_var("NODE_HB_NET_DIR");
             if v.is_empty() {
@@ -665,7 +665,7 @@ pub fn build_heartbeat_json_from_env() -> Result<String, String> {
                 v
             }
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-hooks")))]
         {
             "/sys/class/net".to_string()
         }
@@ -740,7 +740,7 @@ fn parse_pinned_ed25519_pubkeys(raw: &str) -> Result<Vec<VerifyingKey>, String> 
 }
 
 fn load_bootstrap_control_plane_pubkeys() -> Result<Vec<VerifyingKey>, (u8, String)> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         let env_hex = env_var("NODE_BOOT_CONTROL_PLANE_PUBKEY_HEX");
         if !env_hex.trim().is_empty() {
@@ -830,13 +830,13 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
     let bootstrap_nonce = env_var("NODE_BOOT_NONCE");
     validate_control_plane_url(&endpoint).map_err(|e| (2u8, e))?;
     let pinned_cp_keys = load_bootstrap_control_plane_pubkeys()?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let sev_dev = env_var("NODE_BOOT_SEV_DEV");
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     let sev_dev = String::new();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let sev_cmd = env_var("NODE_BOOT_SEV_CMD");
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     let sev_cmd = String::new();
 
     let mut guest_sk = Zeroizing::new([0u8; 32]);
@@ -847,7 +847,7 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
     let report_data =
         compute_node_bootstrap_report_data(&node_id, &bootstrap_nonce, &guest_pub_b64);
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     let sev_report_b64 = if !sev_cmd.trim().is_empty() {
         let report_data_hex = HEXLOWER.encode(&report_data);
         let parts: Vec<&str> = sev_cmd.split_whitespace().collect();
@@ -889,7 +889,7 @@ pub fn run_node_attested_bootstrap_from_env() -> Result<String, (u8, String)> {
                 .map_err(|e| (2u8, format!("SEV-SNP bootstrap report error: {e}")))?;
         BASE64.encode(&raw_report)
     };
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     let sev_report_b64 = {
         let _ = (&sev_dev, &sev_cmd);
         let (raw_report, _meas) =

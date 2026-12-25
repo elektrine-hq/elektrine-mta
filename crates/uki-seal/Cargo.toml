@@ -15,6 +15,12 @@ path = "src/lib.rs"
 name = "uki-seal"
 path = "src/main.rs"
 
+[features]
+default = []
+# Compile-time test overrides for deploy/uki/scripts/test_node_bootstrap.sh ONLY.
+# Never enabled in production UKI binaries.
+test-hooks = []
+
 [dependencies]
 aes-gcm.workspace = true
 blake3 = { workspace = true, features = ["std"] }

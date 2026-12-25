@@ -2215,6 +2215,7 @@ async fn platform_origin_signs_split_xor_exchange_with_v2_body_bound_auth() {
         attested_rln_keys: Vec::new(),
         wasm_integrity_json: None,
         ohttp_relays: Vec::new(),
+        threshold_tls_fullchain_pem: None,
         rules: Vec::new(),
         origins: vec![OriginEntry {
             host: "elektrine.com".to_string(),

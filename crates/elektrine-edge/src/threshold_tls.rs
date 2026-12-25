@@ -988,7 +988,9 @@ fn p256_quorum_sign(
                 cfg,
                 pool,
                 &cfg.monarch_urls[i],
+                &cfg.api_key,
                 &cfg.monarch_urls[j],
+                &cfg.api_key,
                 message,
                 purpose,
             ) {
@@ -1003,17 +1005,63 @@ fn p256_quorum_sign(
     Err(last_err)
 }
 
+/// Control-plane helper: signs a wildcard PKCS#10 CSR (`domain` + `*.domain`)
+/// via a 2-of-N Monarch P-256 pair using per-node admin API keys (`purpose = "csr"`).
+pub fn build_threshold_p256_csr_pem_pair(
+    key_id: &str,
+    platform_domain: &str,
+    group_public_key: [u8; 65],
+    url_a: &str,
+    api_key_a: &str,
+    url_b: &str,
+    api_key_b: &str,
+) -> Result<String, String> {
+    let cfg = MonarchThresholdP256TlsConfig {
+        node_id: "control-plane-csr".to_string(),
+        key_id: key_id.trim().to_string(),
+        platform_domain: platform_domain.trim().to_ascii_lowercase(),
+        monarch_urls: vec![url_a.to_string(), url_b.to_string()],
+        api_key: Zeroizing::new(api_key_a.to_string()),
+        group_public_key,
+        allow_edge_csr_signing: true,
+        boot_signing_seed: None,
+    };
+    let spki_der = cfg.spki_der()?;
+    let wildcard = format!("*.{}", cfg.platform_domain);
+    let cri_der = build_pkcs10_csr_cri_der(
+        &cfg.platform_domain,
+        &[cfg.platform_domain.as_str(), wildcard.as_str()],
+        &spki_der,
+    );
+    let pool = MonarchConnPool::default();
+    let sig_der = p256_sign_pair(
+        &cfg,
+        &pool,
+        url_a,
+        api_key_a,
+        url_b,
+        api_key_b,
+        &cri_der,
+        Some("csr"),
+    )
+    .map_err(|(_, e)| e)?;
+    Ok(assemble_pkcs10_p256_csr_pem(&cri_der, &sig_der))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn p256_sign_pair(
     cfg: &MonarchThresholdP256TlsConfig,
     pool: &MonarchConnPool,
     url_a: &str,
+    api_key_a: &str,
     url_b: &str,
+    api_key_b: &str,
     message: &[u8],
     purpose: Option<&str>,
 ) -> Result<Vec<u8>, (bool, String)> {
     let msg_b64 = BASE64.encode(message);
-    let post_pooled = |url: &str, path: &str, body: &[u8]| -> Result<(u16, JsonValue), (bool, String)> {
-        pool.post_json(url, path, &cfg.api_key, body, true)
+    let post_pooled = |url: &str, api_key: &str, path: &str, body: &[u8]| -> Result<(u16, JsonValue), (bool, String)> {
+        pool.post_json(url, path, api_key, body, true)
             .map_err(|e| (false, e))
     };
 
@@ -1022,7 +1070,7 @@ fn p256_sign_pair(
     });
     attach_requester_auth(cfg, &mut r1_json, "p256_r1", &p256_r1_ctx_hex(&cfg.key_id));
     let r1_body = serde_json::to_vec(&r1_json).map_err(|e| (false, e.to_string()))?;
-    let (s1, r1) = post_pooled(url_b, "/api/v1/p256/sign/r1", &r1_body)?;
+    let (s1, r1) = post_pooled(url_b, api_key_b, "/api/v1/p256/sign/r1", &r1_body)?;
     if s1 == 403 {
         return Err((true, format!("Monarch Boot-Gate denied node {}: {r1}", cfg.node_id)));
     }
@@ -1049,7 +1097,7 @@ fn p256_sign_pair(
         &p256_r2_ctx_hex(&cfg.key_id, r_point_b, message),
     );
     let r2_body = serde_json::to_vec(&r2_json).map_err(|e| (false, e.to_string()))?;
-    let (s2, r2) = post_pooled(url_a, "/api/v1/p256/sign/r2", &r2_body)?;
+    let (s2, r2) = post_pooled(url_a, api_key_a, "/api/v1/p256/sign/r2", &r2_body)?;
     if s2 == 403 {
         return Err((true, format!("Monarch Boot-Gate denied node {}: {r2}", cfg.node_id)));
     }
@@ -1077,7 +1125,7 @@ fn p256_sign_pair(
         &p256_r3_ctx_hex(&cfg.key_id, sess_b1, message),
     );
     let r3_body = serde_json::to_vec(&r3_json).map_err(|e| (false, e.to_string()))?;
-    let (s3, r3) = post_pooled(url_b, "/api/v1/p256/sign/r3", &r3_body)?;
+    let (s3, r3) = post_pooled(url_b, api_key_b, "/api/v1/p256/sign/r3", &r3_body)?;
     if s3 == 403 {
         return Err((true, format!("Monarch Boot-Gate denied node {}: {r3}", cfg.node_id)));
     }
@@ -1098,7 +1146,7 @@ fn p256_sign_pair(
         &p256_sess_ctx_hex(sess_a2, iknp_matrix),
     );
     let r4_body = serde_json::to_vec(&r4_json).map_err(|e| (false, e.to_string()))?;
-    let (s4, r4) = post_pooled(url_a, "/api/v1/p256/sign/r4", &r4_body)?;
+    let (s4, r4) = post_pooled(url_a, api_key_a, "/api/v1/p256/sign/r4", &r4_body)?;
     if s4 == 403 {
         return Err((true, format!("Monarch Boot-Gate denied node {}: {r4}", cfg.node_id)));
     }
@@ -1120,7 +1168,7 @@ fn p256_sign_pair(
         &p256_sess_ctx_hex(sess_b3, mta_cts),
     );
     let r5_body = serde_json::to_vec(&r5_json).map_err(|e| (false, e.to_string()))?;
-    let (s5, r5) = post_pooled(url_b, "/api/v1/p256/sign/r5", &r5_body)?;
+    let (s5, r5) = post_pooled(url_b, api_key_b, "/api/v1/p256/sign/r5", &r5_body)?;
     if s5 == 403 {
         return Err((true, format!("Monarch Boot-Gate denied node {}: {r5}", cfg.node_id)));
     }
@@ -1156,6 +1204,7 @@ pub struct DynamicThresholdP256CertResolver {
     spki_sha256_hex: String,
     fullchain_path: PathBuf,
     active: RwLock<Option<Arc<CertifiedKey>>>,
+    active_not_after: RwLock<Option<u64>>,
     persist_lock: Mutex<()>,
 }
 
@@ -1175,6 +1224,7 @@ impl DynamicThresholdP256CertResolver {
             spki_sha256_hex,
             fullchain_path,
             active: RwLock::new(None),
+            active_not_after: RwLock::new(None),
             persist_lock: Mutex::new(()),
         };
         if let Ok(pem) = fs::read_to_string(&resolver.fullchain_path) {
@@ -1189,6 +1239,10 @@ impl DynamicThresholdP256CertResolver {
 
     pub fn spki_sha256_hex(&self) -> &str {
         &self.spki_sha256_hex
+    }
+
+    pub fn allow_edge_csr_signing(&self) -> bool {
+        self.signing_key.config().allow_edge_csr_signing
     }
 
     pub fn is_ready(&self) -> bool {
@@ -1243,6 +1297,26 @@ impl DynamicThresholdP256CertResolver {
         Ok(not_after)
     }
 
+    /// Installs `fullchain_pem` only if no cert is currently loaded or the
+    /// incoming cert has a strictly later `notAfter` than the active cert.
+    /// Returns `Ok(Some(not_after))` when installed/rotated, `Ok(None)` when
+    /// unchanged.
+    pub fn install_signed_fullchain_if_newer(
+        &self,
+        fullchain_pem: &str,
+        now_unix: u64,
+    ) -> Result<Option<u64>, String> {
+        let incoming_not_after = self.validate_fullchain(fullchain_pem, now_unix)?;
+        let current_not_after = self.active_not_after.read().ok().and_then(|g| *g);
+        if self.is_ready()
+            && current_not_after.is_some_and(|curr| incoming_not_after <= curr)
+        {
+            return Ok(None);
+        }
+        let installed = self.install_signed_fullchain(fullchain_pem, now_unix)?;
+        Ok(Some(installed))
+    }
+
     pub fn install_signed_fullchain(
         &self,
         fullchain_pem: &str,
@@ -1268,6 +1342,9 @@ impl DynamicThresholdP256CertResolver {
             .write()
             .map_err(|_| "threshold TLS cert resolver lock poisoned".to_string())?;
         *active = Some(ck);
+        if let Ok(mut na) = self.active_not_after.write() {
+            *na = Some(not_after);
+        }
         Ok(not_after)
     }
 }

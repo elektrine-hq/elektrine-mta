@@ -629,6 +629,7 @@ async fn async_main() {
         let threshold_tls_spki_pinned = threshold_tls_resolver
             .as_ref()
             .map(|r| r.spki_sha256_hex().to_string());
+        let threshold_tls_for_sync = threshold_tls_resolver.clone();
         tokio::spawn(async move {
             let tls = build_tls_connector();
             let host_header = cp_url
@@ -807,17 +808,41 @@ async fn async_main() {
                             eprintln!(
                                 "ERROR: [elektrine-edge] rejected rolled-back config bundle (exp={curr} < last={prev})"
                             );
-                        } else if let Ok(mut guard) = origins_cloned.write() {
-                            let new_table = OriginTable::from_bundle(&bundle);
-                            if !warned_cp_loop && new_table.lookup(&host_header).is_some() {
-                                warned_cp_loop = true;
-                                eprintln!(
-                                    "WARNING: EDGE_CONTROL_PLANE_URL host ({host_header}) is in proxied origins; use an unproxied origin hostname or WireGuard IP to avoid self-routing loops after DNS cutover"
-                                );
+                        } else {
+                            if let (Some(resolver), Some(fullchain_pem)) = (
+                                threshold_tls_for_sync.as_ref(),
+                                bundle.threshold_tls_fullchain_pem.as_deref(),
+                            ) {
+                                match resolver
+                                    .install_signed_fullchain_if_newer(fullchain_pem, now_unix)
+                                {
+                                    Ok(Some(not_after)) => {
+                                        eprintln!(
+                                            "[elektrine-edge] installed Monarch 2-of-3 Threshold-TLS P-256 cert from signed config sync (domain={}, spki={}, not_after={not_after})",
+                                            resolver.platform_domain(),
+                                            &resolver.spki_sha256_hex()[..16]
+                                        );
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        eprintln!(
+                                            "ERROR: [elektrine-edge] rejected Threshold-TLS P-256 cert from config sync: {err}"
+                                        );
+                                    }
+                                }
                             }
-                            *guard = new_table;
-                            if let Some(curr) = bundle_exp_unix {
-                                last_config_exp_unix = Some(curr);
+                            if let Ok(mut guard) = origins_cloned.write() {
+                                let new_table = OriginTable::from_bundle(&bundle);
+                                if !warned_cp_loop && new_table.lookup(&host_header).is_some() {
+                                    warned_cp_loop = true;
+                                    eprintln!(
+                                        "WARNING: EDGE_CONTROL_PLANE_URL host ({host_header}) is in proxied origins; use an unproxied origin hostname or WireGuard IP to avoid self-routing loops after DNS cutover"
+                                    );
+                                }
+                                *guard = new_table;
+                                if let Some(curr) = bundle_exp_unix {
+                                    last_config_exp_unix = Some(curr);
+                                }
                             }
                         }
                     }
@@ -826,9 +851,14 @@ async fn async_main() {
         });
 
         if let Some(resolver) = threshold_tls_resolver.clone() {
-            let cp_url = cp_url_for_csr.clone();
-            let token = token_for_csr.clone();
-            tokio::spawn(async move {
+            if !resolver.allow_edge_csr_signing() {
+                eprintln!(
+                    "[elektrine-edge] Threshold-TLS P-256 edge CSR signing disabled (expected on internet-facing edges); syncing shared fullchain via signed config bundle"
+                );
+            } else {
+                let cp_url = cp_url_for_csr.clone();
+                let token = token_for_csr.clone();
+                tokio::spawn(async move {
                 let tls = build_tls_connector();
                 let host_header = cp_url
                     .split_once("://")
@@ -950,6 +980,7 @@ async fn async_main() {
                     retry_delay_secs = (retry_delay_secs.saturating_mul(2)).min(60);
                 }
             });
+            }
         } else if let (Some(enclave_tls), Some(cert_dir)) =
             (enclave_tls_state.clone(), platform_cert_dir.clone())
         {
