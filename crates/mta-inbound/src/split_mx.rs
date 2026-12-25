@@ -288,8 +288,11 @@ pub struct SplitMxConfig {
     pub threshold_tls: Option<SplitMxThresholdTlsIdentity>,
     pub threshold_cert_bundle: Option<Arc<SplitMxThresholdCertBundle>>,
     pub threshold_cert_store: Option<Arc<SplitMxThresholdCertStore>>,
-    /// Explicit opt-in for single-box TLS fallback on non-(TLS 1.3 + 0x1301 + X25519)
-    /// ClientHellos. Defaults to `false` (fail closed in strict Split-MX mode).
+    /// Whether to fall back to single-box SEV-SNP enclave TLS on ClientHellos
+    /// that do not match TLS 1.3 + `TLS_AES_128_GCM_SHA256` + X25519 (e.g.
+    /// TLS 1.2, AES-256-GCM-only, or P-256-only senders). Defaults to `true` so
+    /// external MTAs are never dropped; set `SPLIT_MX_ALLOW_SINGLE_BOX_FALLBACK=false`
+    /// to enforce strict Split-MX-only mode.
     pub allow_single_box_fallback: bool,
 }
 
@@ -404,8 +407,8 @@ impl SplitMxConfig {
         };
         let allow_single_box_fallback = env::var("SPLIT_MX_ALLOW_SINGLE_BOX_FALLBACK")
             .ok()
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true);
         Some(Self {
             enabled,
             role,
