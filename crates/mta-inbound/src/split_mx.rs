@@ -2060,6 +2060,36 @@ pub struct SplitMxPeerServer {
     allowed_csr_hosts: Vec<String>,
 }
 
+static SPLIT_MX_SERVER_GC_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
+    std::sync::OnceLock::new();
+static SPLIT_MX_CLIENT_GC_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
+    std::sync::OnceLock::new();
+
+fn split_mx_server_gc_sem() -> &'static tokio::sync::Semaphore {
+    // Serialize Half-Gates Yao GC evaluations on mx-2 so concurrent Split-MX
+    // TLS 1.3 handshakes never multiply peak locked RAM (mlockall).
+    SPLIT_MX_SERVER_GC_SEM.get_or_init(|| tokio::sync::Semaphore::new(1))
+}
+
+fn split_mx_client_gc_sem() -> &'static tokio::sync::Semaphore {
+    // Serialize Half-Gates Yao GC evaluations on mx-1 so concurrent Split-MX
+    // TLS 1.3 handshakes never multiply peak locked RAM (mlockall).
+    SPLIT_MX_CLIENT_GC_SEM.get_or_init(|| tokio::sync::Semaphore::new(1))
+}
+
+#[inline]
+fn release_gc_heap_pages() {
+    // Under mlockall(MCL_FUTURE), freed glibc arena pages stay locked in RSS
+    // unless trimmed back to the kernel.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
 impl SplitMxPeerServer {
     pub fn new(hmac_key: Vec<u8>) -> Self {
         Self {
@@ -2173,6 +2203,10 @@ impl SplitMxPeerServer {
                     .await?;
                 }
                 PeerCmd::DeriveHandshakeSecrets { th_sh_b64 } => {
+                    let _gc_permit = split_mx_server_gc_sem()
+                        .acquire()
+                        .await
+                        .map_err(|_| "split-mx GC semaphore closed".to_string())?;
                     let th_sh: [u8; 32] = decode_fixed_b64(&th_sh_b64)?;
                     saved_th_sh = Some(th_sh);
                     let share = x25519_b
@@ -2208,6 +2242,8 @@ impl SplitMxPeerServer {
                     .map_err(|e| format!("GC handshake garble join error: {e}"))?
                     .map_err(|e| e.to_string())?;
                     ch.send_bytes(&encode_gc_payload(&payload)).await?;
+                    drop(payload);
+                    release_gc_heap_pages();
                     derived_1_b = Some(d1_b);
                 }
                 PeerCmd::SignCertVerify {
@@ -2355,6 +2391,10 @@ impl SplitMxPeerServer {
                     break;
                 }
                 PeerCmd::DeriveAppSecrets { th_sf_b64 } => {
+                    let _gc_permit = split_mx_server_gc_sem()
+                        .acquire()
+                        .await
+                        .map_err(|_| "split-mx GC semaphore closed".to_string())?;
                     let th_sf: [u8; 32] = decode_fixed_b64(&th_sf_b64)?;
                     let d1_b = derived_1_b
                         .take()
@@ -2372,6 +2412,8 @@ impl SplitMxPeerServer {
                     .map_err(|e| format!("GC app garble join error: {e}"))?
                     .map_err(|e| e.to_string())?;
                     ch.send_bytes(&encode_gc_payload(&payload)).await?;
+                    drop(payload);
+                    release_gc_heap_pages();
                     rk_b = Some(rkeys);
 
                     // Exchange public client_app_iv shares (12B) so mx-2 enforces monotonic
@@ -2826,6 +2868,10 @@ impl SplitMxPeerClient {
         &mut self,
         th_sh: &[u8; 32],
     ) -> Result<HandshakeTrafficSecrets, String> {
+        let _gc_permit = split_mx_client_gc_sem()
+            .acquire()
+            .await
+            .map_err(|_| "split-mx GC semaphore closed".to_string())?;
         let share = self
             .x25519_a
             .take()
@@ -2871,6 +2917,8 @@ impl SplitMxPeerClient {
         .await
         .map_err(|e| format!("GC handshake eval join error: {e}"))?
         .map_err(|e| e.to_string())?;
+        drop(payload_raw);
+        release_gc_heap_pages();
         self.derived_1_a = Some(d1_a);
         Ok(HandshakeTrafficSecrets {
             client_hs_secret,
@@ -2982,6 +3030,10 @@ impl SplitMxPeerClient {
         &mut self,
         th_sf: &[u8; 32],
     ) -> Result<AppTrafficSecrets, String> {
+        let _gc_permit = split_mx_client_gc_sem()
+            .acquire()
+            .await
+            .map_err(|_| "split-mx GC semaphore closed".to_string())?;
         let d1_a = self
             .derived_1_a
             .take()
@@ -3007,6 +3059,8 @@ impl SplitMxPeerClient {
         .await
         .map_err(|e| format!("GC app eval join error: {e}"))?
         .map_err(|e| e.to_string())?;
+        drop(payload_raw);
+        release_gc_heap_pages();
         self.rk_a = Some(rkeys);
 
         let iv_share_b_raw = self.ch.recv_bytes().await?;
