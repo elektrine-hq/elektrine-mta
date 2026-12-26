@@ -311,6 +311,8 @@ fn is_known_key(key: &str) -> bool {
             | "NODE_CONTROL_PLANE_URL"
             | "NODE_CONTROL_PLANE_HOST"
             | "NODE_ROLE_MASK_DIGEST"
+            | "NODE_ISOLATION_LEVEL"
+            | "NODE_CONTROL_PLANE_ADMIN_MODE"
             | "NODE_CUSTOM_DOMAIN"
             | "NODE_IPV6"
             | "NODE_IPV6_PREFIX"
@@ -606,6 +608,20 @@ pub fn verify_node_env_str(content: &str, require_digest: bool) -> Result<Verifi
         return Err(format!("invalid MAIL_BRIDGE_BIND_MODE: {bind_mode}"));
     }
 
+    let isolation_level = get("NODE_ISOLATION_LEVEL");
+    if !isolation_level.is_empty()
+        && !matches!(isolation_level, "hardware_isolated" | "operator_managed_tee")
+    {
+        return Err(format!("invalid NODE_ISOLATION_LEVEL: {isolation_level}"));
+    }
+
+    let admin_mode = get("NODE_CONTROL_PLANE_ADMIN_MODE");
+    if !admin_mode.is_empty() && !matches!(admin_mode, "enabled" | "disabled") {
+        return Err(format!(
+            "invalid NODE_CONTROL_PLANE_ADMIN_MODE: {admin_mode}"
+        ));
+    }
+
     let handle = get("SOCIAL_PDS_HANDLE");
     if !handle.is_empty()
         && (handle.len() > 64
@@ -867,5 +883,36 @@ mod tests {
                 "should reject prefix {bad_prefix}"
             );
         }
+    }
+
+    #[test]
+    fn validates_isolation_level_and_admin_mode() {
+        for (iso, mode) in [
+            ("operator_managed_tee", "enabled"),
+            ("operator_managed_tee", "disabled"),
+            ("hardware_isolated", "disabled"),
+            ("hardware_isolated", "enabled"),
+        ] {
+            let s = format!(
+                "{}NODE_ISOLATION_LEVEL={iso}\nNODE_CONTROL_PLANE_ADMIN_MODE={mode}\n",
+                valid_env("maid_exit,mta_relay", false)
+            );
+            assert!(
+                verify_node_env_str(&s, true).is_ok(),
+                "should accept {iso}/{mode}"
+            );
+        }
+
+        let bad_iso = format!(
+            "{}NODE_ISOLATION_LEVEL=untrusted\n",
+            valid_env("mta_relay", false)
+        );
+        assert!(verify_node_env_str(&bad_iso, true).is_err());
+
+        let bad_mode = format!(
+            "{}NODE_CONTROL_PLANE_ADMIN_MODE=root\n",
+            valid_env("mta_relay", false)
+        );
+        assert!(verify_node_env_str(&bad_mode, true).is_err());
     }
 }
