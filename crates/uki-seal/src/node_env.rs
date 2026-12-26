@@ -339,6 +339,7 @@ fn is_known_key(key: &str) -> bool {
             | "KT_WITNESS_REQUIRE_PEER_FLOOR"
             | "NODE_APP_RETENTION"
             | "NODE_APPS_STATE_WRAP_KEY"
+            | "ELEKTRINE_STATE_SEAL_KEY_HEX"
             | "NODE_THEME_JSON"
             | "NODE_THEME_B64"
             | "ARBLARG_DOMAIN"
@@ -734,7 +735,7 @@ mod tests {
         );
         let b64 = BASE64URL_NOPAD.encode(rich_theme.as_bytes());
         let env_b64 = format!(
-            "{}NODE_APPS_STATE_WRAP_KEY=wrap_secret_0123456789abcdef\nNODE_THEME_B64={b64}\n",
+            "{}NODE_APPS_STATE_WRAP_KEY=wrap_secret_0123456789abcdef\nELEKTRINE_STATE_SEAL_KEY_HEX=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nNODE_THEME_B64={b64}\n",
             valid_env("arblarg_node,social_pds", false)
                 .lines()
                 .filter(|l| !l.starts_with("NODE_THEME_JSON="))
