@@ -236,6 +236,51 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false);
 
+    // Read static TLS private key (non-enclave mode only) and bind privileged
+    // ports BEFORE dropping root privileges, then drop to UID/GID 10001:10001
+    // BEFORE initializing `/run/elektrine/mta-state` (mx-tls.enc, bayes.enc,
+    // split-mx-fullchain.pem). Without CAP_DAC_OVERRIDE, writing to the
+    // 0750 10001:10001 state directory as UID 0 fails with EACCES and causes
+    // ephemeral enclave key regeneration on every restart.
+    let static_tls_raw = if enclave_tls_mode {
+        None
+    } else {
+        let cert_path = env::var("ELEKTRINE_TLS_CERT")
+            .unwrap_or_else(|_| "/etc/elektrine/tls/fullchain.pem".into());
+        let key_path = env::var("ELEKTRINE_TLS_KEY")
+            .unwrap_or_else(|_| "/etc/elektrine/tls/privkey.pem".into());
+        Some((fs::read(&cert_path)?, Zeroizing::new(fs::read(&key_path)?)))
+    };
+
+    let control_listener = match first_non_empty_env(&["ELEKTRINE_INBOUND_CONTROL_LISTEN"]) {
+        Some(addr) => Some(TcpListener::bind(&addr).await?),
+        None => None,
+    };
+    let l587 = match first_non_empty_env(&["ELEKTRINE_SUBMISSION_LISTEN_587"]) {
+        Some(sub_587) => Some(TcpListener::bind(&sub_587).await?),
+        None => None,
+    };
+    let l465 = match first_non_empty_env(&["ELEKTRINE_SMTPS_LISTEN_465"]) {
+        Some(sub_465) => Some(TcpListener::bind(&sub_465).await?),
+        None => None,
+    };
+    let listen_25 = env::var("ELEKTRINE_SMTP_LISTEN_V4").unwrap_or_else(|_| "0.0.0.0:25".into());
+    let listener_25 = TcpListener::bind(&listen_25).await?;
+    let extra_v6 = match first_non_empty_env(&["ELEKTRINE_SMTP_LISTEN_V6"]) {
+        Some(v6) => match bind_v6_listener(&v6).await {
+            Ok(l) => Some(l),
+            Err(err) => {
+                eprintln!(
+                    "WARN: could not bind IPv6 SMTP listener {v6}: {err}; continuing on IPv4 only"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
+    drop_privileges_if_root(10001, 10001)?;
+
     let (
         tls_acceptor,
         tls_spki_sha256,
@@ -306,16 +351,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             split_cert_src,
         )
     } else {
-        let cert_path = env::var("ELEKTRINE_TLS_CERT")
-            .unwrap_or_else(|_| "/etc/elektrine/tls/fullchain.pem".into());
-        let key_path = env::var("ELEKTRINE_TLS_KEY")
-            .unwrap_or_else(|_| "/etc/elektrine/tls/privkey.pem".into());
-
-        let cert_bytes = fs::read(&cert_path)?;
+        let (cert_bytes, key_bytes) =
+            static_tls_raw.ok_or("static TLS cert/key missing in non-enclave mode")?;
         let certs: Vec<CertificateDer<'static>> =
             CertificateDer::pem_reader_iter(&mut BufReader::new(&cert_bytes[..]))
                 .collect::<Result<Vec<_>, _>>()?;
-        let key_bytes = Zeroizing::new(fs::read(&key_path)?);
         let priv_key = PrivateKeyDer::from_pem_slice(&key_bytes)?;
         let priv_key_for_split = PrivateKeyDer::from_pem_slice(&key_bytes)?;
         let signing_key = rustls::crypto::ring::sign::any_supported_type(&priv_key_for_split)?;
@@ -402,11 +442,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     ])
     .unwrap_or_else(|| phoenix_api_key.clone());
 
-    let control_listener = match first_non_empty_env(&["ELEKTRINE_INBOUND_CONTROL_LISTEN"]) {
-        Some(addr) => Some(TcpListener::bind(&addr).await?),
-        None => None,
-    };
-
     let bayes_model_for_api = builtin_filter.as_ref().map(|f| f.bayes());
 
     if let Some(bayes_for_flush) = bayes_model_for_api.clone() {
@@ -454,31 +489,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         cfg = cfg.with_split_mx(split_cfg.clone(), split_mx_cert_source);
     }
     let bridge_cfg = Arc::new(cfg);
-
-    let l587 = match first_non_empty_env(&["ELEKTRINE_SUBMISSION_LISTEN_587"]) {
-        Some(sub_587) => Some(TcpListener::bind(&sub_587).await?),
-        None => None,
-    };
-    let l465 = match first_non_empty_env(&["ELEKTRINE_SMTPS_LISTEN_465"]) {
-        Some(sub_465) => Some(TcpListener::bind(&sub_465).await?),
-        None => None,
-    };
-
-    let listen_25 = env::var("ELEKTRINE_SMTP_LISTEN_V4").unwrap_or_else(|_| "0.0.0.0:25".into());
-    let listener_25 = TcpListener::bind(&listen_25).await?;
-    let extra_v6 = match first_non_empty_env(&["ELEKTRINE_SMTP_LISTEN_V6"]) {
-        Some(v6) => match bind_v6_listener(&v6).await {
-            Ok(l) => Some(l),
-            Err(err) => {
-                eprintln!(
-                    "WARN: could not bind IPv6 SMTP listener {v6}: {err}; continuing on IPv4 only"
-                );
-                None
-            }
-        },
-        None => None,
-    };
-    drop_privileges_if_root(10001, 10001)?;
 
     spawn_attestation_heartbeat(Arc::clone(&bridge_cfg), attestation_identity);
 

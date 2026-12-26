@@ -22,12 +22,11 @@ use std::time::Duration;
 
 use data_encoding::{BASE64, HEXLOWER_PERMISSIVE};
 use elektrine_core::{
-    BODY_BLOB_LEN, BaseOtSender, BoolTripleCursor, DKLS_MTA_GADGET_BITS, DklsMtaSenderProof,
-    Fe25519, FrostKeyShare, FrostSignatureShare, FrostSigningCommitment, GC_AES_BLOCKS_EVAL_BITS,
-    GC_APP_SECRETS_EVAL_BITS, GC_EOD_EVAL_BITS, GC_HANDSHAKE_EVAL_BITS, GcPayload,
-    Gf128TripleCursor, GmwAes128Blocks, GmwGhashTag, IKNP_KAPPA, IknpExtMatrix, IknpReceiver,
-    IknpSender, KeyEpoch, KtVerifyingKey, P256Point, P256Scalar, P256ThresholdKeyShare,
-    P256ThresholdNonce, PartyId, SplitMxX25519Share, assemble_bool_beaver_triples,
+    BODY_BLOB_LEN, BaseOtSender, DKLS_MTA_GADGET_BITS, DklsMtaSenderProof, Fe25519, FrostKeyShare,
+    FrostSignatureShare, FrostSigningCommitment, GC_AES_BLOCKS_EVAL_BITS, GC_APP_SECRETS_EVAL_BITS,
+    GC_EOD_EVAL_BITS, GC_HANDSHAKE_EVAL_BITS, GcPayload, Gf128TripleCursor, GmwGhashTag,
+    IKNP_KAPPA, IknpExtMatrix, IknpReceiver, IknpSender, KeyEpoch, KtVerifyingKey, P256Point,
+    P256Scalar, P256ThresholdKeyShare, P256ThresholdNonce, PartyId, SplitMxX25519Share,
     assemble_gf128_beaver_triples, base_ot_receiver_respond, build_tls13_hkdf_expand_payload,
     build_tls13_server_cert_verify_preimage, commit_p256_nonce_point,
     dkls_mta_p256_prepare_choices, dkls_mta_p256_receiver, dkls_mta_p256_sender,
@@ -35,9 +34,9 @@ use elektrine_core::{
     frost_commit, frost_sign_share, gc_aes128_blocks_eval, gc_aes128_blocks_garble,
     gc_app_secrets_eval, gc_app_secrets_garble, gc_eod_eval, gc_eod_garble, gc_handshake_eval,
     gc_handshake_garble, gf128_pack_choice_bits, hmac_sha256_slices, mta_pack_choice_bits,
-    ot_bool_cross_receiver, ot_bool_cross_sender, ot_gf128_cross_receiver, ot_gf128_cross_sender,
-    ot_mta_mod_p_receiver, ot_mta_mod_p_sender, parse_kt_verifying_key_hex,
-    seal_mailbox_hybrid_v4_blob, x25519_combine_mta_to_num_den, zeroize_with_fence,
+    ot_gf128_cross_receiver, ot_gf128_cross_sender, ot_mta_mod_p_receiver, ot_mta_mod_p_sender,
+    parse_kt_verifying_key_hex, seal_mailbox_hybrid_v4_blob, x25519_combine_mta_to_num_den,
+    zeroize_with_fence,
 };
 use rustls::SignatureScheme;
 use rustls_pki_types::{CertificateDer, pem::PemObject};
@@ -52,10 +51,10 @@ use zeroize::Zeroizing;
 
 const MAX_RPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const SPLIT_MX_IO_TIMEOUT: Duration = Duration::from_secs(30);
-/// Use 1-RTT Half-Gates Yao GC for AES-128-CTR records up to 32 blocks (<= 512 bytes,
-/// covering all SMTP envelope records and small DATA chunks); larger DATA records use
-/// bandwidth-optimal GMW to avoid multi-megabyte garbled tables per 16KB record.
-const GC_MAX_AES_BLOCKS: usize = 32;
+/// Chunk size for 1-RTT Half-Gates Yao GC AES-128-CTR evaluation (64 blocks =
+/// ~10.5 MB garbled table, well under MAX_RPC_FRAME_BYTES and bounded to ~25 MB
+/// temporary locked RAM even for full 16 KB RFC 8446 TLS 1.3 DATA records).
+const GC_CHUNK_AES_BLOCKS: usize = 64;
 const MAX_ENVELOPE_RECORD_BYTES: usize = 2048;
 const MAX_ENVELOPE_TOTAL_BYTES: usize = 4096;
 const MAX_ENVELOPE_RECORDS: usize = 16;
@@ -909,53 +908,6 @@ fn decode_iknp_matrix(raw: &[u8]) -> Result<IknpExtMatrix, String> {
     })
 }
 
-async fn exchange_bool_triples(
-    party: PartyId,
-    count: usize,
-    ch: &mut AuthChannel,
-    iknp_s: &mut IknpSender,
-    iknp_r: &mut IknpReceiver,
-) -> Result<BoolTripleCursor, String> {
-    let mut u = Zeroizing::new(vec![0u8; count]);
-    let mut v = Zeroizing::new(vec![0u8; count]);
-    getrandom::fill(&mut *u).map_err(|e| e.to_string())?;
-    getrandom::fill(&mut *v).map_err(|e| e.to_string())?;
-
-    let (m_out, rb) = iknp_r.extend(&v, count * 8).map_err(|e| e.to_string())?;
-    let m_out_bytes = encode_iknp_matrix(&m_out);
-
-    let m_in_bytes = match party {
-        PartyId::A => {
-            ch.send_bytes(&m_out_bytes).await?;
-            ch.recv_bytes().await?
-        }
-        PartyId::B => {
-            let b = ch.recv_bytes().await?;
-            ch.send_bytes(&m_out_bytes).await?;
-            b
-        }
-    };
-    let m_in = decode_iknp_matrix(&m_in_bytes)?;
-    let sb = iknp_s.process_matrix(&m_in).map_err(|e| e.to_string())?;
-
-    let (cross_out, corr_out) = ot_bool_cross_sender(&u, &sb).map_err(|e| e.to_string())?;
-    let corr_in = match party {
-        PartyId::A => {
-            ch.send_bytes(&corr_out).await?;
-            ch.recv_bytes().await?
-        }
-        PartyId::B => {
-            let b = ch.recv_bytes().await?;
-            ch.send_bytes(&corr_out).await?;
-            b
-        }
-    };
-    let cross_in = ot_bool_cross_receiver(&v, &corr_in, &rb).map_err(|e| e.to_string())?;
-    let triples =
-        assemble_bool_beaver_triples(&u, &v, &cross_out, &cross_in).map_err(|e| e.to_string())?;
-    Ok(BoolTripleCursor::new(triples))
-}
-
 async fn exchange_gf128_triples(
     party: PartyId,
     count: usize,
@@ -1620,9 +1572,16 @@ async fn run_2pc_gcm_record(
         pub_blocks.push(ctr);
     }
 
-    let aes_out = if total_aes_blocks <= GC_MAX_AES_BLOCKS {
-        match party {
+    let mut aes_out = Vec::with_capacity(total_aes_blocks);
+    for chunk in pub_blocks.chunks(GC_CHUNK_AES_BLOCKS) {
+        let chunk_out = match party {
             PartyId::A => {
+                // Acquire mx-1 GC permit before sending the OT matrix so mx-2
+                // only ever runs one GC batch at a time (zero deadlock, bounded RAM).
+                let _gc_permit = split_mx_client_gc_sem()
+                    .acquire()
+                    .await
+                    .map_err(|_| "split-mx GC semaphore closed".to_string())?;
                 let mut rk_flat = Zeroizing::new([0u8; 176]);
                 for r in 0..11 {
                     rk_flat[r * 16..(r + 1) * 16].copy_from_slice(&rk[r]);
@@ -1633,43 +1592,45 @@ async fn run_2pc_gcm_record(
                 ch.send_bytes(&encode_iknp_matrix(&mat)).await?;
                 let payload_raw = ch.recv_bytes().await?;
                 let payload = decode_gc_payload(&payload_raw)?;
-                tokio::task::spawn_blocking(move || {
-                    gc_aes128_blocks_eval(&rk, &pub_blocks, &payload, &rec_batch)
+                drop(payload_raw);
+                let chunk_vec = chunk.to_vec();
+                let res = tokio::task::spawn_blocking(move || {
+                    gc_aes128_blocks_eval(&rk, &chunk_vec, &payload, &rec_batch)
                 })
                 .await
                 .map_err(|e| format!("GC eval join error: {e}"))?
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+                release_gc_heap_pages();
+                res
             }
             PartyId::B => {
+                // Receive mx-1's OT matrix BEFORE acquiring the server GC permit
+                // so semaphore acquisition order is strictly A -> B (deadlock-free).
                 let mat_raw = ch.recv_bytes().await?;
+                let _gc_permit = split_mx_server_gc_sem()
+                    .acquire()
+                    .await
+                    .map_err(|_| "split-mx GC semaphore closed".to_string())?;
                 let mat = decode_iknp_matrix(&mat_raw)?;
+                drop(mat_raw);
                 let snd_batch = iknp_s.process_matrix(&mat).map_err(|e| e.to_string())?;
+                let chunk_vec = chunk.to_vec();
                 let (payload, out_b) = tokio::task::spawn_blocking(move || {
-                    gc_aes128_blocks_garble(&rk, &pub_blocks, &snd_batch)
+                    gc_aes128_blocks_garble(&rk, &chunk_vec, &snd_batch)
                 })
                 .await
                 .map_err(|e| format!("GC garble join error: {e}"))?
                 .map_err(|e| e.to_string())?;
-                ch.send_bytes(&encode_gc_payload(&payload)).await?;
+                let wire = encode_gc_payload(&payload);
+                drop(payload);
+                ch.send_bytes(&wire).await?;
+                drop(wire);
+                release_gc_heap_pages();
                 out_b
             }
-        }
-    } else {
-        let bool_needed = GmwAes128Blocks::triples_needed(total_aes_blocks) + 16;
-        let mut bool_cur = exchange_bool_triples(party, bool_needed, ch, iknp_s, iknp_r).await?;
-        let (mut aes, mut wire) = GmwAes128Blocks::start(party, rk, &pub_blocks, &mut bool_cur)
-            .map_err(|e| e.to_string())?;
-        loop {
-            let peer_wire = exchange_round_bytes(party, ch, &wire).await?;
-            match aes
-                .advance(&peer_wire, &mut bool_cur)
-                .map_err(|e| e.to_string())?
-            {
-                Ok(blocks) => break blocks,
-                Err(next_wire) => wire = next_wire,
-            }
-        }
-    };
+        };
+        aes_out.extend(chunk_out);
+    }
 
     let ghash_blocks = GmwGhashTag::build_ghash_blocks(aad, ciphertext).len();
     let gf_needed = GmwGhashTag::triples_needed(ghash_blocks);
@@ -1700,6 +1661,9 @@ async fn run_2pc_gcm_record(
     for i in 0..ciphertext.len() {
         ks_share.push(aes_out[2 + (i / 16)][i % 16]);
     }
+    drop(gf_cur);
+    drop(aes_out);
+    release_gc_heap_pages();
     Ok(ks_share)
 }
 
@@ -3768,6 +3732,131 @@ mod csr_tests {
             res.is_err(),
             "EnterBlindData must fail closed when require_kt=true and no KT verifying key is set"
         );
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn split_mx_blind_data_handles_full_16kb_tls13_record_via_chunked_gc() {
+        use elektrine_core::{IndependentEpochKeypair, unseal_mailbox_hybrid_v4};
+        use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+        use ring::agreement::{EphemeralPrivateKey, UnparsedPublicKey, X25519, agree_ephemeral};
+        use ring::rand::SystemRandom;
+
+        let hmac_key = b"split-mx-16kb-record-test-key-012".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::new(SplitMxPeerServer::new(hmac_key.clone()));
+        let srv_handle = tokio::spawn(async move {
+            let _ = srv.serve(listener).await;
+        });
+
+        let mut client = SplitMxPeerClient::connect(&addr.to_string(), &hmac_key)
+            .await
+            .unwrap();
+
+        let rng = SystemRandom::new();
+        let cli_sk = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
+        let cli_pk_bytes: [u8; 32] = cli_sk
+            .compute_public_key()
+            .unwrap()
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let server_u = client.init_handshake(&cli_pk_bytes).await.unwrap();
+        let shared: [u8; 32] =
+            agree_ephemeral(cli_sk, &UnparsedPublicKey::new(&X25519, &server_u), |k| {
+                Ok::<[u8; 32], ()>(k.try_into().unwrap())
+            })
+            .unwrap()
+            .unwrap();
+
+        let th_sh = [0x33u8; 32];
+        let _hs = client.derive_handshake_secrets(&th_sh).await.unwrap();
+        let th_sf = [0x44u8; 32];
+        let app = client.derive_app_secrets(&th_sf).await.unwrap();
+
+        let d0 = tls13_derived_0();
+        let hs_secret = hmac_sha256_slices(&d0, &[&shared]);
+        let empty_hash: [u8; 32] = Sha256::digest(b"").into();
+        let d1_lbl = build_tls13_hkdf_expand_payload(b"derived", &empty_hash, 32);
+        let d1 = hmac_sha256_slices(&hs_secret, &[&d1_lbl]);
+        let master = hmac_sha256_slices(&d1, &[&[0u8; 32]]);
+        let cap_lbl = build_tls13_hkdf_expand_payload(b"c ap traffic", &th_sf, 32);
+        let cap_secret = hmac_sha256_slices(&master, &[&cap_lbl]);
+        let key_lbl = build_tls13_hkdf_expand_payload(b"key", b"", 16);
+        let key_bytes = &hmac_sha256_slices(&cap_secret, &[&key_lbl])[..16];
+        let aead = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, key_bytes).unwrap());
+
+        let recipient_kp = IndependentEpochKeypair::generate(KeyEpoch::new(4).unwrap()).unwrap();
+        let (sealed_a, sealed_b) = client
+            .enter_blind_data(
+                4,
+                &recipient_kp.public_bundle().x25519_pk,
+                &recipient_kp.public_bundle().mlkem768_ek,
+            )
+            .await
+            .unwrap();
+
+        // Construct a full 16,384-byte TLS 1.3 DATA record (1,024 AES blocks -> 17 GC chunks).
+        let mut email = Vec::with_capacity(16_384);
+        email.extend_from_slice(b"Subject: Large 16KB Split-MX test\r\n\r\n");
+        while email.len() + 5 < 16_384 {
+            email.push(b'A' + ((email.len() % 26) as u8));
+        }
+        email.extend_from_slice(b"\r\n.\r\n");
+        assert_eq!(email.len(), 16_384);
+
+        let mut inner = Vec::with_capacity(email.len() + 1);
+        inner.extend_from_slice(&email);
+        inner.push(0x17);
+        let nonce0 = compute_tls13_record_nonce(&app.client_app_iv, 0);
+        let rec_len = (inner.len() + 16) as u16;
+        let aad0 = [
+            0x17,
+            0x03,
+            0x03,
+            (rec_len >> 8) as u8,
+            (rec_len & 0xff) as u8,
+        ];
+        let mut sealed0 = inner;
+        aead.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce0),
+            Aad::from(&aad0),
+            &mut sealed0,
+        )
+        .unwrap();
+        let (ct0, tag0) = sealed0.split_at(sealed0.len() - 16);
+
+        let out0 = client
+            .decrypt_blind_data_record(&nonce0, &aad0, ct0, tag0.try_into().unwrap())
+            .await
+            .expect("full 16KB TLS 1.3 record must decrypt cleanly via chunked Half-Gates GC");
+        assert!(out0.is_eod);
+        assert_eq!(out0.double_masked_payload.len(), email.len());
+
+        let unseal = |env: &JsonValue, kind: &str| -> [u8; 32] {
+            let blob = BASE64
+                .decode(env["blob"].as_str().unwrap().as_bytes())
+                .unwrap();
+            let plain =
+                unseal_mailbox_hybrid_v4(recipient_kp.secret_bundle(), &blob, kind).unwrap();
+            let parsed: JsonValue = serde_json::from_slice(&plain).unwrap();
+            BASE64
+                .decode(parsed["eph_b64"].as_str().unwrap().as_bytes())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let eph_a = unseal(&sealed_a, "split_mx_eph_a");
+        let eph_b = unseal(&sealed_b, "split_mx_eph_b");
+        let mask_a = derive_recipient_mask_stream_at(&eph_a, b"mx1", 0, email.len());
+        let mask_b = derive_recipient_mask_stream_at(&eph_b, b"mx2", 0, email.len());
+        let recovered: Vec<u8> = (0..email.len())
+            .map(|i| out0.double_masked_payload[i] ^ mask_a[i] ^ mask_b[i])
+            .collect();
+        assert_eq!(recovered.as_slice(), email.as_slice());
+
+        client.close().await;
         srv_handle.abort();
     }
 }
