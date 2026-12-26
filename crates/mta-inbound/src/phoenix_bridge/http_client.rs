@@ -337,6 +337,76 @@ pub(crate) async fn http_json_request_with_hmac_mode(
     )))
 }
 
+/// Sends an HTTP/HTTPS `POST` JSON request authenticated with a `Bearer` token
+/// (used by dedicated `mta_relay` nodes to submit their enclave MX TLS CSR to
+/// `/api/compute/:public_id/mx-tls/signcsr`).
+pub async fn post_bearer_json(
+    https_connector: &TlsConnector,
+    full_url: &str,
+    bearer_token: &str,
+    json_body: &[u8],
+    timeout_dur: Duration,
+) -> Result<(u16, Zeroizing<Vec<u8>>), AirlockError> {
+    let parsed = parse_http_url(full_url)?;
+    let full_path = if parsed.base_path.is_empty() {
+        "/".to_string()
+    } else {
+        parsed.base_path.clone()
+    };
+    let connect_target = if parsed.host.contains(':') {
+        format!("[{}]:{}", parsed.host, parsed.port)
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    };
+    let host_hdr = if (parsed.https && parsed.port == 443) || (!parsed.https && parsed.port == 80) {
+        parsed.host.clone()
+    } else {
+        connect_target.clone()
+    };
+
+    let req_head = Zeroizing::new(format!(
+        "POST {full_path} HTTP/1.1\r\n\
+         Host: {host_hdr}\r\n\
+         User-Agent: Elektrine-MTA-Rust/1.0\r\n\
+         Authorization: Bearer {}\r\n\
+         Content-Type: application/json\r\n\
+         Accept: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        bearer_token.trim(),
+        json_body.len()
+    ));
+
+    let mut stream = connect_http_stream(
+        https_connector,
+        parsed.https,
+        &parsed.host,
+        &connect_target,
+        timeout_dur,
+    )
+    .await?;
+
+    let timeout_label = if parsed.https {
+        "HTTPS response timeout"
+    } else {
+        "HTTP response timeout"
+    };
+    let (status, resp_body, _) = tokio::time::timeout(timeout_dur, async {
+        match &mut stream {
+            PooledHttpStream::Plain(tcp) => {
+                write_and_read_http_response(tcp, req_head.as_bytes(), json_body).await
+            }
+            PooledHttpStream::Tls(tls) => {
+                write_and_read_http_response(tls.as_mut(), req_head.as_bytes(), json_body).await
+            }
+        }
+    })
+    .await
+    .map_err(|_| AirlockError::Io(io::Error::new(io::ErrorKind::TimedOut, timeout_label)))??;
+
+    Ok((status, resp_body))
+}
+
 pub(crate) const MAX_HTTP_RESP_BODY: usize = 4 * 1_048_576;
 pub(crate) const MAX_HTTP_HEADER_LINE: usize = 64 * 1024;
 pub(crate) const MAX_HTTP_HEADER_LINES: usize = 512;

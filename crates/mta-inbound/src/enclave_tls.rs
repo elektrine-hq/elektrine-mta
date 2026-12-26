@@ -86,6 +86,21 @@ impl DynamicEnclaveCertResolver {
         self.active.read().map(|ck| ck.cert.len()).unwrap_or(0)
     }
 
+    /// Returns `true` when the active leaf certificate is self-signed or
+    /// expires within 30 days of `now_unix` (requiring ACME CSR signing).
+    pub fn needs_ca_cert_renewal(&self, now_unix: u64) -> bool {
+        let ck = self.active_certified_key();
+        let Some(leaf) = ck.cert.first() else {
+            return true;
+        };
+        match extract_der_cert_renewal_info(leaf.as_ref()) {
+            Ok((is_ca_signed, not_after_unix)) => {
+                !is_ca_signed || not_after_unix <= now_unix.saturating_add(30 * 86_400)
+            }
+            Err(_) => true,
+        }
+    }
+
     /// Validates a PEM certificate chain against the enclave key's pinned SPKI,
     /// atomically hot-swaps the active `CertifiedKey`, and optionally persists
     /// the public fullchain to `cert_out_path` so it survives UKI reboots.
@@ -247,6 +262,104 @@ pub fn load_or_generate_enclave_tls(
 pub fn extract_der_spki_sha256_hex(cert_der: &[u8]) -> Result<String, String> {
     let spki = extract_der_spki_slice(cert_der)?;
     Ok(HEXLOWER.encode(&Sha256::digest(spki)))
+}
+
+/// Extracts `(is_ca_signed, not_after_unix)` from a DER-encoded X.509 cert.
+/// `is_ca_signed` is `true` when `issuer != subject` in the `TBSCertificate`.
+pub fn extract_der_cert_renewal_info(cert_der: &[u8]) -> Result<(bool, u64), String> {
+    let (_, cert_body) = read_der_tlv(cert_der, 0x30)?;
+    let (_, tbs_body) = read_der_tlv(cert_body, 0x30)?;
+
+    let mut cur = tbs_body;
+    // Optional explicit [0] version
+    if cur.first() == Some(&0xA0) {
+        let (next, _) = read_der_tlv(cur, 0xA0)?;
+        cur = next;
+    }
+    // serialNumber (INTEGER)
+    let (cur, _) = read_der_tlv(cur, 0x02)?;
+    // signature (AlgorithmIdentifier SEQUENCE)
+    let (cur, _) = read_der_tlv(cur, 0x30)?;
+    // issuer (Name SEQUENCE)
+    let (cur, issuer) = read_der_tlv(cur, 0x30)?;
+    // validity (Validity SEQUENCE)
+    let (cur, validity) = read_der_tlv(cur, 0x30)?;
+    // subject (Name SEQUENCE)
+    let (_, subject) = read_der_tlv(cur, 0x30)?;
+
+    // Validity ::= SEQUENCE { notBefore Time, notAfter Time }
+    let (after_nb, _) = read_der_time_tlv(validity)?;
+    let (_, not_after_unix) = read_der_time_tlv(after_nb)?;
+    let is_ca_signed = !issuer.is_empty() && issuer != subject;
+    Ok((is_ca_signed, not_after_unix))
+}
+
+fn read_der_time_tlv(input: &[u8]) -> Result<(&[u8], u64), String> {
+    if input.len() < 2 {
+        return Err("truncated DER time".to_string());
+    }
+    let tag = input[0];
+    let (rest, val) = read_der_tlv(input, tag)?;
+    let s = std::str::from_utf8(val).map_err(|_| "non-UTF8 DER time".to_string())?;
+    let unix = parse_x509_time_unix(tag, s)?;
+    Ok((rest, unix))
+}
+
+fn parse_x509_time_unix(tag: u8, s: &str) -> Result<u64, String> {
+    let bytes = s.as_bytes();
+    let (year, month, day, hour, min, sec) = match tag {
+        // UTCTime: YYMMDDHHMMSSZ (RFC 5280: 00-49 => 2000-2049, 50-99 => 1950-1999)
+        0x17 => {
+            if bytes.len() != 13 || bytes[12] != b'Z' {
+                return Err("unsupported UTCTime format".to_string());
+            }
+            let yy: i64 = s[0..2].parse().map_err(|_| "bad UTCTime year")?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (
+                year,
+                s[2..4].parse::<u32>().map_err(|_| "bad UTCTime month")?,
+                s[4..6].parse::<u32>().map_err(|_| "bad UTCTime day")?,
+                s[6..8].parse::<u64>().map_err(|_| "bad UTCTime hour")?,
+                s[8..10].parse::<u64>().map_err(|_| "bad UTCTime min")?,
+                s[10..12].parse::<u64>().map_err(|_| "bad UTCTime sec")?,
+            )
+        }
+        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        0x18 => {
+            if bytes.len() != 15 || bytes[14] != b'Z' {
+                return Err("unsupported GeneralizedTime format".to_string());
+            }
+            (
+                s[0..4].parse::<i64>().map_err(|_| "bad GeneralizedTime year")?,
+                s[4..6].parse::<u32>().map_err(|_| "bad GeneralizedTime month")?,
+                s[6..8].parse::<u32>().map_err(|_| "bad GeneralizedTime day")?,
+                s[8..10].parse::<u64>().map_err(|_| "bad GeneralizedTime hour")?,
+                s[10..12].parse::<u64>().map_err(|_| "bad GeneralizedTime min")?,
+                s[12..14].parse::<u64>().map_err(|_| "bad GeneralizedTime sec")?,
+            )
+        }
+        _ => return Err(format!("unexpected DER time tag 0x{tag:02x}")),
+    };
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return Err("out-of-range X.509 time component".to_string());
+    }
+    // Days from civil date (Howard Hinnant algorithm)
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return Err("X.509 time predates Unix epoch".to_string());
+    }
+    Ok((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
 /// Extracts the exact DER-encoded `SubjectPublicKeyInfo` element (tag + length +
@@ -898,5 +1011,34 @@ mod tests {
 
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_file(&cert_out);
+    }
+
+    #[test]
+    fn cert_renewal_info_detects_self_signed_and_parses_x509_times() {
+        let mat = load_or_generate_enclave_tls("node1.nodes.elektrine.net", None, None, None)
+            .expect("enclave tls");
+        let (is_ca_signed, not_after) =
+            extract_der_cert_renewal_info(mat.certs[0].as_ref()).expect("parse cert info");
+        assert!(!is_ca_signed, "self-signed enclave cert must report is_ca_signed=false");
+        assert!(not_after > 1_700_000_000);
+
+        let resolver = DynamicEnclaveCertResolver::new(
+            mat.certs,
+            mat.priv_key,
+            mat.spki_sha256_hex,
+            None,
+        )
+        .expect("resolver");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(resolver.needs_ca_cert_renewal(now));
+
+        // Round-trip GeneralizedTime and UTCTime parsing
+        let ts: u64 = 1_798_243_200; // 2026-12-26T00:00:00Z
+        assert_eq!(format_generalized_time(ts), "20261226000000Z");
+        assert_eq!(parse_x509_time_unix(0x18, "20261226000000Z").unwrap(), ts);
+        assert_eq!(parse_x509_time_unix(0x17, "261226000000Z").unwrap(), ts);
     }
 }

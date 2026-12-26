@@ -5,6 +5,7 @@ use std::io::BufReader;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mta_inbound::attestation::{AttestationIdentity, spawn_attestation_heartbeat};
 use mta_inbound::control_api::{ControlApiState, serve_control_api};
@@ -13,7 +14,7 @@ use mta_inbound::enclave_tls::{
 };
 use mta_inbound::phoenix_bridge::{
     ListenerMode, PhoenixBridgeConfig, build_mx_tls_acceptor, build_mx_tls_acceptor_with_resolver,
-    serve_phoenix_smtp_listener,
+    post_bearer_json, serve_phoenix_smtp_listener,
 };
 use mta_inbound::secret_ram::harden_process_ram;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -42,6 +43,94 @@ fn drop_privileges_if_root(uid: libc::uid_t, gid: libc::gid_t) -> Result<(), Str
     #[cfg(not(target_os = "linux"))]
     let _ = (uid, gid);
     Ok(())
+}
+
+fn spawn_enclave_mx_tls_signcsr_loop(
+    https_connector: tokio_rustls::TlsConnector,
+    signcsr_url: String,
+    bearer_token: Zeroizing<String>,
+    mx_hostname: String,
+    csr_pem: String,
+    resolver: Arc<DynamicEnclaveCertResolver>,
+) {
+    tokio::spawn(async move {
+        let req_body = serde_json::json!({ "csr_pem": csr_pem })
+            .to_string()
+            .into_bytes();
+        let mut retry_delay_secs: u64 = 15;
+        loop {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if !resolver.needs_ca_cert_renewal(now_unix) {
+                retry_delay_secs = 15;
+                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+                continue;
+            }
+            match post_bearer_json(
+                &https_connector,
+                &signcsr_url,
+                &bearer_token,
+                &req_body,
+                Duration::from_secs(20),
+            )
+            .await
+            {
+                Ok((200, body)) => {
+                    let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+                    let fullchain = parsed
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.get("fullchain_pem"))
+                        .and_then(|v| v.as_str());
+                    if let Some(pem) = fullchain {
+                        match resolver.install_ca_chain_pem(pem) {
+                            Ok(count) => {
+                                eprintln!(
+                                    "mta-inbound: installed CA-signed enclave MX TLS chain (hostname={mx_hostname}, certs={count}, spki={})",
+                                    &resolver.spki_sha256_hex()[..16]
+                                );
+                                retry_delay_secs = 15;
+                                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+                                continue;
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "WARN: mta-inbound rejected signed enclave MX TLS chain for {mx_hostname}: {err}"
+                                );
+                            }
+                        }
+                    } else {
+                        eprintln!(
+                            "WARN: mta-inbound signcsr 200 response missing fullchain_pem for {mx_hostname}"
+                        );
+                    }
+                }
+                Ok((202, body)) => {
+                    let wait_secs = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("retry_after_seconds").and_then(|n| n.as_u64()))
+                        .unwrap_or(15)
+                        .clamp(5, 30);
+                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                    continue;
+                }
+                Ok((status, _)) => {
+                    eprintln!(
+                        "WARN: mta-inbound signcsr returned HTTP {status} for {mx_hostname} (retrying in {retry_delay_secs}s)"
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "WARN: mta-inbound signcsr request failed for {mx_hostname}: {err} (retrying in {retry_delay_secs}s)"
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(retry_delay_secs)).await;
+            retry_delay_secs = (retry_delay_secs.saturating_mul(2)).min(300);
+        }
+    });
 }
 
 fn first_non_empty_env(keys: &[&str]) -> Option<String> {
@@ -491,6 +580,29 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let bridge_cfg = Arc::new(cfg);
 
     spawn_attestation_heartbeat(Arc::clone(&bridge_cfg), attestation_identity);
+
+    if let (Some(signcsr_url), Some(resolver), Some(csr_pem)) = (
+        first_non_empty_env(&["ELEKTRINE_MX_TLS_SIGNCSR_URL"]),
+        cert_resolver.clone(),
+        tls_csr_pem.clone(),
+    ) {
+        let signcsr_token = first_non_empty_env(&[
+            "MTA_INBOUND_API_KEY",
+            "ELEKTRINE_INBOUND_CONTROL_API_KEY",
+            "PHOENIX_API_KEY",
+        ])
+        .unwrap_or_default();
+        if !signcsr_token.is_empty() {
+            spawn_enclave_mx_tls_signcsr_loop(
+                bridge_cfg.https_connector.clone(),
+                signcsr_url,
+                Zeroizing::new(signcsr_token),
+                mx_hostname.clone(),
+                csr_pem,
+                resolver,
+            );
+        }
+    }
 
     if let Some(ctrl_listener) = control_listener {
         let ctrl_state = Arc::new(ControlApiState {

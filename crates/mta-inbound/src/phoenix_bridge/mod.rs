@@ -439,6 +439,7 @@ mod sealing;
 mod smtp;
 
 pub(crate) use http_client::*;
+pub use http_client::post_bearer_json;
 pub(crate) use mime::*;
 pub use mime::{
     ExtractedMimeAttachment, ParsedInboundMime, build_preview_snippet, parse_rfc5322_for_phoenix,
