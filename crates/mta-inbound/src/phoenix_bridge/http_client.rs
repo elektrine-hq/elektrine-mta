@@ -110,6 +110,130 @@ pub(crate) fn is_retryable_keepalive_error(err: &AirlockError) -> bool {
     )
 }
 
+pub(crate) fn interleave_socket_addrs(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv4() {
+            if !v4.contains(&addr) {
+                v4.push(addr);
+            }
+        } else if !v6.contains(&addr) {
+            v6.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity((v4.len() + v6.len()).min(8));
+    let mut i4 = v4.into_iter();
+    let mut i6 = v6.into_iter();
+    while out.len() < 8 {
+        let mut progressed = false;
+        if let Some(a) = i4.next() {
+            out.push(a);
+            progressed = true;
+        }
+        if out.len() < 8
+            && let Some(a) = i6.next()
+        {
+            out.push(a);
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    out
+}
+
+pub(crate) async fn connect_tcp_happy_eyeballs(
+    connect_target: &str,
+    timeout_dur: Duration,
+) -> Result<TcpStream, AirlockError> {
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let resolved: Vec<std::net::SocketAddr> =
+        tokio::time::timeout_at(deadline, tokio::net::lookup_host(connect_target))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP DNS lookup timeout"))??
+            .collect();
+    let candidates = interleave_socket_addrs(resolved);
+    if candidates.is_empty() {
+        return Err(AirlockError::Io(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("no addresses resolved for {connect_target}"),
+        )));
+    }
+    if candidates.len() == 1 {
+        let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(candidates[0]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP connect timeout"))??;
+        let _ = tcp.set_nodelay(true);
+        return Ok(tcp);
+    }
+
+    // Staggered Happy Eyeballs connect: launch the first candidate immediately
+    // and kick off each next candidate (interleaving IPv4/IPv6) after 150ms or
+    // upon immediate failure so a blackholed IPv6 route never stalls IPv4.
+    let mut set = tokio::task::JoinSet::new();
+    let mut idx = 0usize;
+    let mut last_err: Option<io::Error> = None;
+    let stagger = Duration::from_millis(150);
+
+    loop {
+        if idx < candidates.len() && set.is_empty() {
+            let addr = candidates[idx];
+            idx += 1;
+            set.spawn(async move { TcpStream::connect(addr).await });
+        }
+        if set.is_empty() {
+            return Err(AirlockError::Io(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "HTTP connect timeout")
+            })));
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            set.abort_all();
+            return Err(AirlockError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP connect timeout",
+            )));
+        }
+        let wait_until = if idx < candidates.len() {
+            (now + stagger).min(deadline)
+        } else {
+            deadline
+        };
+        match tokio::time::timeout_at(wait_until, set.join_next()).await {
+            Ok(Some(Ok(Ok(tcp)))) => {
+                set.abort_all();
+                let _ = tcp.set_nodelay(true);
+                return Ok(tcp);
+            }
+            Ok(Some(Ok(Err(err)))) => {
+                last_err = Some(err);
+                if idx < candidates.len() {
+                    let addr = candidates[idx];
+                    idx += 1;
+                    set.spawn(async move { TcpStream::connect(addr).await });
+                }
+            }
+            Ok(Some(Err(_join_err))) => {}
+            Ok(None) => {}
+            Err(_elapsed) => {
+                if idx < candidates.len() && tokio::time::Instant::now() < deadline {
+                    let addr = candidates[idx];
+                    idx += 1;
+                    set.spawn(async move { TcpStream::connect(addr).await });
+                } else {
+                    set.abort_all();
+                    return Err(AirlockError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "HTTP connect timeout",
+                    )));
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn connect_http_stream(
     https_connector: &TlsConnector,
     https: bool,
@@ -117,10 +241,7 @@ pub(crate) async fn connect_http_stream(
     connect_target: &str,
     timeout_dur: Duration,
 ) -> Result<PooledHttpStream, AirlockError> {
-    let tcp = tokio::time::timeout(timeout_dur, TcpStream::connect(connect_target))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP connect timeout"))??;
-    let _ = tcp.set_nodelay(true);
+    let tcp = connect_tcp_happy_eyeballs(connect_target, timeout_dur).await?;
 
     if https {
         let sni = ServerName::try_from(host.to_string())

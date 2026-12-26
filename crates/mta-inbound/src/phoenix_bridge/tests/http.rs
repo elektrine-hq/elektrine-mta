@@ -583,3 +583,15 @@ async fn relay_authenticated_outbound_signs_hmac_with_sha256_hex_body() {
     ));
     assert_eq!(sig, &expected);
 }
+
+#[test]
+fn interleave_socket_addrs_prefers_ipv4_first_and_alternates_families() {
+    use std::net::SocketAddr;
+    let v6_a: SocketAddr = "[2a0e:97c0:180:16::1]:443".parse().unwrap();
+    let v6_b: SocketAddr = "[2604:2dc0:202:300::3f50]:443".parse().unwrap();
+    let v4_a: SocketAddr = "40.160.159.164:443".parse().unwrap();
+    let v4_b: SocketAddr = "89.34.230.185:443".parse().unwrap();
+
+    let ordered = interleave_socket_addrs(vec![v6_a, v6_b, v4_a, v4_b, v4_a]);
+    assert_eq!(ordered, vec![v4_a, v6_a, v4_b, v6_b]);
+}
