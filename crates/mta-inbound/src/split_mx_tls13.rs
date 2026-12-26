@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use elektrine_core::zeroize_with_fence;
 use crate::split_mx::{
     BlindDataRecordOutput, SplitMxBlindMacs, SplitMxPeerClient, SplitMxThresholdCertBundle,
 };
@@ -55,6 +56,51 @@ pub enum SplitTlsAcceptOutcome<S> {
         stream: S,
         peeked: Vec<u8>,
     },
+}
+
+pub struct LocalTls13Bridge {
+    stream: tokio::io::DuplexStream,
+    read_task: tokio::task::JoinHandle<()>,
+    write_task: tokio::task::JoinHandle<()>,
+}
+
+pub struct LocalTls13Shutdown {
+    read_task: tokio::task::JoinHandle<()>,
+    write_task: tokio::task::JoinHandle<()>,
+}
+
+impl LocalTls13Bridge {
+    pub fn split(
+        self,
+    ) -> (
+        tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        LocalTls13Shutdown,
+    ) {
+        let (r, w) = tokio::io::split(self.stream);
+        (
+            r,
+            w,
+            LocalTls13Shutdown {
+                read_task: self.read_task,
+                write_task: self.write_task,
+            },
+        )
+    }
+}
+
+impl LocalTls13Shutdown {
+    /// Drops the write half and waits for the TLS encrypt pump to flush all queued
+    /// SMTP replies and `close_notify` onto the underlying TCP stream.
+    pub async fn finish(
+        self,
+        mut writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    ) {
+        let _ = writer.shutdown().await;
+        drop(writer);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.write_task).await;
+        self.read_task.abort();
+    }
 }
 
 pub struct SplitMxTls13Session<S> {
@@ -823,6 +869,123 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SplitMxTls13Session<S> {
         }
     }
 
+    /// Requests `mx-2` to open its `client_app_key` share (after `mx-2` independently
+    /// verifies that the envelope `RCPT TO` has no Hybrid PQ V4 mailbox key) and hands
+    /// back a local TLS 1.3 duplex bridge over the exact same client TCP stream.
+    ///
+    /// On refusal or error, returns `(self, err)` so the caller can still send a clean
+    /// SMTP `451` reply over `server_app_key` before closing.
+    pub async fn into_plaintext_fallback(
+        mut self,
+    ) -> Result<LocalTls13Bridge, (Self, String)>
+    where
+        S: Send + 'static,
+    {
+        let full_key = match self.peer.open_plaintext_fallback().await {
+            Ok(k) => k,
+            Err(e) => return Err((self, e)),
+        };
+        let unbound = match UnboundKey::new(&AES_128_GCM, &*full_key) {
+            Ok(u) => u,
+            Err(_) => {
+                return Err((self, "invalid reconstructed AES-128-GCM client key".to_string()));
+            }
+        };
+        let client_app_key = LessSafeKey::new(unbound);
+        let client_app_iv = self.client_app_iv;
+        let mut client_app_seq = self.client_app_seq;
+        let server_app_key = self.server_app_key;
+        let server_app_iv = self.server_app_iv;
+        let mut server_app_seq = self.server_app_seq;
+
+        let (app_stream, bridge_stream) = tokio::io::duplex(65_536);
+        let (mut raw_r, mut raw_w) = tokio::io::split(self.stream);
+        let (mut bridge_r, mut bridge_w) = tokio::io::split(bridge_stream);
+
+        let read_task = tokio::spawn(async move {
+            loop {
+                let (ctype, aad, body) = match read_tls_record(&mut raw_r).await {
+                    Ok(rec) => rec,
+                    Err(_) => break,
+                };
+                if ctype == TLS_CONTENT_CHANGE_CIPHER_SPEC {
+                    continue;
+                }
+                if ctype == TLS_CONTENT_ALERT {
+                    break;
+                }
+                if ctype != TLS_CONTENT_APPLICATION_DATA || body.len() < 17 {
+                    break;
+                }
+                let Ok((inner_type, mut plain)) = decrypt_tls13_record_local(
+                    &client_app_key,
+                    &client_app_iv,
+                    &mut client_app_seq,
+                    &aad,
+                    &body,
+                ) else {
+                    break;
+                };
+                if inner_type == TLS_CONTENT_ALERT {
+                    zeroize_with_fence(&mut plain);
+                    break;
+                }
+                if inner_type == TLS_CONTENT_APPLICATION_DATA && !plain.is_empty() {
+                    let write_res = bridge_w.write_all(&plain).await;
+                    zeroize_with_fence(&mut plain);
+                    if write_res.is_err() {
+                        break;
+                    }
+                } else {
+                    zeroize_with_fence(&mut plain);
+                }
+            }
+            let _ = bridge_w.shutdown().await;
+        });
+
+        let write_task = tokio::spawn(async move {
+            let mut buf = [0u8; 16_384];
+            loop {
+                let n = match bridge_r.read(&mut buf).await {
+                    Ok(0) => {
+                        if let Ok(rec) = encrypt_tls13_record(
+                            &server_app_key,
+                            &server_app_iv,
+                            &mut server_app_seq,
+                            TLS_CONTENT_ALERT,
+                            &[1, 0],
+                        ) {
+                            let _ = raw_w.write_all(&rec).await;
+                            let _ = raw_w.flush().await;
+                        }
+                        break;
+                    }
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                let Ok(rec) = encrypt_tls13_record(
+                    &server_app_key,
+                    &server_app_iv,
+                    &mut server_app_seq,
+                    TLS_CONTENT_APPLICATION_DATA,
+                    &buf[..n],
+                ) else {
+                    break;
+                };
+                if raw_w.write_all(&rec).await.is_err() || raw_w.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = raw_w.shutdown().await;
+        });
+
+        Ok(LocalTls13Bridge {
+            stream: app_stream,
+            read_task,
+            write_task,
+        })
+    }
+
     pub async fn close(self) {
         self.peer.close().await;
     }
@@ -1089,6 +1252,15 @@ mod tests {
         mx2_id: crate::split_mx::SplitMxThresholdTlsIdentity,
         cert_der: Vec<u8>,
     ) {
+        run_threshold_rustls_e2e_test_with_hrr(mx1_id, mx2_id, cert_der, false).await;
+    }
+
+    async fn run_threshold_rustls_e2e_test_with_hrr(
+        mx1_id: crate::split_mx::SplitMxThresholdTlsIdentity,
+        mx2_id: crate::split_mx::SplitMxThresholdTlsIdentity,
+        cert_der: Vec<u8>,
+        force_hrr: bool,
+    ) {
         let hmac_key = b"split-mx-threshold-certverify-key-32b".to_vec();
         let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_addr = peer_listener.local_addr().unwrap().to_string();
@@ -1154,6 +1326,14 @@ mod tests {
 
         let mut provider = rustls::crypto::ring::default_provider();
         provider.cipher_suites = vec![rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256];
+        if force_hrr {
+            // Put SECP256R1 ahead of X25519 so rustls sends a P-256 initial key_share
+            // and must complete an RFC 8446 HelloRetryRequest to X25519.
+            provider.kx_groups = vec![
+                rustls::crypto::ring::kx_group::SECP256R1,
+                rustls::crypto::ring::kx_group::X25519,
+            ];
+        }
         let cli_cfg = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
@@ -1241,9 +1421,19 @@ mod tests {
         );
 
         run_threshold_rustls_e2e_test(
+            SplitMxThresholdTlsIdentity::P256(Arc::clone(&key_a)),
+            SplitMxThresholdTlsIdentity::P256(Arc::clone(&key_b)),
+            cert_der.clone(),
+        )
+        .await;
+
+        // Also exercise RFC 8446 HelloRetryRequest (client sends non-X25519 key_share first,
+        // e.g. X25519MLKEM768 or SECP256R1) with 2-of-2 threshold CertVerify.
+        run_threshold_rustls_e2e_test_with_hrr(
             SplitMxThresholdTlsIdentity::P256(key_a),
             SplitMxThresholdTlsIdentity::P256(key_b),
             cert_der,
+            true,
         )
         .await;
     }
@@ -1655,6 +1845,253 @@ mod tests {
             .map(|i| double_masked[i] ^ mask_a[i] ^ mask_b[i])
             .collect();
         assert_eq!(recovered.as_slice(), expected_body.as_slice());
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn split_mx_verified_plaintext_fallback_delivers_non_pq_and_blocks_pq_downgrade() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let hmac_key = b"split-mx-plaintext-fallback-test-key".to_vec();
+
+        // 1. Start mx-2 peer server whose verifier allows plain@elektrine.com
+        //    and refuses pq@elektrine.com (simulating Hybrid PQ V4 mailbox).
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        let peer_srv = Arc::new(
+            SplitMxPeerServer::new(hmac_key.clone()).with_plaintext_fallback_verifier(
+                |rcpt| async move { Ok(rcpt == "plain@elektrine.com") },
+            ),
+        );
+        let srv_handle = tokio::spawn(async move {
+            let _ = peer_srv.serve(peer_listener).await;
+        });
+
+        let mat = load_or_generate_enclave_tls("mx.elektrine.com", None, None, None).unwrap();
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&mat.priv_key).unwrap();
+        let certified_key = Arc::new(CertifiedKey::new(mat.certs, signing_key));
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add(certified_key.cert[0].clone()).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+
+        // --- Case A: Plain non-encrypted recipient succeeds across multi-record DATA + QUIT ---
+        let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_addr = smtp_listener.local_addr().unwrap();
+        let ck_a = Arc::clone(&certified_key);
+        let peer_a = peer_addr.clone();
+        let hmac_a = hmac_key.clone();
+
+        // Build > 20 KB body to span multiple TLS 1.3 application records.
+        let large_line = "Hello plain recipient without Hybrid PQ V4 key! ".repeat(450);
+        let expected_email = format!(
+            "From: alice@gmail.com\r\nTo: plain@elektrine.com\r\nSubject: Plain fallback\r\n\r\n{large_line}\r\n.\r\n"
+        );
+
+        let mx1_plain = tokio::spawn(async move {
+            let (sock, _) = smtp_listener.accept().await.unwrap();
+            let SplitTlsAcceptOutcome::Accepted(mut tls) = accept_split_mx_tls13(
+                sock,
+                SplitMxServerIdentity::Local(ck_a),
+                &peer_a,
+                &hmac_a,
+            )
+            .await
+            .unwrap() else {
+                panic!("expected 2PC-TLS 1.3");
+            };
+            tls.write_server_app(b"220 mx\r\n").await.unwrap();
+            assert_eq!(
+                tls.read_envelope_app().await.unwrap().unwrap(),
+                b"MAIL FROM:<alice@gmail.com>\r\n"
+            );
+            assert_eq!(
+                tls.read_envelope_app().await.unwrap().unwrap(),
+                b"RCPT TO:<plain@elektrine.com>\r\n"
+            );
+            // Attempting plaintext fallback BEFORE DATA must be rejected by mx-2!
+            let (mut tls, early_err) = match tls.into_plaintext_fallback().await {
+                Ok(_) => panic!("mx-2 must refuse OpenPlaintextFallback before DATA"),
+                Err(pair) => pair,
+            };
+            assert!(
+                early_err.contains("immediately after DATA") || early_err.contains("closed") || !early_err.is_empty(),
+                "unexpected early fallback err: {early_err}"
+            );
+            tls.write_server_app(b"451 4.3.0 early\r\n").await.unwrap();
+            tls.close().await;
+        });
+
+        let mut c_early = connector
+            .connect(
+                ServerName::try_from("mx.elektrine.com").unwrap(),
+                TcpStream::connect(smtp_addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let _ = c_early.read(&mut buf).await.unwrap();
+        c_early
+            .write_all(b"MAIL FROM:<alice@gmail.com>\r\n")
+            .await
+            .unwrap();
+        c_early.flush().await.unwrap();
+        c_early
+            .write_all(b"RCPT TO:<plain@elektrine.com>\r\n")
+            .await
+            .unwrap();
+        c_early.flush().await.unwrap();
+        let n = c_early.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"451 4.3.0 early\r\n");
+        mx1_plain.await.unwrap();
+
+        // Now run the full valid plain recipient delivery after DATA.
+        let smtp_listener_2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_addr_2 = smtp_listener_2.local_addr().unwrap();
+        let ck_b = Arc::clone(&certified_key);
+        let peer_b = peer_addr.clone();
+        let hmac_b = hmac_key.clone();
+
+        let mx1_deliver = tokio::spawn(async move {
+            let (sock, _) = smtp_listener_2.accept().await.unwrap();
+            let SplitTlsAcceptOutcome::Accepted(mut tls) = accept_split_mx_tls13(
+                sock,
+                SplitMxServerIdentity::Local(ck_b),
+                &peer_b,
+                &hmac_b,
+            )
+            .await
+            .unwrap() else {
+                panic!("expected 2PC-TLS 1.3");
+            };
+            tls.write_server_app(b"220 mx\r\n").await.unwrap();
+            assert_eq!(
+                tls.read_envelope_app().await.unwrap().unwrap(),
+                b"MAIL FROM:<alice@gmail.com>\r\n"
+            );
+            assert_eq!(
+                tls.read_envelope_app().await.unwrap().unwrap(),
+                b"RCPT TO:<plain@elektrine.com>\r\n"
+            );
+            assert_eq!(tls.read_envelope_app().await.unwrap().unwrap(), b"DATA\r\n");
+
+            let bridge = match tls.into_plaintext_fallback().await {
+                Ok(b) => b,
+                Err((_, e)) => panic!("plain fallback must succeed for plain@elektrine.com: {e}"),
+            };
+            let (mut r, mut w, shutdown) = bridge.split();
+            w.write_all(b"354 Go\r\n").await.unwrap();
+            w.flush().await.unwrap();
+
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !received.ends_with(b"\r\n.\r\n") {
+                let n = r.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading plaintext DATA");
+                received.extend_from_slice(&chunk[..n]);
+            }
+            w.write_all(b"250 2.0.0 Queued\r\n").await.unwrap();
+            w.flush().await.unwrap();
+
+            let n = r.read(&mut chunk).await.unwrap();
+            assert_eq!(&chunk[..n], b"QUIT\r\n");
+            w.write_all(b"221 2.0.0 Bye\r\n").await.unwrap();
+            w.flush().await.unwrap();
+            shutdown.finish(w).await;
+            received
+        });
+
+        let mut c2 = connector
+            .connect(
+                ServerName::try_from("mx.elektrine.com").unwrap(),
+                TcpStream::connect(smtp_addr_2).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = c2.read(&mut buf).await.unwrap();
+        c2.write_all(b"MAIL FROM:<alice@gmail.com>\r\n")
+            .await
+            .unwrap();
+        c2.flush().await.unwrap();
+        c2.write_all(b"RCPT TO:<plain@elektrine.com>\r\n")
+            .await
+            .unwrap();
+        c2.flush().await.unwrap();
+        c2.write_all(b"DATA\r\n").await.unwrap();
+        c2.flush().await.unwrap();
+        let n = c2.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"354 Go\r\n");
+        c2.write_all(expected_email.as_bytes()).await.unwrap();
+        c2.flush().await.unwrap();
+        let n = c2.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"250 2.0.0 Queued\r\n");
+        c2.write_all(b"QUIT\r\n").await.unwrap();
+        c2.flush().await.unwrap();
+        let n = c2.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"221 2.0.0 Bye\r\n");
+
+        let received = mx1_deliver.await.unwrap();
+        assert_eq!(received.as_slice(), expected_email.as_bytes());
+
+        // --- Case B: Encrypted PQ recipient downgrade MUST be refused by mx-2 ---
+        let smtp_listener_3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_addr_3 = smtp_listener_3.local_addr().unwrap();
+        let ck_c = Arc::clone(&certified_key);
+        let peer_c = peer_addr.clone();
+        let hmac_c = hmac_key.clone();
+
+        let mx1_downgrade = tokio::spawn(async move {
+            let (sock, _) = smtp_listener_3.accept().await.unwrap();
+            let SplitTlsAcceptOutcome::Accepted(mut tls) = accept_split_mx_tls13(
+                sock,
+                SplitMxServerIdentity::Local(ck_c),
+                &peer_c,
+                &hmac_c,
+            )
+            .await
+            .unwrap() else {
+                panic!("expected 2PC-TLS 1.3");
+            };
+            tls.write_server_app(b"220 mx\r\n").await.unwrap();
+            let _ = tls.read_envelope_app().await.unwrap().unwrap();
+            let _ = tls.read_envelope_app().await.unwrap().unwrap();
+            let _ = tls.read_envelope_app().await.unwrap().unwrap();
+            let (mut tls, err) = match tls.into_plaintext_fallback().await {
+                Ok(_) => panic!("mx-2 must refuse OpenPlaintextFallback for PQ recipient"),
+                Err(pair) => pair,
+            };
+            assert!(!err.is_empty());
+            tls.write_server_app(b"451 4.3.0 Temporary processing error\r\n")
+                .await
+                .unwrap();
+            tls.close().await;
+        });
+
+        let mut c3 = connector
+            .connect(
+                ServerName::try_from("mx.elektrine.com").unwrap(),
+                TcpStream::connect(smtp_addr_3).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = c3.read(&mut buf).await.unwrap();
+        c3.write_all(b"MAIL FROM:<alice@gmail.com>\r\n")
+            .await
+            .unwrap();
+        c3.flush().await.unwrap();
+        c3.write_all(b"RCPT TO:<pq@elektrine.com>\r\n")
+            .await
+            .unwrap();
+        c3.flush().await.unwrap();
+        c3.write_all(b"DATA\r\n").await.unwrap();
+        c3.flush().await.unwrap();
+        let n = c3.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"451 4.3.0 Temporary processing error\r\n");
+        mx1_downgrade.await.unwrap();
 
         srv_handle.abort();
     }

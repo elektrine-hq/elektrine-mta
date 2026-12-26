@@ -552,7 +552,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 mta_inbound::split_mx::SplitMxPeerServer::new_with_threshold_tls(
                     split_cfg.hmac_key.to_vec(),
                     split_cfg.threshold_tls.clone(),
-                ),
+                )
+                .with_phoenix_bridge(Arc::clone(&bridge_cfg)),
             );
             let cert_mode = if split_cfg.threshold_tls.is_some() {
                 "2-of-2 threshold CertVerify"

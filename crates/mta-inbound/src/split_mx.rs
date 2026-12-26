@@ -777,6 +777,7 @@ enum PeerCmd {
     CommitBlindDataMac {
         sealed_eph_a_digest_b64: String,
     },
+    OpenPlaintextFallback,
     Close,
 }
 
@@ -810,6 +811,11 @@ struct EnterBlindDataResp {
 struct CommitBlindDataMacResp {
     mac_b_message_b64: String,
     mac_b_preview_b64: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct OpenPlaintextFallbackResp {
+    client_app_key_b_b64: String,
 }
 
 // ----------------------------------------------------------------------------
@@ -1904,6 +1910,54 @@ fn validate_tls_handshake_frames(
     Ok(count)
 }
 
+/// Validates the RFC 8446 TLS 1.3 transcript prefix before `ServerHello`.
+/// Accepts either:
+/// - Direct handshake: `[ClientHello (0x01)]`
+/// - HelloRetryRequest (RFC 8446 Section 4.4.1):
+///   `[message_hash (0xfe, 32-byte SHA-256), HelloRetryRequest (0x02, HRR sentinel random), ClientHello2 (0x01)]`
+fn validate_tls13_transcript_before_server_hello(buf: &[u8]) -> Result<(), String> {
+    if buf.len() < 4 {
+        return Err("truncated TLS 1.3 transcript before ServerHello".to_string());
+    }
+    let mut frames: Vec<(u8, &[u8])> = Vec::with_capacity(3);
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        if pos + 4 > buf.len() {
+            return Err("truncated TLS 1.3 handshake header".to_string());
+        }
+        let msg_type = buf[pos];
+        let body_len = ((buf[pos + 1] as usize) << 16)
+            | ((buf[pos + 2] as usize) << 8)
+            | (buf[pos + 3] as usize);
+        let next = pos
+            .checked_add(4)
+            .and_then(|v| v.checked_add(body_len))
+            .ok_or_else(|| "TLS 1.3 handshake frame length overflow".to_string())?;
+        if next > buf.len() {
+            return Err("TLS 1.3 handshake frame extends past buffer".to_string());
+        }
+        frames.push((msg_type, &buf[pos + 4..next]));
+        if frames.len() > 3 {
+            return Err("too many handshake frames before ServerHello".to_string());
+        }
+        pos = next;
+    }
+
+    match frames.as_slice() {
+        [(0x01, _)] => Ok(()),
+        [(0xfe, msg_hash_body), (0x02, hrr_body), (0x01, _)] => {
+            if msg_hash_body.len() != 32 {
+                return Err("invalid RFC 8446 message_hash length in HRR transcript".to_string());
+            }
+            if hrr_body.len() < 34 || hrr_body[2..34] != TLS13_HRR_RANDOM {
+                return Err("expected HelloRetryRequest random in HRR transcript".to_string());
+            }
+            Ok(())
+        }
+        _ => Err("unexpected TLS 1.3 handshake transcript before ServerHello".to_string()),
+    }
+}
+
 /// RFC 8446 Section 4.1.3 HelloRetryRequest sentinel random.
 const TLS13_HRR_RANDOM: [u8; 32] = [
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
@@ -2030,6 +2084,12 @@ fn blind_padding_share_commit(
     )
 }
 
+type PlaintextFallbackVerifier = Arc<
+    dyn Fn(&str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct SplitMxPeerServer {
     hmac_key: Zeroizing<Vec<u8>>,
     threshold_tls: Option<SplitMxThresholdTlsIdentity>,
@@ -2037,6 +2097,7 @@ pub struct SplitMxPeerServer {
     require_kt: bool,
     burner_master_key: Option<Zeroizing<[u8; 64]>>,
     allowed_csr_hosts: Vec<String>,
+    plaintext_fallback_verifier: Option<PlaintextFallbackVerifier>,
 }
 
 static SPLIT_MX_SERVER_GC_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
@@ -2078,6 +2139,7 @@ impl SplitMxPeerServer {
             require_kt: false,
             burner_master_key: None,
             allowed_csr_hosts: Vec::new(),
+            plaintext_fallback_verifier: None,
         }
     }
 
@@ -2092,7 +2154,55 @@ impl SplitMxPeerServer {
             require_kt: !allow_unverified_kt_from_env(),
             burner_master_key: load_split_mx_burner_key_from_env(),
             allowed_csr_hosts: load_split_mx_allowed_csr_hosts_from_env(),
+            plaintext_fallback_verifier: None,
         }
+    }
+
+    /// Attaches `mx-2`'s independent Phoenix recipient verifier so `OpenPlaintextFallback`
+    /// only releases `client_app_key_b` when `mx-2` itself confirms the envelope `RCPT TO`
+    /// exists and has no Hybrid PQ V4 mailbox key (and is not KT-pinned against downgrade).
+    pub fn with_phoenix_bridge(
+        mut self,
+        bridge: Arc<crate::phoenix_bridge::PhoenixBridgeConfig>,
+    ) -> Self {
+        self.plaintext_fallback_verifier = Some(Arc::new(move |rcpt: &str| {
+            let bridge = Arc::clone(&bridge);
+            let rcpt = rcpt.to_string();
+            Box::pin(async move {
+                if bridge.require_edge_seal {
+                    return Err(
+                        "plaintext fallback disabled when require_edge_seal is enabled"
+                            .to_string(),
+                    );
+                }
+                let ver = bridge
+                    .verify_recipient_with_seal(&rcpt)
+                    .await
+                    .map_err(|e| format!("mx-2 recipient verification failed: {e}"))?;
+                if !ver.exists {
+                    return Err("mx-2 recipient verification failed: unknown recipient".to_string());
+                }
+                if matches!(
+                    ver.edge_seal,
+                    Some(crate::phoenix_bridge::EdgeSealConfig::HybridPqV4 { .. })
+                ) {
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+        }));
+        self
+    }
+
+    /// Attaches a custom async verifier for `OpenPlaintextFallback` (primarily for tests).
+    pub fn with_plaintext_fallback_verifier<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<bool, String>> + Send + 'static,
+    {
+        self.plaintext_fallback_verifier =
+            Some(Arc::new(move |rcpt: &str| Box::pin(f(rcpt.to_string()))));
+        self
     }
 
     pub fn with_kt_verifying_key(mut self, kt_key: KtVerifyingKey) -> Self {
@@ -2271,7 +2381,7 @@ impl SplitMxPeerServer {
                             "oversized TLS 1.3 handshake transcript in SignCertVerify".to_string()
                         );
                     }
-                    let _ = validate_tls_handshake_frames(&tx_before_sh, Some(0x01))?;
+                    validate_tls13_transcript_before_server_hello(&tx_before_sh)?;
                     parse_and_verify_tls13_server_hello_key_share(&sh_bytes, &expected_joint_u)?;
                     if validate_tls_handshake_frames(&ee_bytes, Some(0x08))? != 1
                         || validate_tls_handshake_frames(&cert_bytes, Some(0x0b))? != 1
@@ -2767,6 +2877,36 @@ impl SplitMxPeerServer {
                         mac_b_preview_b64: BASE64.encode(&mac_b_prev),
                     })
                     .await?;
+                }
+                PeerCmd::OpenPlaintextFallback => {
+                    if blind_mode || !envelope_closed {
+                        return Err(
+                            "OpenPlaintextFallback only allowed immediately after DATA before BlindDataMode"
+                                .to_string(),
+                        );
+                    }
+                    let rcpt = envelope_rcpt_to.as_deref().ok_or_else(|| {
+                        "OpenPlaintextFallback requires prior RCPT TO in SMTP envelope".to_string()
+                    })?;
+                    let verifier = self.plaintext_fallback_verifier.as_ref().ok_or_else(|| {
+                        "OpenPlaintextFallback failed closed: no recipient verifier configured on mx-2"
+                            .to_string()
+                    })?;
+                    let allowed = (verifier)(rcpt).await?;
+                    if !allowed {
+                        return Err(
+                            "OpenPlaintextFallback refused: recipient requires Hybrid PQ V4 Split-MX"
+                                .to_string(),
+                        );
+                    }
+                    let rk = rk_b.take().ok_or_else(|| "missing rk_b".to_string())?;
+                    let key_share_b = Zeroizing::new(rk[0]);
+                    ch.send_json(&OpenPlaintextFallbackResp {
+                        client_app_key_b_b64: BASE64.encode(&*key_share_b),
+                    })
+                    .await?;
+                    // One-shot handoff: end the 2PC peer session immediately.
+                    break;
                 }
                 PeerCmd::Close => break,
             }
@@ -3341,6 +3481,24 @@ impl SplitMxPeerClient {
             mac_b_message,
             mac_b_preview,
         })
+    }
+
+    /// Requests `mx-2` to release its 16-byte `client_app_key` share so `mx-1` can
+    /// read `DATA` directly for a non-Hybrid-PQ-V4 recipient (e.g., plain mailbox).
+    /// `mx-2` independently verifies the envelope `RCPT TO` and refuses if the
+    /// recipient has a Hybrid PQ V4 mailbox key or is KT-pinned against downgrade.
+    pub async fn open_plaintext_fallback(&mut self) -> Result<Zeroizing<[u8; 16]>, String> {
+        let rk = self.rk_a.ok_or_else(|| "missing rk_a".to_string())?;
+        self.ch.send_json(&PeerCmd::OpenPlaintextFallback).await?;
+        let resp: OpenPlaintextFallbackResp = self.ch.recv_json().await?;
+        let key_share_b: Zeroizing<[u8; 16]> =
+            Zeroizing::new(decode_fixed_b64(&resp.client_app_key_b_b64)?);
+        let mut full_key = Zeroizing::new([0u8; 16]);
+        for i in 0..16 {
+            full_key[i] = rk[0][i] ^ key_share_b[i];
+        }
+        self.rk_a = None;
+        Ok(full_key)
     }
 
     pub async fn close(mut self) {

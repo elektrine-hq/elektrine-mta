@@ -442,11 +442,12 @@ fn parse_mail_from_size_param(arg: &str) -> Option<usize> {
 
 async fn run_split_mx_smtp_session(
     mut tls: crate::split_mx_tls13::SplitMxTls13Session<TcpStream>,
-    _remote_ip: IpAddr,
+    remote_ip: IpAddr,
     cfg: &PhoenixBridgeConfig,
     state: &mut SmtpTxState,
 ) -> Result<(), AirlockError> {
     let mut pending_buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    let mut declared_msg_size: Option<usize> = None;
     let map_err = |e: String| AirlockError::Io(io::Error::other(e));
     let split_max_data_bytes = cfg
         .split_mx_config
@@ -519,6 +520,7 @@ async fn run_split_mx_smtp_session(
                 .map_err(map_err)?;
         } else if upper == "RSET" {
             state.reset_envelope();
+            declared_msg_size = None;
             tls.write_server_app(b"250 2.0.0 Ok\r\n")
                 .await
                 .map_err(map_err)?;
@@ -530,18 +532,17 @@ async fn run_split_mx_smtp_session(
                     .map_err(map_err)?;
                 continue;
             }
-            if let Some(declared_size) = parse_mail_from_size_param(&cmd[10..])
-                && declared_size > split_max_data_bytes
-            {
+            let declared_size = parse_mail_from_size_param(&cmd[10..]);
+            if declared_size.is_some_and(|s| s > MAX_PHOENIX_DATA_BYTES) {
                 state.reset_envelope();
-                tls.write_server_app(
-                    b"452 4.3.4 Message exceeds Split-MX size cap; retry via secondary MX\r\n",
-                )
-                .await
-                .map_err(map_err)?;
+                declared_msg_size = None;
+                tls.write_server_app(b"552 5.3.4 Message size exceeds fixed maximum\r\n")
+                    .await
+                    .map_err(map_err)?;
                 continue;
             }
             state.reset_envelope();
+            declared_msg_size = declared_size;
             state.mail_from = Some(addr);
             tls.write_server_app(b"250 2.1.0 Ok\r\n")
                 .await
@@ -622,12 +623,112 @@ async fn run_split_mx_smtp_session(
                 ..
             }) = maybe_seal
             else {
-                tls.write_server_app(b"451 4.3.0 Split-MX requires Hybrid PQ V4 mailbox key\r\n")
+                // Non-encrypted or legacy non-PQ-V4 recipient: ask mx-2 to verify
+                // independently that RCPT TO has no Hybrid PQ V4 key and release
+                // its client_app_key share so we can ingest DATA directly on this
+                // TLS 1.3 connection.
+                let Some(_data_permit) = cfg
+                    .flood_guard
+                    .acquire_data_permit(Duration::from_secs(15))
                     .await
-                    .map_err(map_err)?;
+                else {
+                    let _ = tls
+                        .write_server_app(b"451 4.3.0 Server busy, try again shortly\r\n")
+                        .await;
+                    tls.close().await;
+                    return Ok(());
+                };
+                let bridge = match tls.into_plaintext_fallback().await {
+                    Ok(bridge) => bridge,
+                    Err((mut tls, _err)) => {
+                        let _ = tls
+                            .write_server_app(b"451 4.3.0 Temporary processing error\r\n")
+                            .await;
+                        tls.close().await;
+                        return Ok(());
+                    }
+                };
+                let (r, mut w, shutdown) = bridge.split();
+                let mut reader = BufReader::new(r);
+                if w.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    .await
+                    .is_err()
+                    || w.flush().await.is_err()
+                {
+                    shutdown.finish(w).await;
+                    return Ok(());
+                }
+                let res = ingest_and_forward_to_phoenix(&mut reader, remote_ip, cfg, state).await;
+                drop(_data_permit);
                 state.reset_envelope();
-                continue;
+
+                let reply: &[u8] = match res {
+                    Ok(WebhookDeliveryOutcome::Accepted250) => b"250 2.0.0 Queued\r\n",
+                    Ok(WebhookDeliveryOutcome::PermReject550) => {
+                        b"550 5.7.1 Message rejected by recipient policy\r\n"
+                    }
+                    Ok(WebhookDeliveryOutcome::TempDefer451) => {
+                        b"451 4.3.0 Temporary processing error\r\n"
+                    }
+                    Err(AirlockError::UnauthorizedSender550) => {
+                        b"550 5.7.1 From header address not authorized for authenticated user\r\n"
+                    }
+                    Err(AirlockError::SmtpProtocol(msg)) => {
+                        if msg.contains("Bare CR") {
+                            b"550 5.6.11 Bare CR forbidden\r\n"
+                        } else {
+                            b"550 5.6.11 Bare CR or LF not allowed in DATA\r\n"
+                        }
+                    }
+                    Err(AirlockError::MessageTooLarge552) => {
+                        b"552 5.3.4 Message size exceeds fixed maximum\r\n"
+                    }
+                    Err(AirlockError::SpamRejected554 { .. }) => {
+                        b"554 5.7.1 Message rejected as spam\r\n"
+                    }
+                    Err(AirlockError::Io(ref e)) if e.kind() == io::ErrorKind::TimedOut => {
+                        b"421 4.4.2 Connection timed out\r\n"
+                    }
+                    Err(_) => b"451 4.3.0 Temporary processing error\r\n",
+                };
+                let _ = w.write_all(reply).await;
+                let _ = w.flush().await;
+
+                // Allow a clean QUIT from the remote MTA, but never accept another
+                // transaction on an opened single-box TLS session so subsequent mail
+                // to a Hybrid PQ V4 recipient always starts a fresh Split-MX session.
+                let mut quit_line = Zeroizing::new(Vec::with_capacity(64));
+                if let Ok(SmtpLineOutcome::Line(_)) = read_bounded_smtp_line(
+                    &mut reader,
+                    &mut quit_line,
+                    MAX_SMTP_CMD_LINE_BYTES,
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    let next_cmd = String::from_utf8_lossy(&quit_line).trim().to_ascii_uppercase();
+                    if next_cmd == "QUIT" {
+                        let _ = w.write_all(b"221 2.0.0 Bye\r\n").await;
+                    } else {
+                        let _ = w
+                            .write_all(b"421 4.5.0 Please reconnect for next transaction\r\n")
+                            .await;
+                    }
+                    let _ = w.flush().await;
+                }
+                shutdown.finish(w).await;
+                return Ok(());
             };
+
+            if declared_msg_size.is_some_and(|s| s > split_max_data_bytes) {
+                let _ = tls
+                    .write_server_app(
+                        b"452 4.3.4 Message exceeds Split-MX size cap; retry via secondary MX\r\n",
+                    )
+                    .await;
+                tls.close().await;
+                return Ok(());
+            }
 
             let (sealed_a, sealed_b) = tls
                 .enter_blind_data_with_kt(
