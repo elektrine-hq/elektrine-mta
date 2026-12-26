@@ -45,6 +45,8 @@ const TLS_GROUP_X25519: u16 = 0x001d;
 const TLS_VERSION_1_3: u16 = 0x0304;
 const MAX_TLS_RECORD_BYTES: usize = 16384 + 256;
 
+pub const SPLIT_MX_DATA_SIZE_EXCEEDED_ERR: &str = "blind DATA payload exceeds maximum message size";
+
 pub enum SplitTlsAcceptOutcome<S> {
     Accepted(SplitMxTls13Session<S>),
     /// Sender did not offer TLS 1.3 + AES_128_GCM_SHA256 + X25519; replay these
@@ -795,6 +797,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SplitMxTls13Session<S> {
                 .checked_add(1)
                 .ok_or_else(|| "client app seq overflow".to_string())?;
             let (ct, tag_slice) = body.split_at(body.len() - 16);
+            // Fast-reject before running 2PC GCM if this record alone pushes
+            // the minimum possible unpadded plaintext past `max_bytes`.
+            let min_record_payload = ct
+                .len()
+                .saturating_sub(1 + crate::split_mx::MAX_BLIND_TLS13_PADDING);
+            if combined.len().saturating_add(min_record_payload) > max_bytes {
+                return Err(SPLIT_MX_DATA_SIZE_EXCEEDED_ERR.to_string());
+            }
             let tag: [u8; 16] = tag_slice.try_into().unwrap();
             let BlindDataRecordOutput {
                 double_masked_payload,
@@ -803,8 +813,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SplitMxTls13Session<S> {
                 .peer
                 .decrypt_blind_data_record(&nonce, &aad, ct, &tag)
                 .await?;
-            if combined.len() + double_masked_payload.len() > max_bytes {
-                return Err("blind DATA payload exceeds maximum message size".to_string());
+            if combined.len().saturating_add(double_masked_payload.len()) > max_bytes {
+                return Err(SPLIT_MX_DATA_SIZE_EXCEEDED_ERR.to_string());
             }
             combined.extend_from_slice(&double_masked_payload);
             if is_eod {

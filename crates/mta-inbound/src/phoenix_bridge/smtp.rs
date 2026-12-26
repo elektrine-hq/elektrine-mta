@@ -414,6 +414,32 @@ impl AsyncWrite for PrefixedTcpStream {
     }
 }
 
+/// Parses RFC 1870 `SIZE=<bytes>` from ESMTP `MAIL FROM:` parameters after
+/// the `<reverse-path>`, ignoring anything inside angle brackets.
+fn parse_mail_from_size_param(arg: &str) -> Option<usize> {
+    let trimmed = arg.trim();
+    let rest = if let Some(start) = trimmed.find('<')
+        && let Some(rel_end) = trimmed[start + 1..].find('>')
+    {
+        &trimmed[start + 1 + rel_end + 1..]
+    } else {
+        trimmed
+            .split_once(char::is_whitespace)
+            .map(|(_, tail)| tail)
+            .unwrap_or("")
+    };
+    for token in rest.split_whitespace() {
+        if let Some((k, v)) = token.split_once('=')
+            && k.eq_ignore_ascii_case("SIZE")
+        {
+            if let Ok(parsed) = v.parse::<usize>() {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
 async fn run_split_mx_smtp_session(
     mut tls: crate::split_mx_tls13::SplitMxTls13Session<TcpStream>,
     _remote_ip: IpAddr,
@@ -422,6 +448,12 @@ async fn run_split_mx_smtp_session(
 ) -> Result<(), AirlockError> {
     let mut pending_buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     let map_err = |e: String| AirlockError::Io(io::Error::other(e));
+    let split_max_data_bytes = cfg
+        .split_mx_config
+        .as_ref()
+        .map(|c| c.max_data_bytes)
+        .unwrap_or(crate::split_mx::DEFAULT_SPLIT_MX_MAX_DATA_BYTES)
+        .min(MAX_PHOENIX_DATA_BYTES);
 
     loop {
         while !pending_buf.windows(2).any(|w| w == b"\r\n") {
@@ -496,6 +528,17 @@ async fn run_split_mx_smtp_session(
                 tls.write_server_app(b"501 5.1.7 Invalid MAIL FROM syntax\r\n")
                     .await
                     .map_err(map_err)?;
+                continue;
+            }
+            if let Some(declared_size) = parse_mail_from_size_param(&cmd[10..])
+                && declared_size > split_max_data_bytes
+            {
+                state.reset_envelope();
+                tls.write_server_app(
+                    b"452 4.3.4 Message exceeds Split-MX size cap; retry via secondary MX\r\n",
+                )
+                .await
+                .map_err(map_err)?;
                 continue;
             }
             state.reset_envelope();
@@ -600,10 +643,19 @@ async fn run_split_mx_smtp_session(
                 .await
                 .map_err(map_err)?;
 
-            let double_masked = tls
-                .read_blind_data_to_eod(MAX_PHOENIX_DATA_BYTES)
-                .await
-                .map_err(map_err)?;
+            let double_masked = match tls.read_blind_data_to_eod(split_max_data_bytes).await {
+                Ok(data) => data,
+                Err(err) if err == crate::split_mx_tls13::SPLIT_MX_DATA_SIZE_EXCEEDED_ERR => {
+                    let _ = tls
+                        .write_server_app(
+                            b"452 4.3.4 Message exceeds Split-MX size cap; retry via secondary MX\r\n",
+                        )
+                        .await;
+                    tls.close().await;
+                    return Ok(());
+                }
+                Err(err) => return Err(map_err(err)),
+            };
 
             let macs = tls
                 .commit_blind_data_macs(&double_masked)
@@ -2501,7 +2553,29 @@ mod unit_tests {
             threshold_cert_bundle: None,
             threshold_cert_store: None,
             allow_single_box_fallback: false,
+            max_data_bytes: crate::split_mx::DEFAULT_SPLIT_MX_MAX_DATA_BYTES,
         };
         assert!(!cfg.allow_single_box_fallback);
+        assert_eq!(cfg.max_data_bytes, 131_072);
+    }
+
+    #[test]
+    fn parse_mail_from_size_param_handles_esmtp_size_and_ignores_address() {
+        assert_eq!(
+            parse_mail_from_size_param("<alice@example.com> SIZE=262144 BODY=8BITMIME"),
+            Some(262_144)
+        );
+        assert_eq!(
+            parse_mail_from_size_param("<> size=131073"),
+            Some(131_073)
+        );
+        assert_eq!(
+            parse_mail_from_size_param("<size=999999@example.com> BODY=8BITMIME"),
+            None
+        );
+        assert_eq!(
+            parse_mail_from_size_param("<bob@example.com>"),
+            None
+        );
     }
 }

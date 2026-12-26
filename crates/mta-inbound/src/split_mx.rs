@@ -58,6 +58,12 @@ const GC_CHUNK_AES_BLOCKS: usize = 64;
 const MAX_ENVELOPE_RECORD_BYTES: usize = 2048;
 const MAX_ENVELOPE_TOTAL_BYTES: usize = 4096;
 const MAX_ENVELOPE_RECORDS: usize = 16;
+/// Default maximum SMTP `DATA` size processed through Split-MX 2PC AES-GCM
+/// (128 KB). Messages exceeding this cap receive a temporary `452 4.3.4` so
+/// external MTAs fail over cleanly to the secondary SEV-SNP MX (`mx2`) without
+/// multi-gigabyte garbled-table expansion over WireGuard. Override with
+/// `SPLIT_MX_MAX_DATA_BYTES`.
+pub const DEFAULT_SPLIT_MX_MAX_DATA_BYTES: usize = 131_072;
 /// Maximum RFC 8446 Section 5.4 trailing `0x00` padding bytes stripped per blind DATA record.
 pub const MAX_BLIND_TLS13_PADDING: usize = 256;
 
@@ -293,6 +299,9 @@ pub struct SplitMxConfig {
     /// external MTAs are never dropped; set `SPLIT_MX_ALLOW_SINGLE_BOX_FALLBACK=false`
     /// to enforce strict Split-MX-only mode.
     pub allow_single_box_fallback: bool,
+    /// Maximum `DATA` byte size accepted on the Split-MX 2PC path before
+    /// tempfailing with `452 4.3.4` so sending MTAs fail over to `mx2`.
+    pub max_data_bytes: usize,
 }
 
 impl SplitMxConfig {
@@ -408,6 +417,11 @@ impl SplitMxConfig {
             .ok()
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
             .unwrap_or(true);
+        let max_data_bytes = env::var("SPLIT_MX_MAX_DATA_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_SPLIT_MX_MAX_DATA_BYTES);
         Some(Self {
             enabled,
             role,
@@ -418,6 +432,7 @@ impl SplitMxConfig {
             threshold_cert_bundle,
             threshold_cert_store,
             allow_single_box_fallback,
+            max_data_bytes,
         })
     }
 }
