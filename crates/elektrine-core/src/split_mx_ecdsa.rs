@@ -6,6 +6,7 @@
 //! Outputs standard ASN.1 DER signatures verified natively by `ring`, OpenSSL,
 //! BoringSSL, and `rustls` (`SignatureScheme::ECDSA_NISTP256_SHA256`).
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use blake3::Hasher as Blake3Hasher;
@@ -1046,6 +1047,19 @@ impl P256ThresholdNonce {
         peer_r_point: &[u8; 65],
         msg_hash: &[u8; 32],
     ) -> Result<([u8; 32], [P256Scalar; 2]), CoreError> {
+        self.prepare_mta_inputs_with_tweak(key, peer_r_point, msg_hash, None)
+    }
+
+    /// Same as `prepare_mta_inputs`, applying an optional additive public key tweak `t`
+    /// (`d' = d + t mod n`, `Q' = Q + t * G`) on Party A's share so the resulting signature
+    /// verifies under `Q' = Q_group + t * G`.
+    pub fn prepare_mta_inputs_with_tweak(
+        self,
+        key: &P256ThresholdKeyShare,
+        peer_r_point: &[u8; 65],
+        msg_hash: &[u8; 32],
+        tweak: Option<P256Scalar>,
+    ) -> Result<([u8; 32], [P256Scalar; 2]), CoreError> {
         let peer_pt = P256Point::from_uncompressed_bytes(peer_r_point)?;
         let big_r = peer_pt.scalar_mul(self.k);
         if big_r.is_identity() {
@@ -1062,7 +1076,11 @@ impl P256ThresholdNonce {
         let inputs = match key.party {
             PartyId::A => {
                 let h = P256Scalar::from_be_bytes_mod_n(msg_hash);
-                let x0 = phi.mul(h).add(r.mul(phi).mul(key.secret_share));
+                let d_a = match tweak {
+                    Some(t) => key.secret_share.add(t),
+                    None => key.secret_share,
+                };
+                let x0 = phi.mul(h).add(r.mul(phi).mul(d_a));
                 let x1 = phi;
                 [x0, x1]
             }
@@ -1124,6 +1142,106 @@ pub fn finalize_p256_threshold_signature(
     let s_be = s.to_be_bytes();
     verify_p256_ecdsa_hash(group_pubkey, msg_hash, r_be, &s_be)?;
     Ok(encode_p256_ecdsa_der(r_be, &s_be))
+}
+
+/// Domain separation prefix for deterministic additive per-domain P-256 TLS key tweaking.
+pub const CUSTOMER_TLS_TWEAK_DOMAIN_SEP: &[u8] = b"elektrine-customer-tls-tweak-v1\0";
+
+/// Normalizes and validates a DNS hostname for customer Threshold-TLS key tweaking.
+/// Accepts standard multi-label RFC 1123 hostnames (lowercase ASCII `[a-z0-9-]`,
+/// no wildcards, no IPv4 literals, length 1..=253).
+pub fn normalize_and_validate_tweak_domain(raw: &str) -> Result<String, CoreError> {
+    let norm = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if norm.is_empty() || norm.len() > 253 || !norm.contains('.') {
+        return Err(CoreError::FrostError("invalid customer TLS tweak_domain"));
+    }
+    let mut label_count = 0usize;
+    let mut last_label = "";
+    for label in norm.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(CoreError::FrostError("invalid customer TLS tweak_domain"));
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-'
+            || bytes[bytes.len() - 1] == b'-'
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return Err(CoreError::FrostError("invalid customer TLS tweak_domain"));
+        }
+        label_count += 1;
+        last_label = label;
+    }
+    if label_count < 2 || last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::FrostError("invalid customer TLS tweak_domain"));
+    }
+    Ok(norm)
+}
+
+/// Returns `true` iff `raw` is a valid customer Threshold-TLS tweak hostname.
+pub fn is_valid_tweak_domain(raw: &str) -> bool {
+    normalize_and_validate_tweak_domain(raw).is_ok()
+}
+
+/// Deterministically derives a non-zero additive P-256 scalar tweak `t` in `1..n` for a
+/// customer domain and rotation epoch:
+/// `t = SHA-256("elektrine-customer-tls-tweak-v1\0" || lowercase_trimmed_domain || "\0" || epoch_u64_be) mod n`
+/// with a counter-suffix retry loop if the reduction ever yields 0.
+pub fn derive_customer_tls_tweak(domain: &str, epoch: u64) -> P256Scalar {
+    let norm = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let epoch_be = epoch.to_be_bytes();
+    let mut h = Sha256::new();
+    h.update(CUSTOMER_TLS_TWEAK_DOMAIN_SEP);
+    h.update(norm.as_bytes());
+    h.update(b"\0");
+    h.update(epoch_be);
+    let digest: [u8; 32] = h.finalize().into();
+    let t = P256Scalar::from_be_bytes_mod_n(&digest);
+    if !t.is_zero() {
+        return t;
+    }
+    let mut counter: u32 = 1;
+    loop {
+        let mut h2 = Sha256::new();
+        h2.update(CUSTOMER_TLS_TWEAK_DOMAIN_SEP);
+        h2.update(norm.as_bytes());
+        h2.update(b"\0");
+        h2.update(epoch_be);
+        h2.update(b"\0");
+        h2.update(counter.to_be_bytes());
+        let d2: [u8; 32] = h2.finalize().into();
+        let t2 = P256Scalar::from_be_bytes_mod_n(&d2);
+        if !t2.is_zero() {
+            return t2;
+        }
+        counter = counter.wrapping_add(1);
+    }
+}
+
+/// Computes the additively tweaked uncompressed 65-byte SEC1 P-256 public key
+/// `Q_domain = Q_group + tweak * G`.
+pub fn tweak_p256_pubkey_uncompressed(
+    group_pubkey: &[u8; 65],
+    tweak: &P256Scalar,
+) -> Result<[u8; 65], CoreError> {
+    let q_group = P256Point::from_uncompressed_bytes(group_pubkey)?;
+    let q_domain = q_group.add(P256Point::mul_generator(*tweak));
+    if q_domain.is_identity() {
+        return Err(CoreError::FrostError("degenerate tweaked P-256 public key"));
+    }
+    q_domain.to_uncompressed_bytes()
+}
+
+/// Computes `Q_domain = Q_group + tweak * G` from a 65-byte uncompressed SEC1 public key slice.
+pub fn tweak_p256_pubkey(
+    group_pubkey_sec1: &[u8],
+    tweak: &P256Scalar,
+) -> Result<Vec<u8>, CoreError> {
+    let arr: [u8; 65] = group_pubkey_sec1.try_into().map_err(|_| {
+        CoreError::FrostError("expected 65-byte uncompressed SEC1 P-256 public key")
+    })?;
+    Ok(tweak_p256_pubkey_uncompressed(&arr, tweak)?.to_vec())
 }
 
 // ----------------------------------------------------------------------------
@@ -1515,5 +1633,151 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn customer_tls_tweak_derivation_pubkey_math_and_domain_validation() {
+        assert_eq!(
+            normalize_and_validate_tweak_domain("  Example.COM. ").unwrap(),
+            "example.com"
+        );
+        assert_eq!(
+            normalize_and_validate_tweak_domain("sub-1.example.co.uk").unwrap(),
+            "sub-1.example.co.uk"
+        );
+        for bad in [
+            "",
+            "localhost",
+            "*.example.com",
+            "-bad.example.com",
+            "bad-.example.com",
+            "192.0.2.1",
+            "foo..bar.com",
+            "bad_underscore.example.com",
+            "bad space.example.com",
+        ] {
+            assert!(!is_valid_tweak_domain(bad), "expected invalid: {bad}");
+        }
+
+        let t1 = derive_customer_tls_tweak("example.com", 1);
+        let t1_norm = derive_customer_tls_tweak("  EXAMPLE.COM. ", 1);
+        let t2 = derive_customer_tls_tweak("other.example", 1);
+        let t1_e2 = derive_customer_tls_tweak("example.com", 2);
+        assert!(!t1.is_zero());
+        assert_eq!(t1, t1_norm);
+        assert_ne!(t1, t2);
+        assert_ne!(t1, t1_e2);
+
+        // Verify Q_group + t * G == (d + t) * G
+        let d = P256Scalar::from_u64(0x1234_5678_9abc_def0);
+        let q_group = P256Point::mul_generator(d).to_uncompressed_bytes().unwrap();
+        let q_tweaked = tweak_p256_pubkey(&q_group, &t1).unwrap();
+        let q_expected = P256Point::mul_generator(d.add(t1))
+            .to_uncompressed_bytes()
+            .unwrap();
+        assert_eq!(q_tweaked.as_slice(), &q_expected);
+
+        // Known-answer test vector shared with Elixir Elektrine.DNS.ThresholdCerts:
+        // Q_group = G (d = 1), domain = "example.com", epoch = 1.
+        let g_uncompressed = P256Point::GENERATOR.to_uncompressed_bytes().unwrap();
+        let kat_t = derive_customer_tls_tweak("example.com", 1);
+        assert_eq!(
+            kat_t.to_be_bytes(),
+            [
+                0x9a, 0xca, 0x47, 0x10, 0xda, 0xa2, 0xa8, 0x4b, 0x82, 0x21, 0x95, 0xa5, 0x8f, 0x40,
+                0x91, 0x80, 0x3e, 0x41, 0x6d, 0x27, 0x52, 0x65, 0xf0, 0xeb, 0xa3, 0xdd, 0xa5, 0x63,
+                0x0e, 0xf1, 0x21, 0x8f,
+            ]
+        );
+        let kat_q = tweak_p256_pubkey(&g_uncompressed, &kat_t).unwrap();
+        assert_eq!(
+            kat_q.as_slice(),
+            &[
+                0x04, 0xf6, 0xdf, 0x61, 0x7f, 0x6c, 0x62, 0x20, 0x93, 0x71, 0xc8, 0x3f, 0x79, 0xad,
+                0x7b, 0x78, 0xa7, 0xd3, 0x77, 0xd1, 0x33, 0xa7, 0x44, 0x73, 0xad, 0x98, 0x26, 0x1e,
+                0x42, 0xa8, 0x83, 0x15, 0xe6, 0x02, 0x4f, 0x2d, 0x9b, 0xee, 0x81, 0x4d, 0x6b, 0x91,
+                0x38, 0x00, 0x1f, 0x1a, 0xe3, 0xf1, 0x8e, 0x80, 0x3c, 0x24, 0xcc, 0xb8, 0xd5, 0x13,
+                0x8e, 0x5c, 0x2c, 0xf1, 0xd2, 0x73, 0x6f, 0xdc, 0xfd,
+            ]
+        );
+
+        let q_other = tweak_p256_pubkey(&q_group, &t2).unwrap();
+        assert_ne!(q_tweaked, q_other);
+        assert_ne!(q_tweaked.as_slice(), &q_group);
+        assert!(tweak_p256_pubkey(&[0x04; 33], &t1).is_err());
+    }
+
+    #[test]
+    fn shamir_2of3_tweaked_online_and_presign_verify_only_under_tweaked_pubkey() {
+        let shares = p256_shamir_keygen_dealer(2, 3).unwrap();
+        let group_pk = *shares[0].group_pubkey();
+        let t_alice = derive_customer_tls_tweak("alice.example", 1);
+        let t_bob = derive_customer_tls_tweak("bob.example", 1);
+        let pk_alice = tweak_p256_pubkey_uncompressed(&group_pk, &t_alice).unwrap();
+        let pk_bob = tweak_p256_pubkey_uncompressed(&group_pk, &t_bob).unwrap();
+        let msg_hash: [u8; 32] = Sha256::digest(b"tweaked TLS 1.3 CertificateVerify").into();
+
+        // 1. Interactive 5-round path with tweak
+        let key_a = shares[0]
+            .to_additive_2of2(PartyId::A, shares[2].node_id)
+            .unwrap();
+        let key_b = shares[2]
+            .to_additive_2of2(PartyId::B, shares[0].node_id)
+            .unwrap();
+        let nonce_a = P256ThresholdNonce::generate().unwrap();
+        let nonce_b = P256ThresholdNonce::generate().unwrap();
+        let r1 = nonce_a.pub_point;
+        let r2 = nonce_b.pub_point;
+        let (r_a, x_in) = nonce_a
+            .prepare_mta_inputs_with_tweak(&key_a, &r2, &msg_hash, Some(t_alice))
+            .unwrap();
+        let (r_b, y_in) = nonce_b
+            .prepare_mta_inputs_with_tweak(&key_b, &r1, &msg_hash, Some(t_alice))
+            .unwrap();
+        assert_eq!(r_a, r_b);
+
+        let (mut iknp_s, mut iknp_r) = setup_iknp();
+        let choices = mta_p256_pack_choice_bits(&y_in);
+        let (mat, r_batch) = iknp_r.extend(&choices, 512).unwrap();
+        let s_batch = iknp_s.process_matrix(&mat).unwrap();
+        let (alpha, cts) = ot_mta_p256_sender(&x_in, &s_batch).unwrap();
+        let beta = ot_mta_p256_receiver(&y_in, &cts, &r_batch).unwrap();
+        let s1 = alpha[0].add(alpha[1]);
+        let s2 = beta[0].add(beta[1]);
+
+        let der = finalize_p256_threshold_signature(&pk_alice, &msg_hash, &r_a, s1, s2).unwrap();
+        assert_eq!(der[0], 0x30);
+        // Must NOT verify under untweaked group pubkey or another domain's tweaked pubkey!
+        assert!(finalize_p256_threshold_signature(&group_pk, &msg_hash, &r_a, s1, s2).is_err());
+        assert!(finalize_p256_threshold_signature(&pk_bob, &msg_hash, &r_a, s1, s2).is_err());
+
+        // 2. Warm presignature path (computed WITHOUT knowing domain) reused for bob.example!
+        let p_nonce_a = P256ThresholdNonce::generate().unwrap();
+        let p_nonce_b = P256ThresholdNonce::generate().unwrap();
+        let pr1 = p_nonce_a.pub_point;
+        let pr2 = p_nonce_b.pub_point;
+        let (pr_a, px_in) = p_nonce_a.prepare_presign_mta_inputs(&key_a, &pr2).unwrap();
+        let (pr_b, py_in) = p_nonce_b.prepare_presign_mta_inputs(&key_b, &pr1).unwrap();
+        assert_eq!(pr_a, pr_b);
+
+        let (mut iknp_sp, mut iknp_rp) = setup_iknp();
+        let p_choices = mta_p256_pack_choice_bits(&py_in);
+        let (p_mat, p_rbatch) = iknp_rp.extend(&p_choices, 768).unwrap();
+        let p_sbatch = iknp_sp.process_matrix(&p_mat).unwrap();
+        let (pa, p_cts) = ot_mta_p256_sender(&px_in, &p_sbatch).unwrap();
+        let pb = ot_mta_p256_receiver(&py_in, &p_cts, &p_rbatch).unwrap();
+        let alpha_a = pa[0];
+        let beta_a = pa[1].add(pa[2]);
+        let alpha_b = pb[0];
+        let beta_b = pb[1].add(pb[2]);
+
+        let r_sc = P256Scalar::from_be_bytes_mod_n(&pr_a);
+        let z_eff = P256Scalar::from_be_bytes_mod_n(&msg_hash).add(r_sc.mul(t_bob));
+        let ps1 = alpha_a.mul(z_eff).add(r_sc.mul(beta_a));
+        let ps2 = alpha_b.mul(z_eff).add(r_sc.mul(beta_b));
+        let p_der = finalize_p256_threshold_signature(&pk_bob, &msg_hash, &pr_a, ps1, ps2).unwrap();
+        assert_eq!(p_der[0], 0x30);
+        assert!(finalize_p256_threshold_signature(&group_pk, &msg_hash, &pr_a, ps1, ps2).is_err());
+        assert!(finalize_p256_threshold_signature(&pk_alice, &msg_hash, &pr_a, ps1, ps2).is_err());
     }
 }

@@ -8,7 +8,7 @@
 //!   state live strictly in bounded, short-TTL (15s) in-RAM maps and are
 //!   **atomically removed and consumed by value** on use, making nonce reuse
 //!   structurally impossible.
-//! - Every signing round enforces Monarch Boot-Gate quarantine on `requester_node_id`
+//! - Every signing round validates `requester_node_id` and RFC 8446 preimages.
 //!   and restricts preimages strictly to valid RFC 8446 TLS 1.3 server
 //!   `CertificateVerify` messages or PKCS#10 `CertificationRequestInfo` payloads
 //!   embedding this exact key's P-256 group public key.
@@ -21,8 +21,10 @@ use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
 use elektrine_core::{
     BaseOtSender, IKNP_KAPPA, IknpExtMatrix, IknpReceiver, IknpReceiverBatch, IknpSender,
     P256Scalar, P256ShamirKeyShare, P256ThresholdNonce, PartyId, base_ot_receiver_respond,
-    is_valid_tls13_server_cert_verify_preimage, mta_p256_pack_choice_bits, ot_mta_p256_receiver,
-    ot_mta_p256_sender, p256_shamir_keygen_dealer, zeroize_with_fence,
+    derive_customer_tls_tweak, is_valid_tls13_server_cert_verify_preimage,
+    mta_p256_pack_choice_bits, normalize_and_validate_tweak_domain, ot_mta_p256_receiver,
+    ot_mta_p256_sender, p256_shamir_keygen_dealer, tweak_p256_pubkey_uncompressed,
+    zeroize_with_fence,
 };
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
@@ -185,7 +187,6 @@ struct PendingR2A {
     r_be: [u8; 32],
     x_in: [P256Scalar; 2],
     iknp_s: IknpSender,
-    requester_node_id: Option<String>,
     created_at: Instant,
 }
 
@@ -193,7 +194,6 @@ struct PendingR3B {
     r_be: [u8; 32],
     y_in: [P256Scalar; 2],
     r_batch: IknpReceiverBatch,
-    requester_node_id: Option<String>,
     created_at: Instant,
 }
 
@@ -303,6 +303,64 @@ impl MonarchP256State {
         )
     }
 
+    /// Computes the deterministically tweaked P-256 public key and DER SPKI for a
+    /// customer `(key_id, tweak_domain, tweak_epoch)` tuple (`Q_domain = Q_group + t * G`).
+    pub fn handle_tweaked_pubkey(&self, body: &mut Vec<u8>) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct Req {
+            key_id: String,
+            tweak_domain: String,
+            tweak_epoch: u64,
+        }
+        let parsed: Result<Req, _> = serde_json::from_slice(body);
+        zeroize_with_fence(body);
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => {
+                return (
+                    400,
+                    json!({ "error": "invalid JSON body for p256 tweaked-pubkey" }),
+                );
+            }
+        };
+        let key_id = req.key_id.trim();
+        let norm_domain = match normalize_and_validate_tweak_domain(&req.tweak_domain) {
+            Ok(d) => d,
+            Err(_) => {
+                return (
+                    400,
+                    json!({ "error": "invalid tweak_domain (must be a valid RFC 1123 DNS hostname)" }),
+                );
+            }
+        };
+        let key = {
+            let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(key_id).cloned()
+        };
+        let Some(key) = key else {
+            return (503, json!({ "error": "p256 key is sealed or unknown" }));
+        };
+        let tweak = derive_customer_tls_tweak(&norm_domain, req.tweak_epoch);
+        let tweaked_pk = match tweak_p256_pubkey_uncompressed(key.group_pubkey(), &tweak) {
+            Ok(pk) => pk,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        let spki = build_p256_spki_der(&tweaked_pk);
+        (
+            200,
+            json!({
+                "ok": true,
+                "key_id": key_id,
+                "tweak_domain": norm_domain,
+                "tweak_epoch": req.tweak_epoch,
+                "tweak_scalar_hex": HEXLOWER.encode(&tweak.to_be_bytes()),
+                "tweaked_pubkey_hex": HEXLOWER.encode(&tweaked_pk),
+                "spki_der_b64": BASE64.encode(&spki),
+                "spki_sha256_hex": HEXLOWER.encode(&Sha256::digest(&spki)),
+            }),
+        )
+    }
+
     pub fn handle_unseal(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
         if !peer_is_control {
             zeroize_with_fence(body);
@@ -383,21 +441,12 @@ impl MonarchP256State {
 
     /// Step 1 (`POST /api/v1/p256/sign/r1`, executed on Party B):
     /// generates ephemeral signing nonce `k_B` + Base-OT sender state.
-    pub fn handle_sign_r1(
-        &self,
-        body: &mut Vec<u8>,
-        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
-        peer_is_control: bool,
-    ) -> (u16, JsonValue) {
+    pub fn handle_sign_r1(&self, body: &mut Vec<u8>, _peer_is_control: bool) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             key_id: String,
             #[serde(default)]
             requester_node_id: Option<String>,
-            #[serde(default)]
-            requester_ts: Option<u64>,
-            #[serde(default)]
-            requester_sig_hex: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -414,19 +463,7 @@ impl MonarchP256State {
             return (429, json!({ "error": "rate limit exceeded" }));
         }
         let key_id = req.key_id.trim();
-        let ctx_digest = p256_r1_context_digest_hex(key_id);
-        let verified_requester = match check_boot_gate(
-            boot_gate,
-            "p256_r1",
-            req.requester_node_id.as_deref(),
-            req.requester_ts,
-            req.requester_sig_hex.as_deref(),
-            &ctx_digest,
-            peer_is_control,
-        ) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
         let key = {
             let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
             guard.get(key_id).cloned()
@@ -477,15 +514,10 @@ impl MonarchP256State {
     }
 
     /// Step 2 (`POST /api/v1/p256/sign/r2`, executed on Party A):
-    /// generates Party A's nonce `k_A`, validates Boot-Gate and preimage policy,
+    /// generates Party A's nonce `k_A`, validates preimage policy,
     /// computes `x_in`, runs Base-OT receiver response -> `IknpSender`, stores
     /// `(r_be, x_in, iknp_s)` for Step 4, and returns `(r_point_b64, base_ot_reply_b64)`.
-    pub fn handle_sign_r2(
-        &self,
-        body: &mut Vec<u8>,
-        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
-        peer_is_control: bool,
-    ) -> (u16, JsonValue) {
+    pub fn handle_sign_r2(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             key_id: String,
@@ -496,11 +528,11 @@ impl MonarchP256State {
             #[serde(default)]
             purpose: Option<String>,
             #[serde(default)]
+            tweak_domain: Option<String>,
+            #[serde(default)]
+            tweak_epoch: Option<u64>,
+            #[serde(default)]
             requester_node_id: Option<String>,
-            #[serde(default)]
-            requester_ts: Option<u64>,
-            #[serde(default)]
-            requester_sig_hex: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -517,6 +549,11 @@ impl MonarchP256State {
             return (429, json!({ "error": "rate limit exceeded" }));
         }
         let key_id = req.key_id.trim();
+        let tweak_spec =
+            match parse_optional_tweak_spec(req.tweak_domain.as_deref(), req.tweak_epoch) {
+                Ok(t) => t,
+                Err((status, e)) => return (status, json!({ "error": e })),
+            };
         let message = match decode_b64_bounded(&req.message_b64, MAX_P256_MESSAGE_BYTES) {
             Ok(m) => m,
             Err(e) => return (400, json!({ "error": e })),
@@ -525,19 +562,7 @@ impl MonarchP256State {
             Ok(p) => p,
             Err(e) => return (400, json!({ "error": e })),
         };
-        let ctx_digest = p256_r2_context_digest_hex(key_id, &peer_r, &message);
-        let verified_requester = match check_boot_gate(
-            boot_gate,
-            "p256_r2",
-            req.requester_node_id.as_deref(),
-            req.requester_ts,
-            req.requester_sig_hex.as_deref(),
-            &ctx_digest,
-            peer_is_control,
-        ) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
+        let _verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
         let key = {
             let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
             guard.get(key_id).cloned()
@@ -545,10 +570,17 @@ impl MonarchP256State {
         let Some(key) = key else {
             return (503, json!({ "error": "p256 key is sealed or unknown" }));
         };
+        let (tweak_scalar, effective_pubkey) = match tweak_spec {
+            Some(ts) => match tweak_p256_pubkey_uncompressed(key.group_pubkey(), &ts.scalar) {
+                Ok(pk) => (Some(ts.scalar), pk),
+                Err(e) => return (500, json!({ "error": e.to_string() })),
+            },
+            None => (None, *key.group_pubkey()),
+        };
         if let Err((status, e)) = validate_p256_preimage(
             &message,
             req.purpose.as_deref(),
-            key.group_pubkey(),
+            &effective_pubkey,
             peer_is_control,
         ) {
             return (status, json!({ "error": e }));
@@ -568,10 +600,12 @@ impl MonarchP256State {
         };
         let r_point_a = nonce_a.pub_point;
         let msg_hash: [u8; 32] = Sha256::digest(&message).into();
-        let (r_be, x_in) = match nonce_a.prepare_mta_inputs(&add_key, &peer_r, &msg_hash) {
-            Ok(v) => v,
-            Err(e) => return (500, json!({ "error": e.to_string() })),
-        };
+        let (r_be, x_in) =
+            match nonce_a.prepare_mta_inputs_with_tweak(&add_key, &peer_r, &msg_hash, tweak_scalar)
+            {
+                Ok(v) => v,
+                Err(e) => return (500, json!({ "error": e.to_string() })),
+            };
 
         let mut delta = Zeroizing::new([0u8; 16]);
         if getrandom::fill(&mut *delta).is_err() {
@@ -604,7 +638,6 @@ impl MonarchP256State {
                 r_be,
                 x_in,
                 iknp_s,
-                requester_node_id: verified_requester,
                 created_at: now,
             },
         );
@@ -621,15 +654,10 @@ impl MonarchP256State {
     }
 
     /// Step 3 (`POST /api/v1/p256/sign/r3`, executed on Party B):
-    /// atomically consumes Step-1 state, enforces Boot-Gate and preimage policy,
+    /// atomically consumes Step-1 state, enforces preimage policy,
     /// finishes Base-OT + IKNP receiver extension on `y_in`, stores `(r_be, y_in, r_batch)`
     /// for Step 5, and returns `iknp_matrix_b64`.
-    pub fn handle_sign_r3(
-        &self,
-        body: &mut Vec<u8>,
-        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
-        peer_is_control: bool,
-    ) -> (u16, JsonValue) {
+    pub fn handle_sign_r3(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             session_id: String,
@@ -641,11 +669,11 @@ impl MonarchP256State {
             #[serde(default)]
             purpose: Option<String>,
             #[serde(default)]
+            tweak_domain: Option<String>,
+            #[serde(default)]
+            tweak_epoch: Option<u64>,
+            #[serde(default)]
             requester_node_id: Option<String>,
-            #[serde(default)]
-            requester_ts: Option<u64>,
-            #[serde(default)]
-            requester_sig_hex: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -661,6 +689,11 @@ impl MonarchP256State {
         if !self.rate_limiter.try_acquire(1) {
             return (429, json!({ "error": "rate limit exceeded" }));
         }
+        let tweak_spec =
+            match parse_optional_tweak_spec(req.tweak_domain.as_deref(), req.tweak_epoch) {
+                Ok(t) => t,
+                Err((status, e)) => return (status, json!({ "error": e })),
+            };
         let session_id = match decode_hex_16(&req.session_id) {
             Ok(id) => id,
             Err(e) => return (400, json!({ "error": e })),
@@ -670,19 +703,7 @@ impl MonarchP256State {
             Err(e) => return (400, json!({ "error": e })),
         };
         let key_id = req.key_id.trim();
-        let ctx_digest = p256_r3_context_digest_hex(key_id, &session_id, &message);
-        let verified_requester = match check_boot_gate(
-            boot_gate,
-            "p256_r3",
-            req.requester_node_id.as_deref(),
-            req.requester_ts,
-            req.requester_sig_hex.as_deref(),
-            &ctx_digest,
-            peer_is_control,
-        ) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
         let pending = {
             let mut map = self.r1_b.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&session_id)
@@ -715,10 +736,17 @@ impl MonarchP256State {
         let Some(key) = key else {
             return (503, json!({ "error": "p256 key is sealed or unknown" }));
         };
+        let (tweak_scalar, effective_pubkey) = match tweak_spec {
+            Some(ts) => match tweak_p256_pubkey_uncompressed(key.group_pubkey(), &ts.scalar) {
+                Ok(pk) => (Some(ts.scalar), pk),
+                Err(e) => return (500, json!({ "error": e.to_string() })),
+            },
+            None => (None, *key.group_pubkey()),
+        };
         if let Err((status, e)) = validate_p256_preimage(
             &message,
             req.purpose.as_deref(),
-            key.group_pubkey(),
+            &effective_pubkey,
             peer_is_control,
         ) {
             return (status, json!({ "error": e }));
@@ -741,10 +769,12 @@ impl MonarchP256State {
             Err(e) => return (400, json!({ "error": e.to_string() })),
         };
         let msg_hash: [u8; 32] = Sha256::digest(&message).into();
-        let (r_be, y_in) = match pending
-            .nonce
-            .prepare_mta_inputs(&add_key, &peer_r, &msg_hash)
-        {
+        let (r_be, y_in) = match pending.nonce.prepare_mta_inputs_with_tweak(
+            &add_key,
+            &peer_r,
+            &msg_hash,
+            tweak_scalar,
+        ) {
             Ok(v) => v,
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
@@ -775,7 +805,6 @@ impl MonarchP256State {
                 r_be,
                 y_in,
                 r_batch,
-                requester_node_id: verified_requester.or(pending.requester_node_id),
                 created_at: now,
             },
         );
@@ -794,25 +823,13 @@ impl MonarchP256State {
     }
 
     /// Step 4 (`POST /api/v1/p256/sign/r4`, executed on Party A):
-    /// atomically consumes Step-2 state, re-checks Boot-Gate quarantine and requester
-    /// authentication, processes `iknp_matrix_b64`, runs `ot_mta_p256_sender`, and
-    /// returns `(r_hex, s_share_hex, mta_cts_b64)`.
-    pub fn handle_sign_r4(
-        &self,
-        body: &mut Vec<u8>,
-        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
-        peer_is_control: bool,
-    ) -> (u16, JsonValue) {
+    /// atomically consumes Step-2 state, processes `iknp_matrix_b64`, runs
+    /// `ot_mta_p256_sender`, and returns `(r_hex, s_share_hex, mta_cts_b64)`.
+    pub fn handle_sign_r4(&self, body: &mut Vec<u8>, _peer_is_control: bool) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             session_id: String,
             iknp_matrix_b64: String,
-            #[serde(default)]
-            requester_node_id: Option<String>,
-            #[serde(default)]
-            requester_ts: Option<u64>,
-            #[serde(default)]
-            requester_sig_hex: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -850,18 +867,6 @@ impl MonarchP256State {
                 );
             }
         };
-        if let Some(resp) = verify_session_owner_boot_gate(
-            boot_gate,
-            "p256_r4",
-            pending.requester_node_id.as_deref(),
-            req.requester_node_id.as_deref(),
-            req.requester_ts,
-            req.requester_sig_hex.as_deref(),
-            &p256_session_context_digest_hex(&session_id, &mat_raw),
-            peer_is_control,
-        ) {
-            return resp;
-        }
         let batch_id = u64::from_le_bytes(mat_raw[0..8].try_into().unwrap());
         let num_ots = u32::from_le_bytes(mat_raw[8..12].try_into().unwrap()) as usize;
         if num_ots != P256_MTA_TOTAL_OTS {
@@ -897,24 +902,13 @@ impl MonarchP256State {
     }
 
     /// Step 5 (`POST /api/v1/p256/sign/r5`, executed on Party B):
-    /// atomically consumes Step-3 state, re-checks Boot-Gate quarantine and requester
-    /// authentication, runs `ot_mta_p256_receiver`, and returns `(r_hex, s_share_hex)`.
-    pub fn handle_sign_r5(
-        &self,
-        body: &mut Vec<u8>,
-        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
-        peer_is_control: bool,
-    ) -> (u16, JsonValue) {
+    /// atomically consumes Step-3 state, runs `ot_mta_p256_receiver`, and returns
+    /// `(r_hex, s_share_hex)`.
+    pub fn handle_sign_r5(&self, body: &mut Vec<u8>, _peer_is_control: bool) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             session_id: String,
             mta_cts_b64: String,
-            #[serde(default)]
-            requester_node_id: Option<String>,
-            #[serde(default)]
-            requester_ts: Option<u64>,
-            #[serde(default)]
-            requester_sig_hex: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -952,18 +946,6 @@ impl MonarchP256State {
                 );
             }
         };
-        if let Some(resp) = verify_session_owner_boot_gate(
-            boot_gate,
-            "p256_r5",
-            pending.requester_node_id.as_deref(),
-            req.requester_node_id.as_deref(),
-            req.requester_ts,
-            req.requester_sig_hex.as_deref(),
-            &p256_session_context_digest_hex(&session_id, &cts_raw),
-            peer_is_control,
-        ) {
-            return resp;
-        }
         let mut cts = Vec::with_capacity(P256_MTA_TOTAL_OTS);
         for chunk in cts_raw.chunks_exact(32) {
             let mut arr = [0u8; 32];
@@ -991,12 +973,7 @@ impl MonarchP256State {
 
     /// Offline presign Step 2 (`POST /api/v1/p256/presign/r2`, Party A):
     /// message-independent nonce + Base-OT reply using 3-scalar MtA inputs.
-    pub fn handle_presign_r2(
-        &self,
-        body: &mut Vec<u8>,
-        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
-        peer_is_control: bool,
-    ) -> (u16, JsonValue) {
+    pub fn handle_presign_r2(&self, body: &mut Vec<u8>, _peer_is_control: bool) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             key_id: String,
@@ -1005,10 +982,6 @@ impl MonarchP256State {
             base_ot_sender_b64: String,
             #[serde(default)]
             requester_node_id: Option<String>,
-            #[serde(default)]
-            requester_ts: Option<u64>,
-            #[serde(default)]
-            requester_sig_hex: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -1029,19 +1002,7 @@ impl MonarchP256State {
             Ok(p) => p,
             Err(e) => return (400, json!({ "error": e })),
         };
-        let ctx_digest = p256_r2_context_digest_hex(&key_id, &peer_r, b"presign");
-        let verified_requester = match check_boot_gate(
-            boot_gate,
-            "p256_presign_r2",
-            req.requester_node_id.as_deref(),
-            req.requester_ts,
-            req.requester_sig_hex.as_deref(),
-            &ctx_digest,
-            peer_is_control,
-        ) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
         let key = {
             let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
             guard.get(&key_id).cloned()
@@ -1113,12 +1074,7 @@ impl MonarchP256State {
     }
 
     /// Offline presign Step 3 (`POST /api/v1/p256/presign/r3`, Party B).
-    pub fn handle_presign_r3(
-        &self,
-        body: &mut Vec<u8>,
-        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
-        peer_is_control: bool,
-    ) -> (u16, JsonValue) {
+    pub fn handle_presign_r3(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             session_id: String,
@@ -1128,10 +1084,6 @@ impl MonarchP256State {
             base_ot_reply_b64: String,
             #[serde(default)]
             requester_node_id: Option<String>,
-            #[serde(default)]
-            requester_ts: Option<u64>,
-            #[serde(default)]
-            requester_sig_hex: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -1152,19 +1104,7 @@ impl MonarchP256State {
             Err(e) => return (400, json!({ "error": e })),
         };
         let key_id = req.key_id.trim();
-        let ctx_digest = p256_r3_context_digest_hex(key_id, &session_id, b"presign");
-        let verified_requester = match check_boot_gate(
-            boot_gate,
-            "p256_presign_r3",
-            req.requester_node_id.as_deref(),
-            req.requester_ts,
-            req.requester_sig_hex.as_deref(),
-            &ctx_digest,
-            peer_is_control,
-        ) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
         let pending = {
             let mut map = self.r1_b.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&session_id)
@@ -1264,22 +1204,11 @@ impl MonarchP256State {
 
     /// Offline presign Step 4 (`POST /api/v1/p256/presign/r4`, Party A):
     /// stores `(r_be, alpha_a, beta_a)` in RAM and returns `(presig_id, r_hex, mta_cts_b64)`.
-    pub fn handle_presign_r4(
-        &self,
-        body: &mut Vec<u8>,
-        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
-        peer_is_control: bool,
-    ) -> (u16, JsonValue) {
+    pub fn handle_presign_r4(&self, body: &mut Vec<u8>, _peer_is_control: bool) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             session_id: String,
             iknp_matrix_b64: String,
-            #[serde(default)]
-            requester_node_id: Option<String>,
-            #[serde(default)]
-            requester_ts: Option<u64>,
-            #[serde(default)]
-            requester_sig_hex: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -1317,18 +1246,6 @@ impl MonarchP256State {
                 );
             }
         };
-        if let Some(resp) = verify_session_owner_boot_gate(
-            boot_gate,
-            "p256_presign_r4",
-            pending.requester_node_id.as_deref(),
-            req.requester_node_id.as_deref(),
-            req.requester_ts,
-            req.requester_sig_hex.as_deref(),
-            &p256_session_context_digest_hex(&session_id, &mat_raw),
-            peer_is_control,
-        ) {
-            return resp;
-        }
         let batch_id = u64::from_le_bytes(mat_raw[0..8].try_into().unwrap());
         let num_ots = u32::from_le_bytes(mat_raw[8..12].try_into().unwrap()) as usize;
         if num_ots != P256_PRESIG_MTA_TOTAL_OTS {
@@ -1392,22 +1309,11 @@ impl MonarchP256State {
 
     /// Offline presign Step 5 (`POST /api/v1/p256/presign/r5`, Party B):
     /// stores `(r_be, alpha_b, beta_b)` in RAM and returns `(presig_id, r_hex)`.
-    pub fn handle_presign_r5(
-        &self,
-        body: &mut Vec<u8>,
-        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
-        peer_is_control: bool,
-    ) -> (u16, JsonValue) {
+    pub fn handle_presign_r5(&self, body: &mut Vec<u8>, _peer_is_control: bool) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             session_id: String,
             mta_cts_b64: String,
-            #[serde(default)]
-            requester_node_id: Option<String>,
-            #[serde(default)]
-            requester_ts: Option<u64>,
-            #[serde(default)]
-            requester_sig_hex: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -1451,18 +1357,6 @@ impl MonarchP256State {
                 );
             }
         };
-        if let Some(resp) = verify_session_owner_boot_gate(
-            boot_gate,
-            "p256_presign_r5",
-            pending.requester_node_id.as_deref(),
-            req.requester_node_id.as_deref(),
-            req.requester_ts,
-            req.requester_sig_hex.as_deref(),
-            &p256_session_context_digest_hex(&session_id, &cts_raw),
-            peer_is_control,
-        ) {
-            return resp;
-        }
         let mut cts = Vec::with_capacity(P256_PRESIG_MTA_TOTAL_OTS);
         for chunk in cts_raw.chunks_exact(32) {
             let mut arr = [0u8; 32];
@@ -1509,12 +1403,11 @@ impl MonarchP256State {
     }
 
     /// Online 1-RTT signing (`POST /api/v1/p256/presign/sign`, executed in parallel on Party A & B):
-    /// enforces Boot-Gate quarantine and RFC 8446 preimage policy, atomically consumes `presig_id`,
-    /// and returns `s_share = alpha * H(msg) + r * beta (mod n)`.
+    /// enforces RFC 8446 preimage policy, atomically consumes `presig_id`,
+    /// and returns `s_share = alpha * (H(msg) + r * t) + r * beta (mod n)`.
     pub fn handle_presign_sign(
         &self,
         body: &mut Vec<u8>,
-        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
         peer_is_control: bool,
     ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
@@ -1525,11 +1418,11 @@ impl MonarchP256State {
             #[serde(default)]
             purpose: Option<String>,
             #[serde(default)]
+            tweak_domain: Option<String>,
+            #[serde(default)]
+            tweak_epoch: Option<u64>,
+            #[serde(default)]
             requester_node_id: Option<String>,
-            #[serde(default)]
-            requester_ts: Option<u64>,
-            #[serde(default)]
-            requester_sig_hex: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -1545,6 +1438,11 @@ impl MonarchP256State {
         if !self.rate_limiter.try_acquire(1) {
             return (429, json!({ "error": "rate limit exceeded" }));
         }
+        let tweak_spec =
+            match parse_optional_tweak_spec(req.tweak_domain.as_deref(), req.tweak_epoch) {
+                Ok(t) => t,
+                Err((status, e)) => return (status, json!({ "error": e })),
+            };
         let presig_id = match decode_hex_16(&req.presig_id) {
             Ok(id) => id,
             Err(e) => return (400, json!({ "error": e })),
@@ -1554,19 +1452,7 @@ impl MonarchP256State {
             Ok(m) => m,
             Err(e) => return (400, json!({ "error": e })),
         };
-        let ctx_digest = p256_r3_context_digest_hex(key_id, &presig_id, &message);
-        let verified_requester = match check_boot_gate(
-            boot_gate,
-            "p256_presign_sign",
-            req.requester_node_id.as_deref(),
-            req.requester_ts,
-            req.requester_sig_hex.as_deref(),
-            &ctx_digest,
-            peer_is_control,
-        ) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
         let key = {
             let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
             guard.get(key_id).cloned()
@@ -1574,10 +1460,17 @@ impl MonarchP256State {
         let Some(key) = key else {
             return (503, json!({ "error": "p256 key is sealed or unknown" }));
         };
+        let (tweak_scalar, effective_pubkey) = match tweak_spec {
+            Some(ts) => match tweak_p256_pubkey_uncompressed(key.group_pubkey(), &ts.scalar) {
+                Ok(pk) => (Some(ts.scalar), pk),
+                Err(e) => return (500, json!({ "error": e.to_string() })),
+            },
+            None => (None, *key.group_pubkey()),
+        };
         if let Err((status, e)) = validate_p256_preimage(
             &message,
             req.purpose.as_deref(),
-            key.group_pubkey(),
+            &effective_pubkey,
             peer_is_control,
         ) {
             return (status, json!({ "error": e }));
@@ -1607,7 +1500,11 @@ impl MonarchP256State {
         let msg_hash: [u8; 32] = Sha256::digest(&message).into();
         let z = P256Scalar::from_be_bytes_mod_n(&msg_hash);
         let r = P256Scalar::from_be_bytes_mod_n(&presig.r_be);
-        let s_share = presig.alpha.mul(z).add(r.mul(presig.beta));
+        let z_eff = match tweak_scalar {
+            Some(t) => z.add(r.mul(t)),
+            None => z,
+        };
+        let s_share = presig.alpha.mul(z_eff).add(r.mul(presig.beta));
         (
             200,
             json!({
@@ -1619,27 +1516,84 @@ impl MonarchP256State {
     }
 }
 
+struct ParsedTweakSpec {
+    scalar: P256Scalar,
+}
+
+fn parse_optional_tweak_spec(
+    tweak_domain: Option<&str>,
+    tweak_epoch: Option<u64>,
+) -> Result<Option<ParsedTweakSpec>, (u16, String)> {
+    match (tweak_domain, tweak_epoch) {
+        (None, None) => Ok(None),
+        (Some(raw_domain), Some(epoch)) => {
+            let domain = normalize_and_validate_tweak_domain(raw_domain).map_err(|_| {
+                (
+                    400,
+                    "invalid tweak_domain (must be a valid RFC 1123 DNS hostname)".to_string(),
+                )
+            })?;
+            let scalar = derive_customer_tls_tweak(&domain, epoch);
+            Ok(Some(ParsedTweakSpec { scalar }))
+        }
+        _ => Err((
+            400,
+            "tweak_domain and tweak_epoch must both be provided or both omitted".to_string(),
+        )),
+    }
+}
+
 pub fn p256_r1_context_digest_hex(key_id: &str) -> String {
     HEXLOWER.encode(&Sha256::digest(key_id.as_bytes()))
 }
 
 pub fn p256_r2_context_digest_hex(key_id: &str, peer_r_point: &[u8; 65], message: &[u8]) -> String {
+    p256_r2_context_digest_hex_with_tweak(key_id, peer_r_point, message, None)
+}
+
+pub fn p256_r2_context_digest_hex_with_tweak(
+    key_id: &str,
+    peer_r_point: &[u8; 65],
+    message: &[u8],
+    tweak: Option<(&str, u64)>,
+) -> String {
     let mut h = Sha256::new();
     h.update(key_id.as_bytes());
     h.update(b"\0");
     h.update(peer_r_point);
     h.update(b"\0");
     h.update(message);
+    if let Some((norm_domain, epoch)) = tweak {
+        h.update(b"\0tweak\0");
+        h.update(norm_domain.as_bytes());
+        h.update(b"\0");
+        h.update(epoch.to_be_bytes());
+    }
     HEXLOWER.encode(&h.finalize())
 }
 
 pub fn p256_r3_context_digest_hex(key_id: &str, session_id: &[u8; 16], message: &[u8]) -> String {
+    p256_r3_context_digest_hex_with_tweak(key_id, session_id, message, None)
+}
+
+pub fn p256_r3_context_digest_hex_with_tweak(
+    key_id: &str,
+    session_id: &[u8; 16],
+    message: &[u8],
+    tweak: Option<(&str, u64)>,
+) -> String {
     let mut h = Sha256::new();
     h.update(key_id.as_bytes());
     h.update(b"\0");
     h.update(session_id);
     h.update(b"\0");
     h.update(message);
+    if let Some((norm_domain, epoch)) = tweak {
+        h.update(b"\0tweak\0");
+        h.update(norm_domain.as_bytes());
+        h.update(b"\0");
+        h.update(epoch.to_be_bytes());
+    }
     HEXLOWER.encode(&h.finalize())
 }
 
@@ -1651,73 +1605,11 @@ pub fn p256_session_context_digest_hex(session_id: &[u8; 16], payload: &[u8]) ->
     HEXLOWER.encode(&h.finalize())
 }
 
-fn check_boot_gate(
-    boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
-    purpose: &str,
-    requester_node_id: Option<&str>,
-    requester_ts: Option<u64>,
-    requester_sig_hex: Option<&str>,
-    context_digest_hex: &str,
-    peer_is_control: bool,
-) -> Result<Option<String>, (u16, JsonValue)> {
-    let Some(bg) = boot_gate else {
-        return Ok(requester_node_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string));
-    };
-    bg.verify_threshold_tls_requester(
-        purpose,
-        requester_node_id,
-        requester_ts,
-        requester_sig_hex,
-        context_digest_hex,
-        peer_is_control,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_session_owner_boot_gate(
-    boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
-    purpose: &str,
-    bound_node_id: Option<&str>,
-    requester_node_id: Option<&str>,
-    requester_ts: Option<u64>,
-    requester_sig_hex: Option<&str>,
-    context_digest_hex: &str,
-    peer_is_control: bool,
-) -> Option<(u16, JsonValue)> {
-    let bg = boot_gate?;
-    if peer_is_control {
-        return None;
-    }
-    if let Some(bound_node) = bound_node_id
-        && let Err(resp) = bg.check_node_active_and_not_quarantined(bound_node)
-    {
-        return Some(resp);
-    }
-    if bg.enforces_registered_nodes() {
-        let verified = match bg.verify_threshold_tls_requester(
-            purpose,
-            requester_node_id,
-            requester_ts,
-            requester_sig_hex,
-            context_digest_hex,
-            peer_is_control,
-        ) {
-            Ok(v) => v,
-            Err(resp) => return Some(resp),
-        };
-        if let Some(bound_node) = bound_node_id
-            && verified.as_deref() != Some(bound_node)
-        {
-            return Some((
-                403,
-                json!({ "error": "p256 session requester_node_id does not match session owner" }),
-            ));
-        }
-    }
-    None
+fn normalize_requester_node_id(requester_node_id: Option<&str>) -> Option<String> {
+    requester_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Parses a single canonical ASN.1 DER TLV element.
@@ -1919,7 +1811,7 @@ mod tests {
 
         // Reject arbitrary non-TLS13 message
         let mut r1_bad = serde_json::to_vec(&json!({"key_id": "tls_p256"})).unwrap();
-        let (s, r1_j) = nodes[1].handle_sign_r1(&mut r1_bad, None, false);
+        let (s, r1_j) = nodes[1].handle_sign_r1(&mut r1_bad, false);
         assert_eq!(s, 200);
         let mut r2_bad = serde_json::to_vec(&json!({
             "key_id": "tls_p256",
@@ -1929,7 +1821,7 @@ mod tests {
             "message_b64": BASE64.encode(b"arbitrary-not-tls13"),
         }))
         .unwrap();
-        let (s, _) = nodes[0].handle_sign_r2(&mut r2_bad, None, false);
+        let (s, _) = nodes[0].handle_sign_r2(&mut r2_bad, false);
         assert_eq!(s, 400);
 
         // Non-control caller MUST be rejected when requesting CSR signing
@@ -1942,13 +1834,13 @@ mod tests {
             "purpose": "csr",
         }))
         .unwrap();
-        let (s, _) = nodes[0].handle_sign_r2(&mut r2_csr, None, false);
+        let (s, _) = nodes[0].handle_sign_r2(&mut r2_csr, false);
         assert_eq!(s, 403);
 
         // Succeed across every 2-of-3 quorum pair: (0,1), (0,2), (1,2)
         for &(a, b) in &[(0usize, 1usize), (0, 2), (1, 2)] {
             let mut b1 = serde_json::to_vec(&json!({"key_id": "tls_p256"})).unwrap();
-            let (s, r1) = nodes[b].handle_sign_r1(&mut b1, None, false);
+            let (s, r1) = nodes[b].handle_sign_r1(&mut b1, false);
             assert_eq!(s, 200);
 
             let mut b2 = serde_json::to_vec(&json!({
@@ -1959,7 +1851,7 @@ mod tests {
                 "message_b64": BASE64.encode(&preimage),
             }))
             .unwrap();
-            let (s, r2) = nodes[a].handle_sign_r2(&mut b2, None, false);
+            let (s, r2) = nodes[a].handle_sign_r2(&mut b2, false);
             assert_eq!(s, 200);
 
             let mut b3 = serde_json::to_vec(&json!({
@@ -1971,7 +1863,7 @@ mod tests {
                 "message_b64": BASE64.encode(&preimage),
             }))
             .unwrap();
-            let (s, r3) = nodes[b].handle_sign_r3(&mut b3, None, false);
+            let (s, r3) = nodes[b].handle_sign_r3(&mut b3, false);
             assert_eq!(s, 200);
 
             let mut b4 = serde_json::to_vec(&json!({
@@ -1979,7 +1871,7 @@ mod tests {
                 "iknp_matrix_b64": r3["iknp_matrix_b64"],
             }))
             .unwrap();
-            let (s, r4) = nodes[a].handle_sign_r4(&mut b4, None, false);
+            let (s, r4) = nodes[a].handle_sign_r4(&mut b4, false);
             assert_eq!(s, 200);
 
             let mut b5 = serde_json::to_vec(&json!({
@@ -1987,7 +1879,7 @@ mod tests {
                 "mta_cts_b64": r4["mta_cts_b64"],
             }))
             .unwrap();
-            let (s, r5) = nodes[b].handle_sign_r5(&mut b5, None, false);
+            let (s, r5) = nodes[b].handle_sign_r5(&mut b5, false);
             assert_eq!(s, 200);
 
             assert_eq!(r4["r_hex"], r5["r_hex"]);
@@ -2029,7 +1921,7 @@ mod tests {
 
         // Offline phase: r1 -> presign/r2 -> presign/r3 -> presign/r4 -> presign/r5 (NO message!)
         let mut b1 = serde_json::to_vec(&json!({ "key_id": "tls_p256_presig" })).unwrap();
-        let (s1, r1) = n2.handle_sign_r1(&mut b1, None, true);
+        let (s1, r1) = n2.handle_sign_r1(&mut b1, true);
         assert_eq!(s1, 200);
         let mut b2 = serde_json::to_vec(&json!({
             "key_id": "tls_p256_presig",
@@ -2038,7 +1930,7 @@ mod tests {
             "base_ot_sender_b64": r1["base_ot_sender_b64"],
         }))
         .unwrap();
-        let (s2, r2) = n1.handle_presign_r2(&mut b2, None, true);
+        let (s2, r2) = n1.handle_presign_r2(&mut b2, true);
         assert_eq!(s2, 200);
         let mut b3 = serde_json::to_vec(&json!({
             "session_id": r1["session_id"],
@@ -2048,21 +1940,21 @@ mod tests {
             "base_ot_reply_b64": r2["base_ot_reply_b64"],
         }))
         .unwrap();
-        let (s3, r3) = n2.handle_presign_r3(&mut b3, None, true);
+        let (s3, r3) = n2.handle_presign_r3(&mut b3, true);
         assert_eq!(s3, 200);
         let mut b4 = serde_json::to_vec(&json!({
             "session_id": r2["session_id"],
             "iknp_matrix_b64": r3["iknp_matrix_b64"],
         }))
         .unwrap();
-        let (s4, r4) = n1.handle_presign_r4(&mut b4, None, true);
+        let (s4, r4) = n1.handle_presign_r4(&mut b4, true);
         assert_eq!(s4, 200);
         let mut b5 = serde_json::to_vec(&json!({
             "session_id": r3["session_id"],
             "mta_cts_b64": r4["mta_cts_b64"],
         }))
         .unwrap();
-        let (s5, r5) = n2.handle_presign_r5(&mut b5, None, true);
+        let (s5, r5) = n2.handle_presign_r5(&mut b5, true);
         assert_eq!(s5, 200);
         assert_eq!(r4["r_hex"], r5["r_hex"]);
 
@@ -2079,7 +1971,7 @@ mod tests {
             "purpose": "tls13_cert_verify",
         }))
         .unwrap();
-        let (ssa, rsa) = n1.handle_presign_sign(&mut sa_body, None, true);
+        let (ssa, rsa) = n1.handle_presign_sign(&mut sa_body, true);
         assert_eq!(ssa, 200);
 
         let mut sb_body = serde_json::to_vec(&json!({
@@ -2089,7 +1981,7 @@ mod tests {
             "purpose": "tls13_cert_verify",
         }))
         .unwrap();
-        let (ssb, rsb) = n2.handle_presign_sign(&mut sb_body, None, true);
+        let (ssb, rsb) = n2.handle_presign_sign(&mut sb_body, true);
         assert_eq!(ssb, 200);
 
         let r_be: [u8; 32] = HEXLOWER_PERMISSIVE
@@ -2125,7 +2017,7 @@ mod tests {
             "purpose": "tls13_cert_verify",
         }))
         .unwrap();
-        let (s_rep, _) = n1.handle_presign_sign(&mut replay, None, true);
+        let (s_rep, _) = n1.handle_presign_sign(&mut replay, true);
         assert_eq!(s_rep, 400);
     }
 
@@ -2203,230 +2095,283 @@ mod tests {
     }
 
     #[test]
-    fn p256_threshold_tls_enforces_signed_boot_gate_requester_and_r4_r5_quarantine() {
-        use elektrine_core::{
-            FrostDkgTransportKeypair, frost_aggregate, frost_commit, frost_keygen_dealer,
-            frost_sign_share,
-        };
-        use std::collections::BTreeMap;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let sign_1of1 = |share: &elektrine_core::FrostKeyShare, msg: &[u8]| -> String {
-            let (nonce, com) = frost_commit(share).unwrap();
-            let coms = vec![com];
-            let sh = frost_sign_share(share, nonce, &coms, msg).unwrap();
-            let mut vs = BTreeMap::new();
-            vs.insert(1, share.verifying_share_bytes());
-            let sig =
-                frost_aggregate(&share.group_public_key_bytes(), &vs, &coms, msg, &[sh]).unwrap();
-            HEXLOWER.encode(&sig)
-        };
-
-        let op = frost_keygen_dealer(1, 1).unwrap();
-        let gate = crate::boot_gate::MonarchBootGateState::new(Some(op.group_public_key), None)
-            .with_require_sev_report(false);
-        let chip = HEXLOWER.encode(&[0x11u8; 64]);
-        let meas = HEXLOWER.encode(&[0xAAu8; 48]);
-        let node_key = "per-node-secret-p256-nl-edge-01";
-        let mut reg = serde_json::to_vec(&json!({
-            "node_id": "nl-edge-01",
-            "unseal_half_hex": HEXLOWER.encode(&[0x33u8; 32]),
-            "pinned_chip_id_hex": chip,
-            "node_api_key": node_key,
-        }))
-        .unwrap();
-        assert_eq!(gate.handle_register(&mut reg, true).0, 200);
-
-        let boot_kp = frost_keygen_dealer(1, 1).unwrap();
-        let boot_share = &boot_kp.key_shares[0];
-        let boot_pk_hex = HEXLOWER.encode(&boot_kp.group_public_key);
-        let enclave_x = FrostDkgTransportKeypair::generate().unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let nonce_hex = HEXLOWER.encode(&[0x55u8; 16]);
-        let expires_at = now + 300;
-        let t_msg = crate::boot_gate::MonarchBootGateState::canonical_boot_ticket_payload(
-            "nl-edge-01",
-            &meas,
-            &chip,
-            &nonce_hex,
-            expires_at,
-        );
-        let t_sig = sign_1of1(&op.key_shares[0], t_msg.as_bytes());
-        let mut unseal = serde_json::to_vec(&json!({
-            "node_id": "nl-edge-01",
-            "measurement_hex": meas,
-            "chip_id_hex": chip,
-            "boot_pubkey_hex": boot_pk_hex,
-            "x25519_pubkey_hex": HEXLOWER.encode(&enclave_x.public_key_bytes()),
-            "node_api_key": node_key,
-            "ticket": {
-                "nonce_hex": nonce_hex,
-                "expires_at": expires_at,
-                "signature_hex": t_sig,
-            }
-        }))
-        .unwrap();
-        assert_eq!(gate.handle_unseal(&mut unseal).0, 200);
-
+    fn p256_tweaked_customer_csr_and_presign_tls13() {
         let ceremony = generate_p256_ceremony("tls_p256", 2, 3).unwrap();
+        let group_pk: [u8; 65] = HEXLOWER_PERMISSIVE
+            .decode(ceremony.group_pubkey_hex.as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+
         let node_a = MonarchP256State::default();
         let node_b = MonarchP256State::default();
-        let mut u0 =
-            serde_json::to_vec(&json!({"token": ceremony.node_tokens[0].1.as_str()})).unwrap();
-        let mut u1 =
-            serde_json::to_vec(&json!({"token": ceremony.node_tokens[1].1.as_str()})).unwrap();
-        assert_eq!(node_a.handle_unseal(&mut u0, true).0, 200);
-        assert_eq!(node_b.handle_unseal(&mut u1, true).0, 200);
+        node_a.unseal_token(&ceremony.node_tokens[0].1).unwrap();
+        node_b.unseal_token(&ceremony.node_tokens[1].1).unwrap();
 
-        // 1. Unsigned plain requester_node_id MUST be denied (403).
-        let mut unsigned_r1 = serde_json::to_vec(&json!({
+        // 1. Tweaked pubkey helper endpoint + invalid domain rejection
+        let mut bad_pk_req = serde_json::to_vec(&json!({
             "key_id": "tls_p256",
-            "requester_node_id": "nl-edge-01",
+            "tweak_domain": "*.shop.example.com",
+            "tweak_epoch": 1,
         }))
         .unwrap();
+        assert_eq!(node_a.handle_tweaked_pubkey(&mut bad_pk_req).0, 400);
+
+        let mut pk_req = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "tweak_domain": "Shop.Example.COM.",
+            "tweak_epoch": 1,
+        }))
+        .unwrap();
+        let (st_pk, pk_json) = node_a.handle_tweaked_pubkey(&mut pk_req);
+        assert_eq!(st_pk, 200);
+        assert_eq!(pk_json["tweak_domain"], "shop.example.com");
+        let shop_tweak = derive_customer_tls_tweak("shop.example.com", 1);
+        let shop_pk = tweak_p256_pubkey_uncompressed(&group_pk, &shop_tweak).unwrap();
         assert_eq!(
-            node_b
-                .handle_sign_r1(&mut unsigned_r1, Some(&gate), false)
-                .0,
-            403
+            pk_json["tweaked_pubkey_hex"].as_str().unwrap(),
+            HEXLOWER.encode(&shop_pk)
         );
-
-        // 2. Unregistered node MUST be denied (403).
-        let ctx_r1 = p256_r1_context_digest_hex("tls_p256");
-        let bad_payload = crate::boot_gate::MonarchBootGateState::canonical_requester_auth_payload(
-            "p256_r1",
-            "ghost-node",
-            now,
-            &ctx_r1,
-        );
-        let mut unreg_r1 = serde_json::to_vec(&json!({
-            "key_id": "tls_p256",
-            "requester_node_id": "ghost-node",
-            "requester_ts": now,
-            "requester_sig_hex": sign_1of1(boot_share, bad_payload.as_bytes()),
-        }))
-        .unwrap();
+        let shop_spki = build_p256_spki_der(&shop_pk);
         assert_eq!(
-            node_b.handle_sign_r1(&mut unreg_r1, Some(&gate), false).0,
-            403
+            pk_json["spki_sha256_hex"].as_str().unwrap(),
+            HEXLOWER.encode(&Sha256::digest(&shop_spki))
         );
 
-        // 3. Stale heartbeat MUST be denied (403).
-        gate.set_node_last_heartbeat_for_test("nl-edge-01", Some(now.saturating_sub(600)));
-        let r1_payload = crate::boot_gate::MonarchBootGateState::canonical_requester_auth_payload(
-            "p256_r1",
-            "nl-edge-01",
-            now,
-            &ctx_r1,
-        );
-        let r1_sig = sign_1of1(boot_share, r1_payload.as_bytes());
-        let mut stale_r1 = serde_json::to_vec(&json!({
-            "key_id": "tls_p256",
-            "requester_node_id": "nl-edge-01",
-            "requester_ts": now,
-            "requester_sig_hex": r1_sig,
-        }))
-        .unwrap();
-        assert_eq!(
-            node_b.handle_sign_r1(&mut stale_r1, Some(&gate), false).0,
-            403
+        // 2. Tweaked PKCS#10 CSR signing (purpose = "csr", control peer only)
+        let der_wrap = |tag: u8, body: &[u8]| -> Vec<u8> {
+            let mut out = vec![tag];
+            if body.len() < 0x80 {
+                out.push(body.len() as u8);
+            } else {
+                out.push(0x81);
+                out.push(body.len() as u8);
+            }
+            out.extend_from_slice(body);
+            out
+        };
+        let shop_cri = der_wrap(
+            0x30,
+            &[
+                vec![0x02, 0x01, 0x00],
+                vec![0x30, 0x00],
+                shop_spki.clone(),
+                vec![0xA0, 0x00],
+            ]
+            .concat(),
         );
 
-        // Restore fresh heartbeat and run r1 -> r2 -> r3, then quarantine mid-session before r4.
-        gate.set_node_last_heartbeat_for_test("nl-edge-01", Some(now));
-        let mut b1 = serde_json::to_vec(&json!({
-            "key_id": "tls_p256",
-            "requester_node_id": "nl-edge-01",
-            "requester_ts": now,
-            "requester_sig_hex": r1_sig,
-        }))
-        .unwrap();
-        let (s1, r1) = node_b.handle_sign_r1(&mut b1, Some(&gate), false);
+        let mut b1 = serde_json::to_vec(&json!({ "key_id": "tls_p256" })).unwrap();
+        let (s1, r1) = node_b.handle_sign_r1(&mut b1, true);
         assert_eq!(s1, 200);
 
-        let th: [u8; 32] = Sha256::digest(b"transcript-boot-gate-r4-test").into();
-        let preimage = build_tls13_server_cert_verify_preimage(&th).unwrap();
-        let peer_r_b: [u8; 65] = decode_b64_fixed(r1["r_point_b64"].as_str().unwrap()).unwrap();
-        let ctx_r2 = p256_r2_context_digest_hex("tls_p256", &peer_r_b, &preimage);
-        let r2_payload = crate::boot_gate::MonarchBootGateState::canonical_requester_auth_payload(
-            "p256_r2",
-            "nl-edge-01",
-            now,
-            &ctx_r2,
-        );
+        // Untweaked CSR call must reject tweaked SPKI
+        let mut bad_untweaked = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "peer_node_id": r1["node_id"],
+            "peer_r_point_b64": r1["r_point_b64"],
+            "base_ot_sender_b64": r1["base_ot_sender_b64"],
+            "message_b64": BASE64.encode(&shop_cri),
+            "purpose": "csr",
+        }))
+        .unwrap();
+        assert_eq!(node_a.handle_sign_r2(&mut bad_untweaked, true).0, 400);
+
+        // Partial tweak (domain without epoch) must return 400
+        let mut partial_tweak = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "peer_node_id": r1["node_id"],
+            "peer_r_point_b64": r1["r_point_b64"],
+            "base_ot_sender_b64": r1["base_ot_sender_b64"],
+            "message_b64": BASE64.encode(&shop_cri),
+            "purpose": "csr",
+            "tweak_domain": "shop.example.com",
+        }))
+        .unwrap();
+        assert_eq!(node_a.handle_sign_r2(&mut partial_tweak, true).0, 400);
+
+        // Valid tweaked CSR signing succeeds across r2 -> r3 -> r4 -> r5
         let mut b2 = serde_json::to_vec(&json!({
             "key_id": "tls_p256",
             "peer_node_id": r1["node_id"],
             "peer_r_point_b64": r1["r_point_b64"],
             "base_ot_sender_b64": r1["base_ot_sender_b64"],
-            "message_b64": BASE64.encode(&preimage),
-            "requester_node_id": "nl-edge-01",
-            "requester_ts": now,
-            "requester_sig_hex": sign_1of1(boot_share, r2_payload.as_bytes()),
+            "message_b64": BASE64.encode(&shop_cri),
+            "purpose": "csr",
+            "tweak_domain": "shop.example.com",
+            "tweak_epoch": 1,
         }))
         .unwrap();
-        let (s2, r2) = node_a.handle_sign_r2(&mut b2, Some(&gate), false);
+        let (s2, r2) = node_a.handle_sign_r2(&mut b2, true);
         assert_eq!(s2, 200);
 
-        let sess_r1 = decode_hex_16(r1["session_id"].as_str().unwrap()).unwrap();
-        let ctx_r3 = p256_r3_context_digest_hex("tls_p256", &sess_r1, &preimage);
-        let r3_payload = crate::boot_gate::MonarchBootGateState::canonical_requester_auth_payload(
-            "p256_r3",
-            "nl-edge-01",
-            now,
-            &ctx_r3,
-        );
         let mut b3 = serde_json::to_vec(&json!({
             "session_id": r1["session_id"],
             "key_id": "tls_p256",
             "peer_node_id": r2["node_id"],
             "peer_r_point_b64": r2["r_point_b64"],
             "base_ot_reply_b64": r2["base_ot_reply_b64"],
-            "message_b64": BASE64.encode(&preimage),
-            "requester_node_id": "nl-edge-01",
-            "requester_ts": now,
-            "requester_sig_hex": sign_1of1(boot_share, r3_payload.as_bytes()),
+            "message_b64": BASE64.encode(&shop_cri),
+            "purpose": "csr",
+            "tweak_domain": "shop.example.com",
+            "tweak_epoch": 1,
         }))
         .unwrap();
-        let (s3, r3) = node_b.handle_sign_r3(&mut b3, Some(&gate), false);
+        let (s3, r3) = node_b.handle_sign_r3(&mut b3, true);
         assert_eq!(s3, 200);
 
-        // Trigger quarantine mid-session (unexpected reboot without ticket from authenticated node).
-        let mut bare_boot = serde_json::to_vec(&json!({
-            "node_id": "nl-edge-01",
-            "measurement_hex": meas,
-            "chip_id_hex": chip,
-            "boot_pubkey_hex": HEXLOWER.encode(&[0x99u8; 32]),
-            "x25519_pubkey_hex": HEXLOWER.encode(&enclave_x.public_key_bytes()),
-            "node_api_key": node_key,
-        }))
-        .unwrap();
-        assert_eq!(gate.handle_unseal(&mut bare_boot).0, 403);
-        assert!(gate.is_node_quarantined("nl-edge-01"));
-
-        // r4 MUST immediately fail closed (403) on quarantined session owner.
-        let sess_r2 = decode_hex_16(r2["session_id"].as_str().unwrap()).unwrap();
-        let mat_raw = BASE64
-            .decode(r3["iknp_matrix_b64"].as_str().unwrap().as_bytes())
-            .unwrap();
-        let ctx_r4 = p256_session_context_digest_hex(&sess_r2, &mat_raw);
-        let r4_payload = crate::boot_gate::MonarchBootGateState::canonical_requester_auth_payload(
-            "p256_r4",
-            "nl-edge-01",
-            now,
-            &ctx_r4,
-        );
         let mut b4 = serde_json::to_vec(&json!({
             "session_id": r2["session_id"],
             "iknp_matrix_b64": r3["iknp_matrix_b64"],
-            "requester_node_id": "nl-edge-01",
-            "requester_ts": now,
-            "requester_sig_hex": sign_1of1(boot_share, r4_payload.as_bytes()),
         }))
         .unwrap();
-        assert_eq!(node_a.handle_sign_r4(&mut b4, Some(&gate), false).0, 403);
+        let (s4, r4) = node_a.handle_sign_r4(&mut b4, true);
+        assert_eq!(s4, 200);
+
+        let mut b5 = serde_json::to_vec(&json!({
+            "session_id": r3["session_id"],
+            "mta_cts_b64": r4["mta_cts_b64"],
+        }))
+        .unwrap();
+        let (s5, r5) = node_b.handle_sign_r5(&mut b5, true);
+        assert_eq!(s5, 200);
+
+        let r_be: [u8; 32] = HEXLOWER_PERMISSIVE
+            .decode(r4["r_hex"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let s1_be: [u8; 32] = HEXLOWER_PERMISSIVE
+            .decode(r4["s_share_hex"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let s2_be: [u8; 32] = HEXLOWER_PERMISSIVE
+            .decode(r5["s_share_hex"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let cri_hash: [u8; 32] = Sha256::digest(&shop_cri).into();
+        let csr_sig = finalize_p256_threshold_signature(
+            &shop_pk,
+            &cri_hash,
+            &r_be,
+            P256Scalar::from_be_bytes_mod_n(&s1_be),
+            P256Scalar::from_be_bytes_mod_n(&s2_be),
+        )
+        .unwrap();
+        assert_eq!(csr_sig[0], 0x30);
+        // Must NOT verify under untweaked group key
+        assert!(
+            finalize_p256_threshold_signature(
+                &group_pk,
+                &cri_hash,
+                &r_be,
+                P256Scalar::from_be_bytes_mod_n(&s1_be),
+                P256Scalar::from_be_bytes_mod_n(&s2_be),
+            )
+            .is_err()
+        );
+
+        // 3. Domain-agnostic warm presignature reused for blog.example.org epoch 3 TLS 1.3!
+        let mut p1 = serde_json::to_vec(&json!({ "key_id": "tls_p256" })).unwrap();
+        let (sp1, pr1) = node_b.handle_sign_r1(&mut p1, true);
+        assert_eq!(sp1, 200);
+        let mut p2 = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "peer_node_id": pr1["node_id"],
+            "peer_r_point_b64": pr1["r_point_b64"],
+            "base_ot_sender_b64": pr1["base_ot_sender_b64"],
+        }))
+        .unwrap();
+        let (sp2, pr2) = node_a.handle_presign_r2(&mut p2, true);
+        assert_eq!(sp2, 200);
+        let mut p3 = serde_json::to_vec(&json!({
+            "session_id": pr1["session_id"],
+            "key_id": "tls_p256",
+            "peer_node_id": pr2["node_id"],
+            "peer_r_point_b64": pr2["r_point_b64"],
+            "base_ot_reply_b64": pr2["base_ot_reply_b64"],
+        }))
+        .unwrap();
+        let (sp3, pr3) = node_b.handle_presign_r3(&mut p3, true);
+        assert_eq!(sp3, 200);
+        let mut p4 = serde_json::to_vec(&json!({
+            "session_id": pr2["session_id"],
+            "iknp_matrix_b64": pr3["iknp_matrix_b64"],
+        }))
+        .unwrap();
+        let (sp4, pr4) = node_a.handle_presign_r4(&mut p4, true);
+        assert_eq!(sp4, 200);
+        let mut p5 = serde_json::to_vec(&json!({
+            "session_id": pr3["session_id"],
+            "mta_cts_b64": pr4["mta_cts_b64"],
+        }))
+        .unwrap();
+        let (sp5, pr5) = node_b.handle_presign_r5(&mut p5, true);
+        assert_eq!(sp5, 200);
+
+        let th: [u8; 32] = Sha256::digest(b"blog-tls13-transcript").into();
+        let tls_preimage = build_tls13_server_cert_verify_preimage(&th).unwrap();
+        let tls_hash: [u8; 32] = Sha256::digest(&tls_preimage).into();
+        let mut psa_body = serde_json::to_vec(&json!({
+            "presig_id": pr4["presig_id"],
+            "key_id": "tls_p256",
+            "message_b64": BASE64.encode(&tls_preimage),
+            "purpose": "tls13_cert_verify",
+            "tweak_domain": "blog.example.org",
+            "tweak_epoch": 3,
+        }))
+        .unwrap();
+        let (ssa, rsa) = node_a.handle_presign_sign(&mut psa_body, true);
+        assert_eq!(ssa, 200);
+        let mut psb_body = serde_json::to_vec(&json!({
+            "presig_id": pr5["presig_id"],
+            "key_id": "tls_p256",
+            "message_b64": BASE64.encode(&tls_preimage),
+            "purpose": "tls13_cert_verify",
+            "tweak_domain": "blog.example.org",
+            "tweak_epoch": 3,
+        }))
+        .unwrap();
+        let (ssb, rsb) = node_b.handle_presign_sign(&mut psb_body, true);
+        assert_eq!(ssb, 200);
+
+        let blog_tweak = derive_customer_tls_tweak("blog.example.org", 3);
+        let blog_pk = tweak_p256_pubkey_uncompressed(&group_pk, &blog_tweak).unwrap();
+        let pr_be: [u8; 32] = HEXLOWER_PERMISSIVE
+            .decode(pr4["r_hex"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let ps1_be: [u8; 32] = HEXLOWER_PERMISSIVE
+            .decode(rsa["s_share_hex"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let ps2_be: [u8; 32] = HEXLOWER_PERMISSIVE
+            .decode(rsb["s_share_hex"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let tls_sig = finalize_p256_threshold_signature(
+            &blog_pk,
+            &tls_hash,
+            &pr_be,
+            P256Scalar::from_be_bytes_mod_n(&ps1_be),
+            P256Scalar::from_be_bytes_mod_n(&ps2_be),
+        )
+        .unwrap();
+        assert_eq!(tls_sig[0], 0x30);
+        assert!(
+            finalize_p256_threshold_signature(
+                &shop_pk,
+                &tls_hash,
+                &pr_be,
+                P256Scalar::from_be_bytes_mod_n(&ps1_be),
+                P256Scalar::from_be_bytes_mod_n(&ps2_be),
+            )
+            .is_err()
+        );
     }
 }

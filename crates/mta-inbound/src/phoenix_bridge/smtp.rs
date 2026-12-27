@@ -623,6 +623,16 @@ async fn run_split_mx_smtp_session(
                 ..
             }) = maybe_seal
             else {
+                // Hardcoded fail-closed guard: never open plaintext fallback for
+                // Monarch domains, preflight-flagged private/Monarch accounts, or
+                // KT-pinned recipients when Hybrid PQ V4 edge_seal is missing.
+                if maybe_seal.is_none() && cfg.must_refuse_plaintext(&rcpt, ver) {
+                    let _ = tls
+                        .write_server_app(b"451 4.3.0 Edge encryption required for recipient\r\n")
+                        .await;
+                    tls.close().await;
+                    return Ok(());
+                }
                 // Non-encrypted or legacy non-PQ-V4 recipient: ask mx-2 to verify
                 // independently that RCPT TO has no Hybrid PQ V4 key and release
                 // its client_app_key share so we can ingest DATA directly on this
@@ -706,7 +716,9 @@ async fn run_split_mx_smtp_session(
                 )
                 .await
                 {
-                    let next_cmd = String::from_utf8_lossy(&quit_line).trim().to_ascii_uppercase();
+                    let next_cmd = String::from_utf8_lossy(&quit_line)
+                        .trim()
+                        .to_ascii_uppercase();
                     if next_cmd == "QUIT" {
                         let _ = w.write_all(b"221 2.0.0 Bye\r\n").await;
                     } else {
@@ -2380,7 +2392,7 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
             );
             payload.insert("attachments".into(), JsonValue::Object(sealed.attachments));
         } else {
-            if cfg.require_edge_seal {
+            if cfg.must_refuse_plaintext(rcpt, cached_verification) {
                 drop(parsed);
                 if let Ok(mut rb) = Arc::try_unwrap(raw_b64) {
                     zeroize_with_fence(&mut *rb);
@@ -2666,17 +2678,11 @@ mod unit_tests {
             parse_mail_from_size_param("<alice@example.com> SIZE=262144 BODY=8BITMIME"),
             Some(262_144)
         );
-        assert_eq!(
-            parse_mail_from_size_param("<> size=131073"),
-            Some(131_073)
-        );
+        assert_eq!(parse_mail_from_size_param("<> size=131073"), Some(131_073));
         assert_eq!(
             parse_mail_from_size_param("<size=999999@example.com> BODY=8BITMIME"),
             None
         );
-        assert_eq!(
-            parse_mail_from_size_param("<bob@example.com>"),
-            None
-        );
+        assert_eq!(parse_mail_from_size_param("<bob@example.com>"), None);
     }
 }

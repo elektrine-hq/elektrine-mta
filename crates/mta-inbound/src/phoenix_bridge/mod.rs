@@ -61,6 +61,27 @@ pub const DEFAULT_KT_MAX_STH_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
 pub const DEFAULT_KT_MAX_FUTURE_SKEW_MS: u64 = 5 * 60 * 1_000;
 const MAX_KT_RECIPIENT_PINS: usize = 16_384;
 
+/// Hardcoded Monarch email domains that MUST NEVER fall back to plaintext webhook
+/// delivery under any circumstance, even if `core-us-01` is compromised and omits
+/// `edge_seal` from `/api/mta/verify-recipient`.
+pub const DEFAULT_MONARCH_EMAIL_DOMAINS: &[&str] = &["monarch.elektrine.com", "murderkube.com"];
+
+pub fn parse_monarch_email_domains_env(raw: Option<&str>) -> HashSet<String> {
+    let mut domains: HashSet<String> = DEFAULT_MONARCH_EMAIL_DOMAINS
+        .iter()
+        .map(|d| d.to_string())
+        .collect();
+    if let Some(val) = raw {
+        for entry in val.split(',') {
+            let clean = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !clean.is_empty() {
+                domains.insert(clean);
+            }
+        }
+    }
+    domains
+}
+
 #[derive(Debug, Default)]
 pub struct KtMonotonicState {
     pub max_tree_size: u64,
@@ -73,6 +94,12 @@ pub struct KtMonotonicState {
 impl KtMonotonicState {
     pub(crate) fn is_recipient_pinned(&self, kt_target_addr: &str) -> bool {
         self.recipient_pins.contains_key(kt_target_addr)
+    }
+
+    pub(crate) fn is_recipient_pq_pinned(&self, kt_target_addr: &str) -> bool {
+        self.recipient_pins
+            .get(kt_target_addr)
+            .is_some_and(|&(_, is_pq)| is_pq)
     }
 
     pub(crate) fn check_and_record(
@@ -179,6 +206,7 @@ pub struct PhoenixBridgeConfig {
     pub kt_monotonic_state: Arc<StdMutex<KtMonotonicState>>,
     pub burner_master_key: Option<Arc<Zeroizing<[u8; 64]>>>,
     pub require_edge_seal: bool,
+    pub monarch_email_domains: HashSet<String>,
     pub flood_guard: Arc<SmtpFloodGuard>,
     pub attestation_identity: Option<Arc<crate::attestation::AttestationIdentity>>,
     pub split_mx_config: Option<crate::split_mx::SplitMxConfig>,
@@ -273,6 +301,12 @@ impl PhoenixBridgeConfig {
             _ => false,
         };
 
+        let monarch_email_domains = parse_monarch_email_domains_env(
+            std::env::var("ELEKTRINE_MONARCH_EMAIL_DOMAINS")
+                .ok()
+                .as_deref(),
+        );
+
         let kt_witness_pubkeys = parse_kt_witness_pubkeys_env(
             std::env::var("ELEKTRINE_KT_WITNESS_PUBKEYS")
                 .ok()
@@ -333,6 +367,7 @@ impl PhoenixBridgeConfig {
             kt_monotonic_state: Arc::new(StdMutex::new(KtMonotonicState::default())),
             burner_master_key,
             require_edge_seal,
+            monarch_email_domains,
             flood_guard: Arc::new(SmtpFloodGuard::from_env()),
             attestation_identity: None,
             split_mx_config: None,
@@ -371,6 +406,94 @@ impl PhoenixBridgeConfig {
     pub fn with_require_edge_seal(mut self, require: bool) -> Self {
         self.require_edge_seal = require;
         self
+    }
+
+    pub fn with_monarch_email_domains<I, S>(mut self, domains: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut set: HashSet<String> = DEFAULT_MONARCH_EMAIL_DOMAINS
+            .iter()
+            .map(|d| d.to_string())
+            .collect();
+        for d in domains {
+            let clean = d.as_ref().trim().trim_end_matches('.').to_ascii_lowercase();
+            if !clean.is_empty() {
+                set.insert(clean);
+            }
+        }
+        self.monarch_email_domains = set;
+        self
+    }
+
+    /// Returns `true` when `email`'s domain matches a hardcoded or UKI-configured
+    /// Monarch email domain (`ELEKTRINE_MONARCH_EMAIL_DOMAINS`).
+    pub fn is_monarch_email_domain(&self, email: &str) -> bool {
+        let Some((_, raw_dom)) = email.trim().rsplit_once('@') else {
+            return false;
+        };
+        let dom = raw_dom.trim().trim_end_matches('.').to_ascii_lowercase();
+        if dom.is_empty() {
+            return false;
+        }
+        self.monarch_email_domains.iter().any(|entry| {
+            dom == *entry
+                || (dom.len() > entry.len()
+                    && dom.ends_with(entry.as_str())
+                    && dom.as_bytes()[dom.len() - entry.len() - 1] == b'.')
+        })
+    }
+
+    /// Returns `true` when `kt_monotonic_state` holds a verified KT key pin
+    /// (hybrid PQ or RSA) for `email` (including canonicalized `+tag` / burner
+    /// target addresses). Fails closed (`true`) if the state lock is poisoned.
+    pub fn is_recipient_kt_pinned(&self, email: &str) -> bool {
+        let normalized = email.trim().to_ascii_lowercase();
+        let kt_target =
+            compute_kt_target_addr(email, self.burner_master_key.as_deref().map(|k| &**k));
+        match self.kt_monotonic_state.lock() {
+            Ok(st) => st.is_recipient_pinned(&kt_target) || st.is_recipient_pinned(&normalized),
+            Err(_) => true,
+        }
+    }
+
+    /// Returns `true` when `kt_monotonic_state` holds a verified Hybrid PQ-KEM
+    /// (`kind == 3`) KT pin for `email`. Fails closed (`true`) if the lock is poisoned.
+    pub fn is_recipient_pq_pinned(&self, email: &str) -> bool {
+        let normalized = email.trim().to_ascii_lowercase();
+        let kt_target =
+            compute_kt_target_addr(email, self.burner_master_key.as_deref().map(|k| &**k));
+        match self.kt_monotonic_state.lock() {
+            Ok(st) => {
+                st.is_recipient_pq_pinned(&kt_target) || st.is_recipient_pq_pinned(&normalized)
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// Hardcoded fail-closed guard: returns `true` when forwarding unsealed plaintext
+    /// for `email` MUST be refused with SMTP `451` (never falling back to plaintext).
+    pub fn must_refuse_plaintext(
+        &self,
+        email: &str,
+        verification: Option<&RecipientVerification>,
+    ) -> bool {
+        if self.require_edge_seal {
+            return true;
+        }
+        if self.is_monarch_email_domain(email) {
+            return true;
+        }
+        if let Some(ver) = verification
+            && ver.requires_edge_seal_from_preflight()
+        {
+            return true;
+        }
+        if self.is_recipient_kt_pinned(email) {
+            return true;
+        }
+        false
     }
 
     pub fn with_franking_key(mut self, mut key: [u8; 32]) -> Self {
@@ -438,8 +561,8 @@ mod mime;
 mod sealing;
 mod smtp;
 
-pub(crate) use http_client::*;
 pub use http_client::post_bearer_json;
+pub(crate) use http_client::*;
 pub(crate) use mime::*;
 pub use mime::{
     ExtractedMimeAttachment, ParsedInboundMime, build_preview_snippet, parse_rfc5322_for_phoenix,
@@ -469,6 +592,16 @@ pub struct RecipientVerification {
     pub edge_seal: Option<EdgeSealConfig>,
     pub delivery_token: Option<String>,
     pub timestamp_bucket_secs: u64,
+    pub monarch: bool,
+    pub private_storage: bool,
+    pub edge_seal_required: bool,
+    pub top_level_kt_proof: Option<JsonValue>,
+}
+
+impl RecipientVerification {
+    pub fn requires_edge_seal_from_preflight(&self) -> bool {
+        self.monarch || self.private_storage || self.edge_seal_required
+    }
 }
 
 pub fn parse_edge_seal_config(val: &JsonValue) -> Result<Option<EdgeSealConfig>, AirlockError> {
@@ -582,6 +715,314 @@ fn canonicalize_kt_non_burner_email(email: &str) -> String {
         .unwrap_or_else(|_| email.trim().to_ascii_lowercase())
 }
 
+pub(crate) fn compute_kt_target_addr(email: &str, burner_master_key: Option<&[u8; 64]>) -> String {
+    if let Some(mk) = burner_master_key
+        && let Ok(decoded) = elektrine_core::decode_stateless_burner_alias(mk, email, None)
+    {
+        let mut commit_input = Vec::with_capacity(23 + 16);
+        commit_input.extend_from_slice(b"elektrine-burner-kt-v1:");
+        commit_input.extend_from_slice(&decoded.account_uuid);
+        let digest_hex = HEXLOWER.encode(&sha256_bytes(&commit_input));
+        return format!("_burner-acct-{digest_hex}@elektrine.internal");
+    }
+    canonicalize_kt_non_burner_email(email)
+}
+
+/// Verifies STH freshness, strict Ed25519 signature over `elektrine-kt-head-v1`,
+/// and the RFC 6962 Merkle inclusion proof for `leaf` against `head_root`.
+#[allow(clippy::too_many_arguments)]
+fn verify_kt_head_and_rfc6962_path(
+    kt_key: &KtVerifyingKey,
+    freshness: KtFreshnessWindow,
+    tree_size: u64,
+    head_root: &[u8; 32],
+    head_timestamp: u64,
+    head_sig: &[u8; 64],
+    leaf: &[u8],
+    position: u64,
+    audit_path: &[[u8; 32]],
+    leaf_timestamp_ms: u64,
+) -> Result<(), AirlockError> {
+    if tree_size == 0 || position >= tree_size {
+        return Err(AirlockError::Io(io::Error::other(
+            "invalid KT tree_size or leaf position",
+        )));
+    }
+    if head_timestamp == 0
+        || freshness.now_ms.saturating_sub(head_timestamp) > freshness.max_past_age_ms
+        || head_timestamp.saturating_sub(freshness.now_ms) > freshness.max_future_skew_ms
+        || leaf_timestamp_ms > head_timestamp.saturating_add(freshness.max_future_skew_ms)
+    {
+        return Err(AirlockError::Io(io::Error::other(
+            "KT head or leaf timestamp failed freshness check",
+        )));
+    }
+
+    let mut msg = Vec::with_capacity(20 + 8 + 32 + 8);
+    msg.extend_from_slice(b"elektrine-kt-head-v1");
+    msg.extend_from_slice(&tree_size.to_be_bytes());
+    msg.extend_from_slice(head_root);
+    msg.extend_from_slice(&head_timestamp.to_be_bytes());
+
+    let sig = ed25519_dalek::Signature::from_bytes(head_sig);
+    kt_key
+        .verify_strict(&msg, &sig)
+        .map_err(|_| AirlockError::Io(io::Error::other("KT STH Ed25519 signature invalid")))?;
+
+    let mut leaf_in = Vec::with_capacity(1 + leaf.len());
+    leaf_in.push(0x00u8);
+    leaf_in.extend_from_slice(leaf);
+    let mut hash = sha256_bytes(&leaf_in);
+
+    let mut fn_val = position;
+    let mut sn_val = tree_size - 1;
+    let mut node_in = [0u8; 1 + 32 + 32];
+    node_in[0] = 0x01u8;
+    for sibling in audit_path {
+        if sn_val == 0 {
+            return Err(AirlockError::Io(io::Error::other(
+                "KT Merkle audit path has excess siblings",
+            )));
+        }
+        if (fn_val & 1) == 1 || fn_val == sn_val {
+            node_in[1..33].copy_from_slice(sibling);
+            node_in[33..65].copy_from_slice(&hash);
+            while (fn_val & 1) == 0 && fn_val != 0 {
+                fn_val >>= 1;
+                sn_val >>= 1;
+            }
+        } else {
+            node_in[1..33].copy_from_slice(&hash);
+            node_in[33..65].copy_from_slice(sibling);
+        }
+        hash = sha256_bytes(&node_in);
+        fn_val >>= 1;
+        sn_val >>= 1;
+    }
+
+    if sn_val != 0 || &hash != head_root {
+        return Err(AirlockError::Io(io::Error::other(
+            "KT Merkle inclusion path did not match signed head_root",
+        )));
+    }
+    Ok(())
+}
+
+/// Checks whether a standalone `kt_proof` JSON object returned without `edge_seal`
+/// verifies against `kt_key` as a logged Hybrid PQ-KEM (`kind == 3`) leaf for `email`.
+/// Returns `Ok(true)` if a valid logged PQ mailbox key is proven, `Ok(false)` if no
+/// PQ leaf is present, or `Err` if the proof is malformed/forged (fail closed).
+pub(crate) fn verify_standalone_kt_proof_shows_pq_key(
+    email: &str,
+    kt_val: &JsonValue,
+    kt_key: &KtVerifyingKey,
+    burner_master_key: Option<&[u8; 64]>,
+    freshness: KtFreshnessWindow,
+) -> Result<bool, AirlockError> {
+    let proof = kt_val
+        .get("proof")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("missing proof in kt_proof")))?;
+    let leaf_b64 = proof
+        .get("leaf")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("missing proof.leaf in kt_proof")))?;
+    let leaf = BASE64
+        .decode(leaf_b64.trim().as_bytes())
+        .map_err(|_| AirlockError::Io(io::Error::other("invalid base64 proof.leaf in kt_proof")))?;
+    if leaf.len() < 1 + 32 + 1 + 1 {
+        return Err(AirlockError::Io(io::Error::other(
+            "truncated leaf in standalone kt_proof",
+        )));
+    }
+
+    let version = leaf[0];
+    let kind = leaf[33];
+    if kind != 3 {
+        return Ok(false);
+    }
+
+    let head = kt_val
+        .get("head")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("missing head in kt_proof")))?;
+    let tree_size = head
+        .get("size")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof head.size")))?;
+    let head_timestamp = head
+        .get("timestamp")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof head.timestamp")))?;
+    let root_b64 = head
+        .get("root")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof head.root")))?;
+    let sig_b64 = head
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof head.signature")))?;
+    let head_root: [u8; 32] = BASE64
+        .decode(root_b64.trim().as_bytes())
+        .map_err(|_| AirlockError::Io(io::Error::other("invalid base64 kt_proof head.root")))?
+        .try_into()
+        .map_err(|_| AirlockError::Io(io::Error::other("kt_proof head.root must be 32 bytes")))?;
+    let head_sig: [u8; 64] = BASE64
+        .decode(sig_b64.trim().as_bytes())
+        .map_err(|_| AirlockError::Io(io::Error::other("invalid base64 kt_proof head.signature")))?
+        .try_into()
+        .map_err(|_| {
+            AirlockError::Io(io::Error::other("kt_proof head.signature must be 64 bytes"))
+        })?;
+    let position = proof
+        .get("position")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof proof.position")))?;
+    let raw_path = proof
+        .get("path")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("invalid kt_proof proof.path")))?;
+    let mut audit_path = Vec::with_capacity(raw_path.len());
+    for entry in raw_path {
+        let s = entry
+            .as_str()
+            .ok_or_else(|| AirlockError::Io(io::Error::other("non-string kt_proof path item")))?;
+        let arr: [u8; 32] = BASE64
+            .decode(s.trim().as_bytes())
+            .map_err(|_| AirlockError::Io(io::Error::other("invalid base64 kt_proof path item")))?
+            .try_into()
+            .map_err(|_| {
+                AirlockError::Io(io::Error::other("kt_proof path item must be 32 bytes"))
+            })?;
+        audit_path.push(arr);
+    }
+
+    let kt_target_addr = compute_kt_target_addr(email, burner_master_key);
+    if version == 3 {
+        // VRF leaf wire format:
+        // version(1=3) || vrf_index(32) || kind(1=3) || commitment_len(1=32) || commitment(32) || unix_ms(8) = 75 bytes.
+        // Bytes 35..67 already hold `kt_vrf_key_commitment(vrf_index, kind, raw_fp)`; do NOT double-hash them.
+        if leaf.len() != 1 + 32 + 1 + 1 + 32 + 8 || leaf[34] != 32 {
+            return Err(AirlockError::Io(io::Error::other(
+                "malformed VRF PQ leaf in standalone kt_proof",
+            )));
+        }
+        let decode_b64_exact = |obj: &serde_json::Map<String, JsonValue>,
+                                field: &str,
+                                len: usize|
+         -> Result<Vec<u8>, AirlockError> {
+            let s = obj
+                .get(field)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| AirlockError::Io(io::Error::other(format!("missing {field}"))))?;
+            let bytes = BASE64
+                .decode(s.trim().as_bytes())
+                .map_err(|_| AirlockError::Io(io::Error::other(format!("invalid b64 {field}"))))?;
+            if bytes.len() != len {
+                return Err(AirlockError::Io(io::Error::other(format!(
+                    "{field} must be {len} bytes"
+                ))));
+            }
+            Ok(bytes)
+        };
+        let vrf_pub: [u8; 32] = decode_b64_exact(proof, "vrf_public_key", 32)
+            .or_else(|_| decode_b64_exact(head, "vrf_public_key", 32))?
+            .try_into()
+            .unwrap();
+        let vrf_sig: [u8; 64] = decode_b64_exact(proof, "vrf_signature", 64)
+            .or_else(|_| decode_b64_exact(head, "vrf_signature", 64))?
+            .try_into()
+            .unwrap();
+        let vrf_proof_arr: [u8; KT_VRF_PROOF_LEN] =
+            decode_b64_exact(proof, "vrf_proof", KT_VRF_PROOF_LEN)?
+                .try_into()
+                .unwrap();
+
+        elektrine_core::verify_kt_vrf_key_endorsement(kt_key, &vrf_pub, &vrf_sig).map_err(
+            |_| {
+                AirlockError::Io(io::Error::other(
+                    "standalone VRF KT key endorsement invalid",
+                ))
+            },
+        )?;
+        let vrf_index = elektrine_core::r255_vrf_verify(&vrf_pub, &kt_target_addr, &vrf_proof_arr)
+            .map_err(|_| {
+                AirlockError::Io(io::Error::other(
+                    "standalone VRF KT proof verification failed",
+                ))
+            })?;
+        if leaf[1..33] != vrf_index {
+            return Err(AirlockError::Io(io::Error::other(
+                "standalone VRF KT leaf index does not match recipient VRF proof",
+            )));
+        }
+        let leaf_timestamp_ms = u64::from_be_bytes(leaf[67..75].try_into().unwrap());
+        verify_kt_head_and_rfc6962_path(
+            kt_key,
+            freshness,
+            tree_size,
+            &head_root,
+            head_timestamp,
+            &head_sig,
+            &leaf,
+            position,
+            &audit_path,
+            leaf_timestamp_ms,
+        )?;
+        return Ok(true);
+    }
+
+    let (epoch_opt, fp_bytes) = match version {
+        1 => {
+            if leaf.len() != 1 + 32 + 1 + 1 + 32 + 8 || leaf[34] != 32 {
+                return Err(AirlockError::Io(io::Error::other(
+                    "malformed v1 PQ leaf in standalone kt_proof",
+                )));
+            }
+            let mut fp = [0u8; 32];
+            fp.copy_from_slice(&leaf[35..67]);
+            (None, fp)
+        }
+        2 => {
+            if leaf.len() != 1 + 32 + 1 + 1 + 1 + 32 + 8 || leaf[35] != 32 {
+                return Err(AirlockError::Io(io::Error::other(
+                    "malformed v2 PQ leaf in standalone kt_proof",
+                )));
+            }
+            let mut fp = [0u8; 32];
+            fp.copy_from_slice(&leaf[36..68]);
+            (Some(leaf[34]), fp)
+        }
+        _ => {
+            return Err(AirlockError::Io(io::Error::other(
+                "unsupported leaf version in standalone kt_proof",
+            )));
+        }
+    };
+
+    verify_kt_inclusion_proof_checked(
+        kt_key,
+        &kt_target_addr,
+        3,
+        &fp_bytes,
+        epoch_opt,
+        Some(freshness),
+        tree_size,
+        &head_root,
+        head_timestamp,
+        &head_sig,
+        &leaf,
+        position,
+        &audit_path,
+    )
+    .map_err(|_| {
+        AirlockError::Io(io::Error::other(
+            "standalone KT inclusion proof verification failed",
+        ))
+    })?;
+    Ok(true)
+}
+
 pub fn verify_edge_seal_kt_proof(
     email: &str,
     edge_seal: &EdgeSealConfig,
@@ -657,19 +1098,7 @@ pub fn verify_edge_seal_kt_proof_with_policy(
         }
     };
 
-    let kt_target_addr: String = if let Some(mk) = burner_master_key {
-        if let Ok(decoded) = elektrine_core::decode_stateless_burner_alias(mk, email, None) {
-            let mut commit_input = Vec::with_capacity(23 + 16);
-            commit_input.extend_from_slice(b"elektrine-burner-kt-v1:");
-            commit_input.extend_from_slice(&decoded.account_uuid);
-            let digest_hex = HEXLOWER.encode(&sha256_bytes(&commit_input));
-            format!("_burner-acct-{digest_hex}@elektrine.internal")
-        } else {
-            canonicalize_kt_non_burner_email(email)
-        }
-    } else {
-        canonicalize_kt_non_burner_email(email)
-    };
+    let kt_target_addr = compute_kt_target_addr(email, burner_master_key);
 
     let Some(kt_val) = kt_proof_opt else {
         return Err(AirlockError::Io(io::Error::other(
@@ -1100,11 +1529,29 @@ pub(crate) fn parse_verify_recipient_response(
                 .get("timestamp_bucket_secs")
                 .and_then(|n| n.as_u64())
                 .unwrap_or(0);
+            let monarch = v.get("monarch").and_then(|b| b.as_bool()).unwrap_or(false);
+            let private_storage = v
+                .get("private_storage")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let edge_seal_required = v
+                .get("edge_seal_required")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let top_level_kt_proof = if exists {
+                v.get("kt_proof").filter(|val| !val.is_null()).cloned()
+            } else {
+                None
+            };
             Ok(RecipientVerification {
                 exists,
                 edge_seal,
                 delivery_token,
                 timestamp_bucket_secs,
+                monarch,
+                private_storage,
+                edge_seal_required,
+                top_level_kt_proof,
             })
         }
         404 => Ok(RecipientVerification {
@@ -1112,6 +1559,10 @@ pub(crate) fn parse_verify_recipient_response(
             edge_seal: None,
             delivery_token: None,
             timestamp_bucket_secs: 0,
+            monarch: false,
+            private_storage: false,
+            edge_seal_required: false,
+            top_level_kt_proof: None,
         }),
         _ => Err(AirlockError::Io(io::Error::other(format!(
             "verify-recipient returned HTTP {status}"
@@ -1208,16 +1659,31 @@ impl PhoenixBridgeConfig {
 
         let verified = parse_verify_recipient_response(status, &resp)?;
         if verified.exists && verified.edge_seal.is_none() {
-            let normalized = email.trim().to_ascii_lowercase();
-            let previously_pinned = self
-                .kt_monotonic_state
-                .lock()
-                .map(|st| st.is_recipient_pinned(&normalized))
-                .unwrap_or(false);
-            if self.require_edge_seal || previously_pinned {
+            if self.must_refuse_plaintext(email, Some(&verified)) {
                 return Err(AirlockError::Io(io::Error::other(
-                    "edge_seal required for recipient (or previously pinned in KT) but server omitted it",
+                    "plaintext delivery refused: edge_seal required for Monarch domain, flagged recipient, or KT-pinned mailbox",
                 )));
+            }
+            if let (Some(kt_key), Some(kt_proof)) = (
+                self.kt_verify_pubkey.as_ref(),
+                verified.top_level_kt_proof.as_ref(),
+            ) {
+                let freshness = KtFreshnessWindow {
+                    now_ms: current_unix_ms(),
+                    max_past_age_ms: self.kt_max_sth_age_ms,
+                    max_future_skew_ms: self.kt_max_future_skew_ms,
+                };
+                if verify_standalone_kt_proof_shows_pq_key(
+                    email,
+                    kt_proof,
+                    kt_key,
+                    self.burner_master_key.as_deref().map(|k| &**k),
+                    freshness,
+                )? {
+                    return Err(AirlockError::Io(io::Error::other(
+                        "plaintext delivery refused: KT proof shows logged hybrid PQ mailbox key while preflight omitted edge_seal",
+                    )));
+                }
             }
         }
         if let (Some(kt_key), Some(edge_seal)) =

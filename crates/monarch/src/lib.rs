@@ -1,4 +1,3 @@
-pub mod boot_gate;
 pub mod cli;
 pub mod frost;
 pub mod frost_client;
@@ -6,8 +5,6 @@ pub mod http;
 pub mod oracle;
 pub mod p256_tls;
 pub mod ram;
-
-pub use boot_gate::MonarchBootGateState;
 
 pub use frost::{
     MonarchFrostCeremonyOutput, MonarchFrostState, ParsedFrostToken, format_frost_share_token,

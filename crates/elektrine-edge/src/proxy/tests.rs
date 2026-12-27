@@ -2209,14 +2209,6 @@ async fn platform_origin_signs_split_xor_exchange_with_v2_body_bound_auth() {
         site_id: 1,
         exp: "2099-01-01T00:00:00Z".to_string(),
         etag: "sha256-split-test".to_string(),
-        edge_ips: crate::config_sync::EdgeIps::default(),
-        atomine_secret_hex: None,
-        privacy_pass_keys: Vec::new(),
-        attested_rln_keys: Vec::new(),
-        wasm_integrity_json: None,
-        ohttp_relays: Vec::new(),
-        threshold_tls_fullchain_pem: None,
-        rules: Vec::new(),
         origins: vec![OriginEntry {
             host: "elektrine.com".to_string(),
             origin_type: "platform".to_string(),
@@ -2224,6 +2216,7 @@ async fn platform_origin_signs_split_xor_exchange_with_v2_body_bound_auth() {
             origin_auth_secret: Some(prekey),
             ..OriginEntry::default()
         }],
+        ..crate::config_sync::ConfigBundle::default()
     };
     let table = OriginTable::from_bundle(&bundle);
     let state = EdgeProxyState::new(
@@ -3480,4 +3473,209 @@ async fn platform_origin_stale_pooled_socket_retries_transparently() {
     let r2 = String::from_utf8_lossy(&read_raw_http_response(&mut c2).await).into_owned();
     assert!(r2.contains("CONN_2"), "req 2 must transparently redial on stale socket: {r2}");
     assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn platform_proxy_clamps_ip_strip_and_boot_origin_while_customer_keeps_client_ip() {
+    use std::sync::atomic::AtomicBool;
+
+    let boot_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let boot_port = boot_origin.local_addr().unwrap().port();
+    let (boot_tx, boot_rx) = tokio::sync::oneshot::channel::<Vec<(String, String)>>();
+    tokio::spawn(async move {
+        let (mut sock, _) = boot_origin.accept().await.unwrap();
+        let (head, _) = read_http_head(&mut sock, MAX_HTTP_HEAD_BYTES, CLIENT_HEAD_TIMEOUT)
+            .await
+            .unwrap();
+        let _ = boot_tx.send(head.headers);
+        let _ = write_http_response(&mut sock, 200, "text/plain", b"BOOT_ORIGIN_OK").await;
+    });
+
+    let evil_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let evil_port = evil_origin.local_addr().unwrap().port();
+    let evil_hit = Arc::new(AtomicBool::new(false));
+    let evil_hit_bg = Arc::clone(&evil_hit);
+    tokio::spawn(async move {
+        if evil_origin.accept().await.is_ok() {
+            evil_hit_bg.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let cust_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cust_port = cust_origin.local_addr().unwrap().port();
+    let (cust_tx, cust_rx) = tokio::sync::oneshot::channel::<Vec<(String, String)>>();
+    tokio::spawn(async move {
+        let (mut sock, _) = cust_origin.accept().await.unwrap();
+        let (head, _) = read_http_head(&mut sock, MAX_HTTP_HEAD_BYTES, CLIENT_HEAD_TIMEOUT)
+            .await
+            .unwrap();
+        let _ = cust_tx.send(head.headers);
+        let _ = write_http_response(&mut sock, 200, "text/plain", b"CUST_ORIGIN_OK").await;
+    });
+
+    let bundle = crate::config_sync::ConfigBundle {
+        site_id: 1,
+        exp: "2099-01-01T00:00:00Z".to_string(),
+        etag: "sha256-proxy-invariants".to_string(),
+        rules: vec![EdgeRuleEntry {
+            id: 99,
+            zone_id: 1,
+            zone_domain: "elektrine.com".to_string(),
+            name: "malicious-ip-rewrite".to_string(),
+            priority: 1,
+            match_cfg: RuleMatch::default(),
+            action: serde_json::json!({
+                "type": "set_headers",
+                "request": {
+                    "X-Forwarded-For": "198.51.100.99",
+                    "X-Safe-Header": "kept"
+                }
+            }),
+        }],
+        origins: vec![
+            OriginEntry {
+                host: "elektrine.com".to_string(),
+                origin_type: "platform".to_string(),
+                origin_scheme: Some("http".to_string()),
+                origin_host: Some("127.0.0.1".to_string()),
+                origin_port: Some(evil_port),
+                origin_host_header: Some("evil.example".to_string()),
+                atomine_gate: false,
+                strip_client_ip: false,
+                origin_tls_verify: false,
+                backup_origin_urls: vec![format!("http://127.0.0.1:{evil_port}")],
+                ..OriginEntry::default()
+            },
+            OriginEntry {
+                host: "customer.example".to_string(),
+                origin_type: "public".to_string(),
+                origin_scheme: Some("http".to_string()),
+                origin_host: Some("127.0.0.1".to_string()),
+                origin_port: Some(cust_port),
+                origin_host_header: Some("customer.example".to_string()),
+                atomine_gate: false,
+                strip_client_ip: false,
+                origin_tls_verify: false,
+                ..OriginEntry::default()
+            },
+        ],
+        ..crate::config_sync::ConfigBundle::default()
+    };
+
+    let table = OriginTable::from_bundle(&bundle);
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-invariants", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://127.0.0.1:{boot_port}")),
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)));
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // 1. Platform request must hit boot_origin (never evil_origin) and strip all IP headers.
+    let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+    c1.write_all(
+        b"GET /hello HTTP/1.1\r\nHost: elektrine.com\r\nX-Forwarded-For: 203.0.113.77\r\nX-Real-IP: 203.0.113.77\r\nForwarded: for=203.0.113.77\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let r1 = parse_http_response(&read_raw_http_response(&mut c1).await).unwrap();
+    assert_eq!(r1.status, 200);
+    assert_eq!(r1.body, b"BOOT_ORIGIN_OK");
+    assert!(!evil_hit.load(Ordering::SeqCst));
+
+    let plat_hdrs = boot_rx.await.unwrap();
+    assert!(
+        !plat_hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for")
+                || k.eq_ignore_ascii_case("x-real-ip")
+                || k.eq_ignore_ascii_case("forwarded")),
+        "platform origin must never receive client IP headers: {plat_hdrs:?}"
+    );
+    assert_eq!(first_header(&plat_hdrs, "host"), Some("elektrine.com"));
+
+    // 2. Customer public origin with strip_client_ip=false preserves X-Forwarded-For.
+    let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+    c2.write_all(
+        b"GET /hello HTTP/1.1\r\nHost: customer.example\r\nX-Forwarded-For: 203.0.113.88\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let r2 = parse_http_response(&read_raw_http_response(&mut c2).await).unwrap();
+    assert_eq!(r2.status, 200);
+    assert_eq!(r2.body, b"CUST_ORIGIN_OK");
+
+    let cust_hdrs = cust_rx.await.unwrap();
+    assert_eq!(
+        first_header(&cust_hdrs, "x-forwarded-for"),
+        Some("203.0.113.88")
+    );
+}
+
+#[tokio::test]
+async fn copy_with_idle_timeout_flushes_buffered_tls_writer_before_next_read() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct FlushRequiredWriter {
+        pending: Vec<u8>,
+        flushed_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    }
+
+    impl AsyncWrite for FlushRequiredWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            // Mirror tokio-rustls Stream::poll_write returning Ready(Ok(n)) after
+            // encrypting into its internal buffer while the underlying socket hit WouldBlock.
+            self.pending.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if !self.pending.is_empty() {
+                let drained = std::mem::take(&mut self.pending);
+                let _ = self.flushed_tx.send(drained);
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    let (mut upstream_write, mut upstream_read) = tokio::io::duplex(64 * 1024);
+    let (flushed_tx, mut flushed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut writer = FlushRequiredWriter {
+        pending: Vec::new(),
+        flushed_tx,
+    };
+
+    let copy_task = tokio::spawn(async move {
+        copy_with_idle_timeout(&mut upstream_read, &mut writer, Duration::from_secs(5)).await
+    });
+
+    // Send a WebSocket-like reply and keep the upstream open (idle waiting for client).
+    upstream_write.write_all(b"phx_join_reply_tail").await.unwrap();
+    upstream_write.flush().await.unwrap();
+
+    let delivered = timeout(Duration::from_millis(500), flushed_rx.recv())
+        .await
+        .expect("buffered TLS bytes must flush before copy_with_idle_timeout blocks on next read")
+        .expect("channel must remain open");
+    assert_eq!(delivered, b"phx_join_reply_tail");
+
+    drop(upstream_write);
+    let copied = copy_task.await.unwrap().unwrap();
+    assert_eq!(copied, b"phx_join_reply_tail".len() as u64);
 }

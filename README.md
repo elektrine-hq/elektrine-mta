@@ -13,15 +13,19 @@ Elektrine.
   vouchers, Attested RLN STARKs, OPAQUE, and BLAKE3 franking).
 - `crates/elektrine-edge`: RAM-only edge proxy (`elektrine-edge`) supporting
   `blind_l4` SNI TCP passthrough, HTTP/1.1 & WebSocket L7 proxying with SSRF
-  blocking, Edge Rules, bounded RAM GET cache, Atomine PoW / Privacy Pass /
-  Attested RLN gating, ECH config reload, Caddy on-demand TLS checks,
-  `/dev/sev-guest` attestation, and RFC 9458 OHTTP relay/gateway.
+  blocking, Monarch 2-of-N Threshold TLS, Edge Rules, bounded RAM GET cache,
+  Atomine PoW / Privacy Pass / Attested RLN gating, ECH config reload, Caddy
+  on-demand TLS checks, `/dev/sev-guest` attestation, and RFC 9458 OHTTP
+  relay/gateway.
 - `crates/elektrine-dns-mirror`: Lightweight RAM-only authoritative DNS mirror
   for dedicated edge/Compute nodes.
 - `crates/elektrine-node-apps`: Self-hosted node daemon for `arblarg_node`,
   `social_pds`, and `ap_relay` Compute roles.
-- `crates/monarch`: Standalone RAM-locked threshold VOPRF and AES-SIV blind
-  oracle daemon and CLI (`monarch`).
+- `crates/fission-origin`: Origin sidecar proxy and SRI shell builder for
+  m-of-m XOR request splitting behind multiple edge PoPs.
+- `crates/monarch`: Standalone RAM-locked blind oracle and threshold signing
+  daemon/CLI (`monarch`) supporting threshold VOPRF, AES-SIV burner encoding,
+  FROST Ed25519, and 2-of-N P-256 Threshold TLS.
 - `crates/mta-filter`: In-process pure-Rust mail filter (SPF/DKIM/DMARC/FCrDNS,
   DNSBL/URIBL, archive/magic-byte inspection, static spam classifier, and
   TEE-sealed online hashed-feature Bayesian model) used by `mta-inbound` and
@@ -78,12 +82,13 @@ docker run --rm --entrypoint sha256sum elektrine-mta-outbound:repro /usr/local/b
 
 ### Verifying AMD SEV-SNP attestation
 
-1. Run `node ../scripts/verify_attestation.mjs https://elektrine.com` to verify
-   live `/api/attestations/log` reports against AMD's `ARK -> ASK -> VCEK` chain,
-   TCB floors, `REPORT_DATA` bindings, and ML-DSA-65 signed UKI pins.
+1. Run `elektrined verify` (from [`elektrine-hq/elektrine-suite`](https://github.com/elektrine-hq/elektrine-suite))
+   or `python3 scripts/verify_attestations.py` (from [`elektrine-hq/maid-node`](https://github.com/elektrine-hq/maid-node))
+   to check live `/api/attestations/log` reports against AMD's `ARK -> ASK -> VCEK`
+   chain, TCB floors, `REPORT_DATA` bindings, and signed UKI pins.
 2. Or fetch `https://elektrine.com/api/mta/attestations`, match `binary_sha256`
-   against a local build from the same `mta-<tree>` tag, and verify the
-   1184-byte `sev_snp_report` against AMD KDS
+   against a local build from the same commit, and verify the 1184-byte
+   `sev_snp_report` against AMD KDS
    (`https://kdsintf.amd.com/vcek/v1/Milan/cert_chain`).
 
 ## Source

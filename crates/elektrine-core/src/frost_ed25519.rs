@@ -689,7 +689,7 @@ pub fn frost_refresh_finalize(
     Ok((refreshed, delta_verifying_shares))
 }
 
-/// Strict RFC 8032 Ed25519 verification helper shared by Monarch boot-gate and threshold modules.
+/// Strict RFC 8032 Ed25519 verification helper shared by Monarch threshold modules.
 pub fn verify_ed25519_strict_bytes(
     pubkey: &[u8; 32],
     message: &[u8],

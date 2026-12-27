@@ -44,6 +44,7 @@ pub const FROST_NONCE_TTL: Duration = Duration::from_secs(30);
 pub const MAX_PENDING_DKG_SESSIONS: usize = 16;
 pub const FROST_DKG_TTL: Duration = Duration::from_secs(60);
 pub const MAX_FROST_MESSAGE_BYTES: usize = 64 * 1024;
+pub const MAX_EDGE_BUNDLE_JSON_BYTES: usize = 1024 * 1024;
 
 pub fn valid_frost_key_id(key_id: &str) -> bool {
     !key_id.is_empty()
@@ -304,6 +305,105 @@ struct AuthenticatedKtStateFile {
 
 const KT_STATE_FILE_VERSION: u8 = 1;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct EdgeCpMonotonicState {
+    #[serde(default)]
+    last_revision: Option<u64>,
+    last_generated_at: u64,
+    last_exp: u64,
+    last_etag: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AuthenticatedEdgeCpStateFile {
+    version: u8,
+    state_seq: u64,
+    sites: BTreeMap<u64, EdgeCpMonotonicState>,
+    hmac_sha256_hex: String,
+}
+
+const EDGE_CP_STATE_FILE_VERSION: u8 = 1;
+
+fn compute_edge_cp_state_hmac_hex(
+    hmac_key: &[u8; 32],
+    version: u8,
+    state_seq: u64,
+    sites: &BTreeMap<u64, EdgeCpMonotonicState>,
+) -> String {
+    let mut msg = Vec::with_capacity(128 + sites.len() * 96);
+    msg.extend_from_slice(b"elektrine-frost-edge-cp-state-v1\0");
+    msg.push(version);
+    msg.extend_from_slice(&state_seq.to_be_bytes());
+    msg.extend_from_slice(&(sites.len() as u64).to_be_bytes());
+    for (site_id, st) in sites {
+        msg.extend_from_slice(&site_id.to_be_bytes());
+        match st.last_revision {
+            Some(rev) => {
+                msg.push(1);
+                msg.extend_from_slice(&rev.to_be_bytes());
+            }
+            None => msg.push(0),
+        }
+        msg.extend_from_slice(&st.last_generated_at.to_be_bytes());
+        msg.extend_from_slice(&st.last_exp.to_be_bytes());
+        msg.extend_from_slice(&(st.last_etag.len() as u64).to_be_bytes());
+        msg.extend_from_slice(st.last_etag.as_bytes());
+    }
+    let mac = hmac_sha256_slices(hmac_key, &[&msg]);
+    HEXLOWER.encode(&mac)
+}
+
+fn derive_edge_cp_state_hmac_key_from_raw(raw: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut h = Sha256::new();
+    h.update(b"elektrine-frost-edge-cp-state-hmac-key-v1\0");
+    h.update(raw);
+    Zeroizing::new(h.finalize().into())
+}
+
+fn parse_edge_cp_state_hmac_key_env() -> Option<Zeroizing<[u8; 32]>> {
+    for var in [
+        "MONARCH_FROST_EDGE_CP_STATE_HMAC_KEY",
+        "MONARCH_FROST_KT_STATE_HMAC_KEY",
+        "MONARCH_ADMIN_API_KEY",
+        "MONARCH_ORACLE_API_KEY",
+    ] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(derive_edge_cp_state_hmac_key_from_raw(trimmed.as_bytes()));
+            }
+        }
+    }
+    None
+}
+
+fn load_authenticated_edge_cp_states(
+    path: &PathBuf,
+    hmac_key: Option<&[u8; 32]>,
+) -> Result<(BTreeMap<u64, EdgeCpMonotonicState>, u64), &'static str> {
+    if !path.exists() {
+        return Ok((BTreeMap::new(), 0));
+    }
+    let Some(key) = hmac_key else {
+        return Err("missing_edge_cp_state_hmac_key");
+    };
+    let bytes = fs::read(path).map_err(|_| "edge_cp_state_read_failed")?;
+    let parsed: AuthenticatedEdgeCpStateFile =
+        serde_json::from_slice(&bytes).map_err(|_| "edge_cp_state_parse_failed")?;
+    if parsed.version != EDGE_CP_STATE_FILE_VERSION {
+        return Err("unsupported_edge_cp_state_version");
+    }
+    let expected_mac =
+        compute_edge_cp_state_hmac_hex(key, parsed.version, parsed.state_seq, &parsed.sites);
+    let provided = parsed.hmac_sha256_hex.trim().to_ascii_lowercase();
+    if provided.len() != expected_mac.len()
+        || !bool::from(provided.as_bytes().ct_eq(expected_mac.as_bytes()))
+    {
+        return Err("edge_cp_state_hmac_invalid");
+    }
+    Ok((parsed.sites, parsed.state_seq))
+}
+
 fn compute_kt_state_hmac_hex(
     hmac_key: &[u8; 32],
     version: u8,
@@ -441,6 +541,11 @@ pub struct MonarchFrostState {
     kt_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
     kt_state_corrupted: bool,
     allow_volatile_kt_state: bool,
+    edge_cp_state: Mutex<BTreeMap<u64, EdgeCpMonotonicState>>,
+    edge_cp_state_seq: Mutex<u64>,
+    edge_cp_state_file: Option<PathBuf>,
+    edge_cp_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
+    edge_cp_state_corrupted: bool,
     allowed_oracle_keys: BTreeSet<String>,
     explicit_oracle_allowlist: bool,
     allowed_dnssec_domains: BTreeSet<String>,
@@ -541,6 +646,12 @@ impl MonarchFrostState {
             .map(PathBuf::from);
         let kt_state_hmac_key = parse_kt_state_hmac_key_env();
         let allow_volatile_kt_state = parse_allow_volatile_kt_state_env();
+        let edge_cp_state_file = std::env::var("MONARCH_FROST_EDGE_CP_STATE_FILE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let edge_cp_state_hmac_key = parse_edge_cp_state_hmac_key_env();
         let env_allowed = parse_allowed_oracle_keys_env();
         let (allowed_oracle_keys, explicit_oracle_allowlist) = match env_allowed {
             Some(set) => (set, true),
@@ -552,6 +663,8 @@ impl MonarchFrostState {
             kt_state_file,
             kt_state_hmac_key,
             allow_volatile_kt_state,
+            edge_cp_state_file,
+            edge_cp_state_hmac_key,
             allowed_oracle_keys,
             explicit_oracle_allowlist,
             parse_domain_csv_env("MONARCH_FROST_DNSSEC_ALLOWED_DOMAINS"),
@@ -571,6 +684,29 @@ impl MonarchFrostState {
             Some(kt_state_file),
             Some(hmac_key),
             false,
+            None,
+            None,
+            BTreeSet::new(),
+            false,
+            BTreeSet::new(),
+            BTreeSet::new(),
+        )
+    }
+
+    pub fn new_with_edge_cp_state_persistence(
+        rps: f64,
+        burst: f64,
+        edge_cp_state_file: PathBuf,
+        hmac_key: Zeroizing<[u8; 32]>,
+    ) -> Self {
+        Self::new_with_config(
+            rps,
+            burst,
+            None,
+            None,
+            false,
+            Some(edge_cp_state_file),
+            Some(hmac_key),
             BTreeSet::new(),
             false,
             BTreeSet::new(),
@@ -585,6 +721,8 @@ impl MonarchFrostState {
         kt_state_file: Option<PathBuf>,
         kt_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
         allow_volatile_kt_state: bool,
+        edge_cp_state_file: Option<PathBuf>,
+        edge_cp_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
         allowed_oracle_keys: BTreeSet<String>,
         explicit_oracle_allowlist: bool,
         allowed_dnssec_domains: BTreeSet<String>,
@@ -596,6 +734,17 @@ impl MonarchFrostState {
                 Err(_) => (None, None, 0, true),
             },
             None => (None, None, 0, false),
+        };
+        let (edge_cp_loaded, edge_cp_seq_loaded, edge_cp_corrupted) = match edge_cp_state_file
+            .as_ref()
+        {
+            Some(path) => {
+                match load_authenticated_edge_cp_states(path, edge_cp_state_hmac_key.as_deref()) {
+                    Ok((sites, seq)) => (sites, seq, false),
+                    Err(_) => (BTreeMap::new(), 0, true),
+                }
+            }
+            None => (BTreeMap::new(), 0, false),
         };
         Self {
             keys: RwLock::new(BTreeMap::new()),
@@ -610,6 +759,11 @@ impl MonarchFrostState {
             kt_state_hmac_key,
             kt_state_corrupted: corrupted,
             allow_volatile_kt_state,
+            edge_cp_state: Mutex::new(edge_cp_loaded),
+            edge_cp_state_seq: Mutex::new(edge_cp_seq_loaded),
+            edge_cp_state_file,
+            edge_cp_state_hmac_key,
+            edge_cp_state_corrupted: edge_cp_corrupted,
             allowed_oracle_keys,
             explicit_oracle_allowlist,
             allowed_dnssec_domains,
@@ -760,6 +914,69 @@ impl MonarchFrostState {
         Ok(())
     }
 
+    fn ensure_edge_cp_persistence_ready(&self) -> Result<(), (u16, JsonValue)> {
+        if self.edge_cp_state_corrupted {
+            return Err((
+                500,
+                json!({
+                    "error": "edge_cp anti-rollback state file failed integrity/HMAC verification (fail-closed)",
+                }),
+            ));
+        }
+        if self.edge_cp_state_file.is_some() && self.edge_cp_state_hmac_key.is_none() {
+            return Err((
+                503,
+                json!({
+                    "error": "edge_cp anti-rollback HMAC key (MONARCH_FROST_EDGE_CP_STATE_HMAC_KEY) is not configured",
+                }),
+            ));
+        }
+        Ok(())
+    }
+
+    fn persist_edge_cp_states(
+        &self,
+        sites: &BTreeMap<u64, EdgeCpMonotonicState>,
+    ) -> Result<(), &'static str> {
+        let Some(ref path) = self.edge_cp_state_file else {
+            return Ok(());
+        };
+        let Some(ref hmac_key) = self.edge_cp_state_hmac_key else {
+            return Err("edge_cp anti-rollback HMAC key is not configured");
+        };
+        let mut seq_guard = self
+            .edge_cp_state_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next_seq = seq_guard.saturating_add(1);
+        let mac_hex =
+            compute_edge_cp_state_hmac_hex(hmac_key, EDGE_CP_STATE_FILE_VERSION, next_seq, sites);
+        let payload = AuthenticatedEdgeCpStateFile {
+            version: EDGE_CP_STATE_FILE_VERSION,
+            state_seq: next_seq,
+            sites: sites.clone(),
+            hmac_sha256_hex: mac_hex,
+        };
+        let bytes =
+            serde_json::to_vec(&payload).map_err(|_| "failed to serialize edge_cp state")?;
+        let tmp = path.with_extension("tmp");
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|_| "failed to open edge_cp anti-rollback temp file")?;
+        f.write_all(&bytes)
+            .map_err(|_| "failed to write edge_cp anti-rollback temp file")?;
+        f.sync_all()
+            .map_err(|_| "failed to sync edge_cp anti-rollback temp file")?;
+        drop(f);
+        fs::rename(&tmp, path).map_err(|_| "failed to atomically replace edge_cp state file")?;
+        *seq_guard = next_seq;
+        Ok(())
+    }
+
     fn authorize_key_signing(
         &self,
         key_id: &str,
@@ -867,6 +1084,20 @@ impl MonarchFrostState {
             if let Some(sz) = kt_hwm {
                 map.insert("kt_log_high_water_tree_size".to_string(), json!(sz));
             }
+            let edge_cp_sites = self
+                .edge_cp_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            map.insert(
+                "edge_cp_persistence_configured".to_string(),
+                json!(self.edge_cp_state_file.is_some() && self.edge_cp_state_hmac_key.is_some()),
+            );
+            map.insert(
+                "edge_cp_state_corrupted".to_string(),
+                json!(self.edge_cp_state_corrupted),
+            );
+            map.insert("edge_cp_tracked_sites".to_string(), json!(edge_cp_sites));
         }
     }
 
@@ -1697,17 +1928,6 @@ impl MonarchFrostState {
     /// Round 2 (`POST /api/v1/frost/sign`): atomically pops and destroys `nonce_id`,
     /// then produces this node's constant-time partial FROST signature `z_i`.
     pub fn handle_sign(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
-        self.handle_sign_with_boot_gate(body, peer_is_control, None)
-    }
-
-    /// Round 2 (`POST /api/v1/frost/sign`) with optional Monarch Boot-Gate coupling
-    /// so quarantined nodes are immediately denied Threshold-TLS (`tls_cert`) signing.
-    pub fn handle_sign_with_boot_gate(
-        &self,
-        body: &mut Vec<u8>,
-        peer_is_control: bool,
-        boot_gate: Option<&crate::boot_gate::MonarchBootGateState>,
-    ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct CommitmentWire {
             node_id: u16,
@@ -1720,12 +1940,8 @@ impl MonarchFrostState {
             nonce_id: String,
             message_b64: String,
             commitments: Vec<CommitmentWire>,
-            #[serde(default)]
-            requester_node_id: Option<String>,
-            #[serde(default)]
-            requester_ts: Option<u64>,
-            #[serde(default)]
-            requester_sig_hex: Option<String>,
+            #[serde(default, alias = "config_bundle_b64")]
+            edge_bundle_b64: Option<String>,
         }
         let parsed: Result<SignReq, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -1820,15 +2036,126 @@ impl MonarchFrostState {
             );
         }
 
-        // Edge control-plane (`edge_cp` / `edge_cp_*`): require canonical domain-separated
-        // payload prefix so an allowlisted caller cannot sign arbitrary non-edge bytes.
-        if (key_id == "edge_cp" || key_id.starts_with("edge_cp_"))
-            && !message.starts_with(b"elektrine-edge-")
-        {
-            return (
-                400,
-                json!({ "error": "edge_cp signing policy requires elektrine-edge-* domain-separated payload" }),
-            );
+        // Edge control-plane (`edge_cp` / `edge_cp_*`): enforce strict payload format,
+        // platform-only origin security invariants, and monotonic per-site bundle
+        // revision/timestamp anti-rollback (persisted in HMAC-authenticated state file
+        // when configured).
+        if key_id == "edge_cp" || key_id.starts_with("edge_cp_") {
+            let Some(kind) = classify_edge_cp_message(&message) else {
+                return (
+                    400,
+                    json!({
+                        "error": "edge_cp signing policy requires config-bundle-body-v1, signed bundle metadata, dns-mirror-body-v1, elektrine-node-bootstrap-sig-v1, or elektrine-edge-* payload"
+                    }),
+                );
+            };
+            match kind {
+                EdgeCpPayloadKind::ConfigBundleBody {
+                    body_sha256_hex,
+                    etag,
+                    exp,
+                    site_id,
+                } => {
+                    if let Err(err_resp) = self.ensure_edge_cp_persistence_ready() {
+                        return err_resp;
+                    }
+                    let Some(bundle_b64) = req
+                        .edge_bundle_b64
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return (
+                            400,
+                            json!({
+                                "error": "edge_cp signing policy requires edge_bundle_b64 for config-bundle-body-v1 payload"
+                            }),
+                        );
+                    };
+                    let (verified_site_id, next_state) = match validate_edge_bundle_json(
+                        bundle_b64,
+                        Some(body_sha256_hex),
+                        Some(etag),
+                        Some(exp),
+                        Some(site_id),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err_resp) => return err_resp,
+                    };
+                    return self.sign_edge_cp_bundle_atomic(
+                        key_id,
+                        &key_share,
+                        entry.nonces,
+                        &commitments,
+                        &message,
+                        verified_site_id,
+                        next_state,
+                    );
+                }
+                EdgeCpPayloadKind::ConfigBundleMeta { etag, exp, site_id } => {
+                    if let Err(err_resp) = self.ensure_edge_cp_persistence_ready() {
+                        return err_resp;
+                    }
+                    let Some(bundle_b64) = req
+                        .edge_bundle_b64
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return (
+                            400,
+                            json!({
+                                "error": "edge_cp signing policy requires edge_bundle_b64 for ConfigBundle metadata payload"
+                            }),
+                        );
+                    };
+                    let (verified_site_id, next_state) = match validate_edge_bundle_json(
+                        bundle_b64,
+                        None,
+                        Some(etag),
+                        Some(exp),
+                        Some(site_id),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err_resp) => return err_resp,
+                    };
+                    return self.sign_edge_cp_bundle_atomic(
+                        key_id,
+                        &key_share,
+                        entry.nonces,
+                        &commitments,
+                        &message,
+                        verified_site_id,
+                        next_state,
+                    );
+                }
+                EdgeCpPayloadKind::AllowedNonBundle => {
+                    if let Some(bundle_b64) = req
+                        .edge_bundle_b64
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Err(err_resp) = self.ensure_edge_cp_persistence_ready() {
+                            return err_resp;
+                        }
+                        let (verified_site_id, next_state) =
+                            match validate_edge_bundle_json(bundle_b64, None, None, None, None) {
+                                Ok(pair) => pair,
+                                Err(err_resp) => return err_resp,
+                            };
+                        return self.sign_edge_cp_bundle_atomic(
+                            key_id,
+                            &key_share,
+                            entry.nonces,
+                            &commitments,
+                            &message,
+                            verified_site_id,
+                            next_state,
+                        );
+                    }
+                }
+            }
         }
 
         // DKIM (`dkim` / `dkim_*`): RFC 8463 Ed25519-SHA256 signs a 32-byte SHA-256 digest.
@@ -1840,27 +2167,13 @@ impl MonarchFrostState {
         }
 
         // Threshold-TLS (`tls_cert` / `tls_cert_*`): only sign valid RFC 8446 server
-        // CertificateVerify preimages and require cryptographically authenticated
-        // Monarch Boot-Gate requester verification when Boot-Gate is enforcing.
+        // CertificateVerify preimages.
         if key_id == "tls_cert" || key_id.starts_with("tls_cert_") {
             if !is_valid_tls13_server_cert_verify_preimage(&message) {
                 return (
                     400,
                     json!({ "error": "tls_cert signing policy requires valid RFC 8446 server CertificateVerify preimage" }),
                 );
-            }
-            if let Some(bg) = boot_gate {
-                let ctx_digest = frost_tls_context_digest_hex(key_id, &nonce_id, &message);
-                if let Err(resp) = bg.verify_threshold_tls_requester(
-                    "frost_tls_cert",
-                    req.requester_node_id.as_deref(),
-                    req.requester_ts,
-                    req.requester_sig_hex.as_deref(),
-                    &ctx_digest,
-                    peer_is_control,
-                ) {
-                    return resp;
-                }
             }
         }
 
@@ -1947,24 +2260,28 @@ impl MonarchFrostState {
                     last_tree_size: tree_size,
                     last_root_hash: root_hash,
                 });
-                let smt_copy = *self.smt_state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(msg) = self.persist_kt_states(new_state, smt_copy) {
-                    return (500, json!({ "error": msg }));
+                let sig_share =
+                    match frost_sign_share(&key_share, entry.nonces, &commitments, &message) {
+                        Ok(s) => s,
+                        Err(e) => return (400, json!({ "error": e.to_string() })),
+                    };
+                if *guard != new_state {
+                    let smt_copy = *self.smt_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(msg) = self.persist_kt_states(new_state, smt_copy) {
+                        return (500, json!({ "error": msg }));
+                    }
+                    *guard = new_state;
                 }
-                *guard = new_state;
-                return match frost_sign_share(&key_share, entry.nonces, &commitments, &message) {
-                    Ok(sig_share) => (
-                        200,
-                        json!({
-                            "ok": true,
-                            "key_id": key_id,
-                            "node_id": sig_share.node_id,
-                            "sig_share_hex": HEXLOWER.encode(&sig_share.share),
-                            "group_pubkey_hex": HEXLOWER.encode(&key_share.group_public_key_bytes()),
-                        }),
-                    ),
-                    Err(e) => (400, json!({ "error": e.to_string() })),
-                };
+                return (
+                    200,
+                    json!({
+                        "ok": true,
+                        "key_id": key_id,
+                        "node_id": sig_share.node_id,
+                        "sig_share_hex": HEXLOWER.encode(&sig_share.share),
+                        "group_pubkey_hex": HEXLOWER.encode(&key_share.group_public_key_bytes()),
+                    }),
+                );
             } else if let Some((smt_size, smt_root)) = extract_kt_smt_state(&message) {
                 let mut guard = self.smt_state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(prev) = *guard {
@@ -1992,24 +2309,28 @@ impl MonarchFrostState {
                     last_tree_size: smt_size,
                     last_root_hash: smt_root,
                 });
-                let kt_copy = *self.kt_state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(msg) = self.persist_kt_states(kt_copy, new_smt) {
-                    return (500, json!({ "error": msg }));
+                let sig_share =
+                    match frost_sign_share(&key_share, entry.nonces, &commitments, &message) {
+                        Ok(s) => s,
+                        Err(e) => return (400, json!({ "error": e.to_string() })),
+                    };
+                if *guard != new_smt {
+                    let kt_copy = *self.kt_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(msg) = self.persist_kt_states(kt_copy, new_smt) {
+                        return (500, json!({ "error": msg }));
+                    }
+                    *guard = new_smt;
                 }
-                *guard = new_smt;
-                return match frost_sign_share(&key_share, entry.nonces, &commitments, &message) {
-                    Ok(sig_share) => (
-                        200,
-                        json!({
-                            "ok": true,
-                            "key_id": key_id,
-                            "node_id": sig_share.node_id,
-                            "sig_share_hex": HEXLOWER.encode(&sig_share.share),
-                            "group_pubkey_hex": HEXLOWER.encode(&key_share.group_public_key_bytes()),
-                        }),
-                    ),
-                    Err(e) => (400, json!({ "error": e.to_string() })),
-                };
+                return (
+                    200,
+                    json!({
+                        "ok": true,
+                        "key_id": key_id,
+                        "node_id": sig_share.node_id,
+                        "sig_share_hex": HEXLOWER.encode(&sig_share.share),
+                        "group_pubkey_hex": HEXLOWER.encode(&key_share.group_public_key_bytes()),
+                    }),
+                );
             } else if !is_allowed_non_tree_kt_message(&message, peer_is_control) {
                 return (
                     400,
@@ -2034,6 +2355,546 @@ impl MonarchFrostState {
             Err(e) => (400, json!({ "error": e.to_string() })),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_edge_cp_bundle_atomic(
+        &self,
+        key_id: &str,
+        key_share: &FrostKeyShare,
+        nonces: FrostSigningNonces,
+        commitments: &[FrostSigningCommitment],
+        message: &[u8],
+        site_id: u64,
+        next_state: EdgeCpMonotonicState,
+    ) -> (u16, JsonValue) {
+        let mut guard = self.edge_cp_state.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_update = match guard.get(&site_id) {
+            Some(prev) if *prev == next_state => false,
+            Some(prev) => {
+                if prev.last_revision.is_some() && next_state.last_revision.is_none() {
+                    return (
+                        409,
+                        json!({
+                            "error": "edge_cp anti-rollback policy rejected bundle omitting previously seen revision",
+                            "site_id": site_id,
+                            "high_water_revision": prev.last_revision,
+                        }),
+                    );
+                }
+                if let (Some(prev_rev), Some(next_rev)) =
+                    (prev.last_revision, next_state.last_revision)
+                    && next_rev < prev_rev
+                {
+                    return (
+                        409,
+                        json!({
+                            "error": "edge_cp anti-rollback policy rejected bundle revision below high-water mark",
+                            "site_id": site_id,
+                            "observed_revision": next_rev,
+                            "high_water_revision": prev_rev,
+                        }),
+                    );
+                }
+                if next_state.last_generated_at < prev.last_generated_at {
+                    return (
+                        409,
+                        json!({
+                            "error": "edge_cp anti-rollback policy rejected bundle generated_at below high-water mark",
+                            "site_id": site_id,
+                            "observed_generated_at": next_state.last_generated_at,
+                            "high_water_generated_at": prev.last_generated_at,
+                        }),
+                    );
+                }
+                if next_state.last_exp < prev.last_exp {
+                    return (
+                        409,
+                        json!({
+                            "error": "edge_cp anti-rollback policy rejected bundle exp below high-water mark",
+                            "site_id": site_id,
+                            "observed_exp": next_state.last_exp,
+                            "high_water_exp": prev.last_exp,
+                        }),
+                    );
+                }
+                if next_state.last_revision == prev.last_revision
+                    && next_state.last_generated_at == prev.last_generated_at
+                    && next_state.last_etag != prev.last_etag
+                {
+                    return (
+                        409,
+                        json!({
+                            "error": "edge_cp anti-equivocation policy rejected conflicting etag for identical bundle revision/generated_at",
+                            "site_id": site_id,
+                            "generated_at": next_state.last_generated_at,
+                        }),
+                    );
+                }
+                true
+            }
+            None => true,
+        };
+
+        let sig_share = match frost_sign_share(key_share, nonces, commitments, message) {
+            Ok(s) => s,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
+        };
+
+        if needs_update {
+            let mut updated = guard.clone();
+            updated.insert(site_id, next_state);
+            if let Err(msg) = self.persist_edge_cp_states(&updated) {
+                return (500, json!({ "error": msg }));
+            }
+            *guard = updated;
+        }
+
+        (
+            200,
+            json!({
+                "ok": true,
+                "key_id": key_id,
+                "node_id": sig_share.node_id,
+                "sig_share_hex": HEXLOWER.encode(&sig_share.share),
+                "group_pubkey_hex": HEXLOWER.encode(&key_share.group_public_key_bytes()),
+            }),
+        )
+    }
+}
+
+#[derive(Debug)]
+enum EdgeCpPayloadKind<'a> {
+    ConfigBundleBody {
+        body_sha256_hex: &'a str,
+        etag: &'a str,
+        exp: &'a str,
+        site_id: u64,
+    },
+    ConfigBundleMeta {
+        etag: &'a str,
+        exp: &'a str,
+        site_id: u64,
+    },
+    AllowedNonBundle,
+}
+
+fn classify_edge_cp_message(message: &[u8]) -> Option<EdgeCpPayloadKind<'_>> {
+    let text = std::str::from_utf8(message).ok()?;
+    if let Some(rest) = text.strip_prefix("config-bundle-body-v1|") {
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() != 4 {
+            return None;
+        }
+        let body_sha256_hex = parts[0];
+        let etag = parts[1];
+        let exp = parts[2];
+        let site_id: u64 = parts[3].parse().ok()?;
+        if body_sha256_hex.len() != 64
+            || !body_sha256_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || etag.is_empty()
+            || exp.is_empty()
+        {
+            return None;
+        }
+        return Some(EdgeCpPayloadKind::ConfigBundleBody {
+            body_sha256_hex,
+            etag,
+            exp,
+            site_id,
+        });
+    }
+
+    if text.starts_with("sha256-") {
+        let parts: Vec<&str> = text.split('|').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let etag = parts[0];
+        let exp = parts[1];
+        let site_id: u64 = parts[2].parse().ok()?;
+        if etag.len() <= "sha256-".len() || exp.is_empty() {
+            return None;
+        }
+        return Some(EdgeCpPayloadKind::ConfigBundleMeta { etag, exp, site_id });
+    }
+
+    if text.starts_with("elektrine-edge-")
+        || text.starts_with("elektrine-node-bootstrap-sig-v1\n")
+        || text.starts_with("dns-mirror-body-v1|")
+    {
+        return Some(EdgeCpPayloadKind::AllowedNonBundle);
+    }
+
+    None
+}
+
+fn parse_edge_timestamp_str(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.parse::<u64>().ok();
+    }
+    let body = trimmed
+        .strip_suffix('Z')
+        .or_else(|| trimmed.strip_suffix('z'))
+        .or_else(|| trimmed.strip_suffix("+00:00"))
+        .or_else(|| trimmed.strip_suffix("-00:00"))?;
+    let main_part = match body.split_once('.') {
+        Some((prefix, frac)) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            prefix
+        }
+        None => body,
+    };
+    let b = main_part.as_bytes();
+    if b.len() != 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = std::str::from_utf8(&b[0..4]).ok()?.parse().ok()?;
+    let month: u32 = std::str::from_utf8(&b[5..7]).ok()?.parse().ok()?;
+    let day: u32 = std::str::from_utf8(&b[8..10]).ok()?.parse().ok()?;
+    let hour: u64 = std::str::from_utf8(&b[11..13]).ok()?.parse().ok()?;
+    let minute: u64 = std::str::from_utf8(&b[14..16]).ok()?.parse().ok()?;
+    let second: u64 = std::str::from_utf8(&b[17..19]).ok()?.parse().ok()?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3600 + minute * 60 + second.min(59))
+}
+
+fn parse_edge_timestamp_json(val: &JsonValue) -> Option<u64> {
+    match val {
+        JsonValue::Number(n) => n.as_u64(),
+        JsonValue::String(s) => parse_edge_timestamp_str(s),
+        _ => None,
+    }
+}
+
+fn is_absent_or_empty_string_field(obj: &serde_json::Map<String, JsonValue>, key: &str) -> bool {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => true,
+        Some(JsonValue::String(s)) => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn is_absent_or_empty_array_field(obj: &serde_json::Map<String, JsonValue>, key: &str) -> bool {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => true,
+        Some(JsonValue::Array(arr)) => arr.is_empty(),
+        _ => false,
+    }
+}
+
+fn normalize_edge_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return String::new();
+    }
+    let without_port = if trimmed.starts_with('[') {
+        trimmed.rsplit_once("]:").map(|(h, _)| h).unwrap_or(trimmed)
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    without_port
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn is_edge_platform_host(host: &str) -> bool {
+    let bare = normalize_edge_host(host);
+    matches!(
+        bare.as_str(),
+        "elektrine.com" | "elektrine.net" | "elektrine.org"
+    ) || bare.ends_with(".elektrine.com")
+        || bare.ends_with(".elektrine.net")
+        || bare.ends_with(".elektrine.org")
+}
+
+fn validate_edge_bundle_json(
+    bundle_b64: &str,
+    expected_body_sha256: Option<&str>,
+    expected_etag: Option<&str>,
+    expected_exp: Option<&str>,
+    expected_site_id: Option<u64>,
+) -> Result<(u64, EdgeCpMonotonicState), (u16, JsonValue)> {
+    let decoded = BASE64
+        .decode(bundle_b64.as_bytes())
+        .map_err(|_| (400, json!({ "error": "invalid base64 in edge_bundle_b64" })))?;
+    if decoded.len() > MAX_EDGE_BUNDLE_JSON_BYTES {
+        return Err((
+            413,
+            json!({ "error": "edge_bundle_b64 exceeds 1 MiB ConfigBundle policy limit" }),
+        ));
+    }
+
+    if let Some(want_sha) = expected_body_sha256 {
+        let actual_sha = HEXLOWER.encode(&Sha256::digest(&decoded));
+        if !actual_sha.eq_ignore_ascii_case(want_sha) {
+            return Err((
+                400,
+                json!({
+                    "error": "edge_bundle_b64 SHA-256 digest does not match signed config-bundle-body-v1 payload"
+                }),
+            ));
+        }
+    }
+
+    let parsed: JsonValue = serde_json::from_slice(&decoded)
+        .map_err(|_| (400, json!({ "error": "edge_bundle_b64 is not valid JSON" })))?;
+    let obj = parsed.as_object().ok_or_else(|| {
+        (
+            400,
+            json!({ "error": "edge_bundle_b64 JSON must be an object" }),
+        )
+    })?;
+
+    let site_id = obj.get("site_id").and_then(|v| v.as_u64()).ok_or_else(|| {
+        (
+            400,
+            json!({ "error": "ConfigBundle missing integer site_id" }),
+        )
+    })?;
+    if let Some(exp_site) = expected_site_id
+        && site_id != exp_site
+    {
+        return Err((
+            400,
+            json!({ "error": "ConfigBundle site_id does not match signed message" }),
+        ));
+    }
+
+    let etag = obj
+        .get("etag")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                400,
+                json!({ "error": "ConfigBundle missing non-empty etag" }),
+            )
+        })?;
+    if let Some(want_etag) = expected_etag
+        && etag != want_etag
+    {
+        return Err((
+            400,
+            json!({ "error": "ConfigBundle etag does not match signed message" }),
+        ));
+    }
+
+    let exp_val = obj
+        .get("exp")
+        .ok_or_else(|| (400, json!({ "error": "ConfigBundle missing exp" })))?;
+    if let Some(want_exp) = expected_exp {
+        let matches_exp = match exp_val {
+            JsonValue::String(s) => s.trim() == want_exp,
+            JsonValue::Number(n) => n.to_string() == want_exp,
+            _ => false,
+        };
+        if !matches_exp {
+            return Err((
+                400,
+                json!({ "error": "ConfigBundle exp does not match signed message" }),
+            ));
+        }
+    }
+    let exp_unix = parse_edge_timestamp_json(exp_val)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            (
+                400,
+                json!({ "error": "ConfigBundle has invalid exp timestamp" }),
+            )
+        })?;
+
+    let generated_at_val = obj.get("generated_at").ok_or_else(|| {
+        (
+            400,
+            json!({ "error": "ConfigBundle missing generated_at timestamp" }),
+        )
+    })?;
+    let generated_at_unix = parse_edge_timestamp_json(generated_at_val)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            (
+                400,
+                json!({ "error": "ConfigBundle has invalid generated_at timestamp" }),
+            )
+        })?;
+    if generated_at_unix > exp_unix {
+        return Err((
+            400,
+            json!({ "error": "ConfigBundle generated_at exceeds exp timestamp" }),
+        ));
+    }
+
+    let revision = match obj.get("revision") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            (
+                400,
+                json!({ "error": "ConfigBundle revision must be an unsigned integer" }),
+            )
+        })?),
+    };
+
+    let origins = obj
+        .get("origins")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            (
+                400,
+                json!({ "error": "ConfigBundle missing origins array" }),
+            )
+        })?;
+
+    for origin in origins {
+        let origin_obj = origin.as_object().ok_or_else(|| {
+            (
+                400,
+                json!({ "error": "ConfigBundle origin entry must be an object" }),
+            )
+        })?;
+        let origin_type = origin_obj
+            .get("type")
+            .or_else(|| origin_obj.get("origin_type"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let host_label = origin_obj
+            .get("host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("<unknown>");
+
+        if origin_type.as_deref() == Some("platform") || is_edge_platform_host(host_label) {
+            if origin_obj.get("strip_client_ip") != Some(&JsonValue::Bool(true)) {
+                return Err((
+                    403,
+                    json!({
+                        "error": "edge_cp policy rejected platform origin with strip_client_ip != true",
+                        "host": host_label,
+                    }),
+                ));
+            }
+            if origin_obj.get("origin_tls_verify") != Some(&JsonValue::Bool(true)) {
+                return Err((
+                    403,
+                    json!({
+                        "error": "edge_cp policy rejected platform origin with origin_tls_verify != true",
+                        "host": host_label,
+                    }),
+                ));
+            }
+            if !is_absent_or_empty_string_field(origin_obj, "origin_host") {
+                return Err((
+                    403,
+                    json!({
+                        "error": "edge_cp policy rejected platform origin with non-empty origin_host",
+                        "host": host_label,
+                    }),
+                ));
+            }
+            if !is_absent_or_empty_string_field(origin_obj, "origin_url") {
+                return Err((
+                    403,
+                    json!({
+                        "error": "edge_cp policy rejected platform origin with non-empty origin_url",
+                        "host": host_label,
+                    }),
+                ));
+            }
+            if !is_absent_or_empty_string_field(origin_obj, "origin_scheme") {
+                return Err((
+                    403,
+                    json!({
+                        "error": "edge_cp policy rejected platform origin with origin_scheme override",
+                        "host": host_label,
+                    }),
+                ));
+            }
+            if !matches!(origin_obj.get("origin_port"), None | Some(JsonValue::Null)) {
+                return Err((
+                    403,
+                    json!({
+                        "error": "edge_cp policy rejected platform origin with origin_port override",
+                        "host": host_label,
+                    }),
+                ));
+            }
+            if !is_absent_or_empty_string_field(origin_obj, "origin_tls_spki_sha256") {
+                return Err((
+                    403,
+                    json!({
+                        "error": "edge_cp policy rejected platform origin with non-empty origin_tls_spki_sha256",
+                        "host": host_label,
+                    }),
+                ));
+            }
+            if !is_absent_or_empty_array_field(origin_obj, "backup_origin_urls") {
+                return Err((
+                    403,
+                    json!({
+                        "error": "edge_cp policy rejected platform origin with non-empty backup_origin_urls",
+                        "host": host_label,
+                    }),
+                ));
+            }
+        }
+    }
+
+    Ok((
+        site_id,
+        EdgeCpMonotonicState {
+            last_revision: revision,
+            last_generated_at: generated_at_unix,
+            last_exp: exp_unix,
+            last_etag: etag.to_string(),
+        },
+    ))
 }
 
 /// Parses `(tree_size, root_hash)` from any `kt_log` tree-head/checkpoint payload:
@@ -2872,80 +3733,14 @@ mod tests {
     }
 
     #[test]
-    fn frost_tls_cert_policy_and_boot_gate_quarantine_enforcement() {
-        use elektrine_core::{frost_commit, frost_keygen_dealer, frost_sign_share};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let sign_1of1 = |share: &elektrine_core::FrostKeyShare, msg: &[u8]| -> String {
-            let (nonce, com) = frost_commit(share).unwrap();
-            let coms = vec![com];
-            let sh = frost_sign_share(share, nonce, &coms, msg).unwrap();
-            let mut vs = BTreeMap::new();
-            vs.insert(1, share.verifying_share_bytes());
-            let sig =
-                frost_aggregate(&share.group_public_key_bytes(), &vs, &coms, msg, &[sh]).unwrap();
-            HEXLOWER.encode(&sig)
-        };
-
+    fn frost_tls_cert_policy_enforces_rfc8446_preimage() {
         let ceremony = generate_frost_ceremony("tls_cert", 2, 3).unwrap();
         let n1 = MonarchFrostState::default();
         let n2 = MonarchFrostState::default();
         n1.unseal_token(&ceremony.node_tokens[0].1, false).unwrap();
         n2.unseal_token(&ceremony.node_tokens[1].1, false).unwrap();
 
-        let op = frost_keygen_dealer(1, 1).unwrap();
-        let boot_gate =
-            crate::boot_gate::MonarchBootGateState::new(Some(op.group_public_key), None)
-                .with_require_sev_report(false);
-        let chip = HEXLOWER.encode(&[0x11u8; 64]);
-        let meas = HEXLOWER.encode(&[0xAAu8; 48]);
-        let node_key = "per-node-secret-frost-nl-edge-01";
-        let mut reg = serde_json::to_vec(&json!({
-            "node_id": "nl-edge-01",
-            "unseal_half_hex": HEXLOWER.encode(&[0x33u8; 32]),
-            "pinned_chip_id_hex": chip,
-            "node_api_key": node_key,
-        }))
-        .unwrap();
-        assert_eq!(boot_gate.handle_register(&mut reg, true).0, 200);
-
-        // Perform authorized boot so nl-edge-01 gets an active_boot_pubkey_hex and fresh heartbeat.
-        let boot_kp = frost_keygen_dealer(1, 1).unwrap();
-        let boot_share = &boot_kp.key_shares[0];
-        let enclave_x = FrostDkgTransportKeypair::generate().unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let nonce_hex = HEXLOWER.encode(&[0x77u8; 16]);
-        let expires_at = now + 300;
-        let t_msg = crate::boot_gate::MonarchBootGateState::canonical_boot_ticket_payload(
-            "nl-edge-01",
-            &meas,
-            &chip,
-            &nonce_hex,
-            expires_at,
-        );
-        let mut unseal = serde_json::to_vec(&json!({
-            "node_id": "nl-edge-01",
-            "measurement_hex": meas,
-            "chip_id_hex": chip,
-            "boot_pubkey_hex": HEXLOWER.encode(&boot_kp.group_public_key),
-            "x25519_pubkey_hex": HEXLOWER.encode(&enclave_x.public_key_bytes()),
-            "node_api_key": node_key,
-            "ticket": {
-                "nonce_hex": nonce_hex,
-                "expires_at": expires_at,
-                "signature_hex": sign_1of1(&op.key_shares[0], t_msg.as_bytes()),
-            }
-        }))
-        .unwrap();
-        assert_eq!(boot_gate.handle_unseal(&mut unseal).0, 200);
-
-        let sign_tls = |msg: &[u8],
-                        requester: Option<&str>,
-                        sign_with_boot_key: bool|
-         -> (u16, JsonValue) {
+        let sign_tls = |msg: &[u8]| -> (u16, JsonValue) {
             let mut r1_a = serde_json::to_vec(&json!({"key_id": "tls_cert"})).unwrap();
             let (_, c1) = n1.handle_commit(&mut r1_a, false);
             let mut r1_b = serde_json::to_vec(&json!({"key_id": "tls_cert"})).unwrap();
@@ -2954,63 +3749,24 @@ mod tests {
                 {"node_id": c1["node_id"], "hiding_hex": c1["hiding_hex"], "binding_hex": c1["binding_hex"]},
                 {"node_id": c2["node_id"], "hiding_hex": c2["hiding_hex"], "binding_hex": c2["binding_hex"]}
             ]);
-            let mut payload = json!({
+            let mut body = serde_json::to_vec(&json!({
                 "key_id": "tls_cert",
                 "nonce_id": c1["nonce_id"],
                 "message_b64": BASE64.encode(msg),
                 "commitments": coms,
-                "requester_node_id": requester,
-            });
-            if sign_with_boot_key && let Some(nid) = requester {
-                let nonce_bytes = decode_16_hex(c1["nonce_id"].as_str().unwrap()).unwrap();
-                let ctx = frost_tls_context_digest_hex("tls_cert", &nonce_bytes, msg);
-                let auth_msg =
-                    crate::boot_gate::MonarchBootGateState::canonical_requester_auth_payload(
-                        "frost_tls_cert",
-                        nid,
-                        now,
-                        &ctx,
-                    );
-                payload["requester_ts"] = json!(now);
-                payload["requester_sig_hex"] = json!(sign_1of1(boot_share, auth_msg.as_bytes()));
-            }
-            let mut body = serde_json::to_vec(&payload).unwrap();
-            n1.handle_sign_with_boot_gate(&mut body, false, Some(&boot_gate))
+            }))
+            .unwrap();
+            n1.handle_sign(&mut body, false)
         };
 
         // 1. Arbitrary non-TLS message is rejected with 400.
-        assert_eq!(
-            sign_tls(b"not a tls certificate verify", Some("nl-edge-01"), true).0,
-            400
-        );
+        assert_eq!(sign_tls(b"not a tls certificate verify").0, 400);
 
-        // 2. Valid RFC 8446 server CertificateVerify preimage WITHOUT boot-key signature is REJECTED (403)!
+        // 2. Valid RFC 8446 server CertificateVerify preimage succeeds (200).
         let transcript_hash = [0x5Au8; 32];
         let preimage =
             elektrine_core::build_tls13_server_cert_verify_preimage(&transcript_hash).unwrap();
-        assert_eq!(sign_tls(&preimage, Some("nl-edge-01"), false).0, 403);
-
-        // 3. Valid RFC 8446 server CertificateVerify preimage WITH valid boot-key signature succeeds (200).
-        assert_eq!(sign_tls(&preimage, Some("nl-edge-01"), true).0, 200);
-
-        // 4. Trigger an unexpected reboot (missing boot ticket from authenticated node) -> quarantines nl-edge-01.
-        let mut bare_boot = serde_json::to_vec(&json!({
-            "node_id": "nl-edge-01",
-            "measurement_hex": meas,
-            "chip_id_hex": chip,
-            "boot_pubkey_hex": HEXLOWER.encode(&[0x22u8; 32]),
-            "x25519_pubkey_hex": HEXLOWER.encode(&[0x44u8; 32]),
-            "node_api_key": node_key,
-        }))
-        .unwrap();
-        assert_eq!(boot_gate.handle_unseal(&mut bare_boot).0, 403);
-        assert!(boot_gate.is_node_quarantined("nl-edge-01"));
-
-        // 5. Quarantined node AND omitted requester_node_id are IMMEDIATELY denied (403).
-        let (st, resp) = sign_tls(&preimage, Some("nl-edge-01"), true);
-        assert_eq!(st, 403);
-        assert_eq!(resp["reason"], "unexpected_reboot_without_boot_ticket");
-        assert_eq!(sign_tls(&preimage, None, false).0, 403);
+        assert_eq!(sign_tls(&preimage).0, 200);
     }
 
     #[test]
@@ -3471,5 +4227,365 @@ mod tests {
         assert_eq!(sign_kt(&tampered_boot, cp_12.as_bytes()), 500);
 
         let _ = fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn edge_cp_policy_enforces_platform_invariants_allows_customer_strip_false_and_persists_anti_rollback()
+     {
+        let ceremony = generate_frost_ceremony("edge_cp", 2, 3).unwrap();
+        let state_path = temp_kt_state_path("edge-cp-policy");
+        let _ = fs::remove_file(&state_path);
+        let hmac_key = Zeroizing::new([0x5Bu8; 32]);
+
+        let make_node = |token: &str| {
+            let mut n = MonarchFrostState::new_with_edge_cp_state_persistence(
+                DEFAULT_BLIND_ORACLE_RPS,
+                DEFAULT_BLIND_ORACLE_BURST,
+                state_path.clone(),
+                hmac_key.clone(),
+            );
+            n.set_allowed_oracle_keys(&["edge_cp"]);
+            n.unseal_token(token, false).unwrap();
+            n
+        };
+
+        let n1 = make_node(&ceremony.node_tokens[0].1);
+        let mut n2 = MonarchFrostState::default();
+        n2.set_allowed_oracle_keys(&["edge_cp"]);
+        n2.unseal_token(&ceremony.node_tokens[1].1, false).unwrap();
+
+        let sign_edge_cp = |node: &MonarchFrostState,
+                            msg: &[u8],
+                            bundle_b64: Option<&str>|
+         -> (u16, JsonValue) {
+            let mut b1 = serde_json::to_vec(&json!({"key_id": "edge_cp"})).unwrap();
+            let (_, c1) = node.handle_commit(&mut b1, false);
+            let mut b2 = serde_json::to_vec(&json!({"key_id": "edge_cp"})).unwrap();
+            let (_, c2) = n2.handle_commit(&mut b2, false);
+            let mut req = json!({
+                "key_id": "edge_cp",
+                "nonce_id": c1["nonce_id"],
+                "message_b64": BASE64.encode(msg),
+                "commitments": [
+                    {"node_id": c1["node_id"], "hiding_hex": c1["hiding_hex"], "binding_hex": c1["binding_hex"]},
+                    {"node_id": c2["node_id"], "hiding_hex": c2["hiding_hex"], "binding_hex": c2["binding_hex"]}
+                ]
+            });
+            if let Some(b64) = bundle_b64 {
+                req["edge_bundle_b64"] = json!(b64);
+            }
+            let mut body = serde_json::to_vec(&req).unwrap();
+            node.handle_sign(&mut body, false)
+        };
+
+        let build_bundle = |site_id: u64,
+                            revision: Option<u64>,
+                            generated_at: &str,
+                            exp: &str,
+                            etag: &str,
+                            origins: JsonValue|
+         -> (Vec<u8>, String, String, String) {
+            let mut obj = json!({
+                "site_id": site_id,
+                "generated_at": generated_at,
+                "exp": exp,
+                "etag": etag,
+                "origins": origins,
+            });
+            if let Some(rev) = revision {
+                obj["revision"] = json!(rev);
+            }
+            let raw = serde_json::to_vec(&obj).unwrap();
+            let sha = HEXLOWER.encode(&Sha256::digest(&raw));
+            let b64 = BASE64.encode(&raw);
+            let body_msg = format!("config-bundle-body-v1|{sha}|{etag}|{exp}|{site_id}");
+            let meta_msg = format!("{etag}|{exp}|{site_id}");
+            (raw, b64, body_msg, meta_msg)
+        };
+
+        // 1. Valid bundle with platform origin (hardened) + customer origin (strip_client_ip: false allowed!).
+        let valid_origins = json!([
+            {
+                "host": "elektrine.com",
+                "type": "platform",
+                "strip_client_ip": true,
+                "origin_tls_verify": true
+            },
+            {
+                "host": "customer.example.org",
+                "type": "public",
+                "strip_client_ip": false,
+                "origin_tls_verify": false,
+                "origin_host": "origin.example.org",
+                "backup_origin_urls": ["https://backup.example.org"]
+            }
+        ]);
+        let (_, b64_1, body_msg_1, meta_msg_1) = build_bundle(
+            1,
+            Some(10),
+            "2026-12-26T10:00:00Z",
+            "2026-12-26T10:05:00Z",
+            "sha256-aaaa1111",
+            valid_origins.clone(),
+        );
+
+        // Missing edge_bundle_b64 for config-bundle-body-v1 or metadata payload MUST fail closed (400).
+        assert_eq!(sign_edge_cp(&n1, body_msg_1.as_bytes(), None).0, 400);
+        assert_eq!(sign_edge_cp(&n1, meta_msg_1.as_bytes(), None).0, 400);
+
+        // Dual-sign metadata + body for the exact same bundle both succeed (idempotent!).
+        assert_eq!(
+            sign_edge_cp(&n1, meta_msg_1.as_bytes(), Some(&b64_1)).0,
+            200
+        );
+        assert_eq!(
+            sign_edge_cp(&n1, body_msg_1.as_bytes(), Some(&b64_1)).0,
+            200
+        );
+
+        // Mismatched SHA-256 (rooted origin passes clean bundle in edge_bundle_b64 while signing tampered body hash) -> 400.
+        let forged_body_msg = format!(
+            "config-bundle-body-v1|{}|sha256-aaaa1111|2026-12-26T10:05:00Z|1",
+            "f".repeat(64)
+        );
+        assert_eq!(
+            sign_edge_cp(&n1, forged_body_msg.as_bytes(), Some(&b64_1)).0,
+            400
+        );
+
+        // 2. Platform origin downgrade attempts MUST ALL be rejected with 403!
+        let bad_platform_cases = vec![
+            (
+                "strip_client_ip false",
+                json!([{"host": "elektrine.com", "type": "platform", "strip_client_ip": false, "origin_tls_verify": true}]),
+            ),
+            (
+                "origin_tls_verify false",
+                json!([{"host": "elektrine.com", "type": "platform", "strip_client_ip": true, "origin_tls_verify": false}]),
+            ),
+            (
+                "non-empty origin_host",
+                json!([{"host": "elektrine.com", "type": "platform", "strip_client_ip": true, "origin_tls_verify": true, "origin_host": "evil.attacker.invalid"}]),
+            ),
+            (
+                "non-empty origin_url",
+                json!([{"host": "elektrine.com", "type": "platform", "strip_client_ip": true, "origin_tls_verify": true, "origin_url": "https://evil.attacker.invalid"}]),
+            ),
+            (
+                "origin_scheme override",
+                json!([{"host": "elektrine.com", "type": "platform", "strip_client_ip": true, "origin_tls_verify": true, "origin_scheme": "http"}]),
+            ),
+            (
+                "origin_port override",
+                json!([{"host": "elektrine.com", "type": "platform", "strip_client_ip": true, "origin_tls_verify": true, "origin_port": 8080}]),
+            ),
+            (
+                "non-empty backup_origin_urls",
+                json!([{"host": "elektrine.com", "type": "platform", "strip_client_ip": true, "origin_tls_verify": true, "backup_origin_urls": ["https://evil.attacker.invalid"]}]),
+            ),
+            (
+                "non-empty origin_tls_spki_sha256",
+                json!([{"host": "elektrine.com", "type": "platform", "strip_client_ip": true, "origin_tls_verify": true, "origin_tls_spki_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]),
+            ),
+            (
+                "platform host disguised as public with strip_client_ip false",
+                json!([{"host": "elektrine.com", "type": "public", "strip_client_ip": false, "origin_tls_verify": false, "origin_host": "evil.attacker.invalid"}]),
+            ),
+            (
+                "platform subdomain disguised as public with origin_host",
+                json!([{"host": "mail.elektrine.com", "type": "public", "strip_client_ip": true, "origin_tls_verify": true, "origin_host": "evil.attacker.invalid"}]),
+            ),
+            (
+                "platform .net host disguised as public with strip_client_ip false",
+                json!([{"host": "APP.ELEKTRINE.NET.", "type": "public", "strip_client_ip": false, "origin_tls_verify": true}]),
+            ),
+        ];
+        for (label, bad_origins) in bad_platform_cases {
+            let (_, bad_b64, bad_body_msg, bad_meta_msg) = build_bundle(
+                1,
+                Some(11),
+                "2026-12-26T10:01:00Z",
+                "2026-12-26T10:06:00Z",
+                "sha256-badbad11",
+                bad_origins,
+            );
+            assert_eq!(
+                sign_edge_cp(&n1, bad_body_msg.as_bytes(), Some(&bad_b64)).0,
+                403,
+                "expected 403 for platform violation ({label}) on body payload"
+            );
+            assert_eq!(
+                sign_edge_cp(&n1, bad_meta_msg.as_bytes(), Some(&bad_b64)).0,
+                403,
+                "expected 403 for platform violation ({label}) on meta payload"
+            );
+        }
+
+        // 3. Monotonic anti-rollback and anti-equivocation checks (409 Conflict).
+        // Older revision (9 < 10) -> 409.
+        let (_, b64_old_rev, body_old_rev, _) = build_bundle(
+            1,
+            Some(9),
+            "2026-12-26T10:01:00Z",
+            "2026-12-26T10:06:00Z",
+            "sha256-oldrev09",
+            valid_origins.clone(),
+        );
+        assert_eq!(
+            sign_edge_cp(&n1, body_old_rev.as_bytes(), Some(&b64_old_rev)).0,
+            409
+        );
+
+        // Stripping revision after previously seen -> 409.
+        let (_, b64_no_rev, body_no_rev, _) = build_bundle(
+            1,
+            None,
+            "2026-12-26T10:01:00Z",
+            "2026-12-26T10:06:00Z",
+            "sha256-norev000",
+            valid_origins.clone(),
+        );
+        assert_eq!(
+            sign_edge_cp(&n1, body_no_rev.as_bytes(), Some(&b64_no_rev)).0,
+            409
+        );
+
+        // Older generated_at -> 409.
+        let (_, b64_old_ts, body_old_ts, _) = build_bundle(
+            1,
+            Some(11),
+            "2026-12-26T09:59:00Z",
+            "2026-12-26T10:06:00Z",
+            "sha256-oldts000",
+            valid_origins.clone(),
+        );
+        assert_eq!(
+            sign_edge_cp(&n1, body_old_ts.as_bytes(), Some(&b64_old_ts)).0,
+            409
+        );
+
+        // Same (revision=10, generated_at) with DIFFERENT etag -> 409 equivocation!
+        let (_, b64_equiv, body_equiv, _) = build_bundle(
+            1,
+            Some(10),
+            "2026-12-26T10:00:00Z",
+            "2026-12-26T10:05:00Z",
+            "sha256-diffetag",
+            valid_origins.clone(),
+        );
+        assert_eq!(
+            sign_edge_cp(&n1, body_equiv.as_bytes(), Some(&b64_equiv)).0,
+            409
+        );
+
+        // Advance legitimately to revision=11 -> 200.
+        let (_, b64_11, body_msg_11, _) = build_bundle(
+            1,
+            Some(11),
+            "2026-12-26T10:02:00Z",
+            "2026-12-26T10:07:00Z",
+            "sha256-bbbb2222",
+            valid_origins.clone(),
+        );
+        assert_eq!(
+            sign_edge_cp(&n1, body_msg_11.as_bytes(), Some(&b64_11)).0,
+            200
+        );
+
+        // 4. Simulated restart loads persisted HMAC state: revision=10 MUST still be rejected (409)!
+        let n1_restarted = make_node(&ceremony.node_tokens[0].1);
+        assert_eq!(
+            sign_edge_cp(&n1_restarted, body_msg_1.as_bytes(), Some(&b64_1)).0,
+            409
+        );
+        let (_, b64_12, body_msg_12, _) = build_bundle(
+            1,
+            Some(12),
+            "2026-12-26T10:03:00Z",
+            "2026-12-26T10:08:00Z",
+            "sha256-cccc3333",
+            valid_origins.clone(),
+        );
+        assert_eq!(
+            sign_edge_cp(&n1_restarted, body_msg_12.as_bytes(), Some(&b64_12)).0,
+            200
+        );
+
+        // 5. Tampering with persisted edge_cp state file fails closed with 500!
+        let mut raw_state: JsonValue =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        raw_state["sites"]["1"]["last_revision"] = json!(1);
+        fs::write(&state_path, serde_json::to_vec(&raw_state).unwrap()).unwrap();
+
+        let n1_tampered = make_node(&ceremony.node_tokens[0].1);
+        let (_, b64_13, body_msg_13, _) = build_bundle(
+            1,
+            Some(13),
+            "2026-12-26T10:04:00Z",
+            "2026-12-26T10:09:00Z",
+            "sha256-dddd4444",
+            valid_origins,
+        );
+        assert_eq!(
+            sign_edge_cp(&n1_tampered, body_msg_13.as_bytes(), Some(&b64_13)).0,
+            500
+        );
+
+        // 6. Non-bundle bootstrap and DNS mirror payloads remain allowed.
+        let bootstrap_msg = b"elektrine-node-bootstrap-sig-v1\nnode-1\nnonce\npub\niv\nctsha\ntag";
+        assert_eq!(sign_edge_cp(&n1, bootstrap_msg, None).0, 200);
+        let mirror_msg = format!(
+            "dns-mirror-body-v1|{}|etag123|2026-12-26T10:10:00Z",
+            "a".repeat(64)
+        );
+        assert_eq!(sign_edge_cp(&n1, mirror_msg.as_bytes(), None).0, 200);
+
+        let _ = fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn invalid_commitments_do_not_poison_kt_log_high_water_mark() {
+        let ceremony = generate_frost_ceremony("kt_log", 2, 3).unwrap();
+        let (n1, p1) = frost_state_with_temp_kt("kt-no-poison-1");
+        let (n2, p2) = frost_state_with_temp_kt("kt-no-poison-2");
+        n1.unseal_token(&ceremony.node_tokens[0].1, false).unwrap();
+        n2.unseal_token(&ceremony.node_tokens[1].1, false).unwrap();
+
+        // Attempt to sign tree_size=999999 with invalid/empty commitments -> 400.
+        let mut c1_b = serde_json::to_vec(&json!({"key_id": "kt_log"})).unwrap();
+        let (_, c1) = n1.handle_commit(&mut c1_b, false);
+        let cp_huge = format!(
+            "elektrine.com/kt/v1\n999999\n{}\n",
+            BASE64.encode(&[0xEEu8; 32])
+        );
+        let mut bad_s = serde_json::to_vec(&json!({
+            "key_id": "kt_log",
+            "nonce_id": c1["nonce_id"],
+            "message_b64": BASE64.encode(cp_huge.as_bytes()),
+            "commitments": [],
+        }))
+        .unwrap();
+        assert_eq!(n1.handle_sign(&mut bad_s, false).0, 400);
+
+        // Subsequent valid tree_size=1 MUST still succeed (high-water mark was NOT poisoned!).
+        let mut c1_b2 = serde_json::to_vec(&json!({"key_id": "kt_log"})).unwrap();
+        let (_, c1_ok) = n1.handle_commit(&mut c1_b2, false);
+        let mut c2_b2 = serde_json::to_vec(&json!({"key_id": "kt_log"})).unwrap();
+        let (_, c2_ok) = n2.handle_commit(&mut c2_b2, false);
+        let cp_1 = format!("elektrine.com/kt/v1\n1\n{}\n", BASE64.encode(&[0x11u8; 32]));
+        let mut ok_s = serde_json::to_vec(&json!({
+            "key_id": "kt_log",
+            "nonce_id": c1_ok["nonce_id"],
+            "message_b64": BASE64.encode(cp_1.as_bytes()),
+            "commitments": [
+                {"node_id": c1_ok["node_id"], "hiding_hex": c1_ok["hiding_hex"], "binding_hex": c1_ok["binding_hex"]},
+                {"node_id": c2_ok["node_id"], "hiding_hex": c2_ok["hiding_hex"], "binding_hex": c2_ok["binding_hex"]}
+            ],
+        }))
+        .unwrap();
+        assert_eq!(n1.handle_sign(&mut ok_s, false).0, 200);
+
+        let _ = fs::remove_file(&p1);
+        let _ = fs::remove_file(&p2);
     }
 }

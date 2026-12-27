@@ -110,7 +110,9 @@ pub(crate) fn is_retryable_keepalive_error(err: &AirlockError) -> bool {
     )
 }
 
-pub(crate) fn interleave_socket_addrs(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+pub(crate) fn interleave_socket_addrs(
+    addrs: Vec<std::net::SocketAddr>,
+) -> Vec<std::net::SocketAddr> {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
     for addr in addrs {

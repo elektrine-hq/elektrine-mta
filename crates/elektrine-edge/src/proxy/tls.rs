@@ -126,7 +126,7 @@ pub(super) fn platform_upstream_pool_key(
     origin: &OriginEntry,
     customer_host: &str,
 ) -> Option<String> {
-    if origin.origin_type != "platform" {
+    if !origin.is_platform() && !crate::config_sync::is_platform_host(customer_host) {
         return None;
     }
     let base_url = state.default_ohttp_upstream.as_deref()?;
@@ -301,8 +301,9 @@ pub(super) async fn connect_origin_upstream(
     customer_host: &str,
     start_index: usize,
 ) -> Result<UpstreamStream, EdgeProxyError> {
-    if origin.origin_type == "public" {
-        let tls = if origin.origin_tls_verify {
+    let is_platform = origin.is_platform() || crate::config_sync::is_platform_host(customer_host);
+    if !is_platform && origin.origin_type == "public" {
+        let tls = if origin.effective_origin_tls_verify() {
             &state.tls_connector
         } else {
             &state.insecure_tls_connector

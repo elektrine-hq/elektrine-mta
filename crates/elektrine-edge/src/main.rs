@@ -9,7 +9,8 @@ use elektrine_edge::attest::{load_tls_spki_sha256, EdgeRuntimeIdentity};
 use elektrine_edge::cache::DEFAULT_CACHE_MAX_BYTES;
 use elektrine_edge::config_sync::{
     is_bundle_expired, verify_config_bundle_response_with_keys,
-    write_platform_acme_caddy_snippet, ConfigBundle, EdgeMetrics, OriginTable,
+    write_platform_acme_caddy_snippet, BundleAntiRollbackState, ConfigBundle, EdgeMetrics,
+    OriginTable,
 };
 use elektrine_edge::ech::load_active_ech_b64;
 use elektrine_edge::enclave_tls::EdgeEnclaveTls;
@@ -639,7 +640,7 @@ async fn async_main() {
                 .to_string();
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last_config_exp_unix: Option<u64> = None;
+            let mut bundle_anti_rollback = BundleAntiRollbackState::default();
             let mut warned_cp_loop = false;
             let mut warned_unsigned_dev = false;
             let mut warned_unsigned_reject = false;
@@ -800,48 +801,56 @@ async fn async_main() {
                         }
                         true
                     };
-                    let bundle_exp_unix = elektrine_edge::config_sync::parse_exp_unix(&bundle.exp);
                     if bundle_sig_ok {
-                        if let (Some(prev), Some(curr)) = (last_config_exp_unix, bundle_exp_unix)
-                            && curr < prev
-                        {
-                            eprintln!(
-                                "ERROR: [elektrine-edge] rejected rolled-back config bundle (exp={curr} < last={prev})"
-                            );
-                        } else {
-                            if let (Some(resolver), Some(fullchain_pem)) = (
-                                threshold_tls_for_sync.as_ref(),
-                                bundle.threshold_tls_fullchain_pem.as_deref(),
-                            ) {
-                                match resolver
-                                    .install_signed_fullchain_if_newer(fullchain_pem, now_unix)
-                                {
-                                    Ok(Some(not_after)) => {
-                                        eprintln!(
-                                            "[elektrine-edge] installed Monarch 2-of-3 Threshold-TLS P-256 cert from signed config sync (domain={}, spki={}, not_after={not_after})",
-                                            resolver.platform_domain(),
-                                            &resolver.spki_sha256_hex()[..16]
-                                        );
-                                    }
-                                    Ok(None) => {}
-                                    Err(err) => {
-                                        eprintln!(
-                                            "ERROR: [elektrine-edge] rejected Threshold-TLS P-256 cert from config sync: {err}"
-                                        );
-                                    }
-                                }
+                        match bundle_anti_rollback.check(&bundle) {
+                            Err(err) => {
+                                eprintln!(
+                                    "ERROR: [elektrine-edge] rejected rolled-back config bundle: {err}"
+                                );
                             }
-                            if let Ok(mut guard) = origins_cloned.write() {
-                                let new_table = OriginTable::from_bundle(&bundle);
-                                if !warned_cp_loop && new_table.lookup(&host_header).is_some() {
-                                    warned_cp_loop = true;
-                                    eprintln!(
-                                        "WARNING: EDGE_CONTROL_PLANE_URL host ({host_header}) is in proxied origins; use an unproxied origin hostname or WireGuard IP to avoid self-routing loops after DNS cutover"
+                            Ok(watermark) => {
+                                if let Some(resolver) = threshold_tls_for_sync.as_ref() {
+                                    if let Some(fullchain_pem) =
+                                        bundle.threshold_tls_fullchain_pem.as_deref()
+                                    {
+                                        match resolver
+                                            .install_signed_fullchain_if_newer(fullchain_pem, now_unix)
+                                        {
+                                            Ok(Some(not_after)) => {
+                                                eprintln!(
+                                                    "[elektrine-edge] installed Monarch 2-of-3 Threshold-TLS P-256 cert from signed config sync (domain={}, spki={}, not_after={not_after})",
+                                                    resolver.platform_domain(),
+                                                    &resolver.spki_sha256_hex()[..16]
+                                                );
+                                            }
+                                            Ok(None) => {}
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "ERROR: [elektrine-edge] rejected Threshold-TLS P-256 cert from config sync: {err}"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    let (installed, rejected) = resolver.sync_customer_certs(
+                                        &bundle.customer_threshold_tls_certs,
+                                        now_unix,
                                     );
+                                    if installed > 0 || rejected > 0 {
+                                        eprintln!(
+                                            "[elektrine-edge] synced customer Threshold-TLS P-256 certs from signed config sync (installed={installed}, rejected={rejected})"
+                                        );
+                                    }
                                 }
-                                *guard = new_table;
-                                if let Some(curr) = bundle_exp_unix {
-                                    last_config_exp_unix = Some(curr);
+                                if let Ok(mut guard) = origins_cloned.write() {
+                                    let new_table = OriginTable::from_bundle(&bundle);
+                                    if !warned_cp_loop && new_table.lookup(&host_header).is_some() {
+                                        warned_cp_loop = true;
+                                        eprintln!(
+                                            "WARNING: EDGE_CONTROL_PLANE_URL host ({host_header}) is in proxied origins; use an unproxied origin hostname or WireGuard IP to avoid self-routing loops after DNS cutover"
+                                        );
+                                    }
+                                    *guard = new_table;
+                                    bundle_anti_rollback.commit(watermark);
                                 }
                             }
                         }
@@ -1116,6 +1125,7 @@ async fn async_main() {
     let proxy_state = proxy_state
         .with_h3_enabled(h3_enabled)
         .with_threshold_tls_active(threshold_tls_active)
+        .with_threshold_tls_resolver(threshold_tls_resolver.clone())
         .with_verified_crawler_cidrs(verified_crawler_cidrs);
     if let Some(sni_addr) = sni_listen_addr {
         let sni_listener = bind_tcp_listener_with_v4_fallback(&sni_addr)
@@ -1131,7 +1141,7 @@ async fn async_main() {
                     sni_state = sni_state.with_threshold_tls(ThresholdTlsRouter {
                         resolver,
                         acceptor,
-                        proxy_state: proxy_state.clone(),
+                        proxy_state: proxy_state.clone().with_h3_enabled(false),
                     });
                     eprintln!(
                         "[elektrine-edge] SNI router armed with Monarch 2-of-3 Threshold-TLS P-256 termination"

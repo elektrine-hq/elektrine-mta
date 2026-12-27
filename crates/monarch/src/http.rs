@@ -16,7 +16,6 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
-use crate::boot_gate::MonarchBootGateState;
 use crate::frost::MonarchFrostState;
 use crate::oracle::{MonarchBlindOracleConfig, MonarchOracleState};
 use crate::p256_tls::MonarchP256State;
@@ -27,6 +26,7 @@ pub const HTTP_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;
 pub const MAX_HTTP_HEADERS: usize = 64;
 pub const MAX_ORACLE_HTTP_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_FROST_SIGN_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const HTTP_BODY_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_LEADING_EMPTY_LINES: usize = 1;
 pub const HTTP_HMAC_MAX_SKEW_SECS: i64 = 60;
@@ -707,7 +707,6 @@ pub fn is_monarch_control_path(path: &str) -> bool {
             | "/api/v1/frost/dkg/finalize"
             | "/api/v1/p256/unseal"
             | "/api/v1/p256/seal"
-            | "/api/v1/boot-gate/register"
     )
 }
 
@@ -790,7 +789,6 @@ pub struct MonarchServer {
     pub oracle: MonarchOracleState,
     pub frost: MonarchFrostState,
     pub p256: MonarchP256State,
-    pub boot_gate: MonarchBootGateState,
 }
 
 impl MonarchServer {
@@ -917,7 +915,6 @@ impl MonarchServer {
             oracle: MonarchOracleState::new(&cfg),
             frost: MonarchFrostState::new(cfg.blind_rps, cfg.blind_burst),
             p256: MonarchP256State::new(cfg.blind_rps, cfg.blind_burst),
-            boot_gate: MonarchBootGateState::from_env(),
         })
     }
 
@@ -1010,8 +1007,10 @@ impl MonarchServer {
         if self.verify_api_key(candidate_api_key) {
             return Some((&self.hmac_verifier, false));
         }
-        if matches!(path, "/status" | "/api/v1/p256/keys")
-            && let Some(ref admin_verifier) = self.admin_hmac_verifier
+        if matches!(
+            path,
+            "/status" | "/api/v1/p256/keys" | "/api/v1/p256/tweaked-pubkey"
+        ) && let Some(ref admin_verifier) = self.admin_hmac_verifier
             && self.verify_admin_api_key(candidate_api_key)
         {
             return match peer_kind {
@@ -1200,8 +1199,9 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(());
         }
 
-        let max_body_bytes = match head.method.as_str() {
-            "GET" | "DELETE" | "HEAD" => 0,
+        let max_body_bytes = match (head.method.as_str(), path) {
+            ("GET" | "DELETE" | "HEAD", _) => 0,
+            ("POST", "/api/v1/frost/sign") => MAX_FROST_SIGN_HTTP_BODY_BYTES,
             _ => MAX_ORACLE_HTTP_BODY_BYTES,
         };
 
@@ -1268,7 +1268,6 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         json!(srv.p256.loaded_key_summaries()),
                     );
                 }
-                srv.boot_gate.populate_status_fields(&mut status_obj);
                 write_json_response(&mut write_half, 200, &status_obj, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/eval") => {
@@ -1308,11 +1307,7 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/frost/sign") => {
-                let (status, resp_json) = srv.frost.handle_sign_with_boot_gate(
-                    &mut body,
-                    peer_is_control,
-                    Some(&srv.boot_gate),
-                );
+                let (status, resp_json) = srv.frost.handle_sign(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/frost/unseal") => {
@@ -1339,6 +1334,10 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 let (status, resp_json) = srv.p256.handle_list_keys();
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
+            ("POST", "/api/v1/p256/tweaked-pubkey") => {
+                let (status, resp_json) = srv.p256.handle_tweaked_pubkey(&mut body);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
             ("POST", "/api/v1/p256/unseal") => {
                 let (status, resp_json) = srv.p256.handle_unseal(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
@@ -1348,83 +1347,44 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/sign/r1") => {
-                let (status, resp_json) =
-                    srv.p256
-                        .handle_sign_r1(&mut body, Some(&srv.boot_gate), peer_is_control);
+                let (status, resp_json) = srv.p256.handle_sign_r1(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/sign/r2") => {
-                let (status, resp_json) =
-                    srv.p256
-                        .handle_sign_r2(&mut body, Some(&srv.boot_gate), peer_is_control);
+                let (status, resp_json) = srv.p256.handle_sign_r2(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/sign/r3") => {
-                let (status, resp_json) =
-                    srv.p256
-                        .handle_sign_r3(&mut body, Some(&srv.boot_gate), peer_is_control);
+                let (status, resp_json) = srv.p256.handle_sign_r3(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/sign/r4") => {
-                let (status, resp_json) =
-                    srv.p256
-                        .handle_sign_r4(&mut body, Some(&srv.boot_gate), peer_is_control);
+                let (status, resp_json) = srv.p256.handle_sign_r4(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/sign/r5") => {
-                let (status, resp_json) =
-                    srv.p256
-                        .handle_sign_r5(&mut body, Some(&srv.boot_gate), peer_is_control);
+                let (status, resp_json) = srv.p256.handle_sign_r5(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/presign/r2") => {
-                let (status, resp_json) =
-                    srv.p256
-                        .handle_presign_r2(&mut body, Some(&srv.boot_gate), peer_is_control);
+                let (status, resp_json) = srv.p256.handle_presign_r2(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/presign/r3") => {
-                let (status, resp_json) =
-                    srv.p256
-                        .handle_presign_r3(&mut body, Some(&srv.boot_gate), peer_is_control);
+                let (status, resp_json) = srv.p256.handle_presign_r3(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/presign/r4") => {
-                let (status, resp_json) =
-                    srv.p256
-                        .handle_presign_r4(&mut body, Some(&srv.boot_gate), peer_is_control);
+                let (status, resp_json) = srv.p256.handle_presign_r4(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/presign/r5") => {
-                let (status, resp_json) =
-                    srv.p256
-                        .handle_presign_r5(&mut body, Some(&srv.boot_gate), peer_is_control);
+                let (status, resp_json) = srv.p256.handle_presign_r5(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/p256/presign/sign") => {
                 let (status, resp_json) =
-                    srv.p256
-                        .handle_presign_sign(&mut body, Some(&srv.boot_gate), peer_is_control);
-                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
-            }
-            ("POST", "/api/v1/boot-gate/register") => {
-                let (status, resp_json) = srv.boot_gate.handle_register(&mut body, peer_is_control);
-                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
-            }
-            ("POST", "/api/v1/boot-gate/unseal") => {
-                let (status, resp_json) = srv.boot_gate.handle_unseal(&mut body);
-                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
-            }
-            ("POST", "/api/v1/boot-gate/heartbeat") => {
-                let (status, resp_json) = srv.boot_gate.handle_heartbeat(&mut body);
-                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
-            }
-            ("GET", "/api/v1/boot-gate/status") => {
-                let (status, resp_json) = srv.boot_gate.handle_status();
-                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
-            }
-            ("GET", "/api/v1/boot-gate/log") => {
-                let (status, resp_json) = srv.boot_gate.handle_boot_log();
+                    srv.p256.handle_presign_sign(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             (
@@ -1445,6 +1405,7 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 | "/api/v1/frost/dkg/round2"
                 | "/api/v1/frost/dkg/finalize"
                 | "/api/v1/p256/keys"
+                | "/api/v1/p256/tweaked-pubkey"
                 | "/api/v1/p256/unseal"
                 | "/api/v1/p256/seal"
                 | "/api/v1/p256/sign/r1"
@@ -1456,12 +1417,7 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 | "/api/v1/p256/presign/r3"
                 | "/api/v1/p256/presign/r4"
                 | "/api/v1/p256/presign/r5"
-                | "/api/v1/p256/presign/sign"
-                | "/api/v1/boot-gate/register"
-                | "/api/v1/boot-gate/unseal"
-                | "/api/v1/boot-gate/heartbeat"
-                | "/api/v1/boot-gate/status"
-                | "/api/v1/boot-gate/log",
+                | "/api/v1/p256/presign/sign",
             ) => {
                 zeroize_with_fence(&mut *body);
                 write_json_response(
@@ -2512,7 +2468,7 @@ mod tests {
         // Properly HMAC-signed oracle request passes auth (404 key not unsealed, not 401).
         assert_eq!(
             run_stream(
-                srv_with_admin,
+                Arc::clone(&srv_with_admin),
                 ControlPeerKind::LoopbackOrUnix,
                 signed_post(
                     "/api/v1/frost/commit",
@@ -2524,5 +2480,160 @@ mod tests {
             .await,
             404
         );
+
+        // /api/v1/p256/tweaked-pubkey is reachable by authenticated admin & oracle peers.
+        let ceremony = crate::p256_tls::generate_p256_ceremony("tls_p256", 2, 3).unwrap();
+        srv_with_admin
+            .p256
+            .unseal_token(&ceremony.node_tokens[0].1)
+            .unwrap();
+        assert_eq!(
+            run_stream(
+                Arc::clone(&srv_with_admin),
+                ControlPeerKind::LoopbackOrUnix,
+                signed_post(
+                    "/api/v1/p256/tweaked-pubkey",
+                    admin_key,
+                    "admin-tweak-pk-0001",
+                    r#"{"key_id":"tls_p256","tweak_domain":"example.com","tweak_epoch":1}"#,
+                ),
+            )
+            .await,
+            200
+        );
+        assert_eq!(
+            run_stream(
+                srv_with_admin,
+                ControlPeerKind::LoopbackOrUnix,
+                signed_post(
+                    "/api/v1/p256/tweaked-pubkey",
+                    oracle_key,
+                    "oracle-tweak-pk-0002",
+                    r#"{"key_id":"tls_p256","tweak_domain":"*.bad.example","tweak_epoch":1}"#,
+                ),
+            )
+            .await,
+            400
+        );
+    }
+
+    #[tokio::test]
+    async fn frost_sign_allows_large_config_bundle_body_while_other_endpoints_stay_64k_capped() {
+        let oracle_key = "oracle-large-body-key";
+        let admin_key = "admin-large-body-key";
+        let srv = MonarchServer::new_with_full_options(
+            Zeroizing::new(oracle_key.into()),
+            MonarchBlindOracleConfig::default(),
+            HmacReplayVerifier::new(Zeroizing::new(oracle_key.as_bytes().to_vec()), true),
+            Some(Zeroizing::new(admin_key.into())),
+            false,
+            true,
+        );
+
+        let run_stream = |srv: Arc<MonarchServer>,
+                          path: &'static str,
+                          nonce: &'static str,
+                          body: String| async move {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .to_string();
+            let sig = compute_http_hmac_sha256_hex(
+                admin_key.as_bytes(),
+                "POST",
+                path,
+                &ts,
+                nonce,
+                body.as_bytes(),
+            );
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {admin_key}\r\n\
+                 X-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+                 X-Elektrine-Signature: {sig}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (mut client, server) = tokio::io::duplex(256 * 1024);
+            let h = tokio::spawn(async move {
+                let _ = handle_http_stream(server, ControlPeerKind::LoopbackOrUnix, srv).await;
+            });
+            let writer = tokio::spawn(async move {
+                client.write_all(req.as_bytes()).await.unwrap();
+                let _ = client.shutdown().await;
+                let mut resp = Vec::new();
+                client.read_to_end(&mut resp).await.unwrap();
+                resp
+            });
+            let resp = writer.await.unwrap();
+            let _ = h.await;
+            String::from_utf8_lossy(&resp)
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap()
+        };
+
+        // 80 KiB body exceeds the 64 KiB cap on normal endpoints (413) but is accepted on /api/v1/frost/sign (400 JSON parse, not 413).
+        let medium_body = format!("{{\"pad\":\"{}\"}}", "a".repeat(80 * 1024));
+        assert_eq!(
+            run_stream(
+                Arc::clone(&srv),
+                "/api/v1/frost/commit",
+                "large-commit-0001",
+                medium_body.clone(),
+            )
+            .await,
+            413
+        );
+        assert_eq!(
+            run_stream(
+                Arc::clone(&srv),
+                "/api/v1/frost/sign",
+                "large-sign-0001",
+                medium_body,
+            )
+            .await,
+            400
+        );
+
+        // Exceeding MAX_FROST_SIGN_HTTP_BODY_BYTES is still rejected with 413 before reading the body.
+        let huge_len = MAX_FROST_SIGN_HTTP_BODY_BYTES + 1;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let req_huge = format!(
+            "POST /api/v1/frost/sign HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {admin_key}\r\n\
+             X-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: huge-sign-0001\r\n\
+             X-Elektrine-Signature: {}\r\nContent-Type: application/json\r\n\
+             Content-Length: {huge_len}\r\nConnection: close\r\n\r\n",
+            "0".repeat(64)
+        );
+        let (mut client, server) = tokio::io::duplex(4096);
+        let srv_huge = Arc::clone(&srv);
+        let h = tokio::spawn(async move {
+            let _ = handle_http_stream(server, ControlPeerKind::LoopbackOrUnix, srv_huge).await;
+        });
+        client.write_all(req_huge.as_bytes()).await.unwrap();
+        let _ = client.shutdown().await;
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let _ = h.await;
+        let code = String::from_utf8_lossy(&resp)
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        assert_eq!(code, 413);
     }
 }

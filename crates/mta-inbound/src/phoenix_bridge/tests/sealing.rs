@@ -59,7 +59,8 @@ async fn edge_seals_hybrid_v4_rsa_v2_and_plain_compat() {
 
                 if req_line.starts_with("POST /api/mta/verify-recipient") {
                     let email = body_json["email"].as_str().unwrap_or("");
-                    let resp_val = match email {
+                    let email_lower = email.to_ascii_lowercase();
+                    let resp_val = match email_lower.as_str() {
                         "pq@elektrine.com" => json!({
                             "exists": true,
                             "email": email,
@@ -2275,6 +2276,593 @@ fn verify_edge_seal_kt_witness_cosignatures_enforces_origin_timestamp_and_key_id
             &witnesses,
             1,
             DEFAULT_KT_CHECKPOINT_ORIGIN,
+            freshness,
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn monarch_and_kt_pinned_recipients_refuse_plaintext_with_451_while_standard_delivers() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use elektrine_core::MasterVaultKey;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    // 1. Verify ELEKTRINE_MONARCH_EMAIL_DOMAINS parser always retains hardcoded defaults.
+    let parsed_default = parse_monarch_email_domains_env(None);
+    assert!(parsed_default.contains("monarch.elektrine.com"));
+    assert!(parsed_default.contains("murderkube.com"));
+    let parsed_extra =
+        parse_monarch_email_domains_env(Some(" Custom-Monarch.Example. , vault.example.net "));
+    assert!(parsed_extra.contains("monarch.elektrine.com"));
+    assert!(parsed_extra.contains("murderkube.com"));
+    assert!(parsed_extra.contains("custom-monarch.example"));
+    assert!(parsed_extra.contains("vault.example.net"));
+
+    let kt_signing = SigningKey::from_bytes(&[0x55u8; 32]);
+    let kt_verifying = kt_signing.verifying_key();
+
+    let mvk = MasterVaultKey::generate().unwrap();
+    let epoch = KeyEpoch::new(1).unwrap();
+    let (pq_pk, _) = mvk.derive_epoch_kem_keypair(epoch).unwrap();
+    let pq_x25519_b64 = BASE64.encode(&pq_pk.x25519_pk);
+    let pq_mlkem_b64 = BASE64.encode(pq_pk.mlkem768_ek.as_slice());
+
+    let mut combined = Vec::with_capacity(X25519_KEY_LEN + MLKEM768_EK_LEN);
+    combined.extend_from_slice(&pq_pk.x25519_pk);
+    combined.extend_from_slice(pq_pk.mlkem768_ek.as_slice());
+    let fp_bytes = elektrine_core::sha256_bytes(&combined);
+    let now_ms = current_unix_ms();
+
+    let make_pq_kt_proof = |email: &str, tree_size: u64| {
+        let addr_hash = elektrine_core::sha256_bytes(format!("elektrine-kt:{email}").as_bytes());
+        let mut leaf = Vec::new();
+        leaf.push(1u8);
+        leaf.extend_from_slice(&addr_hash);
+        leaf.push(3u8);
+        leaf.push(fp_bytes.len() as u8);
+        leaf.extend_from_slice(&fp_bytes);
+        leaf.extend_from_slice(&now_ms.to_be_bytes());
+
+        let mut leaf_in = Vec::with_capacity(1 + leaf.len());
+        leaf_in.push(0x00);
+        leaf_in.extend_from_slice(&leaf);
+        let root = elektrine_core::sha256_bytes(&leaf_in);
+
+        let mut sth_msg = Vec::new();
+        sth_msg.extend_from_slice(b"elektrine-kt-head-v1");
+        sth_msg.extend_from_slice(&tree_size.to_be_bytes());
+        sth_msg.extend_from_slice(&root);
+        sth_msg.extend_from_slice(&now_ms.to_be_bytes());
+        let sig = kt_signing.sign(&sth_msg);
+
+        json!({
+            "head": {
+                "size": tree_size,
+                "root": BASE64.encode(&root),
+                "timestamp": now_ms,
+                "signature": BASE64.encode(&sig.to_bytes()),
+            },
+            "proof": {
+                "position": 0,
+                "leaf": BASE64.encode(&leaf),
+                "path": [],
+            }
+        })
+    };
+
+    let pinned_kt_proof = make_pq_kt_proof("pq-pinned@elektrine.com", 1);
+    let standalone_kt_proof = make_pq_kt_proof("kt-standalone@elektrine.com", 2);
+
+    let strip_edge_seal_for_pinned = Arc::new(AtomicBool::new(false));
+    let strip_flag_srv = Arc::clone(&strip_edge_seal_for_pinned);
+    let inbound_deliveries = Arc::new(tokio::sync::Mutex::new(Vec::<JsonValue>::new()));
+    let inbound_srv = Arc::clone(&inbound_deliveries);
+    let verify_calls = Arc::new(AtomicUsize::new(0));
+    let verify_calls_srv = Arc::clone(&verify_calls);
+
+    let phoenix_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let phoenix_addr = phoenix_listener.local_addr().unwrap();
+
+    let pq_x_srv = pq_x25519_b64.clone();
+    let pq_m_srv = pq_mlkem_b64.clone();
+    let pinned_kt_srv = pinned_kt_proof.clone();
+    let standalone_kt_srv = standalone_kt_proof.clone();
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = phoenix_listener.accept().await {
+            let strip_flag = Arc::clone(&strip_flag_srv);
+            let inbound = Arc::clone(&inbound_srv);
+            let vcalls = Arc::clone(&verify_calls_srv);
+            let pq_x = pq_x_srv.clone();
+            let pq_m = pq_m_srv.clone();
+            let pinned_kt = pinned_kt_srv.clone();
+            let standalone_kt = standalone_kt_srv.clone();
+
+            tokio::spawn(async move {
+                let (rh, mut wh) = sock.split();
+                let mut reader = BufReader::new(rh);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut content_len = 0usize;
+                let mut hdr_line = String::new();
+                loop {
+                    hdr_line.clear();
+                    let n = reader.read_line(&mut hdr_line).await.unwrap_or(0);
+                    if n == 0 || hdr_line == "\r\n" || hdr_line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr_line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+                let mut body_bytes = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body_bytes).await.unwrap();
+                }
+                let body_json: JsonValue = serde_json::from_slice(&body_bytes).unwrap_or_default();
+
+                if req_line.starts_with("POST /api/mta/verify-recipient") {
+                    vcalls.fetch_add(1, Ordering::SeqCst);
+                    let email = body_json["email"].as_str().unwrap_or("");
+                    let email_lower = email.to_ascii_lowercase();
+                    let resp_val = match email_lower.as_str() {
+                        // Compromised origin omits edge_seal for Monarch domains!
+                        "alice@monarch.elektrine.com"
+                        | "bob@murderkube.com"
+                        | "eve@custom-monarch.example"
+                        | "sub@mail.custom-monarch.example" => json!({
+                            "exists": true,
+                            "email": email
+                        }),
+                        // Compromised origin omits edge_seal while preflight flags are set!
+                        "flagged-monarch@elektrine.com" => json!({
+                            "exists": true,
+                            "email": email,
+                            "monarch": true
+                        }),
+                        "flagged-private@elektrine.com" => json!({
+                            "exists": true,
+                            "email": email,
+                            "private_storage": true
+                        }),
+                        "flagged-req@elektrine.com" => json!({
+                            "exists": true,
+                            "email": email,
+                            "edge_seal_required": true
+                        }),
+                        // Compromised origin omits edge_seal but standalone KT proof shows logged PQ key!
+                        "kt-standalone@elektrine.com" => json!({
+                            "exists": true,
+                            "email": email,
+                            "kt_proof": standalone_kt
+                        }),
+                        // Honest first delivery establishes KT pin; subsequent deliveries simulate compromised origin omitting edge_seal!
+                        "pq-pinned@elektrine.com" | "pq-pinned+news@elektrine.com" => {
+                            if strip_flag.load(Ordering::SeqCst) {
+                                json!({
+                                    "exists": true,
+                                    "email": email
+                                })
+                            } else {
+                                json!({
+                                    "exists": true,
+                                    "email": email,
+                                    "edge_seal": {
+                                        "suite": "hybrid_x25519_mlkem768_xchacha20",
+                                        "version": 4,
+                                        "epoch": 1,
+                                        "x25519_pub": pq_x,
+                                        "mlkem768_ek": pq_m,
+                                        "kt_proof": pinned_kt
+                                    }
+                                })
+                            }
+                        }
+                        // Ordinary Standard-account recipient (no Monarch domain, no flags, no KT pin).
+                        "standard@elektrine.com" => json!({
+                            "exists": true,
+                            "email": email
+                        }),
+                        _ => json!({"exists": false}),
+                    };
+                    let resp_s = resp_val.to_string();
+                    let _ = wh
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_s}",
+                                resp_s.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                } else if req_line.starts_with("POST /api/mta/inbound") {
+                    inbound.lock().await.push(body_json);
+                    let resp_s = r#"{"status":"success","message_id":1}"#;
+                    let _ = wh
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_s}",
+                                resp_s.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let cfg = Arc::new(
+        PhoenixBridgeConfig::new(
+            "mx.elektrine.com".into(),
+            format!("http://127.0.0.1:{}", phoenix_addr.port()),
+            "test-api-key".into(),
+            None,
+            None,
+            false,
+            HashSet::from(["elektrine.com".to_string()]),
+        )
+        .unwrap()
+        .with_kt_verify_pubkey(kt_verifying)
+        .with_monarch_email_domains(["custom-monarch.example"]),
+    );
+
+    let run_smtp_rcpt = |cfg: Arc<PhoenixBridgeConfig>, rcpt: String| async move {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let srv_handle = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server);
+            let mut br = BufReader::new(r);
+            let mut st = SmtpTxState::new();
+            let _ = run_smtp_command_loop(
+                &mut br,
+                &mut w,
+                "198.51.100.10".parse().unwrap(),
+                true,
+                ListenerMode::InboundMx25,
+                &cfg,
+                &mut st,
+            )
+            .await;
+        });
+
+        let (cr, mut cw) = tokio::io::split(client);
+        let mut cbr = BufReader::new(cr);
+        let mut line = String::new();
+
+        cw.write_all(b"EHLO sender.example\r\n").await.unwrap();
+        loop {
+            line.clear();
+            cbr.read_line(&mut line).await.unwrap();
+            if line.starts_with("250 ") {
+                break;
+            }
+        }
+        cw.write_all(b"MAIL FROM:<sender@outside.example>\r\n")
+            .await
+            .unwrap();
+        line.clear();
+        cbr.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("250 "));
+
+        cw.write_all(format!("RCPT TO:<{rcpt}>\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut rcpt_reply = String::new();
+        cbr.read_line(&mut rcpt_reply).await.unwrap();
+
+        let data_reply = if rcpt_reply.starts_with("250 ") {
+            cw.write_all(b"DATA\r\n").await.unwrap();
+            line.clear();
+            cbr.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("354 "));
+            cw.write_all(
+                format!(
+                    "From: sender@outside.example\r\nTo: {rcpt}\r\nSubject: Test\r\n\r\nSensitive body\r\n.\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut dr = String::new();
+            cbr.read_line(&mut dr).await.unwrap();
+            Some(dr)
+        } else {
+            None
+        };
+
+        cw.write_all(b"QUIT\r\n").await.unwrap();
+        let _ = srv_handle.await;
+        (rcpt_reply, data_reply)
+    };
+
+    // A. Compromised origin omitting edge_seal for Monarch domains and flagged recipients -> ALL 451!
+    for refused_rcpt in [
+        "alice@monarch.elektrine.com",
+        "bob@murderkube.com",
+        "eve@custom-monarch.example",
+        "sub@mail.custom-monarch.example",
+        "flagged-monarch@elektrine.com",
+        "flagged-private@elektrine.com",
+        "flagged-req@elektrine.com",
+        "kt-standalone@elektrine.com",
+    ] {
+        let (rcpt_reply, data_reply) =
+            run_smtp_rcpt(Arc::clone(&cfg), refused_rcpt.to_string()).await;
+        assert!(
+            rcpt_reply.starts_with("451 "),
+            "expected 451 refusal for {refused_rcpt}, got {rcpt_reply:?}"
+        );
+        assert!(data_reply.is_none());
+    }
+    assert!(
+        inbound_deliveries.lock().await.is_empty(),
+        "no plaintext webhook must ever be posted for refused recipients"
+    );
+
+    // B. First delivery to pq-pinned@elektrine.com with valid KT-verified Hybrid PQ edge_seal succeeds (250) and pins recipient.
+    let (rcpt_ok, data_ok) =
+        run_smtp_rcpt(Arc::clone(&cfg), "pq-pinned@elektrine.com".to_string()).await;
+    assert!(rcpt_ok.starts_with("250 "), "got {rcpt_ok:?}");
+    assert!(
+        data_ok.as_deref().is_some_and(|s| s.starts_with("250 ")),
+        "got {data_ok:?}"
+    );
+    {
+        let delivered = inbound_deliveries.lock().await;
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0]["mta_edge_sealed"], json!(true));
+    }
+
+    // C. Now simulate compromised core-us-01 omitting edge_seal for the KT-pinned PQ recipient (both exact address AND +tag variant!) -> 451!
+    assert!(cfg.is_recipient_pq_pinned("pq-pinned@elektrine.com"));
+    assert!(cfg.is_recipient_pq_pinned("pq-pinned+news@elektrine.com"));
+    assert!(!cfg.is_recipient_pq_pinned("standard@elektrine.com"));
+    strip_edge_seal_for_pinned.store(true, Ordering::SeqCst);
+    for stripped_rcpt in [
+        "pq-pinned@elektrine.com",
+        "PQ-PINNED@elektrine.com",
+        "pq-pinned+news@elektrine.com",
+    ] {
+        let (rcpt_reply, data_reply) =
+            run_smtp_rcpt(Arc::clone(&cfg), stripped_rcpt.to_string()).await;
+        assert!(
+            rcpt_reply.starts_with("451 "),
+            "expected 451 refusal when compromised origin omits edge_seal for KT-pinned {stripped_rcpt}, got {rcpt_reply:?}"
+        );
+        assert!(data_reply.is_none());
+    }
+    assert_eq!(
+        inbound_deliveries.lock().await.len(),
+        1,
+        "KT-pinned PQ recipient must never be downgraded to plaintext"
+    );
+
+    // D. Defense-in-depth inside DATA (`ingest_and_forward_to_phoenix`): even if SmtpTxState
+    //    had a Monarch recipient without edge_seal, DATA returns TempDefer451 and posts NOTHING.
+    {
+        let raw_data = b"From: sender@outside.example\r\nTo: alice@monarch.elektrine.com\r\nSubject: Bypass\r\n\r\nSecret\r\n.\r\n";
+        let mut br = BufReader::new(&raw_data[..]);
+        let mut st = SmtpTxState::new();
+        st.mail_from = Some("sender@outside.example".to_string());
+        st.recipients
+            .push("alice@monarch.elektrine.com".to_string());
+        st.recipient_set
+            .insert("alice@monarch.elektrine.com".to_string());
+        st.recipient_edge_seals
+            .insert("alice@monarch.elektrine.com".to_string(), None);
+        let outcome =
+            ingest_and_forward_to_phoenix(&mut br, "198.51.100.10".parse().unwrap(), &cfg, &st)
+                .await
+                .unwrap();
+        assert_eq!(outcome, WebhookDeliveryOutcome::TempDefer451);
+        assert_eq!(inbound_deliveries.lock().await.len(), 1);
+    }
+
+    // E. Ordinary Standard-account recipient continues delivering normally (250) with plaintext webhook!
+    let (std_rcpt, std_data) =
+        run_smtp_rcpt(Arc::clone(&cfg), "standard@elektrine.com".to_string()).await;
+    assert!(std_rcpt.starts_with("250 "), "got {std_rcpt:?}");
+    assert!(
+        std_data.as_deref().is_some_and(|s| s.starts_with("250 ")),
+        "got {std_data:?}"
+    );
+    {
+        let delivered = inbound_deliveries.lock().await;
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[1]["rcpt_to"], json!("standard@elektrine.com"));
+        assert!(delivered[1].get("raw_base64").is_some());
+    }
+
+    server_task.abort();
+}
+
+#[test]
+fn standalone_vrf_pq_kt_proof_verifies_without_double_hashing_and_rejects_tampering() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use elektrine_core::{kt_vrf_key_commitment, r255_vrf_prove};
+
+    let kt_signing = SigningKey::from_bytes(&[0x61u8; 32]);
+    let kt_verifying = kt_signing.verifying_key();
+
+    let mut vrf_sk_le = [0u8; 32];
+    vrf_sk_le[0] = 0x2a;
+    vrf_sk_le[31] = 0x01;
+
+    let recipient = "vrf-pq@elektrine.com";
+    let (vrf_proof, vrf_index, vrf_pub) = r255_vrf_prove(&vrf_sk_le, recipient).unwrap();
+
+    let mut endorse_msg = Vec::with_capacity(23 + 32);
+    endorse_msg.extend_from_slice(b"elektrine-kt-vrf-key-v1");
+    endorse_msg.extend_from_slice(&vrf_pub);
+    let vrf_sig = kt_signing.sign(&endorse_msg);
+
+    let now_ms = current_unix_ms();
+    let freshness = KtFreshnessWindow {
+        now_ms,
+        max_past_age_ms: DEFAULT_KT_MAX_STH_AGE_MS,
+        max_future_skew_ms: DEFAULT_KT_MAX_FUTURE_SKEW_MS,
+    };
+
+    let make_vrf_proof_json = |kind: u8,
+                               override_root: Option<[u8; 32]>,
+                               override_vrf_sig: Option<[u8; 64]>,
+                               override_vrf_proof: Option<[u8; KT_VRF_PROOF_LEN]>,
+                               override_sth_sig: Option<[u8; 64]>| {
+        let raw_fp = [0xABu8; 32];
+        let commitment = kt_vrf_key_commitment(&vrf_index, kind, &raw_fp);
+
+        let mut leaf = Vec::with_capacity(75);
+        leaf.push(3u8);
+        leaf.extend_from_slice(&vrf_index);
+        leaf.push(kind);
+        leaf.push(32u8);
+        leaf.extend_from_slice(&commitment);
+        leaf.extend_from_slice(&now_ms.to_be_bytes());
+
+        // 2-leaf Merkle tree at position 0 with sibling at position 1.
+        let mut leaf0_in = Vec::with_capacity(1 + leaf.len());
+        leaf0_in.push(0x00u8);
+        leaf0_in.extend_from_slice(&leaf);
+        let leaf0_hash = elektrine_core::sha256_bytes(&leaf0_in);
+        let sibling_hash = elektrine_core::sha256_bytes(b"\x00sibling-leaf");
+
+        let mut node_in = [0u8; 65];
+        node_in[0] = 0x01u8;
+        node_in[1..33].copy_from_slice(&leaf0_hash);
+        node_in[33..65].copy_from_slice(&sibling_hash);
+        let root = override_root.unwrap_or_else(|| elektrine_core::sha256_bytes(&node_in));
+
+        let tree_size = 2u64;
+        let mut sth_msg = Vec::new();
+        sth_msg.extend_from_slice(b"elektrine-kt-head-v1");
+        sth_msg.extend_from_slice(&tree_size.to_be_bytes());
+        sth_msg.extend_from_slice(&root);
+        sth_msg.extend_from_slice(&now_ms.to_be_bytes());
+        let sth_sig = override_sth_sig.unwrap_or_else(|| kt_signing.sign(&sth_msg).to_bytes());
+
+        json!({
+            "head": {
+                "size": tree_size,
+                "root": BASE64.encode(&root),
+                "timestamp": now_ms,
+                "signature": BASE64.encode(&sth_sig),
+                "vrf_public_key": BASE64.encode(&vrf_pub),
+                "vrf_signature": BASE64.encode(&override_vrf_sig.unwrap_or_else(|| vrf_sig.to_bytes())),
+            },
+            "proof": {
+                "position": 0,
+                "leaf": BASE64.encode(&leaf),
+                "path": [BASE64.encode(&sibling_hash)],
+                "vrf_proof": BASE64.encode(&override_vrf_proof.unwrap_or(vrf_proof)),
+            }
+        })
+    };
+
+    // 1. Valid VRF PQ (leaf[0] == 3, kind == 3) proof MUST return Ok(true)!
+    let valid_vrf_pq = make_vrf_proof_json(3, None, None, None, None);
+    assert!(
+        verify_standalone_kt_proof_shows_pq_key(
+            recipient,
+            &valid_vrf_pq,
+            &kt_verifying,
+            None,
+            freshness,
+        )
+        .expect("valid VRF PQ proof must verify without double-hashing")
+    );
+    // Subaddress (+tag) canonicalizes to same recipient and also returns Ok(true).
+    assert!(
+        verify_standalone_kt_proof_shows_pq_key(
+            "vrf-pq+tag@elektrine.com",
+            &valid_vrf_pq,
+            &kt_verifying,
+            None,
+            freshness,
+        )
+        .unwrap()
+    );
+
+    // 2. Non-PQ VRF leaf (kind == 1 OpenPGP) returns Ok(false).
+    let non_pq_vrf = make_vrf_proof_json(1, None, None, None, None);
+    assert!(
+        !verify_standalone_kt_proof_shows_pq_key(
+            recipient,
+            &non_pq_vrf,
+            &kt_verifying,
+            None,
+            freshness,
+        )
+        .unwrap()
+    );
+
+    // 3. Wrong recipient address MUST fail (Err).
+    assert!(
+        verify_standalone_kt_proof_shows_pq_key(
+            "other@elektrine.com",
+            &valid_vrf_pq,
+            &kt_verifying,
+            None,
+            freshness,
+        )
+        .is_err()
+    );
+
+    // 4. Tampered VRF endorsement signature MUST fail (Err).
+    let mut bad_vrf_sig = vrf_sig.to_bytes();
+    bad_vrf_sig[0] ^= 0x01;
+    let bad_endorse = make_vrf_proof_json(3, None, Some(bad_vrf_sig), None, None);
+    assert!(
+        verify_standalone_kt_proof_shows_pq_key(
+            recipient,
+            &bad_endorse,
+            &kt_verifying,
+            None,
+            freshness,
+        )
+        .is_err()
+    );
+
+    // 5. Tampered VRF proof bytes MUST fail (Err).
+    let mut bad_proof_bytes = vrf_proof;
+    bad_proof_bytes[40] ^= 0x80;
+    let bad_vrf_proof = make_vrf_proof_json(3, None, None, Some(bad_proof_bytes), None);
+    assert!(
+        verify_standalone_kt_proof_shows_pq_key(
+            recipient,
+            &bad_vrf_proof,
+            &kt_verifying,
+            None,
+            freshness,
+        )
+        .is_err()
+    );
+
+    // 6. Tampered STH signature MUST fail (Err).
+    let bad_sth = make_vrf_proof_json(3, None, None, None, Some([0xFFu8; 64]));
+    assert!(
+        verify_standalone_kt_proof_shows_pq_key(
+            recipient,
+            &bad_sth,
+            &kt_verifying,
+            None,
+            freshness,
+        )
+        .is_err()
+    );
+
+    // 7. Tampered Merkle root (signed over wrong root) MUST fail (Err).
+    let bad_root = make_vrf_proof_json(3, Some([0x99u8; 32]), None, None, None);
+    assert!(
+        verify_standalone_kt_proof_shows_pq_key(
+            recipient,
+            &bad_root,
+            &kt_verifying,
+            None,
             freshness,
         )
         .is_err()

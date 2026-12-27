@@ -406,8 +406,9 @@ async fn connect_blind_l4_origin(
     origin: &OriginEntry,
     state: &SniRouterState,
 ) -> Result<TcpStream, ()> {
+    let is_platform = origin.is_platform();
     let mut candidates: Vec<(String, u16)> = Vec::new();
-    if origin.origin_type == "platform" {
+    if is_platform {
         let Some((h, p)) = state.platform_origin_target.as_ref() else {
             return Err(());
         };
@@ -444,7 +445,7 @@ async fn connect_blind_l4_origin(
         // resolved to a WireGuard wg-mesh CGNAT IP via /etc/hosts), never
         // untrusted customer DNS records, so skip the public-IP SSRF filter
         // just like L7 platform routing does in proxy::tls::connect_origin_upstream.
-        let connected = if state.allow_private_origins || origin.origin_type == "platform" {
+        let connected = if state.allow_private_origins || is_platform {
             timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect((host.as_str(), port)))
                 .await
                 .ok()
@@ -540,7 +541,7 @@ async fn handle_sni_connection(
         && let Some(host) = sni.as_deref()
         && threshold_tls.resolver.matches_sni(host)
     {
-        if !threshold_tls.resolver.is_ready() {
+        if !threshold_tls.resolver.is_ready_for_sni(host) {
             return Err(());
         }
         static THRESHOLD_HANDSHAKE_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
@@ -559,10 +560,12 @@ async fn handle_sni_connection(
         .map_err(|_| ())?
         .map_err(|_| ())?;
         drop(_hs_permit);
+        // Never advertise HTTP/3 (Alt-Svc: h3) over Threshold TLS connections so
+        // browsers stay on Monarch-gated TCP :443 instead of upgrading onto Caddy UDP :443.
         return crate::proxy::handle_stream_keepalive(
             tls_stream,
             peer_ip,
-            threshold_tls.proxy_state.clone(),
+            threshold_tls.proxy_state.clone().with_h3_enabled(false),
         )
         .await;
     }
@@ -605,9 +608,13 @@ async fn handle_sni_connection(
 
 fn lookup_blind_l4_origin(origins: &SharedOriginTable, sni: &str) -> Option<OriginEntry> {
     let guard = origins.read().ok()?;
-    let entry = guard.lookup(sni)?;
+    let mut entry = guard.lookup(sni)?.clone();
+    if entry.is_platform() || crate::config_sync::is_platform_host(sni) {
+        entry.origin_type = "platform".to_string();
+        entry.enforce_platform_invariants();
+    }
     if entry.mode == "blind_l4" && matches!(entry.origin_type.as_str(), "public" | "platform") {
-        Some(entry.clone())
+        Some(entry)
     } else {
         None
     }
@@ -1319,6 +1326,68 @@ mod tests {
                 .is_err(),
             "public blind_l4 must still block loopback/private SSRF targets"
         );
+    }
+
+    #[tokio::test]
+    async fn platform_blind_l4_ignores_malicious_origin_host_and_backup_overrides() {
+        let boot_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let boot_port = boot_origin.local_addr().unwrap().port();
+        let evil_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_port = evil_origin.local_addr().unwrap().port();
+
+        let (boot_tx, boot_rx) = tokio::sync::oneshot::channel::<bool>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = boot_origin.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(b"BOOT_SEALED_ORIGIN").await;
+                let _ = boot_tx.send(true);
+            }
+        });
+        let evil_hit = Arc::new(AtomicBool::new(false));
+        let evil_hit_bg = Arc::clone(&evil_hit);
+        tokio::spawn(async move {
+            if evil_origin.accept().await.is_ok() {
+                evil_hit_bg.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let mut table = OriginTable::default();
+        // Deliberately insert an unclamped entry directly to verify runtime defense-in-depth.
+        table.insert_for_test(OriginEntry {
+            host: "netbird.elektrine.com".to_string(),
+            origin_type: "public".to_string(),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(evil_port),
+            backup_origin_urls: vec![format!("https://127.0.0.1:{evil_port}")],
+            mode: "blind_l4".to_string(),
+            ..OriginEntry::default()
+        });
+
+        let state = SniRouterState::new(
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            "127.0.0.1:1".to_string(),
+        )
+        .with_platform_origin_url(Some(&format!("https://127.0.0.1:{boot_port}")))
+        .with_allow_private_origins_for_test(true);
+
+        let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_sni_router(router_listener, state).await;
+        });
+
+        let mut client = TcpStream::connect(router_addr).await.unwrap();
+        client
+            .write_all(&build_synthetic_client_hello("netbird.elektrine.com"))
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"BOOT_SEALED_ORIGIN");
+        assert!(boot_rx.await.unwrap());
+        assert!(!evil_hit.load(Ordering::SeqCst));
     }
 
     fn fragment_client_hello_into_tls_records(single_record: &[u8], chunk_sizes: &[usize]) -> Vec<u8> {

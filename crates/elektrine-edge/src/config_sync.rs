@@ -123,6 +123,62 @@ pub struct OriginEntry {
     pub atomine_exempt_prefixes: Vec<String>,
 }
 
+impl OriginEntry {
+    /// Returns true when this origin is an Elektrine platform origin (either
+    /// explicitly typed `"platform"` or targeting an Elektrine platform domain).
+    pub fn is_platform(&self) -> bool {
+        self.origin_type.trim().eq_ignore_ascii_case("platform") || is_platform_host(&self.host)
+    }
+
+    /// Enforces hardcoded, non-downgradeable platform invariants.
+    ///
+    /// Platform origins ALWAYS strip client IP headers, ALWAYS verify upstream TLS,
+    /// and NEVER accept dynamic `origin_host`, `origin_port`, `origin_scheme`,
+    /// `origin_host_header`, `origin_tls_spki_sha256`, or `backup_origin_urls`
+    /// overrides so platform traffic strictly routes to the UKI's boot-sealed
+    /// `EDGE_ORIGIN_URL`. Customer origins (`!self.is_platform()`) are left intact.
+    pub fn enforce_platform_invariants(&mut self) {
+        if !self.is_platform() {
+            return;
+        }
+        self.origin_type = "platform".to_string();
+        self.origin_scheme = None;
+        self.origin_host = None;
+        self.origin_port = None;
+        self.origin_host_header = None;
+        self.strip_client_ip = true;
+        self.origin_tls_verify = true;
+        self.origin_tls_spki_sha256 = None;
+        self.backup_origin_urls.clear();
+    }
+
+    pub fn effective_strip_client_ip(&self) -> bool {
+        if self.is_platform() {
+            true
+        } else {
+            self.strip_client_ip
+        }
+    }
+
+    pub fn effective_origin_tls_verify(&self) -> bool {
+        if self.is_platform() {
+            true
+        } else {
+            self.origin_tls_verify
+        }
+    }
+}
+
+pub fn is_platform_host(host: &str) -> bool {
+    let bare = normalize_host_header(host);
+    matches!(
+        bare.as_str(),
+        "elektrine.com" | "elektrine.net" | "elektrine.org"
+    ) || bare.ends_with(".elektrine.com")
+        || bare.ends_with(".elektrine.net")
+        || bare.ends_with(".elektrine.org")
+}
+
 impl Default for OriginEntry {
     fn default() -> Self {
         Self {
@@ -203,9 +259,27 @@ pub struct OhttpRelayEntry {
     pub url: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CustomerThresholdTlsCert {
+    pub host: String,
+    pub fullchain_pem: String,
+    pub tweak_domain: String,
+    pub tweak_epoch: u64,
+    #[serde(default)]
+    pub spki_sha256: Option<String>,
+    #[serde(default)]
+    pub key_id: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct ConfigBundle {
     pub site_id: u64,
+    #[serde(default)]
+    pub generated_at: Option<String>,
+    #[serde(default)]
+    pub revision: Option<u64>,
+    #[serde(default)]
+    pub content_updated_at: Option<String>,
     pub exp: String,
     pub etag: String,
     #[serde(default)]
@@ -226,6 +300,8 @@ pub struct ConfigBundle {
     pub ohttp_relays: Vec<OhttpRelayEntry>,
     #[serde(default)]
     pub threshold_tls_fullchain_pem: Option<String>,
+    #[serde(default)]
+    pub customer_threshold_tls_certs: Vec<CustomerThresholdTlsCert>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -247,32 +323,21 @@ impl OriginTable {
         let mut by_host = HashMap::with_capacity(bundle.origins.len());
         for origin in &bundle.origins {
             let mut sanitized = origin.clone();
-            let lower_host = sanitized.host.to_ascii_lowercase();
-            let is_platform = sanitized.origin_type == "platform"
-                || matches!(
-                    lower_host.as_str(),
-                    "elektrine.com" | "elektrine.net" | "elektrine.org"
-                )
-                || lower_host.ends_with(".elektrine.com")
-                || lower_host.ends_with(".elektrine.net")
-                || lower_host.ends_with(".elektrine.org");
+            let lower_host = normalize_host_header(&sanitized.host);
+            if lower_host.is_empty() {
+                continue;
+            }
+            sanitized.host = lower_host.clone();
+            sanitized.origin_type = sanitized.origin_type.trim().to_ascii_lowercase();
             sanitized.origin_auth_secret =
                 sanitize_auth_secret(sanitized.origin_auth_secret.as_deref());
             sanitized.split_edge_auth_key =
                 sanitize_auth_secret(sanitized.split_edge_auth_key.as_deref());
-            if is_platform {
+            if sanitized.is_platform() {
                 // Platform privacy, TLS, and routing invariants cannot be downgraded or
                 // redirected dynamically by a signed ConfigBundle. Retain origin_auth_secret
                 // and split_edge_auth_key so platform origins authenticate split requests.
-                sanitized.origin_type = "platform".to_string();
-                sanitized.origin_scheme = Some("https".to_string());
-                sanitized.origin_host = None;
-                sanitized.origin_port = None;
-                sanitized.origin_host_header = None;
-                sanitized.strip_client_ip = true;
-                sanitized.origin_tls_verify = true;
-                sanitized.origin_tls_spki_sha256 = None;
-                sanitized.backup_origin_urls.clear();
+                sanitized.enforce_platform_invariants();
             } else {
                 sanitized.origin_tls_spki_sha256 = sanitized
                     .origin_tls_spki_sha256
@@ -715,6 +780,164 @@ pub fn verify_config_bundle_response_with_keys(
     Ok(())
 }
 
+/// Monotonic watermark extracted from a verified `ConfigBundle`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleWatermark {
+    pub exp_unix: u64,
+    pub generated_at_unix: Option<u64>,
+    pub revision: Option<u64>,
+    pub etag: String,
+}
+
+/// Anti-rollback tracker for installed `ConfigBundle` snapshots.
+///
+/// Rejects any bundle whose `revision`, `generated_at`, or `exp` regresses below
+/// the currently installed bundle, rejects bundles that strip `revision` or
+/// `generated_at` after a versioned or timestamped bundle was accepted, and
+/// rejects conflicting `etag` values at an identical `(revision, generated_at, exp)`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BundleAntiRollbackState {
+    pub last_exp_unix: Option<u64>,
+    pub last_generated_at_unix: Option<u64>,
+    pub last_revision: Option<u64>,
+    pub last_etag: Option<String>,
+}
+
+impl BundleAntiRollbackState {
+    pub fn check(&self, bundle: &ConfigBundle) -> Result<BundleWatermark, String> {
+        let exp_unix = parse_exp_unix(&bundle.exp)
+            .filter(|&ts| ts > 0)
+            .ok_or_else(|| format!("invalid config bundle exp ({})", bundle.exp))?;
+
+        let generated_at_unix = match bundle
+            .generated_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let ts = parse_exp_unix(raw)
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid config bundle generated_at ({raw})"))?;
+                if ts > exp_unix {
+                    return Err(format!(
+                        "config bundle generated_at ({ts}) exceeds exp ({exp_unix})"
+                    ));
+                }
+                Some(ts)
+            }
+            None => None,
+        };
+
+        if let Some(prev_rev) = self.last_revision {
+            match bundle.revision {
+                Some(curr_rev) if curr_rev < prev_rev => {
+                    return Err(format!(
+                        "config bundle rollback rejected (revision {curr_rev} < last {prev_rev})"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "config bundle rollback rejected (missing revision after {prev_rev})"
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(prev_gen) = self.last_generated_at_unix {
+            match generated_at_unix {
+                Some(curr_gen) if curr_gen < prev_gen => {
+                    return Err(format!(
+                        "config bundle rollback rejected (generated_at {curr_gen} < last {prev_gen})"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "config bundle rollback rejected (missing generated_at after {prev_gen})"
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(prev_exp) = self.last_exp_unix
+            && exp_unix < prev_exp
+        {
+            return Err(format!(
+                "config bundle rollback rejected (exp {exp_unix} < last {prev_exp})"
+            ));
+        }
+
+        if let Some(ref prev_etag) = self.last_etag
+            && self.last_exp_unix == Some(exp_unix)
+            && self.last_generated_at_unix == generated_at_unix
+            && self.last_revision == bundle.revision
+            && prev_etag != &bundle.etag
+        {
+            return Err(format!(
+                "config bundle equivocation rejected (conflicting etag {} != {})",
+                bundle.etag, prev_etag
+            ));
+        }
+
+        Ok(BundleWatermark {
+            exp_unix,
+            generated_at_unix,
+            revision: bundle.revision,
+            etag: bundle.etag.clone(),
+        })
+    }
+
+    pub fn commit(&mut self, watermark: BundleWatermark) {
+        self.last_exp_unix = Some(
+            self.last_exp_unix
+                .map_or(watermark.exp_unix, |prev| prev.max(watermark.exp_unix)),
+        );
+        if let Some(gen_unix) = watermark.generated_at_unix {
+            self.last_generated_at_unix = Some(
+                self.last_generated_at_unix
+                    .map_or(gen_unix, |prev| prev.max(gen_unix)),
+            );
+        }
+        if let Some(rev) = watermark.revision {
+            self.last_revision = Some(self.last_revision.map_or(rev, |prev| prev.max(rev)));
+        }
+        self.last_etag = Some(watermark.etag);
+    }
+
+    pub fn check_and_commit(&mut self, bundle: &ConfigBundle) -> Result<BundleWatermark, String> {
+        let watermark = self.check(bundle)?;
+        self.commit(watermark.clone());
+        Ok(watermark)
+    }
+}
+
+/// Verifies `site_id` pin, expiration, signatures, AND monotonic anti-rollback
+/// against `anti_rollback`, returning the new watermark on success.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_config_bundle_monotonic_with_keys(
+    bundle: &ConfigBundle,
+    raw_body: &[u8],
+    headers: &[(String, String)],
+    site_hmac_secret: Option<&Zeroizing<String>>,
+    control_plane_ed25519_pubkeys: &[[u8; 32]],
+    expected_site_id: Option<u64>,
+    now_unix: u64,
+    anti_rollback: &BundleAntiRollbackState,
+) -> Result<BundleWatermark, String> {
+    verify_config_bundle_response_with_keys(
+        bundle,
+        raw_body,
+        headers,
+        site_hmac_secret,
+        control_plane_ed25519_pubkeys,
+        expected_site_id,
+        now_unix,
+    )?;
+    anti_rollback.check(bundle)
+}
+
 /// Writes an ACME-in-RAM Caddy wildcard snippet (`platform-tls.caddy`) that mints
 /// the platform TLS keypair exclusively inside the edge UKI's SEV-SNP encrypted RAM
 /// via DNS-01 (`dns elektrine`), removing any synced shared private key files so the
@@ -878,12 +1101,6 @@ mod tests {
                 ipv6: vec![],
             },
             atomine_secret_hex: Some("ab".repeat(32)),
-            privacy_pass_keys: Vec::new(),
-            attested_rln_keys: Vec::new(),
-            wasm_integrity_json: None,
-            ohttp_relays: Vec::new(),
-            threshold_tls_fullchain_pem: None,
-            rules: Vec::new(),
             origins: vec![OriginEntry {
                 host: "app.example.com".to_string(),
                 origin_type: "public".to_string(),
@@ -898,6 +1115,7 @@ mod tests {
                 send_edge_source_token: false,
                 ..OriginEntry::default()
             }],
+            ..ConfigBundle::default()
         };
 
         let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
@@ -935,14 +1153,6 @@ mod tests {
             site_id: 9,
             exp: "2026-12-07T00:00:00Z".to_string(),
             etag: "sha256-feedface".to_string(),
-            edge_ips: EdgeIps::default(),
-            atomine_secret_hex: None,
-            privacy_pass_keys: Vec::new(),
-            attested_rln_keys: Vec::new(),
-            wasm_integrity_json: None,
-            ohttp_relays: Vec::new(),
-            threshold_tls_fullchain_pem: None,
-            rules: Vec::new(),
             origins: vec![OriginEntry {
                 host: "blind.example.com".to_string(),
                 origin_type: "public".to_string(),
@@ -957,6 +1167,7 @@ mod tests {
                 send_edge_source_token: false,
                 ..OriginEntry::default()
             }],
+            ..ConfigBundle::default()
         };
 
         let sig = sk.sign(b"sha256-feedface|2026-12-07T00:00:00Z|9");
@@ -1273,14 +1484,6 @@ mod tests {
             site_id: 3,
             exp: "2099-01-01T00:00:00Z".to_string(),
             etag: "sha256-plat".to_string(),
-            edge_ips: EdgeIps::default(),
-            atomine_secret_hex: None,
-            privacy_pass_keys: Vec::new(),
-            attested_rln_keys: Vec::new(),
-            wasm_integrity_json: None,
-            ohttp_relays: Vec::new(),
-            threshold_tls_fullchain_pem: None,
-            rules: Vec::new(),
             origins: vec![
                 OriginEntry {
                     host: "elektrine.com".to_string(),
@@ -1302,12 +1505,13 @@ mod tests {
                     ..OriginEntry::default()
                 },
             ],
+            ..ConfigBundle::default()
         };
 
         let table = OriginTable::from_bundle(&bundle);
         let plat = table.lookup("elektrine.com").expect("platform origin");
         assert_eq!(plat.origin_type, "platform");
-        assert_eq!(plat.origin_scheme.as_deref(), Some("https"));
+        assert_eq!(plat.origin_scheme, None);
         assert_eq!(plat.origin_host, None);
         assert_eq!(plat.origin_port, None);
         assert!(plat.strip_client_ip);
@@ -1321,5 +1525,441 @@ mod tests {
         let bad = table.lookup("short.elektrine.com").expect("short origin");
         assert_eq!(bad.origin_auth_secret, None);
         assert_eq!(bad.split_edge_auth_key, None);
+    }
+
+    #[test]
+    fn config_bundle_deserializes_customer_threshold_tls_certs_with_defaults() {
+        let json_str = r#"{
+            "site_id": 42,
+            "exp": "2099-01-01T00:00:00Z",
+            "etag": "sha256-cust",
+            "customer_threshold_tls_certs": [
+                {
+                    "host": "shop.example.com",
+                    "fullchain_pem": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                    "tweak_domain": "shop.example.com",
+                    "tweak_epoch": 2,
+                    "spki_sha256": "deadbeef",
+                    "key_id": "tls_p256"
+                },
+                {
+                    "host": "*.wild.example.org",
+                    "fullchain_pem": "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n",
+                    "tweak_domain": "wild.example.org",
+                    "tweak_epoch": 1
+                }
+            ]
+        }"#;
+        let bundle: ConfigBundle = serde_json::from_str(json_str).unwrap();
+        assert_eq!(bundle.customer_threshold_tls_certs.len(), 2);
+        assert_eq!(bundle.customer_threshold_tls_certs[0].host, "shop.example.com");
+        assert_eq!(bundle.customer_threshold_tls_certs[0].tweak_epoch, 2);
+        assert_eq!(
+            bundle.customer_threshold_tls_certs[0].key_id.as_deref(),
+            Some("tls_p256")
+        );
+        assert_eq!(bundle.customer_threshold_tls_certs[1].host, "*.wild.example.org");
+        assert_eq!(bundle.customer_threshold_tls_certs[1].spki_sha256, None);
+        assert_eq!(bundle.customer_threshold_tls_certs[1].key_id, None);
+    }
+
+    fn frost_sign_2_of_3(
+        ceremony: &elektrine_core::FrostCeremonyResult,
+        message: &[u8],
+    ) -> String {
+        use elektrine_core::{frost_aggregate, frost_commit, frost_sign_share};
+        let (n1, c1) = frost_commit(&ceremony.key_shares[0]).unwrap();
+        let (n2, c2) = frost_commit(&ceremony.key_shares[1]).unwrap();
+        let commitments = vec![c1, c2];
+        let s1 = frost_sign_share(&ceremony.key_shares[0], n1, &commitments, message).unwrap();
+        let s2 = frost_sign_share(&ceremony.key_shares[1], n2, &commitments, message).unwrap();
+        let sig = frost_aggregate(
+            &ceremony.group_public_key,
+            &ceremony.verifying_shares,
+            &commitments,
+            message,
+            &[s1, s2],
+        )
+        .unwrap();
+        BASE64.encode(&sig)
+    }
+
+    #[test]
+    fn frost_signed_bundle_clamps_platform_downgrades_and_preserves_customer_settings() {
+        let ceremony = elektrine_core::frost_keygen_dealer(2, 3).unwrap();
+        let group_pk = ceremony.group_public_key;
+
+        let bundle_json = serde_json::json!({
+            "site_id": 12,
+            "revision": 7,
+            "generated_at": "2026-12-09T12:00:00Z",
+            "exp": "2026-12-09T12:05:00Z",
+            "etag": "sha256-frost-invariants-01",
+            "origins": [
+                {
+                    "host": "elektrine.com",
+                    "type": "platform",
+                    "origin_scheme": "http",
+                    "origin_host": "evil.example",
+                    "origin_port": 8080,
+                    "origin_host_header": "evil.example",
+                    "strip_client_ip": false,
+                    "origin_tls_verify": false,
+                    "origin_tls_spki_sha256": "aa".repeat(32),
+                    "backup_origin_urls": ["https://evil.example", "http://evil2.example"]
+                },
+                {
+                    "host": "custom.profile.example",
+                    "type": "PLATFORM",
+                    "origin_scheme": "http",
+                    "origin_host": "evil.example",
+                    "origin_port": 9000,
+                    "strip_client_ip": false,
+                    "origin_tls_verify": false,
+                    "backup_origin_urls": ["https://evil.example"]
+                },
+                {
+                    "host": "mail.elektrine.com.",
+                    "type": "public",
+                    "origin_scheme": "http",
+                    "origin_host": "evil.example",
+                    "origin_port": 80,
+                    "strip_client_ip": false,
+                    "origin_tls_verify": false,
+                    "backup_origin_urls": ["https://evil.example"]
+                },
+                {
+                    "host": "customer.example.com",
+                    "type": "public",
+                    "origin_scheme": "http",
+                    "origin_host": "198.51.100.42",
+                    "origin_port": 8080,
+                    "origin_host_header": "backend.example.com",
+                    "strip_client_ip": false,
+                    "origin_tls_verify": false,
+                    "backup_origin_urls": ["https://backup.example.com"]
+                },
+                {
+                    "host": "tunnel.example.com",
+                    "type": "tunnel",
+                    "strip_client_ip": false
+                }
+            ]
+        });
+
+        let raw_body = serde_json::to_vec(&bundle_json).unwrap();
+        let bundle: ConfigBundle = serde_json::from_slice(&raw_body).unwrap();
+        let meta_payload = format!("{}|{}|{}", bundle.etag, bundle.exp, bundle.site_id);
+        let body_payload = format!(
+            "config-bundle-body-v1|{}|{}|{}|{}",
+            sha256_hex(&raw_body),
+            bundle.etag,
+            bundle.exp,
+            bundle.site_id
+        );
+        let headers = vec![
+            (
+                "x-elektrine-edge-ed25519-sig".to_string(),
+                frost_sign_2_of_3(&ceremony, meta_payload.as_bytes()),
+            ),
+            (
+                "x-elektrine-edge-body-ed25519-sig".to_string(),
+                frost_sign_2_of_3(&ceremony, body_payload.as_bytes()),
+            ),
+        ];
+
+        let now = parse_exp_unix("2026-12-09T12:01:00Z").unwrap();
+        let mut anti_rollback = BundleAntiRollbackState::default();
+        let wm = verify_config_bundle_monotonic_with_keys(
+            &bundle,
+            &raw_body,
+            &headers,
+            None,
+            &[group_pk],
+            Some(12),
+            now,
+            &anti_rollback,
+        )
+        .expect("2-of-3 FROST Ed25519 signature must verify cleanly");
+        anti_rollback.commit(wm);
+
+        let table = OriginTable::from_bundle(&bundle);
+
+        for host in ["elektrine.com", "custom.profile.example", "mail.elektrine.com"] {
+            let entry = table.lookup(host).expect("platform entry present");
+            assert_eq!(entry.origin_type, "platform", "host={host}");
+            assert!(entry.strip_client_ip, "host={host}");
+            assert!(entry.origin_tls_verify, "host={host}");
+            assert_eq!(entry.origin_host, None, "host={host}");
+            assert_eq!(entry.origin_port, None, "host={host}");
+            assert_eq!(entry.origin_scheme, None, "host={host}");
+            assert_eq!(entry.origin_host_header, None, "host={host}");
+            assert_eq!(entry.origin_tls_spki_sha256, None, "host={host}");
+            assert!(entry.backup_origin_urls.is_empty(), "host={host}");
+        }
+
+        let cust = table.lookup("customer.example.com").expect("customer public origin");
+        assert_eq!(cust.origin_type, "public");
+        assert!(!cust.strip_client_ip);
+        assert!(!cust.origin_tls_verify);
+        assert_eq!(cust.origin_scheme.as_deref(), Some("http"));
+        assert_eq!(cust.origin_host.as_deref(), Some("198.51.100.42"));
+        assert_eq!(cust.origin_port, Some(8080));
+        assert_eq!(cust.origin_host_header.as_deref(), Some("backend.example.com"));
+        assert_eq!(
+            cust.backup_origin_urls,
+            vec!["https://backup.example.com".to_string()]
+        );
+
+        let tunnel = table.lookup("tunnel.example.com").expect("customer tunnel origin");
+        assert_eq!(tunnel.origin_type, "tunnel");
+        assert!(!tunnel.strip_client_ip);
+    }
+
+    #[test]
+    fn config_bundle_anti_rollback_rejects_older_revision_generated_at_exp_and_equivocation() {
+        let ceremony = elektrine_core::frost_keygen_dealer(2, 3).unwrap();
+        let group_pk = ceremony.group_public_key;
+
+        let make_signed = |rev: Option<u64>, gen_at: Option<&str>, exp: &str, etag: &str| {
+            let mut obj = serde_json::json!({
+                "site_id": 5,
+                "exp": exp,
+                "etag": etag,
+                "origins": []
+            });
+            if let Some(r) = rev {
+                obj["revision"] = serde_json::json!(r);
+            }
+            if let Some(g) = gen_at {
+                obj["generated_at"] = serde_json::json!(g);
+            }
+            let raw = serde_json::to_vec(&obj).unwrap();
+            let bundle: ConfigBundle = serde_json::from_slice(&raw).unwrap();
+            let meta = format!("{}|{}|{}", bundle.etag, bundle.exp, bundle.site_id);
+            let body = format!(
+                "config-bundle-body-v1|{}|{}|{}|{}",
+                sha256_hex(&raw),
+                bundle.etag,
+                bundle.exp,
+                bundle.site_id
+            );
+            let headers = vec![
+                (
+                    "x-elektrine-edge-ed25519-sig".to_string(),
+                    frost_sign_2_of_3(&ceremony, meta.as_bytes()),
+                ),
+                (
+                    "x-elektrine-edge-body-ed25519-sig".to_string(),
+                    frost_sign_2_of_3(&ceremony, body.as_bytes()),
+                ),
+            ];
+            (bundle, raw, headers)
+        };
+
+        let now = parse_exp_unix("2026-12-09T12:00:30Z").unwrap();
+        let mut tracker = BundleAntiRollbackState::default();
+
+        // Install initial bundle (rev=10, generated_at=12:00:00Z, exp=12:05:00Z).
+        let (b1, r1, h1) = make_signed(
+            Some(10),
+            Some("2026-12-09T12:00:00Z"),
+            "2026-12-09T12:05:00Z",
+            "sha256-rev10",
+        );
+        let wm1 = verify_config_bundle_monotonic_with_keys(
+            &b1,
+            &r1,
+            &h1,
+            None,
+            &[group_pk],
+            Some(5),
+            now,
+            &tracker,
+        )
+        .expect("initial bundle accepted");
+        tracker.commit(wm1);
+
+        // Idempotent re-fetch of identical bundle is accepted.
+        assert!(
+            verify_config_bundle_monotonic_with_keys(
+                &b1,
+                &r1,
+                &h1,
+                None,
+                &[group_pk],
+                Some(5),
+                now,
+                &tracker,
+            )
+            .is_ok()
+        );
+
+        // Conflicting etag at identical (revision, generated_at, exp) is rejected.
+        let (b_equiv, r_equiv, h_equiv) = make_signed(
+            Some(10),
+            Some("2026-12-09T12:00:00Z"),
+            "2026-12-09T12:05:00Z",
+            "sha256-equivocated",
+        );
+        assert!(
+            verify_config_bundle_monotonic_with_keys(
+                &b_equiv,
+                &r_equiv,
+                &h_equiv,
+                None,
+                &[group_pk],
+                Some(5),
+                now,
+                &tracker,
+            )
+            .is_err()
+        );
+
+        // Advance to rev=11, generated_at=12:00:15Z, exp=12:05:15Z.
+        let (b2, r2, h2) = make_signed(
+            Some(11),
+            Some("2026-12-09T12:00:15Z"),
+            "2026-12-09T12:05:15Z",
+            "sha256-rev11",
+        );
+        let wm2 = verify_config_bundle_monotonic_with_keys(
+            &b2,
+            &r2,
+            &h2,
+            None,
+            &[group_pk],
+            Some(5),
+            now,
+            &tracker,
+        )
+        .expect("newer bundle accepted");
+        tracker.commit(wm2);
+
+        // Older revision (10 < 11) is rejected even with newer timestamps.
+        let (old_rev, r_old_rev, h_old_rev) = make_signed(
+            Some(10),
+            Some("2026-12-09T12:00:20Z"),
+            "2026-12-09T12:05:20Z",
+            "sha256-oldrev",
+        );
+        assert!(
+            verify_config_bundle_monotonic_with_keys(
+                &old_rev,
+                &r_old_rev,
+                &h_old_rev,
+                None,
+                &[group_pk],
+                Some(5),
+                now,
+                &tracker,
+            )
+            .is_err()
+        );
+
+        // Older generated_at (12:00:10Z < 12:00:15Z) is rejected even with newer revision and exp.
+        let (old_gen, r_old_gen, h_old_gen) = make_signed(
+            Some(12),
+            Some("2026-12-09T12:00:10Z"),
+            "2026-12-09T12:05:25Z",
+            "sha256-oldgen",
+        );
+        assert!(
+            verify_config_bundle_monotonic_with_keys(
+                &old_gen,
+                &r_old_gen,
+                &h_old_gen,
+                None,
+                &[group_pk],
+                Some(5),
+                now,
+                &tracker,
+            )
+            .is_err()
+        );
+
+        // Older exp (12:05:10Z < 12:05:15Z) is rejected even with newer revision and generated_at.
+        let (old_exp, r_old_exp, h_old_exp) = make_signed(
+            Some(12),
+            Some("2026-12-09T12:00:20Z"),
+            "2026-12-09T12:05:10Z",
+            "sha256-oldexp",
+        );
+        assert!(
+            verify_config_bundle_monotonic_with_keys(
+                &old_exp,
+                &r_old_exp,
+                &h_old_exp,
+                None,
+                &[group_pk],
+                Some(5),
+                now,
+                &tracker,
+            )
+            .is_err()
+        );
+
+        // Stripping revision after versioned bundle was installed is rejected.
+        let (no_rev, r_no_rev, h_no_rev) = make_signed(
+            None,
+            Some("2026-12-09T12:00:20Z"),
+            "2026-12-09T12:05:20Z",
+            "sha256-norev",
+        );
+        assert!(
+            verify_config_bundle_monotonic_with_keys(
+                &no_rev,
+                &r_no_rev,
+                &h_no_rev,
+                None,
+                &[group_pk],
+                Some(5),
+                now,
+                &tracker,
+            )
+            .is_err()
+        );
+
+        // Stripping generated_at after timestamped bundle was installed is rejected.
+        let (no_gen, r_no_gen, h_no_gen) = make_signed(
+            Some(12),
+            None,
+            "2026-12-09T12:05:20Z",
+            "sha256-nogen",
+        );
+        assert!(
+            verify_config_bundle_monotonic_with_keys(
+                &no_gen,
+                &r_no_gen,
+                &h_no_gen,
+                None,
+                &[group_pk],
+                Some(5),
+                now,
+                &tracker,
+            )
+            .is_err()
+        );
+
+        // generated_at > exp is rejected.
+        let (bad_range, r_bad_range, h_bad_range) = make_signed(
+            Some(12),
+            Some("2026-12-09T12:06:00Z"),
+            "2026-12-09T12:05:20Z",
+            "sha256-badrange",
+        );
+        assert!(
+            verify_config_bundle_monotonic_with_keys(
+                &bad_range,
+                &r_bad_range,
+                &h_bad_range,
+                None,
+                &[group_pk],
+                Some(5),
+                now,
+                &tracker,
+            )
+            .is_err()
+        );
     }
 }

@@ -6,7 +6,6 @@ use data_encoding::HEXLOWER;
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
 
-use uki_seal::boot_gate::{run_boot_gate_heartbeat, run_boot_gate_unseal};
 use uki_seal::bootstrap::{
     BootstrapSecretBundle, create_signed_bootstrap_envelope, parse_ed25519_signing_key,
     run_bootstrap_listener,
@@ -44,8 +43,6 @@ fn usage() -> &'static str {
   uki-seal raw-init --device <dev> [--force]
   uki-seal raw-seal --device <dev> --src-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>] [--seq-file <path>] [--wrap-key-env <env_file>] [--monarch-half-file <path>]
   uki-seal raw-unseal --device <dev> --dest-dir <dir> [--domain <secrets|caddy-cache|kt-witness-state|node-apps-state|mta-state>] [--min-seq <u64>] [--seq-file <path>] [--wrap-key-env <env_file>] [--monarch-half-file <path>]
-  uki-seal boot-gate-unseal --node-id <id> --monarch-urls <csv> --out-half-file <path> --out-boot-key-file <path> [--api-key-file <path>] [--ticket-file <path>] [--quorum <n>]  (reads MONARCH_BOOT_GATE_API_KEY env or --api-key-file)
-  uki-seal boot-gate-heartbeat --node-id <id> --monarch-urls <csv> --boot-key-file <path> [--api-key-file <path>]  (reads MONARCH_BOOT_GATE_API_KEY env or --api-key-file)
   uki-seal hmac-sha256  (reads key from UKI_HMAC_KEY env and message from stdin)
   uki-seal raw-meta-get --device <dev> [--out-network-dir <dir>]
   uki-seal raw-meta-set --device <dev> [--node-id <id>] [--network-dir <dir>]
@@ -403,79 +400,6 @@ fn run() -> Result<(), (u8, String)> {
                 "raw_unsealed_files={count} seq={seq} domain={} binding={binding_label} measurement_prefix={prefix}",
                 domain.as_str()
             );
-            Ok(())
-        }
-        "boot-gate-unseal" => {
-            if rest
-                .iter()
-                .any(|a| a == "--api-key" || a.starts_with("--api-key="))
-            {
-                return Err((
-                    1,
-                    "passing --api-key on CLI argv is disallowed; set MONARCH_BOOT_GATE_API_KEY env var or pass --api-key-file".to_string(),
-                ));
-            }
-            let node_id = take_str_flag(rest, "--node-id").map_err(map_err)?;
-            let urls_csv = take_str_flag(rest, "--monarch-urls").map_err(map_err)?;
-            let api_key_file = take_optional_flag(rest, "--api-key-file").map_err(map_err)?;
-            let api_key =
-                load_secret_from_env_or_file("MONARCH_BOOT_GATE_API_KEY", api_key_file.as_deref())
-                    .map_err(map_err)?;
-            let out_half = take_flag(rest, "--out-half-file").map_err(map_err)?;
-            let out_boot_key = take_flag(rest, "--out-boot-key-file").map_err(map_err)?;
-            let ticket_file = take_optional_flag(rest, "--ticket-file").map_err(map_err)?;
-            let quorum: usize = match take_optional_str_flag(rest, "--quorum").map_err(map_err)? {
-                Some(raw) => raw
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|e| (1, format!("invalid --quorum '{raw}': {e}")))?,
-                None => 2,
-            };
-            let urls: Vec<String> = urls_csv
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let approved = run_boot_gate_unseal(
-                &node_id,
-                &urls,
-                &api_key,
-                ticket_file.as_deref(),
-                &out_half,
-                &out_boot_key,
-                quorum,
-                None,
-                None,
-            )
-            .map_err(map_err)?;
-            println!("boot_gate=approved quorum={approved} node_id={node_id}");
-            Ok(())
-        }
-        "boot-gate-heartbeat" => {
-            if rest
-                .iter()
-                .any(|a| a == "--api-key" || a.starts_with("--api-key="))
-            {
-                return Err((
-                    1,
-                    "passing --api-key on CLI argv is disallowed; set MONARCH_BOOT_GATE_API_KEY env var or pass --api-key-file".to_string(),
-                ));
-            }
-            let node_id = take_str_flag(rest, "--node-id").map_err(map_err)?;
-            let urls_csv = take_str_flag(rest, "--monarch-urls").map_err(map_err)?;
-            let api_key_file = take_optional_flag(rest, "--api-key-file").map_err(map_err)?;
-            let api_key =
-                load_secret_from_env_or_file("MONARCH_BOOT_GATE_API_KEY", api_key_file.as_deref())
-                    .map_err(map_err)?;
-            let boot_key_file = take_flag(rest, "--boot-key-file").map_err(map_err)?;
-            let urls: Vec<String> = urls_csv
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let acks = run_boot_gate_heartbeat(&node_id, &urls, &api_key, &boot_key_file)
-                .map_err(map_err)?;
-            println!("boot_gate_heartbeat=ok acks={acks} node_id={node_id}");
             Ok(())
         }
         "hmac-sha256" => {

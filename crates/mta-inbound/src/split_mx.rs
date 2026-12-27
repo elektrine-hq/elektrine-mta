@@ -415,7 +415,12 @@ impl SplitMxConfig {
         };
         let allow_single_box_fallback = env::var("SPLIT_MX_ALLOW_SINGLE_BOX_FALLBACK")
             .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            })
             .unwrap_or(true);
         let max_data_bytes = env::var("SPLIT_MX_MAX_DATA_BYTES")
             .ok()
@@ -2085,7 +2090,10 @@ fn blind_padding_share_commit(
 }
 
 type PlaintextFallbackVerifier = Arc<
-    dyn Fn(&str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send>>
+    dyn Fn(
+            &str,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send>>
         + Send
         + Sync,
 >;
@@ -2169,9 +2177,9 @@ impl SplitMxPeerServer {
             let bridge = Arc::clone(&bridge);
             let rcpt = rcpt.to_string();
             Box::pin(async move {
-                if bridge.require_edge_seal {
+                if bridge.require_edge_seal || bridge.is_monarch_email_domain(&rcpt) {
                     return Err(
-                        "plaintext fallback disabled when require_edge_seal is enabled"
+                        "plaintext fallback refused for require_edge_seal or Monarch email domain"
                             .to_string(),
                     );
                 }
@@ -2181,6 +2189,12 @@ impl SplitMxPeerServer {
                     .map_err(|e| format!("mx-2 recipient verification failed: {e}"))?;
                 if !ver.exists {
                     return Err("mx-2 recipient verification failed: unknown recipient".to_string());
+                }
+                if ver.edge_seal.is_none() && bridge.must_refuse_plaintext(&rcpt, Some(&ver)) {
+                    return Err(
+                        "mx-2 refused plaintext fallback: edge_seal required for recipient"
+                            .to_string(),
+                    );
                 }
                 if matches!(
                     ver.edge_seal,

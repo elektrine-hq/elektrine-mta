@@ -39,6 +39,7 @@ use crate::source_token::{
     EDGE_SOURCE_AUTH_HEADER, EDGE_SOURCE_HEADER,
 };
 use crate::ssrf;
+use crate::threshold_tls::DynamicThresholdP256CertResolver;
 use crate::unfurl::{self, UnfurlConfig, UnfurlRequest, MAX_UNFURL_REQ_BYTES};
 
 const MAX_HTTP_HEAD_BYTES: usize = 32 * 1024;
@@ -302,6 +303,7 @@ pub struct EdgeProxyState {
     pub cache_enabled: bool,
     pub h3_enabled: bool,
     pub threshold_tls_active: bool,
+    pub threshold_tls_resolver: Option<Arc<DynamicThresholdP256CertResolver>>,
     pub verified_crawler_cidrs: Vec<IpCidr>,
     pub source_hasher: Arc<EdgeSourceHasher>,
     pub conn_sources: Arc<ConnSourceMap>,
@@ -364,6 +366,7 @@ impl EdgeProxyState {
             cache_enabled: true,
             h3_enabled: true,
             threshold_tls_active: false,
+            threshold_tls_resolver: None,
             verified_crawler_cidrs: Vec::new(),
             source_hasher: Arc::new(EdgeSourceHasher::generate(None)),
             conn_sources: Arc::new(ConnSourceMap::default()),
@@ -394,6 +397,29 @@ impl EdgeProxyState {
     pub fn with_threshold_tls_active(mut self, active: bool) -> Self {
         self.threshold_tls_active = active;
         self
+    }
+
+    pub fn with_threshold_tls_resolver(
+        mut self,
+        resolver: Option<Arc<DynamicThresholdP256CertResolver>>,
+    ) -> Self {
+        self.threshold_tls_resolver = resolver;
+        self
+    }
+
+    /// Returns `false` when HTTP/3 is disabled globally OR when `host` is served
+    /// by Monarch Threshold TLS (platform or customer), so browsers do not upgrade
+    /// Threshold-TLS traffic onto Caddy UDP :443.
+    pub fn is_h3_allowed_for_host(&self, host: &str) -> bool {
+        if !self.h3_enabled {
+            return false;
+        }
+        if let Some(ref resolver) = self.threshold_tls_resolver
+            && resolver.matches_sni(host)
+        {
+            return false;
+        }
+        true
     }
 
     pub fn with_verified_crawler_cidrs(mut self, cidrs: Vec<IpCidr>) -> Self {
@@ -498,6 +524,13 @@ where
         timeout(idle_timeout, writer.write_all(&buf[..n]))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "stream write idle timeout"))??;
+        // Flush after writing so TLS wrappers (tokio-rustls) that accepted plaintext
+        // into their internal send buffer during a transient WouldBlock never leave
+        // the tail of a large WebSocket frame (e.g. a 400 KB LiveView phx_join reply)
+        // stranded until the next upstream message arrives.
+        timeout(idle_timeout, writer.flush())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "stream flush idle timeout"))??;
         total = total.saturating_add(n as u64);
     }
 }
@@ -1464,7 +1497,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     } else {
                         "Connection: close"
                     };
-                    let alt_svc_hdr = if state.h3_enabled {
+                    let alt_svc_hdr = if state.is_h3_allowed_for_host(host) {
                         ""
                     } else {
                         "Alt-Svc: clear\r\n"
@@ -1507,6 +1540,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             return write_cached_response_with_keep_alive(
                 client,
                 state,
+                host,
                 &head.method,
                 hit,
                 &rewrites,
@@ -1532,7 +1566,13 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     let is_ws_upgrade = is_websocket_upgrade(&head.headers);
-    let forward_host = if origin.origin_type == "public" {
+    let is_platform = origin.is_platform() || crate::config_sync::is_platform_host(host);
+    let strip_client_ip = if is_platform {
+        true
+    } else {
+        origin.effective_strip_client_ip()
+    };
+    let forward_host = if !is_platform && origin.origin_type == "public" {
         origin
             .origin_host_header
             .as_deref()
@@ -1562,7 +1602,19 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         head.headers.clone()
     };
 
-    let mut effective_request_rewrites = rewrites.request.clone();
+    let mut effective_request_rewrites: Vec<(String, String)> = if is_platform {
+        rewrites
+            .request
+            .iter()
+            .filter(|(k, _)| {
+                let lower = k.to_ascii_lowercase();
+                !IP_STRIP_HEADERS.contains(&lower.as_str())
+            })
+            .cloned()
+            .collect()
+    } else {
+        rewrites.request.clone()
+    };
     let req_path_only = head.path.split('?').next().unwrap_or(head.path.as_str());
     let is_split_xor_path = matches!(
         req_path_only,
@@ -1652,9 +1704,9 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         forward_host,
         &upstream_headers,
         &effective_request_rewrites,
-        origin.strip_client_ip,
-        matches!(origin.origin_type.as_str(), "public" | "platform"),
-        origin.origin_type == "platform",
+        strip_client_ip,
+        is_platform || origin.origin_type == "public",
+        is_platform,
         is_ws_upgrade,
         use_upstream_ka,
         edge_source_auth
@@ -1663,7 +1715,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         origin_auth_header.as_deref(),
     );
 
-    let can_retry_backup = origin.origin_type == "public"
+    let can_retry_backup = !is_platform
+        && origin.origin_type == "public"
         && !origin.backup_origin_urls.is_empty()
         && !is_ws_upgrade
         && matches!(head.method.as_str(), "GET" | "HEAD" | "OPTIONS")
@@ -1706,6 +1759,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         return write_cached_response_with_keep_alive(
                             client,
                             state,
+                            host,
                             &head.method,
                             stale,
                             &rewrites,
@@ -1738,6 +1792,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     return write_cached_response_with_keep_alive(
                         client,
                         state,
+                        host,
                         &head.method,
                         stale,
                         &rewrites,
@@ -1819,6 +1874,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 return write_cached_response_with_keep_alive(
                     client,
                     state,
+                    host,
                     &head.method,
                     stale,
                     &rewrites,
@@ -1926,6 +1982,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             return write_cached_response_with_keep_alive(
                 client,
                 state,
+                host,
                 &head.method,
                 stale,
                 &rewrites,
@@ -1947,6 +2004,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             return write_cached_response_with_keep_alive(
                 client,
                 state,
+                host,
                 &head.method,
                 stale,
                 &rewrites,
@@ -2016,6 +2074,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             return write_proxied_head_and_body_with_keep_alive(
                 client,
                 state,
+                host,
                 status,
                 &reason,
                 &resp_headers,
@@ -2045,6 +2104,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     return write_proxied_head_and_body_with_keep_alive(
                         client,
                         state,
+                        host,
                         status,
                         &reason,
                         &resp_headers,
@@ -2078,7 +2138,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         &rewrites.response,
         cache_miss_hdr.then_some("MISS"),
         resp_keep_alive,
-        state.h3_enabled,
+        state.is_h3_allowed_for_host(host),
         None,
     );
 
@@ -2362,6 +2422,10 @@ where
             .await
             .map_err(|_| ())?
             .map_err(|_| ())?;
+        timeout(idle_timeout, writer.flush())
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
         forwarded = forwarded.saturating_add(2);
         buf.drain(..2);
     }
@@ -2402,13 +2466,24 @@ async fn write_cached_response<S: AsyncRead + AsyncWrite + Unpin>(
     rewrites: &HeaderRewrites,
     cache_tag: &str,
 ) -> Result<(), ()> {
-    write_cached_response_with_keep_alive(client, state, method, hit, rewrites, cache_tag, false)
-        .await
+    write_cached_response_with_keep_alive(
+        client,
+        state,
+        "",
+        method,
+        hit,
+        rewrites,
+        cache_tag,
+        false,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_cached_response_with_keep_alive<S: AsyncRead + AsyncWrite + Unpin>(
     client: &mut S,
     state: &EdgeProxyState,
+    host: &str,
     method: &str,
     hit: crate::cache::CachedResponse,
     rewrites: &HeaderRewrites,
@@ -2423,6 +2498,7 @@ async fn write_cached_response_with_keep_alive<S: AsyncRead + AsyncWrite + Unpin
     write_proxied_head_and_body_with_keep_alive(
         client,
         state,
+        host,
         hit.status,
         &hit.reason,
         &hit.headers,
@@ -2475,6 +2551,7 @@ async fn write_proxied_head_and_body<S: AsyncRead + AsyncWrite + Unpin>(
     write_proxied_head_and_body_with_keep_alive(
         client,
         state,
+        "",
         status,
         reason,
         headers,
@@ -2490,6 +2567,7 @@ async fn write_proxied_head_and_body<S: AsyncRead + AsyncWrite + Unpin>(
 async fn write_proxied_head_and_body_with_keep_alive<S: AsyncRead + AsyncWrite + Unpin>(
     client: &mut S,
     state: &EdgeProxyState,
+    host: &str,
     status: u16,
     reason: &str,
     headers: &[(String, String)],
@@ -2505,7 +2583,7 @@ async fn write_proxied_head_and_body_with_keep_alive<S: AsyncRead + AsyncWrite +
         response_rewrites,
         cache_tag,
         keep_alive,
-        state.h3_enabled,
+        state.is_h3_allowed_for_host(host),
         Some(body.len()),
     );
     client.write_all(&head).await.map_err(|_| ())?;
@@ -2597,9 +2675,13 @@ fn lookup_origin_and_rules(
     host: &str,
 ) -> Result<Option<(OriginEntry, Vec<EdgeRuleEntry>)>, ()> {
     let guard = origins.read().map_err(|_| ())?;
-    let Some(entry) = guard.lookup(host).cloned() else {
+    let Some(mut entry) = guard.lookup(host).cloned() else {
         return Ok(None);
     };
+    if entry.is_platform() || crate::config_sync::is_platform_host(host) {
+        entry.origin_type = "platform".to_string();
+        entry.enforce_platform_invariants();
+    }
     let matching_rules: Vec<EdgeRuleEntry> = guard
         .rules()
         .iter()
