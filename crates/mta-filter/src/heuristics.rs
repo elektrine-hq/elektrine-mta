@@ -14,6 +14,58 @@ pub struct HeuristicHit {
     pub hard_reject: bool,
 }
 
+/// Evaluates pre-DATA SMTP envelope heuristics ONLY (SPF verdict, FCrDNS, and
+/// HELO/EHLO FQDN sanity). Safe for blind Split-MX before entering `DATA`.
+pub fn evaluate_envelope_heuristics(helo: &str, auth: &AuthSummary) -> Vec<HeuristicHit> {
+    let mut hits = Vec::new();
+    match auth.spf.as_deref() {
+        Some("pass") => hits.push(HeuristicHit {
+            symbol: "R_SPF_ALLOW",
+            score: -0.5,
+            detail: "SPF pass".into(),
+            hard_reject: false,
+        }),
+        Some("fail") => hits.push(HeuristicHit {
+            symbol: "R_SPF_FAIL",
+            score: 4.5,
+            detail: "SPF hard fail (-all)".into(),
+            hard_reject: false,
+        }),
+        Some("softfail") => hits.push(HeuristicHit {
+            symbol: "R_SPF_SOFTFAIL",
+            score: 1.5,
+            detail: "SPF softfail (~all)".into(),
+            hard_reject: false,
+        }),
+        _ => {}
+    }
+
+    if auth.iprev_pass == Some(false) {
+        hits.push(HeuristicHit {
+            symbol: "RDNS_NONE",
+            score: 2.0,
+            detail: "sender IP failed forward-confirmed reverse DNS".into(),
+            hard_reject: false,
+        });
+    }
+
+    let helo_t = helo.trim();
+    if helo_t.is_empty()
+        || helo_t.eq_ignore_ascii_case("localhost")
+        || helo_t.eq_ignore_ascii_case("localhost.localdomain")
+        || (!helo_t.contains('.') && !helo_t.starts_with('['))
+    {
+        hits.push(HeuristicHit {
+            symbol: "HFILTER_HELO_BAD",
+            score: 2.5,
+            detail: format!("invalid or non-FQDN HELO ({helo_t})"),
+            hard_reject: false,
+        });
+    }
+
+    hits
+}
+
 /// Evaluates deterministic inbound spam/phishing heuristics using parsed headers,
 /// decoded text/HTML content, SMTP metadata, and SPF/DKIM/DMARC verdicts.
 pub fn evaluate_inbound_heuristics(

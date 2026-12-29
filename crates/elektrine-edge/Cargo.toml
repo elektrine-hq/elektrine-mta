@@ -19,6 +19,7 @@ path = "src/main.rs"
 data-encoding = { workspace = true, features = ["std"] }
 ed25519-dalek.workspace = true
 elektrine-core = { workspace = true, features = ["std"] }
+elektrine-ra-peer.workspace = true
 getrandom = { workspace = true, features = ["std"] }
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 httparse.workspace = true
@@ -36,3 +37,7 @@ tokio-rustls.workspace = true
 uuid = { workspace = true, features = ["std"] }
 webpki-roots.workspace = true
 zeroize = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+elektrine-ra-peer = { workspace = true, features = ["test-fixtures"] }
+monarch.workspace = true

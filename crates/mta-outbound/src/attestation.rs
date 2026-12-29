@@ -17,15 +17,26 @@ pub const OUTBOUND_ATTESTATION_VERSION: &str = "mta-outbound-attest-v1";
 pub const SEND_RECEIPT_VERSION: &str = "mta-send-receipt-v1";
 pub const OUTBOUND_SEV_SNP_REPORT_DATA_VERSION: &str = "v2";
 
-#[derive(Clone)]
 pub struct OutboundAttestationIdentity {
     signing_seed: Arc<Zeroizing<[u8; 32]>>,
     public_key_b64: String,
     boot_id: String,
     hostname: String,
     role: String,
-    seal_key_sha256: Option<String>,
-    cached_sev_snp_report: Option<String>,
+    seal_key_state: Arc<std::sync::RwLock<(Option<String>, Option<String>)>>,
+}
+
+impl Clone for OutboundAttestationIdentity {
+    fn clone(&self) -> Self {
+        Self {
+            signing_seed: Arc::clone(&self.signing_seed),
+            public_key_b64: self.public_key_b64.clone(),
+            boot_id: self.boot_id.clone(),
+            hostname: self.hostname.clone(),
+            role: self.role.clone(),
+            seal_key_state: Arc::clone(&self.seal_key_state),
+        }
+    }
 }
 
 impl OutboundAttestationIdentity {
@@ -68,13 +79,41 @@ impl OutboundAttestationIdentity {
             boot_id,
             hostname: normalized_host,
             role: normalized_role,
-            seal_key_sha256: normalized_seal_key,
-            cached_sev_snp_report,
+            seal_key_state: Arc::new(std::sync::RwLock::new((
+                normalized_seal_key,
+                cached_sev_snp_report,
+            ))),
         })
     }
 
-    pub fn seal_key_sha256(&self) -> Option<&str> {
-        self.seal_key_sha256.as_deref()
+    /// Updates the bound ephemeral `seal_key_sha256` after an hourly seal-key
+    /// rotation and refreshes the SEV-SNP report (if running on SEV-SNP hardware).
+    pub fn update_seal_key_sha256(&self, seal_key_sha256: String) {
+        let normalized = seal_key_sha256.trim().to_ascii_lowercase();
+        if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return;
+        }
+        let user_data = sev_snp_report_user_data_v2(
+            &self.public_key_b64,
+            &self.hostname,
+            &self.role,
+            &self.boot_id,
+            &normalized,
+        );
+        let refreshed_report = capture_sev_snp_report(user_data);
+        if let Ok(mut guard) = self.seal_key_state.write() {
+            guard.0 = Some(normalized);
+            if refreshed_report.is_some() {
+                guard.1 = refreshed_report;
+            }
+        }
+    }
+
+    pub fn seal_key_sha256(&self) -> Option<String> {
+        self.seal_key_state
+            .read()
+            .ok()
+            .and_then(|g| g.0.clone())
     }
 
     pub fn public_key_b64(&self) -> &str {
@@ -112,14 +151,19 @@ impl OutboundAttestationIdentity {
             "runtime_invariants_digest".to_string(),
             invariants_digest.clone(),
         );
-        if let Some(ref seal_digest) = self.seal_key_sha256 {
+        let (seal_key_sha256, cached_sev_snp_report) = self
+            .seal_key_state
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or((None, None));
+        if let Some(ref seal_digest) = seal_key_sha256 {
             fields.insert("seal_key_sha256".to_string(), seal_digest.clone());
             fields.insert(
                 "sev_snp_report_data_version".to_string(),
                 OUTBOUND_SEV_SNP_REPORT_DATA_VERSION.to_string(),
             );
         }
-        if let Some(ref report) = self.cached_sev_snp_report {
+        if let Some(ref report) = cached_sev_snp_report {
             fields.insert("sev_snp_report".to_string(), report.clone());
         }
 
@@ -136,14 +180,14 @@ impl OutboundAttestationIdentity {
         out.insert("public_key".into(), json!(self.public_key_b64));
         out.insert("runtime_invariants_digest".into(), json!(invariants_digest));
         out.insert("runtime_invariants".into(), json!(runtime_invariants));
-        if let Some(ref seal_digest) = self.seal_key_sha256 {
+        if let Some(ref seal_digest) = seal_key_sha256 {
             out.insert("seal_key_sha256".into(), json!(seal_digest));
             out.insert(
                 "sev_snp_report_data_version".into(),
                 json!(OUTBOUND_SEV_SNP_REPORT_DATA_VERSION),
             );
         }
-        if let Some(ref report) = self.cached_sev_snp_report {
+        if let Some(ref report) = cached_sev_snp_report {
             out.insert("sev_snp_report".into(), json!(report));
         }
         out.insert("signature".into(), json!(sig_b64));

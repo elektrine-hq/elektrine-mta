@@ -3,11 +3,16 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, compiler_fence};
 
-use elektrine_core::zeroize_with_fence;
+use data_encoding::{BASE64, HEXLOWER};
+use elektrine_core::{
+    THRESHOLD_RSA_EXPONENT_E, THRESHOLD_RSA_MODULUS_BYTES, threshold_rsa_combine_and_verify,
+    zeroize_with_fence,
+};
 use mail_auth::crypto::{Algorithm, RsaKey, Sha256 as MailSha256, SigningKey};
 use mail_auth::dkim::DkimSigner;
 use mail_auth::headers::{HeaderWriter, Writable};
-use monarch::FrostQuorumConfig;
+use monarch::{FrostQuorumConfig, monarch_http_post_json};
+use serde_json::{Value as JsonValue, json};
 use zeroize::Zeroizing;
 
 use crate::tls_dane::RsaSigningKeyRef;
@@ -120,6 +125,249 @@ where
 
     fn algorithm(&self) -> Algorithm {
         Algorithm::Ed25519Sha256
+    }
+
+    fn heap_size(&self) -> usize {
+        0
+    }
+}
+
+/// Monarch 2-of-N Additive-Pair Threshold RSA-2048 DKIM signing config (`a=rsa-sha256`).
+///
+/// The outbound MX holds ZERO RSA DKIM private key material in RAM; every
+/// `rsa-sha256` DKIM signature is produced by querying 2 Monarch nodes for
+/// partial signatures and combining `s = (s_a * s_b) mod N` locally with
+/// `s^e mod N == EM(digest)` verification.
+#[derive(Clone)]
+pub struct ThresholdRsaDkimConfig {
+    pub domain: String,
+    pub selector: String,
+    pub key_id: String,
+    pub nodes: Vec<(u16, String)>,
+    pub api_key: Zeroizing<String>,
+    pub modulus_be: Vec<u8>,
+}
+
+impl std::fmt::Debug for ThresholdRsaDkimConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThresholdRsaDkimConfig")
+            .field("domain", &self.domain)
+            .field("selector", &self.selector)
+            .field("key_id", &self.key_id)
+            .field("nodes", &self.nodes.len())
+            .finish()
+    }
+}
+
+impl ThresholdRsaDkimConfig {
+    pub fn from_env(default_domain: &str) -> Option<Self> {
+        let mod_b64 = std::env::var("MONARCH_RSA_DKIM_MODULUS_B64")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let modulus_be = BASE64.decode(mod_b64.as_bytes()).ok()?;
+        if modulus_be.len() != THRESHOLD_RSA_MODULUS_BYTES {
+            return None;
+        }
+        let key_id = std::env::var("MONARCH_RSA_DKIM_KEY_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "dkim_rsa_elektrine_com".to_string());
+        let domain = std::env::var("MONARCH_RSA_DKIM_DOMAIN")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_domain.trim().to_ascii_lowercase());
+        let selector = std::env::var("MONARCH_RSA_DKIM_SELECTOR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "monarch".to_string());
+        let api_key = std::env::var("MONARCH_RSA_DKIM_API_KEY")
+            .or_else(|_| std::env::var("MONARCH_ORACLE_API_KEY"))
+            .or_else(|_| std::env::var("MTA_HTTP_API_KEY"))
+            .or_else(|_| std::env::var("MTA_API_KEY"))
+            .unwrap_or_default();
+
+        let nodes = if let Ok(raw_nodes) = std::env::var("MONARCH_RSA_DKIM_NODES") {
+            parse_node_url_pairs(&raw_nodes)
+        } else {
+            let urls: Vec<String> = std::env::var("MONARCH_ORACLE_URLS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            let ids: Vec<u16> = std::env::var("MONARCH_ORACLE_NODE_IDS")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u16>().ok())
+                .collect();
+            if urls.len() == ids.len() {
+                ids.into_iter().zip(urls).collect()
+            } else {
+                urls.into_iter()
+                    .enumerate()
+                    .map(|(idx, u)| ((idx + 1) as u16, u))
+                    .collect()
+            }
+        };
+        if nodes.len() < 2 {
+            return None;
+        }
+        Some(Self {
+            domain,
+            selector,
+            key_id,
+            nodes,
+            api_key: Zeroizing::new(api_key.trim().to_string()),
+            modulus_be,
+        })
+    }
+
+    pub fn sign_sha256_digest_sync(&self, digest: &[u8; 32]) -> Result<Vec<u8>, String> {
+        let api_key = self.api_key.clone();
+        self.sign_sha256_digest_with_transport(digest, move |url, path, body| {
+            monarch_http_post_json(url, path, &api_key, body)
+        })
+    }
+
+    pub fn sign_sha256_digest_with_transport<F>(
+        &self,
+        digest: &[u8; 32],
+        mut transport: F,
+    ) -> Result<Vec<u8>, String>
+    where
+        F: FnMut(&str, &str, &[u8]) -> Result<JsonValue, String>,
+    {
+        let digest_hex = HEXLOWER.encode(digest);
+        let mut last_err = "no live Monarch RSA-DKIM node pair".to_string();
+        for a in 0..self.nodes.len() {
+            for b in (a + 1)..self.nodes.len() {
+                let (id_a, ref url_a) = self.nodes[a];
+                let (id_b, ref url_b) = self.nodes[b];
+                let body_a = serde_json::to_vec(&json!({
+                    "key_id": self.key_id,
+                    "peer_node_id": id_b,
+                    "sha256_digest_hex": digest_hex,
+                }))
+                .map_err(|e| format!("serialize rsa-dkim req A failed: {e}"))?;
+                let body_b = serde_json::to_vec(&json!({
+                    "key_id": self.key_id,
+                    "peer_node_id": id_a,
+                    "sha256_digest_hex": digest_hex,
+                }))
+                .map_err(|e| format!("serialize rsa-dkim req B failed: {e}"))?;
+
+                let resp_a = match transport(url_a, "/api/v1/rsa-dkim/sign-partial", &body_a) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        last_err = format!("node {id_a} partial sign failed: {e}");
+                        continue;
+                    }
+                };
+                let resp_b = match transport(url_b, "/api/v1/rsa-dkim/sign-partial", &body_b) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        last_err = format!("node {id_b} partial sign failed: {e}");
+                        continue;
+                    }
+                };
+                let Some(pa_b64) = resp_a.get("partial_sig_b64").and_then(JsonValue::as_str) else {
+                    last_err = format!("node {id_a} missing partial_sig_b64");
+                    continue;
+                };
+                let Some(pb_b64) = resp_b.get("partial_sig_b64").and_then(JsonValue::as_str) else {
+                    last_err = format!("node {id_b} missing partial_sig_b64");
+                    continue;
+                };
+                let Ok(pa) = BASE64.decode(pa_b64.as_bytes()) else {
+                    last_err = format!("node {id_a} bad base64 partial_sig_b64");
+                    continue;
+                };
+                let Ok(pb) = BASE64.decode(pb_b64.as_bytes()) else {
+                    last_err = format!("node {id_b} bad base64 partial_sig_b64");
+                    continue;
+                };
+                match threshold_rsa_combine_and_verify(
+                    &self.modulus_be,
+                    THRESHOLD_RSA_EXPONENT_E,
+                    digest,
+                    &pa,
+                    &pb,
+                ) {
+                    Ok(sig) => return Ok(sig),
+                    Err(e) => {
+                        last_err = format!("pair ({id_a},{id_b}) combine/verify failed: {e}");
+                    }
+                }
+            }
+        }
+        Err(format!("Threshold RSA-2048 DKIM quorum failed: {last_err}"))
+    }
+
+    pub fn sign_dkim_header(&self, headers: &[&str], mime: &[u8]) -> Result<String, String> {
+        let signer_key = ThresholdRsaSigningKey::new(|digest| self.sign_sha256_digest_sync(digest));
+        DkimSigner::from_key(signer_key)
+            .domain(&self.domain)
+            .selector(&self.selector)
+            .headers(headers.iter().copied())
+            .sign(mime)
+            .map(|sig| sig.to_header())
+            .map_err(|e| format!("Threshold RSA-2048 DKIM signing failed: {e}"))
+    }
+}
+
+fn parse_node_url_pairs(raw: &str) -> Vec<(u16, String)> {
+    raw.split(',')
+        .filter_map(|entry| {
+            let (id_str, url) = entry.trim().split_once('=')?;
+            let id = id_str.trim().parse::<u16>().ok()?;
+            let url = url.trim().to_string();
+            if id == 0 || url.is_empty() {
+                None
+            } else {
+                Some((id, url))
+            }
+        })
+        .collect()
+}
+
+pub struct ThresholdRsaSigningKey<F>
+where
+    F: Fn(&[u8; 32]) -> Result<Vec<u8>, String>,
+{
+    sign_fn: F,
+}
+
+impl<F> ThresholdRsaSigningKey<F>
+where
+    F: Fn(&[u8; 32]) -> Result<Vec<u8>, String>,
+{
+    pub fn new(sign_fn: F) -> Self {
+        Self { sign_fn }
+    }
+}
+
+impl<F> SigningKey for ThresholdRsaSigningKey<F>
+where
+    F: Fn(&[u8; 32]) -> Result<Vec<u8>, String>,
+{
+    type Hasher = MailSha256;
+
+    fn sign(&self, input: impl Writable) -> mail_auth::Result<Vec<u8>> {
+        let hash = self.hash(input);
+        let digest: [u8; 32] = hash
+            .as_ref()
+            .try_into()
+            .map_err(|_| mail_auth::Error::Io("unexpected SHA-256 hash length".into()))?;
+        (self.sign_fn)(&digest).map_err(mail_auth::Error::Io)
+    }
+
+    fn algorithm(&self) -> Algorithm {
+        Algorithm::RsaSha256
     }
 
     fn heap_size(&self) -> usize {
@@ -389,6 +637,15 @@ impl PhoenixOutboundServer {
 
     pub(crate) async fn has_dkim_key_for_domain(&self, sender_domain: &str) -> bool {
         let domain_key = sender_domain.to_ascii_lowercase();
+        {
+            let guard = self.threshold_rsa_dkim.read().await;
+            if guard
+                .as_ref()
+                .is_some_and(|cfg| cfg.domain.eq_ignore_ascii_case(&domain_key))
+            {
+                return true;
+            }
+        }
         let guard = self.dkim_keys.read().await;
         guard.contains_key(&domain_key)
     }
@@ -416,17 +673,27 @@ impl PhoenixOutboundServer {
         // between map lookup and entering `spawn_blocking`.
         let mut owned_mime = stripped_mime;
         for attempt in 0..2 {
-            let dkim_key = {
+            let threshold_rsa_dkim = {
+                let guard = self.threshold_rsa_dkim.read().await;
+                guard
+                    .as_ref()
+                    .filter(|cfg| cfg.domain.eq_ignore_ascii_case(&domain_key))
+                    .cloned()
+            };
+
+            let dkim_key = if threshold_rsa_dkim.is_some() {
+                None
+            } else {
                 let guard = self.dkim_keys.read().await;
                 guard.get(&domain_key).cloned()
             };
 
-            let Some(dkim) = dkim_key else {
+            if threshold_rsa_dkim.is_none() && dkim_key.is_none() {
                 if require_dkim {
                     return Err(format!("DKIM signing key not loaded for {domain_key}"));
                 }
                 return Ok(owned_mime);
-            };
+            }
 
             let frost_dkim = {
                 let guard = self.frost_dkim.read().await;
@@ -467,7 +734,16 @@ impl PhoenixOutboundServer {
                     "References",
                 ];
 
-                match dkim.sign_dkim_header(&signed_headers, &owned_mime) {
+                let rsa_res = if let Some(ref trsa) = threshold_rsa_dkim {
+                    trsa.sign_dkim_header(&signed_headers, &owned_mime)
+                } else {
+                    dkim_key
+                        .as_ref()
+                        .expect("checked Some above")
+                        .sign_dkim_header(&signed_headers, &owned_mime)
+                };
+
+                match rsa_res {
                     Ok(rsa_sig_header) => {
                         // Optional secondary RFC 8463 Ed25519 DKIM signature via Monarch FROST
                         // (zero Ed25519 private key in outbound MX RAM).

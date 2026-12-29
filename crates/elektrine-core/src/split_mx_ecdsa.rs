@@ -1379,6 +1379,314 @@ pub fn p256_shamir_keygen_dealer(
     Ok(shares)
 }
 
+// ----------------------------------------------------------------------------
+// 2-of-N Threshold P-256 ECIES (Blind Control Plane origin sealing)
+// ----------------------------------------------------------------------------
+
+pub const BLIND_ORIGIN_HKDF_SALT: &[u8] = b"elektrine-blind-origin-salt-v1";
+pub const BLIND_ORIGIN_AAD_PREFIX: &[u8] = b"elektrine-blind-origin-v1\0";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlindOriginSealOutput {
+    pub epk_uncompressed: [u8; 65],
+    pub nonce: [u8; 12],
+    pub ciphertext: Vec<u8>,
+}
+
+impl P256ShamirKeyShare {
+    /// Computes this node's Lagrange-weighted partial ECDH point
+    /// `D_self = (lambda_self * s_self) * R` for a 2-of-N threshold ECIES decryption.
+    pub fn ecdh_partial_share(
+        &self,
+        peer_node_id: u16,
+        epk_uncompressed: &[u8; 65],
+    ) -> Result<[u8; 65], CoreError> {
+        if peer_node_id < 1 || peer_node_id > self.max_signers || peer_node_id == self.node_id {
+            return Err(CoreError::FrostError(
+                "invalid P-256 peer_node_id for threshold ECDH",
+            ));
+        }
+        let epk_point = P256Point::from_uncompressed_bytes(epk_uncompressed)?;
+        let lambda = Self::lagrange_coeff_for_pair(self.node_id, peer_node_id)?;
+        let mut weighted = self.secret_share.mul(lambda);
+        let partial = epk_point.scalar_mul(weighted);
+        weighted.zeroize();
+        partial.to_uncompressed_bytes()
+    }
+
+    /// Applies verified Feldman VSS zero-polynomial deltas (`g_m(0) = 0`) for
+    /// Proactive Secret Sharing (PSS), rotating this node's Shamir share while
+    /// keeping the group public key and underlying secret `d` invariant.
+    pub fn apply_pss_deltas(
+        &self,
+        deltas_and_commitments: &[([u8; 32], [u8; 65])],
+    ) -> Result<Self, CoreError> {
+        if deltas_and_commitments.is_empty() {
+            return Err(CoreError::FrostError("empty P-256 PSS delta set"));
+        }
+        let mut acc = self.secret_share;
+        for (delta_be, commitment) in deltas_and_commitments {
+            p256_pss_verify_delta(self.node_id, delta_be, commitment)?;
+            let mut delta_scalar = P256Scalar::from_be_bytes_mod_n(delta_be);
+            acc = acc.add(delta_scalar);
+            delta_scalar.zeroize();
+        }
+        if acc.is_zero() {
+            acc.zeroize();
+            return Err(CoreError::FrostError("degenerate zero P-256 share after PSS"));
+        }
+        Ok(Self {
+            node_id: self.node_id,
+            threshold: self.threshold,
+            max_signers: self.max_signers,
+            secret_share: acc,
+            group_pubkey: self.group_pubkey,
+        })
+    }
+
+    /// Computes a blinded Lagrange recovery partial for a freshly rebooted peer
+    /// `target_node_id` using two live peers `{self.node_id, other_live_id}`:
+    /// `partial = L_{self -> target} * s_self + blind_delta mod n`.
+    /// When the two live peers supply opposite blinds (`+b` and `-b`), the
+    /// recovering node sums the two partials to obtain `f(target_node_id)`
+    /// without learning either live peer's share or reconstructing `d`.
+    pub fn pss_recovery_partial(
+        &self,
+        other_live_id: u16,
+        target_node_id: u16,
+        blind_scalar_be: &[u8; 32],
+        add_blind: bool,
+    ) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+        if other_live_id < 1
+            || other_live_id > self.max_signers
+            || target_node_id < 1
+            || target_node_id > self.max_signers
+            || other_live_id == self.node_id
+            || target_node_id == self.node_id
+            || target_node_id == other_live_id
+        {
+            return Err(CoreError::FrostError("invalid P-256 PSS recovery node IDs"));
+        }
+        let x_i = P256Scalar::from_u64(u64::from(self.node_id));
+        let x_j = P256Scalar::from_u64(u64::from(other_live_id));
+        let x_k = P256Scalar::from_u64(u64::from(target_node_id));
+        let num = x_k.sub(x_j);
+        let denom = x_i.sub(x_j);
+        if denom.is_zero() {
+            return Err(CoreError::FrostError("zero Lagrange denominator in PSS recovery"));
+        }
+        let lambda_at_k = num.mul(denom.invert());
+        let mut weighted = self.secret_share.mul(lambda_at_k);
+        let mut blind = P256Scalar::from_be_bytes_mod_n(blind_scalar_be);
+        let mut masked = if add_blind {
+            weighted.add(blind)
+        } else {
+            weighted.sub(blind)
+        };
+        let out = Zeroizing::new(masked.to_be_bytes());
+        weighted.zeroize();
+        blind.zeroize();
+        masked.zeroize();
+        Ok(out)
+    }
+}
+
+/// Combines two 2-of-N partial P-256 ECDH points `D_a + D_b = d * R` and returns
+/// the 32-byte big-endian X-coordinate matching WebCrypto ECDH `deriveBits`.
+pub fn p256_ecdh_combine_partial_shares(
+    share_a: &[u8; 65],
+    share_b: &[u8; 65],
+) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+    let pt_a = P256Point::from_uncompressed_bytes(share_a)?;
+    let pt_b = P256Point::from_uncompressed_bytes(share_b)?;
+    let sum = pt_a.add(pt_b);
+    let mut uncompressed = Zeroizing::new(sum.to_uncompressed_bytes()?);
+    let mut x_coord = Zeroizing::new([0u8; 32]);
+    x_coord.copy_from_slice(&uncompressed[1..33]);
+    zeroize_with_fence(&mut *uncompressed);
+    Ok(x_coord)
+}
+
+pub fn derive_blind_origin_aead_key(shared_x: &[u8; 32], host: &str) -> Zeroizing<[u8; 32]> {
+    let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut info = Vec::with_capacity(BLIND_ORIGIN_AAD_PREFIX.len() + norm.len());
+    info.extend_from_slice(BLIND_ORIGIN_AAD_PREFIX);
+    info.extend_from_slice(norm.as_bytes());
+    let hk = hkdf::Hkdf::<Sha256>::new(Some(BLIND_ORIGIN_HKDF_SALT), shared_x);
+    let mut key = Zeroizing::new([0u8; 32]);
+    hk.expand(&info, &mut *key)
+        .expect("HKDF-SHA256 32-byte expand cannot fail");
+    key
+}
+
+/// Seals a customer origin payload to Monarch's 2-of-N P-256 group public key using
+/// standard P-256 ECDH + HKDF-SHA256 + AES-256-GCM (WebCrypto-compatible).
+pub fn seal_blind_origin_p256(
+    group_pubkey: &[u8; 65],
+    host: &str,
+    plaintext: &[u8],
+) -> Result<BlindOriginSealOutput, CoreError> {
+    use aes_gcm::aead::{Aead as AesAead, Payload as AesPayload};
+    use aes_gcm::{Aes256Gcm, KeyInit as AesKeyInit};
+
+    let q_point = P256Point::from_uncompressed_bytes(group_pubkey)?;
+    let mut r = P256Scalar::random_nonzero()?;
+    let epk_uncompressed = P256Point::mul_generator(r).to_uncompressed_bytes()?;
+    let shared_point = q_point.scalar_mul(r);
+    r.zeroize();
+    let mut shared_uncompressed = Zeroizing::new(shared_point.to_uncompressed_bytes()?);
+    let mut shared_x = Zeroizing::new([0u8; 32]);
+    shared_x.copy_from_slice(&shared_uncompressed[1..33]);
+    zeroize_with_fence(&mut *shared_uncompressed);
+
+    let aead_key = derive_blind_origin_aead_key(&shared_x, host);
+    zeroize_with_fence(&mut *shared_x);
+
+    let mut nonce = [0u8; 12];
+    fill_random(&mut nonce)?;
+    let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut aad = Vec::with_capacity(BLIND_ORIGIN_AAD_PREFIX.len() + norm.len());
+    aad.extend_from_slice(BLIND_ORIGIN_AAD_PREFIX);
+    aad.extend_from_slice(norm.as_bytes());
+
+    let cipher = Aes256Gcm::new((&*aead_key).into());
+    let ciphertext = cipher
+        .encrypt(
+            (&nonce).into(),
+            AesPayload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CoreError::AeadSealFailed)?;
+
+    Ok(BlindOriginSealOutput {
+        epk_uncompressed,
+        nonce,
+        ciphertext,
+    })
+}
+
+/// Opens a sealed blind-origin envelope using the threshold-reconstructed ECDH X-coordinate.
+pub fn open_blind_origin_p256(
+    shared_x: &[u8; 32],
+    host: &str,
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    use aes_gcm::aead::{Aead as AesAead, Payload as AesPayload};
+    use aes_gcm::{Aes256Gcm, KeyInit as AesKeyInit};
+
+    let aead_key = derive_blind_origin_aead_key(shared_x, host);
+    let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut aad = Vec::with_capacity(BLIND_ORIGIN_AAD_PREFIX.len() + norm.len());
+    aad.extend_from_slice(BLIND_ORIGIN_AAD_PREFIX);
+    aad.extend_from_slice(norm.as_bytes());
+
+    let cipher = Aes256Gcm::new((&*aead_key).into());
+    let plain = cipher
+        .decrypt(
+            nonce.into(),
+            AesPayload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CoreError::AeadOpenFailed)?;
+    Ok(Zeroizing::new(plain))
+}
+
+// ----------------------------------------------------------------------------
+// Proactive Secret Sharing (PSS) for 2-of-N P-256 Shamir shares
+// ----------------------------------------------------------------------------
+
+pub struct P256PssContribution {
+    pub sender_node_id: u16,
+    pub max_signers: u16,
+    /// Feldman VSS commitment `C_i = a_i * G` for zero-constant polynomial `g_i(x) = a_i * x`.
+    pub commitment: [u8; 65],
+    /// Evaluated deltas `(receiver_node_id, g_i(receiver_node_id) mod n)`.
+    pub deltas: Vec<(u16, Zeroizing<[u8; 32]>)>,
+}
+
+/// Generates one node's zero-constant degree-1 PSS refresh polynomial `g(x) = 0 + a * x mod n`.
+pub fn p256_pss_generate_contribution(
+    sender_node_id: u16,
+    max_signers: u16,
+) -> Result<P256PssContribution, CoreError> {
+    if max_signers < 2 || max_signers > 16 || sender_node_id < 1 || sender_node_id > max_signers {
+        return Err(CoreError::FrostError("invalid P-256 PSS parameters"));
+    }
+    let mut a = P256Scalar::random_nonzero()?;
+    let commitment = P256Point::mul_generator(a).to_uncompressed_bytes()?;
+    let mut deltas = Vec::with_capacity(usize::from(max_signers));
+    for recv_id in 1..=max_signers {
+        let x = P256Scalar::from_u64(u64::from(recv_id));
+        let mut delta = a.mul(x);
+        deltas.push((recv_id, Zeroizing::new(delta.to_be_bytes())));
+        delta.zeroize();
+    }
+    a.zeroize();
+    Ok(P256PssContribution {
+        sender_node_id,
+        max_signers,
+        commitment,
+        deltas,
+    })
+}
+
+/// Verifies Feldman VSS equation `delta * G == receiver_node_id * C` proving
+/// `g(0) == 0` and `delta == g(receiver_node_id)`.
+pub fn p256_pss_verify_delta(
+    receiver_node_id: u16,
+    delta_be: &[u8; 32],
+    commitment_uncompressed: &[u8; 65],
+) -> Result<(), CoreError> {
+    if receiver_node_id == 0 {
+        return Err(CoreError::FrostError("invalid P-256 PSS receiver_node_id"));
+    }
+    let delta = P256Scalar::from_be_bytes_nonzero(delta_be)?;
+    let comm_pt = P256Point::from_uncompressed_bytes(commitment_uncompressed)?;
+    let lhs = P256Point::mul_generator(delta).to_uncompressed_bytes()?;
+    let rhs = comm_pt
+        .scalar_mul(P256Scalar::from_u64(u64::from(receiver_node_id)))
+        .to_uncompressed_bytes()?;
+    if lhs != rhs {
+        return Err(CoreError::FrostError(
+            "P-256 PSS Feldman VSS verification failed",
+        ));
+    }
+    Ok(())
+}
+
+/// Combines two blinded recovery partials from two live peers to reconstruct
+/// the recovering node's current-epoch Shamir share.
+pub fn p256_pss_combine_recovery_partials(
+    target_node_id: u16,
+    threshold: u16,
+    max_signers: u16,
+    group_pubkey: &[u8; 65],
+    partial_a_be: &[u8; 32],
+    partial_b_be: &[u8; 32],
+) -> Result<P256ShamirKeyShare, CoreError> {
+    let mut pa = P256Scalar::from_be_bytes_mod_n(partial_a_be);
+    let mut pb = P256Scalar::from_be_bytes_mod_n(partial_b_be);
+    let mut sum = pa.add(pb);
+    pa.zeroize();
+    pb.zeroize();
+    let mut share_be = Zeroizing::new(sum.to_be_bytes());
+    sum.zeroize();
+    let res = P256ShamirKeyShare::from_bytes(
+        target_node_id,
+        threshold,
+        max_signers,
+        &share_be,
+        group_pubkey,
+    );
+    zeroize_with_fence(&mut *share_be);
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1779,5 +2087,105 @@ mod tests {
         assert_eq!(p_der[0], 0x30);
         assert!(finalize_p256_threshold_signature(&group_pk, &msg_hash, &pr_a, ps1, ps2).is_err());
         assert!(finalize_p256_threshold_signature(&pk_alice, &msg_hash, &pr_a, ps1, ps2).is_err());
+    }
+
+    #[test]
+    fn blind_origin_p256_threshold_ecies_roundtrips_across_all_2of3_pairs() {
+        let shares = p256_shamir_keygen_dealer(2, 3).unwrap();
+        let group_pk = *shares[0].group_pubkey();
+        let secret_json = br#"{"origin_host":"203.0.113.42","origin_port":443,"origin_auth_secret":"supersecret0123456"}"#;
+        let sealed = seal_blind_origin_p256(&group_pk, "shop.example", secret_json).unwrap();
+
+        for (i, j) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            let d_a = shares[i]
+                .ecdh_partial_share(shares[j].node_id, &sealed.epk_uncompressed)
+                .unwrap();
+            let d_b = shares[j]
+                .ecdh_partial_share(shares[i].node_id, &sealed.epk_uncompressed)
+                .unwrap();
+            let shared_x = p256_ecdh_combine_partial_shares(&d_a, &d_b).unwrap();
+            let opened = open_blind_origin_p256(
+                &shared_x,
+                "SHOP.EXAMPLE.",
+                &sealed.nonce,
+                &sealed.ciphertext,
+            )
+            .unwrap();
+            assert_eq!(&*opened, secret_json);
+
+            // Wrong host AAD must fail closed.
+            assert!(
+                open_blind_origin_p256(&shared_x, "evil.example", &sealed.nonce, &sealed.ciphertext)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn p256_pss_rotates_shares_invalidates_cross_epoch_and_recovers_wiped_node() {
+        let old_shares = p256_shamir_keygen_dealer(2, 3).unwrap();
+        let group_pk = *old_shares[0].group_pubkey();
+
+        // Generate 3 independent zero-constant contributions (one per Monarch node).
+        let c1 = p256_pss_generate_contribution(1, 3).unwrap();
+        let c2 = p256_pss_generate_contribution(2, 3).unwrap();
+        let c3 = p256_pss_generate_contribution(3, 3).unwrap();
+
+        let mut new_shares = Vec::new();
+        for idx in 0..3usize {
+            let deltas = vec![
+                (*c1.deltas[idx].1, c1.commitment),
+                (*c2.deltas[idx].1, c2.commitment),
+                (*c3.deltas[idx].1, c3.commitment),
+            ];
+            let rotated = old_shares[idx].apply_pss_deltas(&deltas).unwrap();
+            assert_eq!(rotated.group_pubkey(), &group_pk);
+            assert_ne!(&*rotated.signing_share_bytes(), &*old_shares[idx].signing_share_bytes());
+            new_shares.push(rotated);
+        }
+
+        // Tampered delta fails Feldman VSS check.
+        let mut bad_delta = *c1.deltas[0].1;
+        bad_delta[31] ^= 0x01;
+        assert!(old_shares[0].apply_pss_deltas(&[(bad_delta, c1.commitment)]).is_err());
+
+        // New-epoch shares decrypt a sealed envelope cleanly.
+        let sealed = seal_blind_origin_p256(&group_pk, "pss.example", b"hello-pss").unwrap();
+        let d1_new = new_shares[0]
+            .ecdh_partial_share(3, &sealed.epk_uncompressed)
+            .unwrap();
+        let d3_new = new_shares[2]
+            .ecdh_partial_share(1, &sealed.epk_uncompressed)
+            .unwrap();
+        let x_new = p256_ecdh_combine_partial_shares(&d1_new, &d3_new).unwrap();
+        let opened = open_blind_origin_p256(&x_new, "pss.example", &sealed.nonce, &sealed.ciphertext)
+            .unwrap();
+        assert_eq!(&*opened, b"hello-pss");
+
+        // Mixing an old-epoch share (node 1) with a new-epoch share (node 3) produces garbage!
+        let d1_old = old_shares[0]
+            .ecdh_partial_share(3, &sealed.epk_uncompressed)
+            .unwrap();
+        let x_mixed = p256_ecdh_combine_partial_shares(&d1_old, &d3_new).unwrap();
+        assert!(
+            open_blind_origin_p256(&x_mixed, "pss.example", &sealed.nonce, &sealed.ciphertext)
+                .is_err()
+        );
+
+        // Blinded distributed share recovery: live nodes 1 & 2 recover wiped node 3's current share.
+        let mut blind = [0u8; 32];
+        fill_random(&mut blind).unwrap();
+        let p1 = new_shares[0]
+            .pss_recovery_partial(2, 3, &blind, true)
+            .unwrap();
+        let p2 = new_shares[1]
+            .pss_recovery_partial(1, 3, &blind, false)
+            .unwrap();
+        let recovered_3 =
+            p256_pss_combine_recovery_partials(3, 2, 3, &group_pk, &p1, &p2).unwrap();
+        assert_eq!(
+            &*recovered_3.signing_share_bytes(),
+            &*new_shares[2].signing_share_bytes()
+        );
     }
 }

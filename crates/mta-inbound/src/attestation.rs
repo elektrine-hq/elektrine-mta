@@ -597,6 +597,49 @@ pub fn canonical_sealed_payload_digest_hex(payload: &JsonValue) -> Option<String
         hasher.update(ct.as_bytes());
         return Some(HEXLOWER.encode(&hasher.finalize()));
     }
+    if let (Some(iv), Some(start_seq), Some(blob_a), Some(blob_b), Some(records)) = (
+        payload
+            .get("client_app_iv_b64")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty()),
+        payload.get("start_seq").and_then(|v| v.as_u64()),
+        payload
+            .get("sealed_key_a")
+            .and_then(|v| v.get("blob"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty()),
+        payload
+            .get("sealed_key_b")
+            .and_then(|v| v.get("blob"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty()),
+        payload
+            .get("records")
+            .and_then(|v| v.as_array())
+            .filter(|r| !r.is_empty()),
+    ) {
+        let mut hasher = Sha256::new();
+        hasher.update(b"split_mx_sealed_records_v1:");
+        hasher.update(iv.as_bytes());
+        hasher.update(b":");
+        hasher.update(start_seq.to_string().as_bytes());
+        hasher.update(b":");
+        hasher.update(blob_a.as_bytes());
+        hasher.update(b":");
+        hasher.update(blob_b.as_bytes());
+        hasher.update(b":");
+        for (idx, rec) in records.iter().enumerate() {
+            let aad = rec.get("aad_b64").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            let body = rec.get("body_b64").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            if idx > 0 {
+                hasher.update(b",");
+            }
+            hasher.update(aad.as_bytes());
+            hasher.update(b".");
+            hasher.update(body.as_bytes());
+        }
+        return Some(HEXLOWER.encode(&hasher.finalize()));
+    }
     None
 }
 

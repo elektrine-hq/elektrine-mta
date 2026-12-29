@@ -1,12 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER, HEXLOWER_PERMISSIVE};
 use elektrine_core::*;
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha512};
@@ -129,9 +130,204 @@ pub const DEFAULT_BLIND_ORACLE_RPS: f64 = 50.0;
 
 pub const DEFAULT_BLIND_ORACLE_BURST: f64 = 100.0;
 
+pub const DEFAULT_MONARCH_MAX_QUERIES_PER_HOUR: u64 = 50_000;
+
+pub const DEFAULT_MONARCH_AUTOSEAL_RATE_LIMITED_SPIKE: u64 = 250;
+
+pub const DEFAULT_MONARCH_DEADMAN_TTL_SECS: u64 = 0;
+
 pub const MAX_BLIND_EVAL_BATCH_SIZE: usize = 16;
 
 pub const MAX_BLIND_R255_EVAL_BATCH_SIZE: usize = 64;
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub(crate) struct OracleAbuseGuard {
+    max_queries_per_hour: u64,
+    autoseal_rate_limited_spike: u64,
+    hourly_buckets: Mutex<(VecDeque<(u64, u64)>, u64)>,
+    spike_buckets: Mutex<(VecDeque<(u64, u64)>, u64)>,
+}
+
+impl OracleAbuseGuard {
+    pub(crate) fn new(max_queries_per_hour: u64, autoseal_rate_limited_spike: u64) -> Self {
+        Self {
+            max_queries_per_hour,
+            autoseal_rate_limited_spike,
+            hourly_buckets: Mutex::new((VecDeque::new(), 0)),
+            spike_buckets: Mutex::new((VecDeque::new(), 0)),
+        }
+    }
+
+    fn push_window(
+        buckets: &mut VecDeque<(u64, u64)>,
+        total: &mut u64,
+        now_sec: u64,
+        window_secs: u64,
+        delta: u64,
+    ) -> u64 {
+        let cutoff = now_sec.saturating_sub(window_secs);
+        while let Some(&(ts, cnt)) = buckets.front() {
+            if ts < cutoff {
+                buckets.pop_front();
+                *total = total.saturating_sub(cnt);
+            } else {
+                break;
+            }
+        }
+        if delta > 0 {
+            if let Some(back) = buckets.back_mut()
+                && back.0 == now_sec
+            {
+                back.1 = back.1.saturating_add(delta);
+            } else {
+                buckets.push_back((now_sec, delta));
+            }
+            *total = total.saturating_add(delta);
+        }
+        *total
+    }
+
+    pub(crate) fn record_query(&self, count: u64, now_sec: u64) -> Result<u64, &'static str> {
+        let mut guard = self.hourly_buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let (ref mut buckets, ref mut total) = *guard;
+        let current = Self::push_window(buckets, total, now_sec, 3600, count);
+        if self.max_queries_per_hour > 0 && current > self.max_queries_per_hour {
+            return Err("hourly_query_budget_exceeded");
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn record_rate_limited(&self, now_sec: u64) -> Result<u64, &'static str> {
+        let mut guard = self.spike_buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let (ref mut buckets, ref mut total) = *guard;
+        let current = Self::push_window(buckets, total, now_sec, 60, 1);
+        if self.autoseal_rate_limited_spike > 0 && current >= self.autoseal_rate_limited_spike {
+            return Err("rate_limit_spike_autoseal");
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn queries_last_hour(&self, now_sec: u64) -> u64 {
+        let mut guard = self.hourly_buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let (ref mut buckets, ref mut total) = *guard;
+        Self::push_window(buckets, total, now_sec, 3600, 0)
+    }
+
+    pub(crate) fn reset(&self) {
+        let mut h = self.hourly_buckets.lock().unwrap_or_else(|e| e.into_inner());
+        h.0.clear();
+        h.1 = 0;
+        let mut s = self.spike_buckets.lock().unwrap_or_else(|e| e.into_inner());
+        s.0.clear();
+        s.1 = 0;
+    }
+}
+
+pub(crate) struct DeadmanSwitchState {
+    ttl_secs: u64,
+    pubkey: Option<[u8; 32]>,
+    deadline_unix: AtomicU64,
+    last_heartbeat_ts: AtomicU64,
+}
+
+impl DeadmanSwitchState {
+    pub(crate) fn new(ttl_secs: u64, pubkey: Option<[u8; 32]>, armed_now: bool) -> Self {
+        let initial_deadline = if ttl_secs > 0 && armed_now {
+            unix_now_secs().saturating_add(ttl_secs)
+        } else {
+            0
+        };
+        Self {
+            ttl_secs,
+            pubkey,
+            deadline_unix: AtomicU64::new(initial_deadline),
+            last_heartbeat_ts: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.ttl_secs > 0
+    }
+
+    pub(crate) fn arm(&self, now_sec: u64) {
+        if self.ttl_secs > 0 {
+            self.deadline_unix
+                .store(now_sec.saturating_add(self.ttl_secs), Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn deadline_unix(&self) -> u64 {
+        self.deadline_unix.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_expired(&self, now_sec: u64) -> bool {
+        if self.ttl_secs == 0 {
+            return false;
+        }
+        let deadline = self.deadline_unix.load(Ordering::SeqCst);
+        deadline > 0 && now_sec >= deadline
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_deadline_for_test(&self, deadline_unix: u64) {
+        self.deadline_unix.store(deadline_unix, Ordering::SeqCst);
+    }
+
+    pub(crate) fn verify_and_renew(
+        &self,
+        ts_unix: Option<u64>,
+        requested_ttl: Option<u64>,
+        sig_hex: Option<&str>,
+        peer_is_control: bool,
+        now_sec: u64,
+    ) -> Result<u64, (u16, &'static str)> {
+        if self.ttl_secs == 0 {
+            return Err((400, "deadman_switch_disabled"));
+        }
+        let eff_ttl = requested_ttl
+            .unwrap_or(self.ttl_secs)
+            .clamp(60.min(self.ttl_secs), self.ttl_secs);
+
+        if let Some(pk) = self.pubkey {
+            let ts = ts_unix.ok_or((400, "missing_heartbeat_timestamp"))?;
+            if now_sec.abs_diff(ts) > 300 {
+                return Err((401, "heartbeat_timestamp_out_of_window"));
+            }
+            let prev = self.last_heartbeat_ts.load(Ordering::SeqCst);
+            if ts <= prev {
+                return Err((401, "heartbeat_timestamp_replayed"));
+            }
+            let sig_raw = sig_hex
+                .map(str::trim)
+                .filter(|s| s.len() == 128)
+                .ok_or((401, "missing_or_invalid_heartbeat_signature"))?;
+            let sig_bytes = HEXLOWER_PERMISSIVE
+                .decode(sig_raw.as_bytes())
+                .map_err(|_| (401, "invalid_heartbeat_signature_hex"))?;
+            if sig_bytes.len() != 64 {
+                return Err((401, "invalid_heartbeat_signature_length"));
+            }
+            let msg = format!("elektrine-monarch-deadman-v1:{ts}:{eff_ttl}");
+            let verifier = UnparsedPublicKey::new(&ED25519, &pk);
+            if verifier.verify(msg.as_bytes(), &sig_bytes).is_err() {
+                return Err((401, "invalid_heartbeat_signature"));
+            }
+            self.last_heartbeat_ts.store(ts, Ordering::SeqCst);
+        } else if !peer_is_control {
+            return Err((403, "heartbeat_requires_control_peer_or_ed25519_key"));
+        }
+
+        let new_deadline = now_sec.saturating_add(eff_ttl);
+        self.deadline_unix.store(new_deadline, Ordering::SeqCst);
+        Ok(new_deadline)
+    }
+}
 
 pub(crate) struct BlindTokenBucket {
     pub(crate) rps: f64,
@@ -184,6 +380,12 @@ pub struct MonarchBlindOracleConfig {
     pub alias_siv_key: Option<Arc<Zeroizing<[u8; 64]>>>,
     pub blind_rps: f64,
     pub blind_burst: f64,
+    pub max_queries_per_hour: u64,
+    pub autoseal_rate_limited_spike: u64,
+    pub deadman_ttl_secs: u64,
+    pub deadman_pubkey: Option<[u8; 32]>,
+    pub r255_threshold: u16,
+    pub r255_max_signers: u16,
     pub oracle_only: bool,
     pub ephemeral_r255_locked: bool,
 }
@@ -196,6 +398,12 @@ impl Default for MonarchBlindOracleConfig {
             alias_siv_key: None,
             blind_rps: DEFAULT_BLIND_ORACLE_RPS,
             blind_burst: DEFAULT_BLIND_ORACLE_BURST,
+            max_queries_per_hour: DEFAULT_MONARCH_MAX_QUERIES_PER_HOUR,
+            autoseal_rate_limited_spike: DEFAULT_MONARCH_AUTOSEAL_RATE_LIMITED_SPIKE,
+            deadman_ttl_secs: DEFAULT_MONARCH_DEADMAN_TTL_SECS,
+            deadman_pubkey: None,
+            r255_threshold: 2,
+            r255_max_signers: 3,
             oracle_only: false,
             ephemeral_r255_locked: false,
         }
@@ -1133,12 +1341,72 @@ impl MonarchBlindOracleConfig {
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
             .unwrap_or(false);
 
+        let max_queries_per_hour = match lookup("ELEKTRINE_MONARCH_MAX_QUERIES_PER_HOUR") {
+            Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
+                MonarchError::Io(io::Error::other(
+                    "invalid ELEKTRINE_MONARCH_MAX_QUERIES_PER_HOUR: expected u64",
+                ))
+            })?,
+            None => DEFAULT_MONARCH_MAX_QUERIES_PER_HOUR,
+        };
+
+        let autoseal_rate_limited_spike =
+            match lookup("ELEKTRINE_MONARCH_AUTOSEAL_RATE_LIMITED_SPIKE") {
+                Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
+                    MonarchError::Io(io::Error::other(
+                        "invalid ELEKTRINE_MONARCH_AUTOSEAL_RATE_LIMITED_SPIKE: expected u64",
+                    ))
+                })?,
+                None => DEFAULT_MONARCH_AUTOSEAL_RATE_LIMITED_SPIKE,
+            };
+
+        let deadman_ttl_secs = match lookup("ELEKTRINE_MONARCH_DEADMAN_TTL_SECS") {
+            Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
+                MonarchError::Io(io::Error::other(
+                    "invalid ELEKTRINE_MONARCH_DEADMAN_TTL_SECS: expected u64",
+                ))
+            })?,
+            None => DEFAULT_MONARCH_DEADMAN_TTL_SECS,
+        };
+
+        let deadman_pubkey = match lookup("ELEKTRINE_MONARCH_DEADMAN_PUBKEY_HEX") {
+            Some(raw) => {
+                let decoded = decode_exact_hex_fixed::<32>(
+                    &raw,
+                    64,
+                    "ELEKTRINE_MONARCH_DEADMAN_PUBKEY_HEX",
+                )
+                .map_err(|e| MonarchError::Io(io::Error::other(e)))?;
+                Some(*decoded)
+            }
+            None => None,
+        };
+
+        let r255_threshold = match lookup("ELEKTRINE_MONARCH_THRESHOLD") {
+            Some(raw) => raw.trim().parse::<u16>().unwrap_or(2).clamp(2, 16),
+            None => 2,
+        };
+        let r255_max_signers = match lookup("ELEKTRINE_MONARCH_NODES") {
+            Some(raw) => raw
+                .trim()
+                .parse::<u16>()
+                .unwrap_or(3)
+                .clamp(r255_threshold, 16),
+            None => r255_threshold.max(3),
+        };
+
         Ok(Self {
             oracle_key,
             r255_key,
             alias_siv_key,
             blind_rps,
             blind_burst,
+            max_queries_per_hour,
+            autoseal_rate_limited_spike,
+            deadman_ttl_secs,
+            deadman_pubkey,
+            r255_threshold,
+            r255_max_signers,
             oracle_only,
             ephemeral_r255_locked: ephemeral_r255,
         })
@@ -1148,35 +1416,60 @@ impl MonarchBlindOracleConfig {
 struct MonarchRuntimeKeys {
     oracle_key: Option<Arc<MonarchOracleNodeKey>>,
     r255_key: Option<Arc<RistrettoOracleNodeKey>>,
+    r255_pss_epoch: u64,
     siv_key: Option<Arc<Zeroizing<[u8; 64]>>>,
     sev_snp_report: Option<String>,
     previous_oracle_key: Option<Arc<MonarchOracleNodeKey>>,
     previous_r255_key: Option<Arc<RistrettoOracleNodeKey>>,
     previous_siv_key: Option<Arc<Zeroizing<[u8; 64]>>>,
+    auto_seal_reason: Option<String>,
+    auto_sealed_at_unix: Option<u64>,
 }
 
 pub struct MonarchOracleState {
     keys: RwLock<MonarchRuntimeKeys>,
     rate_limiter: BlindTokenBucket,
+    abuse_guard: OracleAbuseGuard,
+    deadman: DeadmanSwitchState,
     rate_limited_total: AtomicU64,
+    auto_seals_total: AtomicU64,
+    r255_threshold: u16,
+    r255_max_signers: u16,
     ephemeral_r255_locked: bool,
 }
 
 impl MonarchOracleState {
     pub fn new(cfg: &MonarchBlindOracleConfig) -> Self {
         let sev_snp_report = capture_monarch_sev_snp_report_for_key(cfg.r255_key.as_ref());
+        let initially_unsealed =
+            cfg.oracle_key.is_some() || cfg.r255_key.is_some() || cfg.alias_siv_key.is_some();
         Self {
             keys: RwLock::new(MonarchRuntimeKeys {
                 oracle_key: cfg.oracle_key.clone(),
                 r255_key: cfg.r255_key.clone(),
+                r255_pss_epoch: 1,
                 siv_key: cfg.alias_siv_key.clone(),
                 sev_snp_report,
                 previous_oracle_key: None,
                 previous_r255_key: None,
                 previous_siv_key: None,
+                auto_seal_reason: None,
+                auto_sealed_at_unix: None,
             }),
             rate_limiter: BlindTokenBucket::new(cfg.blind_rps, cfg.blind_burst),
+            abuse_guard: OracleAbuseGuard::new(
+                cfg.max_queries_per_hour,
+                cfg.autoseal_rate_limited_spike,
+            ),
+            deadman: DeadmanSwitchState::new(
+                cfg.deadman_ttl_secs,
+                cfg.deadman_pubkey,
+                initially_unsealed,
+            ),
             rate_limited_total: AtomicU64::new(0),
+            auto_seals_total: AtomicU64::new(0),
+            r255_threshold: cfg.r255_threshold,
+            r255_max_signers: cfg.r255_max_signers,
             ephemeral_r255_locked: cfg.ephemeral_r255_locked,
         }
     }
@@ -1185,13 +1478,91 @@ impl MonarchOracleState {
         self.rate_limited_total.load(Ordering::Relaxed)
     }
 
-    fn try_acquire_blind(&self, tokens_needed: usize) -> bool {
-        if self.rate_limiter.try_acquire(tokens_needed) {
-            true
-        } else {
-            self.rate_limited_total.fetch_add(1, Ordering::Relaxed);
-            false
+    pub fn auto_seals_count(&self) -> u64 {
+        self.auto_seals_total.load(Ordering::Relaxed)
+    }
+
+    pub fn queries_last_hour(&self) -> u64 {
+        self.abuse_guard.queries_last_hour(unix_now_secs())
+    }
+
+    pub fn r255_pss_epoch(&self) -> u64 {
+        self.keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .r255_pss_epoch
+    }
+
+    pub fn auto_seal_reason(&self) -> Option<String> {
+        self.keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .auto_seal_reason
+            .clone()
+    }
+
+    /// Immediately zeroes all oracle key shares in RAM and records the auto-seal reason.
+    /// Returns `true` if the node had live keys that were sealed.
+    pub fn auto_seal(&self, reason: &str) -> bool {
+        if self.ephemeral_r255_locked {
+            return false;
         }
+        let mut guard = self.keys.write().unwrap_or_else(|e| e.into_inner());
+        let had_keys = guard.oracle_key.is_some()
+            || guard.r255_key.is_some()
+            || guard.siv_key.is_some()
+            || guard.previous_oracle_key.is_some()
+            || guard.previous_r255_key.is_some()
+            || guard.previous_siv_key.is_some();
+        guard.oracle_key = None;
+        guard.r255_key = None;
+        guard.siv_key = None;
+        guard.sev_snp_report = None;
+        guard.previous_oracle_key = None;
+        guard.previous_r255_key = None;
+        guard.previous_siv_key = None;
+        guard.auto_seal_reason = Some(reason.to_string());
+        guard.auto_sealed_at_unix = Some(unix_now_secs());
+        drop(guard);
+        if had_keys {
+            self.auto_seals_total.fetch_add(1, Ordering::Relaxed);
+            eprintln!("WARN: monarch oracle auto-sealed: reason={reason}");
+        }
+        had_keys
+    }
+
+    /// Checks whether the dead-man's switch deadline has elapsed and auto-seals if so.
+    pub fn check_deadman_switch(&self) -> bool {
+        let now = unix_now_secs();
+        if self.deadman.is_expired(now) {
+            let _ = self.auto_seal("deadman_switch_expired");
+            return true;
+        }
+        false
+    }
+
+    pub fn deadman_requires_pubkey(&self) -> bool {
+        self.deadman.pubkey.is_some()
+    }
+
+    fn try_acquire_blind(&self, tokens_needed: usize) -> Result<(), (u16, &'static str)> {
+        if self.check_deadman_switch() {
+            return Err((503, "monarch_deadman_sealed"));
+        }
+        let now = unix_now_secs();
+        if !self.rate_limiter.try_acquire(tokens_needed) {
+            self.rate_limited_total.fetch_add(1, Ordering::Relaxed);
+            if let Err(reason) = self.abuse_guard.record_rate_limited(now) {
+                self.auto_seal(reason);
+                return Err((503, "monarch_auto_sealed"));
+            }
+            return Err((429, "rate_limit_exceeded"));
+        }
+        if let Err(reason) = self.abuse_guard.record_query(tokens_needed as u64, now) {
+            self.auto_seal(reason);
+            return Err((503, "monarch_auto_sealed"));
+        }
+        Ok(())
     }
 
     pub fn is_configured(&self) -> bool {
@@ -1340,6 +1711,14 @@ impl MonarchOracleState {
         }
         if let Some(report) = self.sev_snp_report_b64() {
             status_obj["sev_snp_report"] = json!(report);
+            status_obj["tee_vendor"] = json!("amd_sev_snp");
+        } else if let Ok(tdx_b64) = std::env::var("ELEKTRINE_TDX_QUOTE_B64")
+            && !tdx_b64.trim().is_empty()
+        {
+            status_obj["tdx_quote"] = json!(tdx_b64.trim());
+            status_obj["tee_vendor"] = json!("intel_tdx");
+        } else {
+            status_obj["tee_vendor"] = json!("none");
         }
         // Security note (MED-11): surface explicitly that burner alias_siv_key is
         // replicated per unlocked node (1-of-N) rather than threshold-split.
@@ -1354,6 +1733,29 @@ impl MonarchOracleState {
         }
         if let Some(prev_r255_canary) = self.previous_r255_canary_hex() {
             status_obj["monarch_previous_r255_canary"] = json!(prev_r255_canary);
+        }
+        let now = unix_now_secs();
+        status_obj["monarch_r255_pss_epoch"] = json!(self.r255_pss_epoch());
+        status_obj["monarch_queries_last_hour"] = json!(self.abuse_guard.queries_last_hour(now));
+        status_obj["monarch_max_queries_per_hour"] = json!(self.abuse_guard.max_queries_per_hour);
+        status_obj["monarch_auto_seals_total"] = json!(self.auto_seals_count());
+        {
+            let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            status_obj["monarch_auto_sealed"] = json!(guard.auto_seal_reason.is_some());
+            if let Some(ref reason) = guard.auto_seal_reason {
+                status_obj["monarch_auto_seal_reason"] = json!(reason);
+            }
+            if let Some(ts) = guard.auto_sealed_at_unix {
+                status_obj["monarch_auto_sealed_at"] = json!(ts);
+            }
+        }
+        status_obj["deadman_enabled"] = json!(self.deadman.enabled());
+        if self.deadman.enabled() {
+            let deadline = self.deadman.deadline_unix();
+            status_obj["deadman_ttl_secs"] = json!(self.deadman.ttl_secs);
+            status_obj["deadman_deadline_unix"] = json!(deadline);
+            status_obj["deadman_remaining_secs"] = json!(deadline.saturating_sub(now));
+            status_obj["deadman_signed_only"] = json!(self.deadman.pubkey.is_some());
         }
         let runtime_invariants = crate::ram::collect_runtime_invariants();
         status_obj["runtime_invariants_digest"] = json!(runtime_invariants.invariants_digest_hex);
@@ -1441,9 +1843,9 @@ impl MonarchOracleState {
 
         match (&req.blinded_hex, &req.blinded_batch) {
             (Some(single_hex), None) => {
-                if !self.try_acquire_blind(1) {
+                if let Err((code, err)) = self.try_acquire_blind(1) {
                     req.zeroize();
-                    return (429, json!({"error": "rate_limit_exceeded"}));
+                    return (code, json!({"error": err}));
                 }
 
                 let mut blinded_512 = match decode_exact_hex_fixed::<VOPRF_ELEMENT_LEN>(
@@ -1504,9 +1906,9 @@ impl MonarchOracleState {
                     );
                 }
 
-                if !self.try_acquire_blind(batch.len()) {
+                if let Err((code, err)) = self.try_acquire_blind(batch.len()) {
                     req.zeroize();
-                    return (429, json!({"error": "rate_limit_exceeded"}));
+                    return (code, json!({"error": err}));
                 }
 
                 let mut decoded_batch: Vec<Zeroizing<[u8; VOPRF_ELEMENT_LEN]>> =
@@ -1639,9 +2041,9 @@ impl MonarchOracleState {
 
         match (&req.blinded_hex, &req.blinded_batch) {
             (Some(single_hex), None) => {
-                if !self.try_acquire_blind(1) {
+                if let Err((code, err)) = self.try_acquire_blind(1) {
                     req.zeroize();
-                    return (429, json!({"error": "rate_limit_exceeded"}));
+                    return (code, json!({"error": err}));
                 }
 
                 let mut blinded_32 = match decode_exact_hex_fixed::<R255_ELEMENT_LEN>(
@@ -1702,9 +2104,9 @@ impl MonarchOracleState {
                     );
                 }
 
-                if !self.try_acquire_blind(batch.len()) {
+                if let Err((code, err)) = self.try_acquire_blind(batch.len()) {
                     req.zeroize();
-                    return (429, json!({"error": "rate_limit_exceeded"}));
+                    return (code, json!({"error": err}));
                 }
 
                 let mut decoded_batch: Vec<Zeroizing<[u8; R255_ELEMENT_LEN]>> =
@@ -1790,9 +2192,9 @@ impl MonarchOracleState {
             return (503, json!({"error": "monarch_oracle_sealed"}));
         };
 
-        if !self.try_acquire_blind(1) {
+        if let Err((code, err)) = self.try_acquire_blind(1) {
             zeroize_with_fence(&mut *body);
-            return (429, json!({"error": "rate_limit_exceeded"}));
+            return (code, json!({"error": err}));
         }
 
         #[derive(Deserialize, Zeroize)]
@@ -1871,9 +2273,9 @@ impl MonarchOracleState {
             return (503, json!({"error": "monarch_oracle_sealed"}));
         }
 
-        if !self.try_acquire_blind(1) {
+        if let Err((code, err)) = self.try_acquire_blind(1) {
             zeroize_with_fence(&mut *body);
-            return (429, json!({"error": "rate_limit_exceeded"}));
+            return (code, json!({"error": err}));
         }
 
         #[derive(Deserialize, Zeroize)]
@@ -2047,8 +2449,15 @@ impl MonarchOracleState {
                         guard.sev_snp_report =
                             capture_monarch_sev_snp_report_for_key(parsed.r255_key.as_ref());
                         guard.r255_key = parsed.r255_key;
+                        guard.r255_pss_epoch = 1;
                         guard.siv_key = parsed.alias_siv_key;
+                        guard.auto_seal_reason = None;
+                        guard.auto_sealed_at_unix = None;
                     }
+                }
+                if !role_is_previous {
+                    self.abuse_guard.reset();
+                    self.deadman.arm(unix_now_secs());
                 }
                 let canary = if role_is_previous {
                     self.previous_canary_hex()
@@ -2132,6 +2541,236 @@ impl MonarchOracleState {
 
         (200, json!({"ok": true, "sealed": true}))
     }
+
+    /// Renews the dead-man's switch deadline (requires valid Ed25519 signature when
+    /// `ELEKTRINE_MONARCH_DEADMAN_PUBKEY_HEX` is configured, or admin control peer otherwise).
+    pub fn handle_heartbeat(
+        &self,
+        mut body: Zeroizing<Vec<u8>>,
+        peer_is_control: bool,
+    ) -> (u16, JsonValue) {
+        #[derive(Deserialize, Default)]
+        struct HeartbeatReq {
+            #[serde(default)]
+            timestamp_unix: Option<u64>,
+            #[serde(default)]
+            ttl_secs: Option<u64>,
+            #[serde(default)]
+            signature_hex: Option<String>,
+        }
+        let req: HeartbeatReq = if body.is_empty() {
+            HeartbeatReq::default()
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    zeroize_with_fence(&mut *body);
+                    return (400, json!({"error": format!("invalid JSON: {e}")}));
+                }
+            }
+        };
+        zeroize_with_fence(&mut *body);
+        let now = unix_now_secs();
+        match self.deadman.verify_and_renew(
+            req.timestamp_unix,
+            req.ttl_secs,
+            req.signature_hex.as_deref(),
+            peer_is_control,
+            now,
+        ) {
+            Ok(deadline) => (
+                200,
+                json!({
+                    "ok": true,
+                    "deadman_deadline_unix": deadline,
+                    "deadman_remaining_secs": deadline.saturating_sub(now),
+                }),
+            ),
+            Err((status, err)) => (status, json!({"error": err})),
+        }
+    }
+
+    /// Round 1 of Ristretto255 OPRF zero-sum Feldman VSS Proactive Secret Sharing (PSS).
+    pub fn handle_r255_pss_propose(
+        &self,
+        mut body: Zeroizing<Vec<u8>>,
+        peer_is_control: bool,
+    ) -> (u16, JsonValue) {
+        #[derive(Deserialize, Default)]
+        struct Req {
+            #[serde(default)]
+            threshold: Option<u16>,
+            #[serde(default)]
+            max_signers: Option<u16>,
+        }
+        let parsed: Result<Req, _> = if body.is_empty() {
+            Ok(Req::default())
+        } else {
+            serde_json::from_slice(&body)
+        };
+        zeroize_with_fence(&mut *body);
+        if self.ephemeral_r255_locked {
+            return (403, json!({"error": "ephemeral_r255_immutable"}));
+        }
+        if !peer_is_control {
+            return (
+                403,
+                json!({"error": "r255 pss/propose requires admin control peer"}),
+            );
+        }
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => return (400, json!({"error": "invalid r255 pss/propose JSON body"})),
+        };
+        let (node_id, epoch) = {
+            let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            let Some(ref rk) = guard.r255_key else {
+                return (503, json!({"error": "monarch_oracle_sealed"}));
+            };
+            (rk.node_id(), guard.r255_pss_epoch)
+        };
+        let threshold = req.threshold.unwrap_or(self.r255_threshold);
+        let max_signers = req.max_signers.unwrap_or(self.r255_max_signers);
+        match r255_pss_generate_contribution(node_id, threshold, max_signers) {
+            Ok(contrib) => {
+                let mut deltas_map = serde_json::Map::new();
+                for (recv_id, delta) in &contrib.deltas {
+                    deltas_map.insert(
+                        recv_id.to_string(),
+                        JsonValue::String(HEXLOWER.encode(&**delta)),
+                    );
+                }
+                let commitments_hex: Vec<String> = contrib
+                    .commitments
+                    .iter()
+                    .map(|c| HEXLOWER.encode(c))
+                    .collect();
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "sender_node_id": contrib.sender_node_id,
+                        "threshold": threshold,
+                        "max_signers": max_signers,
+                        "current_epoch": epoch,
+                        "target_epoch": epoch.saturating_add(1),
+                        "commitments_hex": commitments_hex,
+                        "deltas": deltas_map,
+                    }),
+                )
+            }
+            Err(e) => (400, json!({"error": e.to_string()})),
+        }
+    }
+
+    /// Round 2 of Ristretto255 OPRF PSS: verifies all zero-constant Feldman commitments,
+    /// rotates this node's Shamir share in RAM without changing the group secret `K`,
+    /// increments `r255_pss_epoch`, and recaptures the SEV-SNP attestation report.
+    pub fn handle_r255_pss_apply(
+        &self,
+        mut body: Zeroizing<Vec<u8>>,
+        peer_is_control: bool,
+    ) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct DeltaItem {
+            delta_hex: String,
+            commitments_hex: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct Req {
+            expected_epoch: u64,
+            contributions: Vec<DeltaItem>,
+        }
+        let parsed: Result<Req, _> = serde_json::from_slice(&body);
+        zeroize_with_fence(&mut *body);
+        if self.ephemeral_r255_locked {
+            return (403, json!({"error": "ephemeral_r255_immutable"}));
+        }
+        if !peer_is_control {
+            return (
+                403,
+                json!({"error": "r255 pss/apply requires admin control peer"}),
+            );
+        }
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => return (400, json!({"error": "invalid r255 pss/apply JSON body"})),
+        };
+        if req.contributions.is_empty() || req.contributions.len() > 16 {
+            return (
+                400,
+                json!({"error": "contributions must contain 1..=16 entries"}),
+            );
+        }
+
+        let mut decoded: Vec<([u8; R255_SCALAR_LEN], Vec<[u8; R255_ELEMENT_LEN]>)> =
+            Vec::with_capacity(req.contributions.len());
+        for item in &req.contributions {
+            let delta = match decode_exact_hex_fixed::<R255_SCALAR_LEN>(
+                &item.delta_hex,
+                R255_SCALAR_HEX_LEN,
+                "delta_hex",
+            ) {
+                Ok(d) => *d,
+                Err(msg) => return (400, json!({"error": msg})),
+            };
+            if item.commitments_hex.is_empty() || item.commitments_hex.len() > 15 {
+                return (
+                    400,
+                    json!({"error": "commitments_hex must contain 1..=15 entries"}),
+                );
+            }
+            let mut comms = Vec::with_capacity(item.commitments_hex.len());
+            for c_hex in &item.commitments_hex {
+                match decode_exact_hex_fixed::<R255_ELEMENT_LEN>(
+                    c_hex,
+                    R255_ELEMENT_HEX_LEN,
+                    "commitments_hex item",
+                ) {
+                    Ok(c) => comms.push(*c),
+                    Err(msg) => return (400, json!({"error": msg})),
+                }
+            }
+            decoded.push((delta, comms));
+        }
+
+        let mut guard = self.keys.write().unwrap_or_else(|e| e.into_inner());
+        let Some(ref cur_key) = guard.r255_key else {
+            return (503, json!({"error": "monarch_oracle_sealed"}));
+        };
+        if req.expected_epoch != guard.r255_pss_epoch {
+            return (
+                409,
+                json!({
+                    "error": "pss epoch mismatch",
+                    "current_epoch": guard.r255_pss_epoch,
+                }),
+            );
+        }
+        let rotated = match cur_key.apply_pss_deltas(&decoded) {
+            Ok(k) => Arc::new(k),
+            Err(e) => return (400, json!({"error": e.to_string()})),
+        };
+        let new_epoch = guard.r255_pss_epoch.saturating_add(1);
+        let node_id = rotated.node_id();
+        let pubkey_hex = HEXLOWER.encode(rotated.public_key_bytes());
+        let canary = rotated.canary_hex().to_string();
+        guard.sev_snp_report = capture_monarch_sev_snp_report_for_key(Some(&rotated));
+        guard.r255_key = Some(rotated);
+        guard.r255_pss_epoch = new_epoch;
+        drop(guard);
+
+        (
+            200,
+            json!({
+                "ok": true,
+                "node_id": node_id,
+                "pss_epoch": new_epoch,
+                "r255_pubkey_hex": pubkey_hex,
+                "r255_canary": canary,
+            }),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2191,6 +2830,182 @@ mod status_tests {
         assert_eq!(
             status["monarch_r255_pubkey_hex"].as_str(),
             Some(expected_hex.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn hourly_query_budget_auto_seals_oracle_ram() {
+        let mut cfg = MonarchBlindOracleConfig::default();
+        cfg.r255_key = Some(Arc::new(RistrettoOracleNodeKey::from_secret_seed(
+            b"budget-test-seed",
+            1,
+        )));
+        cfg.max_queries_per_hour = 2;
+        cfg.blind_rps = 100.0;
+        cfg.blind_burst = 100.0;
+        let state = MonarchOracleState::new(&cfg);
+        let pt_hex = HEXLOWER.encode(&r255_hash_to_point("username", b"alice").compress().to_bytes());
+        let make_body = || Zeroizing::new(json!({"blinded_hex": pt_hex}).to_string().into_bytes());
+
+        assert_eq!(state.handle_eval_r255(make_body()).await.0, 200);
+        assert_eq!(state.handle_eval_r255(make_body()).await.0, 200);
+        let (code, resp) = state.handle_eval_r255(make_body()).await;
+        assert_eq!(code, 503);
+        assert_eq!(resp["error"], "monarch_auto_sealed");
+        assert!(!state.is_configured());
+        assert_eq!(
+            state.auto_seal_reason().as_deref(),
+            Some("hourly_query_budget_exceeded")
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_spike_auto_seals_oracle_ram() {
+        let mut cfg = MonarchBlindOracleConfig::default();
+        cfg.r255_key = Some(Arc::new(RistrettoOracleNodeKey::from_secret_seed(
+            b"spike-test-seed",
+            1,
+        )));
+        cfg.blind_rps = 0.001;
+        cfg.blind_burst = 1.0;
+        cfg.autoseal_rate_limited_spike = 2;
+        let state = MonarchOracleState::new(&cfg);
+        let pt_hex = HEXLOWER.encode(&r255_hash_to_point("username", b"bob").compress().to_bytes());
+        let make_body = || Zeroizing::new(json!({"blinded_hex": pt_hex}).to_string().into_bytes());
+
+        assert_eq!(state.handle_eval_r255(make_body()).await.0, 200);
+        assert_eq!(state.handle_eval_r255(make_body()).await.0, 429);
+        let (code, resp) = state.handle_eval_r255(make_body()).await;
+        assert_eq!(code, 503);
+        assert_eq!(resp["error"], "monarch_auto_sealed");
+        assert!(!state.is_configured());
+        assert_eq!(
+            state.auto_seal_reason().as_deref(),
+            Some("rate_limit_spike_autoseal")
+        );
+    }
+
+    #[test]
+    fn deadman_switch_requires_signed_heartbeat_and_seals_on_expiry() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut pubkey = [0u8; 32];
+        pubkey.copy_from_slice(kp.public_key().as_ref());
+
+        let mut cfg = MonarchBlindOracleConfig::default();
+        cfg.r255_key = Some(Arc::new(RistrettoOracleNodeKey::from_secret_seed(
+            b"deadman-test-seed",
+            1,
+        )));
+        cfg.deadman_ttl_secs = 3600;
+        cfg.deadman_pubkey = Some(pubkey);
+        let state = MonarchOracleState::new(&cfg);
+
+        let (code_unsigned, _) = state.handle_heartbeat(Zeroizing::new(b"{}".to_vec()), true);
+        assert_eq!(code_unsigned, 400);
+
+        let now = unix_now_secs();
+        let msg = format!("elektrine-monarch-deadman-v1:{now}:1800");
+        let sig_hex = HEXLOWER.encode(kp.sign(msg.as_bytes()).as_ref());
+        let body = json!({
+            "timestamp_unix": now,
+            "ttl_secs": 1800,
+            "signature_hex": sig_hex,
+        })
+        .to_string();
+        let (code_ok, _) = state.handle_heartbeat(Zeroizing::new(body.clone().into_bytes()), false);
+        assert_eq!(code_ok, 200);
+        let (code_replay, _) = state.handle_heartbeat(Zeroizing::new(body.into_bytes()), false);
+        assert_eq!(code_replay, 401);
+
+        state.deadman.set_deadline_for_test(now.saturating_sub(5));
+        assert!(state.check_deadman_switch());
+        assert!(!state.is_configured());
+        assert_eq!(
+            state.auto_seal_reason().as_deref(),
+            Some("deadman_switch_expired")
+        );
+    }
+
+    #[test]
+    fn r255_pss_handlers_refresh_2_of_3_shares_preserving_group_key() {
+        let master = sample_nonzero_r255_scalar().unwrap();
+        let shares = r255_shamir_split_scalar(&master, 2, &[1, 2, 3]).unwrap();
+        let states: Vec<MonarchOracleState> = shares
+            .iter()
+            .map(|(nid, s)| {
+                let mut cfg = MonarchBlindOracleConfig::default();
+                cfg.r255_key = Some(Arc::new(
+                    RistrettoOracleNodeKey::from_raw_scalar_le(s, *nid).unwrap(),
+                ));
+                MonarchOracleState::new(&cfg)
+            })
+            .collect();
+
+        let pks_before: Vec<(u16, [u8; 32])> = states
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                let hex = s.r255_pubkey_hex().unwrap();
+                let bytes: [u8; 32] = HEXLOWER.decode(hex.as_bytes()).unwrap().try_into().unwrap();
+                ((idx + 1) as u16, bytes)
+            })
+            .collect();
+        let gpk_before = r255_interpolate_group_pubkey(&pks_before[..2]).unwrap();
+
+        let proposals: Vec<JsonValue> = states
+            .iter()
+            .map(|s| {
+                let (code, val) = s.handle_r255_pss_propose(
+                    Zeroizing::new(json!({"threshold": 2, "max_signers": 3}).to_string().into_bytes()),
+                    true,
+                );
+                assert_eq!(code, 200);
+                val
+            })
+            .collect();
+
+        let mut pks_after = Vec::new();
+        for (idx, s) in states.iter().enumerate() {
+            let nid = (idx + 1) as u16;
+            let contribs: Vec<JsonValue> = proposals
+                .iter()
+                .map(|p| {
+                    json!({
+                        "delta_hex": p["deltas"][nid.to_string()].as_str().unwrap(),
+                        "commitments_hex": p["commitments_hex"],
+                    })
+                })
+                .collect();
+            let req = json!({
+                "expected_epoch": 1,
+                "contributions": contribs,
+            })
+            .to_string();
+            let (code, resp) = s.handle_r255_pss_apply(Zeroizing::new(req.into_bytes()), true);
+            assert_eq!(code, 200);
+            assert_eq!(resp["pss_epoch"], 2);
+            let hex = resp["r255_pubkey_hex"].as_str().unwrap();
+            let bytes: [u8; 32] = HEXLOWER.decode(hex.as_bytes()).unwrap().try_into().unwrap();
+            assert_ne!(bytes, pks_before[idx].1);
+            pks_after.push((nid, bytes));
+        }
+
+        assert_eq!(
+            r255_interpolate_group_pubkey(&[pks_after[0], pks_after[1]]).unwrap(),
+            gpk_before
+        );
+        assert_eq!(
+            r255_interpolate_group_pubkey(&[pks_after[0], pks_after[2]]).unwrap(),
+            gpk_before
+        );
+        assert_eq!(
+            r255_interpolate_group_pubkey(&[pks_after[1], pks_after[2]]).unwrap(),
+            gpk_before
         );
     }
 }

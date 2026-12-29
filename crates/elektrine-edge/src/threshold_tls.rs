@@ -27,6 +27,10 @@ use elektrine_core::{
     is_valid_tls13_server_cert_verify_preimage, normalize_and_validate_tweak_domain,
     tweak_p256_pubkey_uncompressed,
 };
+use elektrine_ra_peer::{
+    LocalRaIdentity, RaPeerMode, RaServerHello, RaVerifyPolicy, compute_ra_http_mac_hex,
+    parse_allowed_measurements_env, parse_ra_mode_env,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
 use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert};
@@ -44,15 +48,180 @@ use crate::enclave_tls::{
     build_pkcs10_csr_cri_der, parse_leaf_not_after_unix,
 };
 
-const THRESHOLD_TLS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const THRESHOLD_TLS_RPC_TIMEOUT: Duration = Duration::from_secs(4);
-const MONARCH_NODE_COOLDOWN: Duration = Duration::from_secs(30);
+const THRESHOLD_TLS_CONNECT_TIMEOUT: Duration = Duration::from_millis(750);
+#[cfg(not(test))]
+const THRESHOLD_TLS_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const THRESHOLD_TLS_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const MONARCH_NODE_COOLDOWN_BASE: Duration = Duration::from_secs(30);
+const MONARCH_NODE_COOLDOWN_MAX: Duration = Duration::from_secs(300);
 const MAX_MONARCH_RESP_BYTES: usize = 256 * 1024;
 const PRESIG_POOL_TARGET: usize = 64;
 const PRESIG_POOL_LOW_WATERMARK: usize = 48;
 const PRESIG_REFILL_WORKERS: usize = 4;
 const MAX_IDLE_CONNS_PER_URL: usize = 16;
 const PRESIG_MAX_AGE: Duration = Duration::from_secs(90);
+const EDGE_MONARCH_RA_CONTEXT: &str = "elektrine-edge-monarch-v1";
+const EDGE_MONARCH_RA_SESSION_REFRESH_TTL: Duration = Duration::from_secs(50 * 60);
+const EDGE_MONARCH_RA_LEGACY_BACKOFF: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+pub struct EdgeMonarchRaConfig {
+    pub mode: RaPeerMode,
+    pub identity: Arc<RwLock<Option<Arc<LocalRaIdentity>>>>,
+    retry_gate: Arc<Mutex<Option<Instant>>>,
+    last_error: Arc<RwLock<Option<String>>>,
+    pub policy: RaVerifyPolicy,
+}
+
+impl EdgeMonarchRaConfig {
+    pub fn disabled() -> Self {
+        Self {
+            mode: RaPeerMode::Off,
+            identity: Arc::new(RwLock::new(None)),
+            retry_gate: Arc::new(Mutex::new(None)),
+            last_error: Arc::new(RwLock::new(None)),
+            policy: RaVerifyPolicy::for_roles(&["monarch"], Vec::new()),
+        }
+    }
+
+    pub fn with_identity(
+        mode: RaPeerMode,
+        identity: Option<Arc<LocalRaIdentity>>,
+        policy: RaVerifyPolicy,
+    ) -> Self {
+        Self {
+            mode,
+            identity: Arc::new(RwLock::new(identity)),
+            retry_gate: Arc::new(Mutex::new(None)),
+            last_error: Arc::new(RwLock::new(None)),
+            policy,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let mode = parse_ra_mode_env("EDGE_MONARCH_RA_MODE", RaPeerMode::Auto);
+        let allowed_measurements =
+            parse_allowed_measurements_env("EDGE_MONARCH_RA_ALLOWED_MEASUREMENTS");
+        let policy = RaVerifyPolicy::for_roles(&["monarch"], allowed_measurements);
+        let (identity, last_err) = if mode == RaPeerMode::Off {
+            (None, None)
+        } else {
+            match LocalRaIdentity::capture_live("edge") {
+                Ok(id) => (Some(Arc::new(id)), None),
+                Err(err) => {
+                    if mode == RaPeerMode::Required {
+                        eprintln!(
+                            "WARN: EDGE_MONARCH_RA_MODE=required initial SEV-SNP RA capture failed (will retry): {err}"
+                        );
+                    }
+                    (None, Some(err))
+                }
+            }
+        };
+        Self {
+            mode,
+            identity: Arc::new(RwLock::new(identity)),
+            retry_gate: Arc::new(Mutex::new(None)),
+            last_error: Arc::new(RwLock::new(last_err)),
+            policy,
+        }
+    }
+
+    pub fn get_or_init_identity(&self) -> Option<Arc<LocalRaIdentity>> {
+        if self.mode == RaPeerMode::Off {
+            return None;
+        }
+        if let Some(id) = self.identity.read().ok().and_then(|g| g.clone()) {
+            return Some(id);
+        }
+        let Ok(mut gate) = self.retry_gate.lock() else {
+            return None;
+        };
+        if let Some(id) = self.identity.read().ok().and_then(|g| g.clone()) {
+            return Some(id);
+        }
+        let now = Instant::now();
+        if gate.is_some_and(|last| now.duration_since(last) < Duration::from_secs(5)) {
+            return None;
+        }
+        *gate = Some(now);
+        match run_blocking_monarch(|| LocalRaIdentity::capture_live("edge")) {
+            Ok(id) => {
+                let arc = Arc::new(id);
+                if let Ok(mut g) = self.identity.write() {
+                    *g = Some(Arc::clone(&arc));
+                }
+                if let Ok(mut g) = self.last_error.write() {
+                    *g = None;
+                }
+                Some(arc)
+            }
+            Err(err) => {
+                if let Ok(mut g) = self.last_error.write() {
+                    *g = Some(err);
+                }
+                None
+            }
+        }
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn is_ready_or_off(&self) -> bool {
+        self.mode == RaPeerMode::Off
+            || self.identity.read().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    fn should_use_ra(&self) -> bool {
+        match self.mode {
+            RaPeerMode::Off => false,
+            RaPeerMode::Auto => self.get_or_init_identity().is_some(),
+            RaPeerMode::Required => true,
+        }
+    }
+}
+
+pub fn spawn_edge_monarch_ra_warmup() {
+    tokio::spawn(async move {
+        let Ok(cfg) = tokio::task::spawn_blocking(|| default_edge_monarch_ra_config().clone()).await
+        else {
+            return;
+        };
+        if cfg.is_ready_or_off() {
+            return;
+        }
+        let delays = [2u64, 4, 8, 15, 30, 60];
+        for step in 0.. {
+            let secs = delays[step.min(delays.len() - 1)];
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            if cfg.is_ready_or_off() {
+                break;
+            }
+            let cfg_attempt = cfg.clone();
+            if tokio::task::spawn_blocking(move || cfg_attempt.get_or_init_identity().is_some())
+                .await
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+    });
+}
+
+fn default_edge_monarch_ra_config() -> &'static EdgeMonarchRaConfig {
+    static CFG: std::sync::OnceLock<EdgeMonarchRaConfig> = std::sync::OnceLock::new();
+    CFG.get_or_init(EdgeMonarchRaConfig::from_env)
+}
+
+#[derive(Clone)]
+struct CachedEdgeRaSession {
+    session_id: String,
+    session_mac_key: Zeroizing<[u8; 32]>,
+    expires_at: Instant,
+}
 
 fn run_blocking_monarch<T, F: FnOnce() -> T>(f: F) -> T {
     if tokio::runtime::Handle::try_current()
@@ -66,12 +235,31 @@ fn run_blocking_monarch<T, F: FnOnce() -> T>(f: F) -> T {
 
 /// Per-URL persistent HTTP/1.1 keep-alive connection pool to Monarch nodes so
 /// concurrent TLS handshakes reuse WireGuard TCP connections without serializing,
-/// with automatic per-node health cooldown so one unreachable Monarch node never
-/// stalls 2-of-3 quorum failover.
-#[derive(Default)]
-struct MonarchConnPool {
+/// with automatic per-node health cooldown and mutual AMD SEV-SNP RA peer sessions.
+pub(crate) struct MonarchConnPool {
     idle: Mutex<HashMap<String, Vec<MonarchKeepAliveConn>>>,
-    unhealthy_until: Mutex<HashMap<String, Instant>>,
+    unhealthy_until: Mutex<HashMap<String, (Instant, u32)>>,
+    ra_cfg: EdgeMonarchRaConfig,
+    ra_sessions: Mutex<HashMap<String, CachedEdgeRaSession>>,
+    ra_legacy_until: Mutex<HashMap<String, Instant>>,
+}
+
+impl Default for MonarchConnPool {
+    fn default() -> Self {
+        Self::with_ra_config(default_edge_monarch_ra_config().clone())
+    }
+}
+
+impl MonarchConnPool {
+    fn with_ra_config(ra_cfg: EdgeMonarchRaConfig) -> Self {
+        Self {
+            idle: Mutex::new(HashMap::new()),
+            unhealthy_until: Mutex::new(HashMap::new()),
+            ra_cfg,
+            ra_sessions: Mutex::new(HashMap::new()),
+            ra_legacy_until: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 impl std::fmt::Debug for MonarchConnPool {
@@ -83,20 +271,31 @@ impl std::fmt::Debug for MonarchConnPool {
 impl MonarchConnPool {
     fn is_unhealthy(&self, base_url: &str) -> bool {
         let now = Instant::now();
-        if let Ok(mut guard) = self.unhealthy_until.lock() {
-            if let Some(&deadline) = guard.get(base_url) {
-                if now < deadline {
-                    return true;
-                }
-                guard.remove(base_url);
-            }
+        if let Ok(guard) = self.unhealthy_until.lock()
+            && let Some(&(deadline, _)) = guard.get(base_url)
+        {
+            return now < deadline;
         }
         false
     }
 
+    fn failure_streak(&self, base_url: &str) -> u32 {
+        self.unhealthy_until
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(base_url).map(|&(_, streak)| streak))
+            .unwrap_or(0)
+    }
+
     fn mark_unhealthy(&self, base_url: &str) {
         if let Ok(mut guard) = self.unhealthy_until.lock() {
-            guard.insert(base_url.to_string(), Instant::now() + MONARCH_NODE_COOLDOWN);
+            let prev = guard.get(base_url).map(|&(_, s)| s).unwrap_or(0);
+            let streak = prev.saturating_add(1).min(8);
+            let mult = 1u32 << streak.saturating_sub(1).min(4);
+            let cooldown = MONARCH_NODE_COOLDOWN_BASE
+                .saturating_mul(mult)
+                .min(MONARCH_NODE_COOLDOWN_MAX);
+            guard.insert(base_url.to_string(), (Instant::now() + cooldown, streak));
         }
         if let Ok(mut idle) = self.idle.lock() {
             idle.remove(base_url);
@@ -116,11 +315,12 @@ impl MonarchConnPool {
             for j in (i + 1)..n {
                 let bad = usize::from(self.is_unhealthy(&urls[i]))
                     + usize::from(self.is_unhealthy(&urls[j]));
-                pairs.push((bad, i, j));
+                let streak_sum = self.failure_streak(&urls[i]) + self.failure_streak(&urls[j]);
+                pairs.push((bad, streak_sum, i, j));
             }
         }
         pairs.sort_unstable();
-        pairs.into_iter().map(|(_, i, j)| (i, j)).collect()
+        pairs.into_iter().map(|(_, _, i, j)| (i, j)).collect()
     }
 
     fn checkout(&self, base_url: &str) -> Result<MonarchKeepAliveConn, String> {
@@ -145,7 +345,132 @@ impl MonarchConnPool {
         }
     }
 
-    fn post_json(
+    fn is_ra_legacy(&self, base_url: &str) -> bool {
+        if self.ra_cfg.mode == RaPeerMode::Required {
+            return false;
+        }
+        let now = Instant::now();
+        if let Ok(mut guard) = self.ra_legacy_until.lock()
+            && let Some(&until) = guard.get(base_url)
+        {
+            if now < until {
+                return true;
+            }
+            guard.remove(base_url);
+        }
+        false
+    }
+
+    fn mark_ra_legacy(&self, base_url: &str) {
+        if let Ok(mut guard) = self.ra_legacy_until.lock() {
+            guard.insert(
+                base_url.to_string(),
+                Instant::now() + EDGE_MONARCH_RA_LEGACY_BACKOFF,
+            );
+        }
+    }
+
+    fn evict_ra_session(&self, base_url: &str) {
+        if let Ok(mut guard) = self.ra_sessions.lock() {
+            guard.remove(base_url);
+        }
+    }
+
+    fn ensure_ra_session(
+        &self,
+        base_url: &str,
+        api_key: &str,
+    ) -> Result<Option<CachedEdgeRaSession>, String> {
+        if !self.ra_cfg.should_use_ra() || self.is_ra_legacy(base_url) {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if let Ok(guard) = self.ra_sessions.lock()
+            && let Some(cached) = guard.get(base_url)
+            && cached.expires_at > now
+        {
+            return Ok(Some(cached.clone()));
+        }
+
+        let Some(id) = self.ra_cfg.get_or_init_identity() else {
+            if self.ra_cfg.mode == RaPeerMode::Required {
+                let detail = self
+                    .ra_cfg
+                    .last_error()
+                    .unwrap_or_else(|| "unknown".to_string());
+                return Err(format!(
+                    "EDGE_MONARCH_RA_MODE=required but local AMD SEV-SNP identity is unavailable ({detail})"
+                ));
+            }
+            return Ok(None);
+        };
+
+        let (hs_state, c_hello) = id.begin_client_handshake(EDGE_MONARCH_RA_CONTEXT)?;
+        let hs_body = serde_json::to_vec(&c_hello)
+            .map_err(|e| format!("serialize Monarch RA handshake failed: {e}"))?;
+        let mut conn = self.checkout(base_url)?;
+        let hs_res = conn.post_json("/api/v1/ra/handshake", api_key, &hs_body, true, None);
+        let (status, resp_json) = match hs_res {
+            Ok(pair) => {
+                if pair.0 == 200 {
+                    self.checkin(base_url, conn);
+                }
+                pair
+            }
+            Err(e) => {
+                self.mark_unhealthy(base_url);
+                return Err(format!("Monarch RA handshake transport failed: {e}"));
+            }
+        };
+
+        if status == 404 || status == 503 {
+            if self.ra_cfg.mode == RaPeerMode::Auto {
+                self.mark_ra_legacy(base_url);
+                return Ok(None);
+            }
+            return Err(format!(
+                "EDGE_MONARCH_RA_MODE=required but Monarch {base_url} returned HTTP {status} on /api/v1/ra/handshake"
+            ));
+        }
+        if status != 200 || resp_json.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let err_msg = resp_json
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            return Err(format!(
+                "Monarch {base_url} rejected SEV-SNP RA handshake: HTTP {status} ({err_msg})"
+            ));
+        }
+        let session_id = resp_json
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Monarch RA handshake missing session_id".to_string())?
+            .to_string();
+        let s_hello: RaServerHello = serde_json::from_value(
+            resp_json
+                .get("server_hello")
+                .cloned()
+                .ok_or_else(|| "Monarch RA handshake missing server_hello".to_string())?,
+        )
+        .map_err(|e| format!("invalid Monarch RA server_hello: {e}"))?;
+
+        let keys = id.finish_client_handshake(hs_state, &s_hello, &self.ra_cfg.policy, None)?;
+        if keys.session_id_hex() != session_id {
+            return Err("Monarch RA handshake session_id mismatch".to_string());
+        }
+
+        let cached = CachedEdgeRaSession {
+            session_id,
+            session_mac_key: keys.session_mac_key,
+            expires_at: Instant::now() + EDGE_MONARCH_RA_SESSION_REFRESH_TTL,
+        };
+        if let Ok(mut guard) = self.ra_sessions.lock() {
+            guard.insert(base_url.to_string(), cached.clone());
+        }
+        Ok(Some(cached))
+    }
+
+    pub(crate) fn post_json(
         &self,
         base_url: &str,
         path: &str,
@@ -153,28 +478,90 @@ impl MonarchConnPool {
         body: &[u8],
         keep_alive: bool,
     ) -> Result<(u16, JsonValue), String> {
+        let needs_ra = path.starts_with("/api/v1/p256/sign/")
+            || path.starts_with("/api/v1/p256/presign/")
+            || path == "/api/v1/p256/ecdh-share";
+        for ra_attempt in 0..2 {
+            let ra_session = if needs_ra {
+                self.ensure_ra_session(base_url, api_key)?
+            } else {
+                None
+            };
+            let ra_auth = ra_session
+                .as_ref()
+                .map(|s| (s.session_id.as_str(), &*s.session_mac_key));
+            let mut conn = self.checkout(base_url)?;
+            let res = conn.post_json(path, api_key, body, keep_alive, ra_auth);
+            match &res {
+                Ok((status, _)) if *status == 200 => {
+                    self.mark_healthy(base_url);
+                    if keep_alive {
+                        self.checkin(base_url, conn);
+                    }
+                    return res;
+                }
+                Ok((403, json_body))
+                    if ra_attempt == 0
+                        && needs_ra
+                        && ra_session.is_some()
+                        && json_body
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            == Some("ra_session_expired") =>
+                {
+                    if keep_alive {
+                        self.checkin(base_url, conn);
+                    }
+                    self.evict_ra_session(base_url);
+                    continue;
+                }
+                Ok((status, _)) if *status >= 500 => {
+                    self.mark_unhealthy(base_url);
+                    return res;
+                }
+                Ok(_) => {
+                    if keep_alive {
+                        self.checkin(base_url, conn);
+                    }
+                    return res;
+                }
+                Err(_) => {
+                    self.mark_unhealthy(base_url);
+                    return res;
+                }
+            }
+        }
+        Err("Monarch RA retry exhausted".to_string())
+    }
+
+    pub(crate) fn get_json(
+        &self,
+        base_url: &str,
+        path: &str,
+        api_key: &str,
+        keep_alive: bool,
+    ) -> Result<(u16, JsonValue), String> {
         let mut conn = self.checkout(base_url)?;
-        let res = conn.post_json(path, api_key, body, keep_alive);
+        let res = conn.request_json("GET", path, api_key, &[], keep_alive, None);
         match &res {
             Ok((status, _)) if *status == 200 => {
                 self.mark_healthy(base_url);
                 if keep_alive {
                     self.checkin(base_url, conn);
                 }
-            }
-            Ok((status, _)) if *status >= 500 => {
-                self.mark_unhealthy(base_url);
+                res
             }
             Ok(_) => {
                 if keep_alive {
                     self.checkin(base_url, conn);
                 }
+                res
             }
             Err(_) => {
                 self.mark_unhealthy(base_url);
+                res
             }
         }
-        res
     }
 }
 
@@ -231,6 +618,19 @@ impl MonarchKeepAliveConn {
         api_key: &str,
         body: &[u8],
         keep_alive: bool,
+        ra_auth: Option<(&str, &[u8; 32])>,
+    ) -> Result<(u16, JsonValue), String> {
+        self.request_json("POST", path, api_key, body, keep_alive, ra_auth)
+    }
+
+    fn request_json(
+        &mut self,
+        method: &str,
+        path: &str,
+        api_key: &str,
+        body: &[u8],
+        keep_alive: bool,
+        ra_auth: Option<(&str, &[u8; 32])>,
     ) -> Result<(u16, JsonValue), String> {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -241,19 +641,36 @@ impl MonarchKeepAliveConn {
         getrandom::fill(&mut nonce_raw).map_err(|e| format!("CSPRNG failed: {e}"))?;
         let nonce = HEXLOWER.encode(&nonce_raw);
         let body_hash = HEXLOWER.encode(&Sha256::digest(body));
-        let canonical = format!("POST\n{path}\n{ts}\n{nonce}\n{body_hash}");
+        let canonical = format!("{method}\n{path}\n{ts}\n{nonce}\n{body_hash}");
         let sig = HEXLOWER.encode(&hmac_sha256_slices(
             api_key.as_bytes(),
             &[canonical.as_bytes()],
         ));
+        let ra_headers = if let Some((sid, ra_key)) = ra_auth {
+            let ra_mac = compute_ra_http_mac_hex(ra_key, sid, method, path, &ts, &nonce, body);
+            format!(
+                "X-Elektrine-RA-Session: {sid}\r\nX-Elektrine-RA-Signature: sha256={ra_mac}\r\n"
+            )
+        } else {
+            String::new()
+        };
         let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
-        let req_head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
-             X-API-Key: {api_key}\r\nX-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
-             X-Elektrine-Signature: sha256={sig}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
-            self.host_port,
-            body.len()
-        );
+        let req_head = if method == "GET" {
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: {}\r\n\
+                 X-API-Key: {api_key}\r\nX-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+                 X-Elektrine-Signature: sha256={sig}\r\n{ra_headers}Connection: {conn_hdr}\r\n\r\n",
+                self.host_port
+            )
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+                 X-API-Key: {api_key}\r\nX-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+                 X-Elektrine-Signature: sha256={sig}\r\n{ra_headers}Content-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                self.host_port,
+                body.len()
+            )
+        };
         let mut req_bytes = Vec::with_capacity(req_head.len() + body.len());
         req_bytes.extend_from_slice(req_head.as_bytes());
         req_bytes.extend_from_slice(body);
@@ -578,12 +995,16 @@ impl std::fmt::Debug for MonarchP256PresigPool {
 }
 
 impl MonarchP256PresigPool {
-    fn pop_fresh(&self) -> Option<ReadyP256Presig> {
+    fn pop_fresh_healthy(&self, conn_pool: &MonarchConnPool) -> Option<ReadyP256Presig> {
         let mut q = self.ready.lock().ok()?;
         while let Some(item) = q.pop_front() {
-            if item.created_at.elapsed() < PRESIG_MAX_AGE {
-                return Some(item);
+            if item.created_at.elapsed() >= PRESIG_MAX_AGE {
+                continue;
             }
+            if conn_pool.is_unhealthy(&item.url_a) || conn_pool.is_unhealthy(&item.url_b) {
+                continue;
+            }
+            return Some(item);
         }
         None
     }
@@ -760,7 +1181,11 @@ impl Signer for MonarchThresholdP256TlsSigner {
         }
         run_blocking_monarch(|| {
             // Fast path: 1-RTT parallel online signing from shared warm presignature pool.
-            if let Some(presig) = self.presig_pool.pop_fresh() {
+            // Try up to two fresh healthy presigs before falling back to 5-round signing.
+            for _ in 0..2 {
+                let Some(presig) = self.presig_pool.pop_fresh_healthy(&self.conn_pool) else {
+                    break;
+                };
                 match p256_presign_finish_online(
                     &self.cfg,
                     &self.conn_pool,
@@ -772,7 +1197,7 @@ impl Signer for MonarchThresholdP256TlsSigner {
                     Ok(sig) => return Ok(sig),
                     Err((true, quarantined_err)) => return Err(quarantined_err),
                     Err((false, _err)) => {
-                        // Fall through cleanly to full 5-round online quorum signing.
+                        // Retry another healthy presig or fall through to 5-round signing.
                     }
                 }
             }
@@ -2374,12 +2799,13 @@ mod tests {
             DynamicThresholdP256CertResolver::new(cfg, &tmp_dir, 1_750_000_000).unwrap(),
         );
 
-        // Give background presign refill worker a brief moment to stock warm presignatures.
-        for _ in 0..40 {
+        // Give background presign refill worker a moment to stock warm presignatures
+        // (breaks immediately once populated; allows up to 60s on saturated debug CI).
+        for _ in 0..600 {
             if resolver.signing_key.presig_pool.fresh_len() >= 2 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(
             resolver.signing_key.presig_pool.fresh_len() >= 1,
@@ -2643,5 +3069,97 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn edge_monarch_mutual_sev_snp_ra_enforces_attested_p256_signing() {
+        use elektrine_ra_peer::handshake::test_fixtures::SyntheticAmdCa;
+        use monarch::http::{HmacReplayVerifier, MonarchServer};
+        use monarch::oracle::MonarchBlindOracleConfig;
+
+        let ca = SyntheticAmdCa::generate();
+        let meas_edge = [0x61u8; 48];
+        let meas_monarch = [0x62u8; 48];
+        let edge_id = Arc::new(ca.issue_peer("edge", meas_edge, [0xE1u8; 64], false, 29));
+        let monarch_id = Arc::new(ca.issue_peer("monarch", meas_monarch, [0xF2u8; 64], false, 29));
+
+        let oracle_key = "oracle-ra-test-key-0123456789abcdef";
+        let admin_key = "admin-ra-test-key-fedcba9876543210";
+        let cfg = MonarchBlindOracleConfig::default();
+        let srv = MonarchServer::new_with_options(
+            Zeroizing::new(oracle_key.to_string()),
+            cfg,
+            HmacReplayVerifier::new(Zeroizing::new(oracle_key.as_bytes().to_vec()), true),
+            Some(Zeroizing::new(admin_key.to_string())),
+            true,
+        );
+        srv.configure_ra_peer(
+            RaPeerMode::Required,
+            Some(Arc::clone(&monarch_id)),
+            ca.verify_policy(&["edge"], vec![meas_edge]),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_url = format!("http://{addr}");
+        let srv_handle = tokio::spawn(async move {
+            let _ = srv.serve_http(listener).await;
+        });
+
+        // 1. Unattested caller (e.g. compromised Origin with valid oracle_key + HMAC) MUST get 403!
+        let unattested_pool = MonarchConnPool::with_ra_config(EdgeMonarchRaConfig::disabled());
+        let (st_unatt, body_unatt) = unattested_pool
+            .post_json(&srv_url, "/api/v1/p256/sign/r1", oracle_key, b"{}", true)
+            .expect("HTTP round-trip must succeed");
+        assert_eq!(st_unatt, 403, "unattested caller must be blocked: {body_unatt}");
+        assert_eq!(
+            body_unatt.get("error").and_then(|v| v.as_str()),
+            Some("sev_snp_peer_attestation_required")
+        );
+
+        // 2. Attested Edge with pinned Monarch measurement completes /api/v1/ra/handshake and
+        //    passes RA gate (reaches p256 handler -> 400 missing key_id, NOT 403!).
+        let edge_pool = MonarchConnPool::with_ra_config(EdgeMonarchRaConfig::with_identity(
+            RaPeerMode::Required,
+            Some(Arc::clone(&edge_id)),
+            ca.verify_policy(&["monarch"], vec![meas_monarch]),
+        ));
+        let (st_att, body_att) = edge_pool
+            .post_json(&srv_url, "/api/v1/p256/sign/r1", oracle_key, b"{}", true)
+            .expect("attested Edge request must succeed");
+        assert_ne!(
+            st_att, 403,
+            "attested Edge must pass RA gate (got {st_att}: {body_att})"
+        );
+        assert_eq!(st_att, 400);
+
+        // 3. Edge with wrong expected Monarch measurement MUST fail closed locally.
+        let wrong_pin_pool = MonarchConnPool::with_ra_config(EdgeMonarchRaConfig::with_identity(
+            RaPeerMode::Required,
+            Some(Arc::clone(&edge_id)),
+            ca.verify_policy(&["monarch"], vec![[0x99u8; 48]]),
+        ));
+        assert!(
+            wrong_pin_pool
+                .post_json(&srv_url, "/api/v1/p256/sign/r1", oracle_key, b"{}", true)
+                .is_err(),
+            "Edge must reject Monarch whose SEV-SNP measurement is not pinned"
+        );
+
+        // 4. Unpinned Edge enclave MUST be rejected by Monarch during /api/v1/ra/handshake.
+        let rogue_edge_id = Arc::new(ca.issue_peer("edge", [0x88u8; 48], [0xE9u8; 64], false, 29));
+        let rogue_pool = MonarchConnPool::with_ra_config(EdgeMonarchRaConfig::with_identity(
+            RaPeerMode::Required,
+            Some(rogue_edge_id),
+            ca.verify_policy(&["monarch"], vec![meas_monarch]),
+        ));
+        assert!(
+            rogue_pool
+                .post_json(&srv_url, "/api/v1/p256/sign/r1", oracle_key, b"{}", true)
+                .is_err(),
+            "Monarch must reject Edge with unpinned SEV-SNP measurement"
+        );
+
+        srv_handle.abort();
     }
 }

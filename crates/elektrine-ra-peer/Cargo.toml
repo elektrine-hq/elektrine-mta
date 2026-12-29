@@ -1,0 +1,36 @@
+[package]
+name = "elektrine-ra-peer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Mutual AMD SEV-SNP hardware-attested peer authentication and forward-secret session keys for Elektrine enclaves"
+
+[lib]
+name = "elektrine_ra_peer"
+path = "src/lib.rs"
+
+[features]
+default = []
+test-fixtures = ["dep:rsa"]
+
+[dependencies]
+data-encoding = { workspace = true, features = ["std"] }
+ed25519-dalek.workspace = true
+elektrine-core = { workspace = true, features = ["std"] }
+getrandom = { workspace = true, features = ["std"] }
+libc.workspace = true
+ring.workspace = true
+rsa = { workspace = true, optional = true }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+sha2.workspace = true
+subtle = { workspace = true, features = ["std"] }
+webpki-roots.workspace = true
+zeroize = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+rsa.workspace = true

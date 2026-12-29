@@ -13,7 +13,12 @@ use tokio::sync::Semaphore;
 use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 
-use crate::config_sync::{EdgeMetrics, OriginEntry, SharedOriginTable};
+use crate::atomine::AtomineEdgeGate;
+use crate::config_sync::{EdgeMetrics, OriginEntry, SharedOriginTable, is_platform_host};
+use crate::edge_intel::EdgeIntelTable;
+use crate::pow_l4::{
+    BlindL4ConnGuard, PowBlindL4Gate, ThresholdHandshakeGuard, ip_matches_bypass_list,
+};
 use crate::proxy::{EdgeProxyState, accept_next, copy_bidirectional_with_idle_timeout};
 use crate::source_token::{ConnProto, ConnSourceGuard, ConnSourceMap, EdgeSourceHasher};
 use crate::ssrf;
@@ -52,6 +57,10 @@ pub struct SniRouterState {
     pub source_hasher: Option<Arc<EdgeSourceHasher>>,
     pub conn_sources: Option<Arc<ConnSourceMap>>,
     pub threshold_tls: Option<ThresholdTlsRouter>,
+    pub pow_l4_gate: Arc<PowBlindL4Gate>,
+    pub threshold_hs_guard: Arc<ThresholdHandshakeGuard>,
+    pub blind_l4_conn_guard: Arc<BlindL4ConnGuard>,
+    pub edge_intel: Arc<EdgeIntelTable>,
 }
 
 impl SniRouterState {
@@ -73,7 +82,31 @@ impl SniRouterState {
             source_hasher: None,
             conn_sources: None,
             threshold_tls: None,
+            pow_l4_gate: Arc::new(PowBlindL4Gate::default()),
+            threshold_hs_guard: Arc::new(ThresholdHandshakeGuard::default()),
+            blind_l4_conn_guard: Arc::new(BlindL4ConnGuard::default()),
+            edge_intel: Arc::new(EdgeIntelTable::default()),
         }
+    }
+
+    pub fn with_pow_l4_gate(mut self, gate: Arc<PowBlindL4Gate>) -> Self {
+        self.pow_l4_gate = gate;
+        self
+    }
+
+    pub fn with_threshold_handshake_guard(mut self, guard: Arc<ThresholdHandshakeGuard>) -> Self {
+        self.threshold_hs_guard = guard;
+        self
+    }
+
+    pub fn with_blind_l4_conn_guard(mut self, guard: Arc<BlindL4ConnGuard>) -> Self {
+        self.blind_l4_conn_guard = guard;
+        self
+    }
+
+    pub fn with_edge_intel(mut self, intel: Arc<EdgeIntelTable>) -> Self {
+        self.edge_intel = intel;
+        self
     }
 
     pub fn with_threshold_tls(mut self, router: ThresholdTlsRouter) -> Self {
@@ -530,11 +563,24 @@ async fn handle_sni_connection(
     state: SniRouterState,
 ) -> Result<(), ()> {
     let initial = read_initial_tls_hello(&mut client).await?;
-    let sni = parse_tls_client_hello_sni(&initial);
+    let hello_info = parse_tls_client_hello_info(&initial);
+    let sni = hello_info.sni;
+    let now_unix = AtomineEdgeGate::unix_now();
 
-    let blind_origin = sni
-        .as_deref()
-        .and_then(|host| lookup_blind_l4_origin(&state.origins, host));
+    let (blind_origin, pow_gate_only, paused_reject) = match sni.as_deref() {
+        Some(host) => resolve_sni_l4_decision(
+            host,
+            hello_info.is_acme_tls_alpn,
+            peer_ip,
+            &state,
+            now_unix,
+        ),
+        None => (None, false, false),
+    };
+
+    if paused_reject {
+        return Err(());
+    }
 
     if blind_origin.is_none()
         && let Some(ref threshold_tls) = state.threshold_tls
@@ -544,13 +590,11 @@ async fn handle_sni_connection(
         if !threshold_tls.resolver.is_ready_for_sni(host) {
             return Err(());
         }
-        static THRESHOLD_HANDSHAKE_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
-            std::sync::OnceLock::new();
-        let sem = THRESHOLD_HANDSHAKE_SEM.get_or_init(|| tokio::sync::Semaphore::new(32));
-        let _hs_permit = timeout(Duration::from_secs(5), sem.acquire())
-            .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?;
+        let is_platform = is_platform_host(host);
+        let _hs_permit = state
+            .threshold_hs_guard
+            .acquire(peer_ip, host, is_platform, Duration::from_secs(5))
+            .await?;
         let prefixed = PrefixedTcpStream::new(initial, client);
         let tls_stream = timeout(
             Duration::from_secs(10),
@@ -562,17 +606,32 @@ async fn handle_sni_connection(
         drop(_hs_permit);
         // Never advertise HTTP/3 (Alt-Svc: h3) over Threshold TLS connections so
         // browsers stay on Monarch-gated TCP :443 instead of upgrading onto Caddy UDP :443.
-        return crate::proxy::handle_stream_keepalive(
-            tls_stream,
-            peer_ip,
-            threshold_tls.proxy_state.clone().with_h3_enabled(false),
-        )
-        .await;
+        let mut pstate = threshold_tls.proxy_state.clone().with_h3_enabled(false);
+        if pow_gate_only {
+            pstate = pstate.with_pow_gate_only(true);
+        }
+        return crate::proxy::handle_stream_keepalive(tls_stream, peer_ip, pstate).await;
     }
 
     let mut _source_guard = None;
+    let mut _blind_l4_permit = None;
+    let blind_forwarded_host = blind_origin.as_ref().and_then(|o| {
+        if o.is_platform() {
+            None
+        } else {
+            Some(o.host.clone())
+        }
+    });
     let mut upstream = match blind_origin {
-        Some(origin) => connect_blind_l4_origin(&origin, &state).await?,
+        Some(origin) => {
+            _blind_l4_permit = Some(
+                state
+                    .blind_l4_conn_guard
+                    .try_acquire(peer_ip, origin.is_platform())
+                    .ok_or(())?,
+            );
+            connect_blind_l4_origin(&origin, &state).await?
+        }
         None => {
             let stream = timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect(&state.l7_tls_backend))
                 .await
@@ -603,17 +662,73 @@ async fn handle_sni_connection(
 
     let total_bytes = initial.len() + usize::try_from(up_bytes + down_bytes).unwrap_or(usize::MAX);
     state.metrics.record_response(200, total_bytes);
+    if let Some(ref host) = blind_forwarded_host {
+        state
+            .metrics
+            .record_host_forwarded_bytes(host, total_bytes as u64);
+    }
     Ok(())
 }
 
-fn lookup_blind_l4_origin(origins: &SharedOriginTable, sni: &str) -> Option<OriginEntry> {
+fn resolve_sni_l4_decision(
+    sni: &str,
+    is_acme_tls_alpn: bool,
+    peer_ip: IpAddr,
+    state: &SniRouterState,
+    now_unix: u64,
+) -> (Option<OriginEntry>, bool, bool) {
+    let Some(entry) = lookup_l4_capable_origin(&state.origins, sni) else {
+        return (None, false, false);
+    };
+    if entry.billing_paused && !entry.is_platform() {
+        // Never dial origin when billing is paused; pure blind_l4 drops TCP
+        // cleanly while pow_blind_l4 routes through the edge HTTP handler to
+        // return a clean 503 Bandwidth Limit Reached page without leaking origin IP.
+        if entry.mode == "blind_l4" {
+            return (None, false, true);
+        }
+        return (None, false, false);
+    }
+    if entry.mode == "blind_l4" {
+        return (Some(entry), false, false);
+    }
+    if entry.mode == "pow_blind_l4" {
+        // RFC 8737 TLS-ALPN-01 cert renewals strictly offer ONLY ["acme-tls/1"].
+        // Passing them directly to blind_l4 lets customer origins renew their own
+        // Let's Encrypt / ZeroSSL certs without hitting the PoW gate, while
+        // preventing HTTP/h2 piggybacking on mixed ALPN lists.
+        if is_acme_tls_alpn {
+            return (Some(entry), false, false);
+        }
+        let resolved_asn = state.edge_intel.classify(Some(peer_ip)).asn;
+        let bypassed = ip_matches_bypass_list(
+            peer_ip,
+            &entry.pow_l4_bypass_cidrs,
+            &entry.pow_l4_bypass_asns,
+            resolved_asn,
+        );
+        if bypassed
+            || state
+                .pow_l4_gate
+                .check_and_refresh(peer_ip, sni, entry.pow_l4_ttl_seconds, now_unix)
+        {
+            return (Some(entry), false, false);
+        }
+        return (None, true, false);
+    }
+    (None, false, false)
+}
+
+fn lookup_l4_capable_origin(origins: &SharedOriginTable, sni: &str) -> Option<OriginEntry> {
     let guard = origins.read().ok()?;
     let mut entry = guard.lookup(sni)?.clone();
     if entry.is_platform() || crate::config_sync::is_platform_host(sni) {
         entry.origin_type = "platform".to_string();
         entry.enforce_platform_invariants();
     }
-    if entry.mode == "blind_l4" && matches!(entry.origin_type.as_str(), "public" | "platform") {
+    if matches!(entry.mode.as_str(), "blind_l4" | "pow_blind_l4")
+        && matches!(entry.origin_type.as_str(), "public" | "platform")
+    {
         Some(entry)
     } else {
         None
@@ -764,57 +879,115 @@ async fn read_initial_tls_hello_with_timeout(
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ClientHelloInfo {
+    pub sni: Option<String>,
+    /// True only when extension `0x0010` (ALPN) strictly contains the single
+    /// RFC 8737 protocol `"acme-tls/1"`.
+    pub is_acme_tls_alpn: bool,
+}
+
 /// Parses a TLS ClientHello SNI hostname (extension `0x0000`, name_type `0x00`) without
 /// terminating TLS or touching private keys, reassembling ClientHello messages split
 /// across multiple TLS handshake records.
 pub fn parse_tls_client_hello_sni(buf: &[u8]) -> Option<String> {
+    parse_tls_client_hello_info(buf).sni
+}
+
+/// Parses SNI (extension `0x0000`) and strict RFC 8737 `acme-tls/1` ALPN
+/// (extension `0x0010`) from a TLS ClientHello without terminating TLS.
+pub fn parse_tls_client_hello_info(buf: &[u8]) -> ClientHelloInfo {
+    let mut info = ClientHelloInfo::default();
     let hs = match reassemble_client_hello_handshake(buf) {
         ClientHelloScan::Complete(hs) => hs,
-        _ => return None,
+        _ => return info,
     };
     if hs.len() < 4 || hs[0] != 0x01 {
-        return None;
+        return info;
     }
     let body = &hs[4..];
 
     if body.len() < 34 {
-        return None;
+        return info;
     }
     let mut pos = 34usize;
 
-    let sid_len = *body.get(pos)? as usize;
-    pos = pos.checked_add(1)?.checked_add(sid_len)?;
+    let Some(&sid_len_u8) = body.get(pos) else {
+        return info;
+    };
+    let Some(next_pos) = pos.checked_add(1).and_then(|v| v.checked_add(sid_len_u8 as usize)) else {
+        return info;
+    };
+    pos = next_pos;
 
-    let cs_bytes = body.get(pos..pos + 2)?;
+    let Some(cs_bytes) = body.get(pos..pos + 2) else {
+        return info;
+    };
     let cs_len = u16::from_be_bytes([cs_bytes[0], cs_bytes[1]]) as usize;
-    pos = pos.checked_add(2)?.checked_add(cs_len)?;
+    let Some(next_pos) = pos.checked_add(2).and_then(|v| v.checked_add(cs_len)) else {
+        return info;
+    };
+    pos = next_pos;
 
-    let comp_len = *body.get(pos)? as usize;
-    pos = pos.checked_add(1)?.checked_add(comp_len)?;
+    let Some(&comp_len_u8) = body.get(pos) else {
+        return info;
+    };
+    let Some(next_pos) = pos.checked_add(1).and_then(|v| v.checked_add(comp_len_u8 as usize)) else {
+        return info;
+    };
+    pos = next_pos;
 
-    let ext_total_bytes = body.get(pos..pos + 2)?;
+    let Some(ext_total_bytes) = body.get(pos..pos + 2) else {
+        return info;
+    };
     let ext_total_len = u16::from_be_bytes([ext_total_bytes[0], ext_total_bytes[1]]) as usize;
-    pos = pos.checked_add(2)?;
-    let ext_end = pos.checked_add(ext_total_len)?;
+    let Some(ext_start) = pos.checked_add(2) else {
+        return info;
+    };
+    let Some(ext_end) = ext_start.checked_add(ext_total_len) else {
+        return info;
+    };
     if body.len() < ext_end {
-        return None;
+        return info;
     }
 
-    let mut ext_pos = pos;
+    let mut ext_pos = ext_start;
     while ext_pos + 4 <= ext_end {
         let ext_type = u16::from_be_bytes([body[ext_pos], body[ext_pos + 1]]);
         let ext_len = u16::from_be_bytes([body[ext_pos + 2], body[ext_pos + 3]]) as usize;
         ext_pos += 4;
-        let data_end = ext_pos.checked_add(ext_len)?;
+        let Some(data_end) = ext_pos.checked_add(ext_len) else {
+            return ClientHelloInfo::default();
+        };
         if data_end > ext_end {
-            return None;
+            return ClientHelloInfo::default();
         }
-        if ext_type == 0x0000 {
-            return parse_sni_extension(&body[ext_pos..data_end]);
+        match ext_type {
+            0x0000 => {
+                info.sni = parse_sni_extension(&body[ext_pos..data_end]);
+            }
+            0x0010 => {
+                info.is_acme_tls_alpn = is_strict_acme_tls_alpn_extension(&body[ext_pos..data_end]);
+            }
+            _ => {}
         }
         ext_pos = data_end;
     }
-    None
+    info
+}
+
+fn is_strict_acme_tls_alpn_extension(ext: &[u8]) -> bool {
+    if ext.len() < 2 {
+        return false;
+    }
+    let list_len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+    if list_len == 0 || ext.len() != 2 + list_len {
+        return false;
+    }
+    let list = &ext[2..];
+    let proto_len = list[0] as usize;
+    // RFC 8737: ALPN extension MUST contain ONLY the single protocol "acme-tls/1".
+    list.len() == 1 + proto_len && &list[1..] == b"acme-tls/1"
 }
 
 fn parse_sni_extension(ext: &[u8]) -> Option<String> {
@@ -1463,5 +1636,459 @@ mod tests {
         let excessive = fragment_client_hello_into_tls_records(&single, &tiny_chunks);
         assert_eq!(reassemble_client_hello_handshake(&excessive), ClientHelloScan::Malformed);
         assert_eq!(parse_tls_client_hello_sni(&excessive), None);
+    }
+
+    #[tokio::test]
+    async fn pow_blind_l4_switches_from_l7_gate_to_blind_l4_after_admit_and_respects_bypass() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_hits = Arc::new(AtomicU64::new(0));
+        let origin_hits_bg = Arc::clone(&origin_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = origin_listener.accept().await else {
+                    break;
+                };
+                origin_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"ORIGIN_BLIND_L4").await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let gate_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate_addr = gate_listener.local_addr().unwrap();
+        let gate_hits = Arc::new(AtomicU64::new(0));
+        let gate_hits_bg = Arc::clone(&gate_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = gate_listener.accept().await else {
+                    break;
+                };
+                gate_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"POW_GATE_L7").await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let mut table = crate::config_sync::OriginTable::default();
+        table.insert_for_test(OriginEntry {
+            host: "shop.example".to_string(),
+            origin_type: "public".to_string(),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(origin_addr.port()),
+            mode: "pow_blind_l4".to_string(),
+            pow_l4_ttl_seconds: 3_600,
+            ..Default::default()
+        });
+        table.insert_for_test(OriginEntry {
+            host: "hook.example".to_string(),
+            origin_type: "public".to_string(),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(origin_addr.port()),
+            mode: "pow_blind_l4".to_string(),
+            pow_l4_ttl_seconds: 3_600,
+            pow_l4_bypass_cidrs: vec!["127.0.0.0/8".to_string()],
+            ..Default::default()
+        });
+
+        let pow_gate = Arc::new(PowBlindL4Gate::new(Some([0x55u8; 32]), 64));
+        let state = SniRouterState::new(
+            Arc::new(std::sync::RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            gate_addr.to_string(),
+        )
+        .with_pow_l4_gate(Arc::clone(&pow_gate))
+        .with_allow_private_origins_for_test(true);
+
+        let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_sni_router(router_listener, state).await;
+        });
+
+        // 1. Unverified IP hits shop.example -> MUST route to PoW Gate, never origin.
+        let mut c1 = TcpStream::connect(router_addr).await.unwrap();
+        c1.write_all(&build_synthetic_client_hello("shop.example"))
+            .await
+            .unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        assert_eq!(r1, b"POW_GATE_L7");
+        assert_eq!(gate_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Admit visitor IP after Atomine PoW -> next connection flips straight to blind_l4 origin.
+        let now = AtomineEdgeGate::unix_now();
+        pow_gate.admit("127.0.0.1".parse().unwrap(), "shop.example", 3_600, now);
+        let mut c2 = TcpStream::connect(router_addr).await.unwrap();
+        c2.write_all(&build_synthetic_client_hello("shop.example"))
+            .await
+            .unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        assert_eq!(r2, b"ORIGIN_BLIND_L4");
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Bypass CIDR (webhooks) goes straight to blind_l4 without PoW.
+        let mut c3 = TcpStream::connect(router_addr).await.unwrap();
+        c3.write_all(&build_synthetic_client_hello("hook.example"))
+            .await
+            .unwrap();
+        let mut r3 = Vec::new();
+        c3.read_to_end(&mut r3).await.unwrap();
+        assert_eq!(r3, b"ORIGIN_BLIND_L4");
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+    }
+
+    fn build_synthetic_client_hello_with_alpn(sni: &str, alpns: &[&[u8]]) -> Vec<u8> {
+        let name_bytes = sni.as_bytes();
+        let mut sni_ext = Vec::new();
+        let list_len = (1 + 2 + name_bytes.len()) as u16;
+        sni_ext.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext.push(0x00);
+        sni_ext.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(name_bytes);
+
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&0x0000u16.to_be_bytes());
+        extensions.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&sni_ext);
+
+        if !alpns.is_empty() {
+            let mut alpn_list = Vec::new();
+            for p in alpns {
+                alpn_list.push(p.len() as u8);
+                alpn_list.extend_from_slice(p);
+            }
+            let mut alpn_ext = Vec::new();
+            alpn_ext.extend_from_slice(&(alpn_list.len() as u16).to_be_bytes());
+            alpn_ext.extend_from_slice(&alpn_list);
+            extensions.extend_from_slice(&0x0010u16.to_be_bytes());
+            extensions.extend_from_slice(&(alpn_ext.len() as u16).to_be_bytes());
+            extensions.extend_from_slice(&alpn_ext);
+        }
+
+        let mut hello_body = Vec::new();
+        hello_body.extend_from_slice(&[0x03, 0x03]);
+        hello_body.extend_from_slice(&[0x11u8; 32]);
+        hello_body.push(0x00);
+        hello_body.extend_from_slice(&2u16.to_be_bytes());
+        hello_body.extend_from_slice(&[0x13, 0x01]);
+        hello_body.push(0x01);
+        hello_body.push(0x00);
+        hello_body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        hello_body.extend_from_slice(&extensions);
+
+        let hs_len = hello_body.len();
+        let mut handshake = vec![
+            0x01,
+            ((hs_len >> 16) & 0xff) as u8,
+            ((hs_len >> 8) & 0xff) as u8,
+            (hs_len & 0xff) as u8,
+        ];
+        handshake.extend_from_slice(&hello_body);
+
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[tokio::test]
+    async fn pow_blind_l4_passes_strict_acme_tls_alpn_and_rejects_mixed_alpn_spoof() {
+        let ch_acme = build_synthetic_client_hello_with_alpn("renew.example", &[b"acme-tls/1"]);
+        let info_acme = parse_tls_client_hello_info(&ch_acme);
+        assert_eq!(info_acme.sni.as_deref(), Some("renew.example"));
+        assert!(info_acme.is_acme_tls_alpn);
+
+        // Mixed ALPN ["acme-tls/1", "h2"] MUST NOT bypass PoW.
+        let ch_spoof =
+            build_synthetic_client_hello_with_alpn("renew.example", &[b"acme-tls/1", b"h2"]);
+        let info_spoof = parse_tls_client_hello_info(&ch_spoof);
+        assert_eq!(info_spoof.sni.as_deref(), Some("renew.example"));
+        assert!(!info_spoof.is_acme_tls_alpn);
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = origin_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"ORIGIN_ACME_OK").await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let gate_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate_addr = gate_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = gate_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"POW_GATE").await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let mut table = crate::config_sync::OriginTable::default();
+        table.insert_for_test(OriginEntry {
+            host: "renew.example".to_string(),
+            origin_type: "public".to_string(),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(origin_addr.port()),
+            mode: "pow_blind_l4".to_string(),
+            pow_l4_ttl_seconds: 3_600,
+            ..Default::default()
+        });
+
+        let state = SniRouterState::new(
+            Arc::new(std::sync::RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            gate_addr.to_string(),
+        )
+        .with_allow_private_origins_for_test(true);
+
+        let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_sni_router(router_listener, state).await;
+        });
+
+        // Strict acme-tls/1 reaches origin directly even without PoW pass.
+        let mut c1 = TcpStream::connect(router_addr).await.unwrap();
+        c1.write_all(&ch_acme).await.unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        assert_eq!(r1, b"ORIGIN_ACME_OK");
+
+        // Spoofed mixed ALPN goes to PoW gate, NOT origin.
+        let mut c2 = TcpStream::connect(router_addr).await.unwrap();
+        c2.write_all(&ch_spoof).await.unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        assert_eq!(r2, b"POW_GATE");
+    }
+
+    #[tokio::test]
+    async fn blind_l4_enforces_per_ip_concurrent_connection_cap() {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut s, _)) = origin_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HELD").await;
+                held.push(s);
+            }
+        });
+
+        let mut table = crate::config_sync::OriginTable::default();
+        table.insert_for_test(OriginEntry {
+            host: "capped.example".to_string(),
+            origin_type: "public".to_string(),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(origin_addr.port()),
+            mode: "blind_l4".to_string(),
+            ..Default::default()
+        });
+
+        let conn_guard = Arc::new(BlindL4ConnGuard::new(1, 10));
+        let state = SniRouterState::new(
+            Arc::new(std::sync::RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            "127.0.0.1:1".to_string(),
+        )
+        .with_blind_l4_conn_guard(Arc::clone(&conn_guard))
+        .with_allow_private_origins_for_test(true);
+
+        let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_sni_router(router_listener, state).await;
+        });
+
+        let mut c1 = TcpStream::connect(router_addr).await.unwrap();
+        c1.write_all(&build_synthetic_client_hello("capped.example"))
+            .await
+            .unwrap();
+        let mut b1 = [0u8; 4];
+        c1.read_exact(&mut b1).await.unwrap();
+        assert_eq!(&b1, b"HELD");
+
+        // 2nd concurrent connection from same IP must be closed immediately by per-IP guard.
+        let mut c2 = TcpStream::connect(router_addr).await.unwrap();
+        c2.write_all(&build_synthetic_client_hello("capped.example"))
+            .await
+            .unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        assert!(r2.is_empty());
+        assert!(conn_guard.rejected_total() >= 1);
+        drop(c1);
+    }
+
+    #[tokio::test]
+    async fn billing_paused_blocks_origin_and_only_post_pow_forwarding_meters_bytes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let origin_hits_bg = Arc::clone(&origin_hits);
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = origin_listener.accept().await else {
+                    break;
+                };
+                origin_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"ORIGIN_METERED_OK").await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let gate_hits = Arc::new(AtomicUsize::new(0));
+        let gate_hits_bg = Arc::clone(&gate_hits);
+        let gate_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate_addr = gate_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = gate_listener.accept().await else {
+                    break;
+                };
+                gate_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"L7_BACKEND_OR_503").await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let mut table = crate::config_sync::OriginTable::default();
+        table.insert_for_test(OriginEntry {
+            host: "paused-l4.example".to_string(),
+            origin_type: "public".to_string(),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(origin_addr.port()),
+            mode: "blind_l4".to_string(),
+            billing_paused: true,
+            ..Default::default()
+        });
+        table.insert_for_test(OriginEntry {
+            host: "paused-pow.example".to_string(),
+            origin_type: "public".to_string(),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(origin_addr.port()),
+            mode: "pow_blind_l4".to_string(),
+            pow_l4_ttl_seconds: 3_600,
+            billing_paused: true,
+            ..Default::default()
+        });
+        table.insert_for_test(OriginEntry {
+            host: "active-pow.example".to_string(),
+            origin_type: "public".to_string(),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(origin_addr.port()),
+            mode: "pow_blind_l4".to_string(),
+            pow_l4_ttl_seconds: 3_600,
+            billing_paused: false,
+            ..Default::default()
+        });
+
+        let metrics = Arc::new(EdgeMetrics::default());
+        let pow_gate = Arc::new(PowBlindL4Gate::new(Some([0x33u8; 32]), 64));
+        let now = AtomineEdgeGate::unix_now();
+        // Pre-admit IP for paused-pow.example to prove billing_paused still overrides admit.
+        pow_gate.admit("127.0.0.1".parse().unwrap(), "paused-pow.example", 3_600, now);
+
+        let state = SniRouterState::new(
+            Arc::new(std::sync::RwLock::new(table)),
+            Arc::clone(&metrics),
+            gate_addr.to_string(),
+        )
+        .with_pow_l4_gate(Arc::clone(&pow_gate))
+        .with_allow_private_origins_for_test(true);
+
+        let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_sni_router(router_listener, state).await;
+        });
+
+        // 1. Paused pure blind_l4 drops TCP cleanly without touching origin or L7.
+        let mut c1 = TcpStream::connect(router_addr).await.unwrap();
+        c1.write_all(&build_synthetic_client_hello("paused-l4.example"))
+            .await
+            .unwrap();
+        let mut r1 = Vec::new();
+        c1.read_to_end(&mut r1).await.unwrap();
+        assert!(r1.is_empty());
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(gate_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Paused pow_blind_l4 routes to L7 backend (for 503 page), never origin.
+        let mut c2 = TcpStream::connect(router_addr).await.unwrap();
+        c2.write_all(&build_synthetic_client_hello("paused-pow.example"))
+            .await
+            .unwrap();
+        let mut r2 = Vec::new();
+        c2.read_to_end(&mut r2).await.unwrap();
+        assert_eq!(r2, b"L7_BACKEND_OR_503");
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(gate_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Unverified active-pow.example hits PoW gate -> 0 forwarded_bytes billed.
+        let mut c3 = TcpStream::connect(router_addr).await.unwrap();
+        c3.write_all(&build_synthetic_client_hello("active-pow.example"))
+            .await
+            .unwrap();
+        let mut r3 = Vec::new();
+        c3.read_to_end(&mut r3).await.unwrap();
+        assert_eq!(r3, b"L7_BACKEND_OR_503");
+        let snap_before = metrics.snapshot();
+        assert!(snap_before["per_host"].get("active-pow.example").is_none());
+
+        // 4. After PoW admit, active-pow.example forwards to origin and meters forwarded_bytes.
+        pow_gate.admit("127.0.0.1".parse().unwrap(), "active-pow.example", 3_600, now);
+        let mut c4 = TcpStream::connect(router_addr).await.unwrap();
+        c4.write_all(&build_synthetic_client_hello("active-pow.example"))
+            .await
+            .unwrap();
+        c4.shutdown().await.unwrap();
+        let mut r4 = Vec::new();
+        c4.read_to_end(&mut r4).await.unwrap();
+        assert_eq!(r4, b"ORIGIN_METERED_OK");
+        assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+        drop(c4);
+
+        // Give the spawned router task a moment to finalize post-copy metrics.
+        let mut fwd = 0;
+        for _ in 0..20 {
+            let snap_after = metrics.snapshot();
+            fwd = snap_after["per_host"]["active-pow.example"]["forwarded_bytes"]
+                .as_u64()
+                .unwrap_or(0);
+            if fwd >= b"ORIGIN_METERED_OK".len() as u64 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let snap_after = metrics.snapshot();
+        assert!(fwd >= b"ORIGIN_METERED_OK".len() as u64);
+        assert!(snap_after["forwarded_bytes_total"].as_u64().unwrap_or(0) >= fwd);
+        assert!(snap_after["per_host"].get("paused-l4.example").is_none());
+        assert!(snap_after["per_host"].get("paused-pow.example").is_none());
     }
 }

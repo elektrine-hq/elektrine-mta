@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 data-encoding = { workspace = true, features = ["std"] }
 elektrine-core = { workspace = true, features = ["std"] }
+elektrine-ra-peer.workspace = true
 getrandom = { workspace = true, features = ["std"] }
 httparse.workspace = true
 libc.workspace = true
@@ -30,4 +31,5 @@ tokio.workspace = true
 zeroize = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+elektrine-ra-peer = { workspace = true, features = ["test-fixtures"] }
 uuid = { workspace = true, features = ["std"] }

@@ -440,6 +440,43 @@ fn parse_mail_from_size_param(arg: &str) -> Option<usize> {
     None
 }
 
+const SPLIT_MX_PREVIEW_MAX_BYTES: usize = 16 * 1024;
+const SPLIT_MX_PREVIEW_MAX_RECORDS: usize = 16;
+
+fn base64_decoded_len(b64: &str) -> usize {
+    let trimmed = b64.trim();
+    let pad = trimmed.bytes().rev().take(2).filter(|&b| b == b'=').count();
+    ((trimmed.len() * 3) / 4).saturating_sub(pad)
+}
+
+/// Selects leading TLS 1.3 records up to 16 KiB (always at least 1 record,
+/// capped at 16 records) so multi-record header blocks from Gmail/Outlook fit
+/// inside `client_encrypted_preview` without pulling multi-MiB attachments.
+fn select_split_mx_preview_records(
+    records: &[elektrine_core::SealedTls13Record],
+) -> Vec<elektrine_core::SealedTls13Record> {
+    let mut selected = Vec::new();
+    let mut total_bytes: usize = 0;
+
+    for rec in records {
+        let rec_bytes = base64_decoded_len(&rec.body_b64);
+        if selected.is_empty() {
+            selected.push(rec.clone());
+            total_bytes = total_bytes.saturating_add(rec_bytes);
+            continue;
+        }
+        if selected.len() >= SPLIT_MX_PREVIEW_MAX_RECORDS
+            || total_bytes.saturating_add(rec_bytes) > SPLIT_MX_PREVIEW_MAX_BYTES
+        {
+            break;
+        }
+        selected.push(rec.clone());
+        total_bytes = total_bytes.saturating_add(rec_bytes);
+    }
+
+    selected
+}
+
 async fn run_split_mx_smtp_session(
     mut tls: crate::split_mx_tls13::SplitMxTls13Session<TcpStream>,
     remote_ip: IpAddr,
@@ -449,12 +486,6 @@ async fn run_split_mx_smtp_session(
     let mut pending_buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
     let mut declared_msg_size: Option<usize> = None;
     let map_err = |e: String| AirlockError::Io(io::Error::other(e));
-    let split_max_data_bytes = cfg
-        .split_mx_config
-        .as_ref()
-        .map(|c| c.max_data_bytes)
-        .unwrap_or(crate::split_mx::DEFAULT_SPLIT_MX_MAX_DATA_BYTES)
-        .min(MAX_PHOENIX_DATA_BYTES);
 
     loop {
         while !pending_buf.windows(2).any(|w| w == b"\r\n") {
@@ -732,18 +763,56 @@ async fn run_split_mx_smtp_session(
                 return Ok(());
             };
 
-            if declared_msg_size.is_some_and(|s| s > split_max_data_bytes) {
+            let mail_from = state.mail_from.as_deref().unwrap_or("").to_string();
+            let Some(_data_permit) = cfg
+                .flood_guard
+                .acquire_data_permit(Duration::from_secs(15))
+                .await
+            else {
                 let _ = tls
-                    .write_server_app(
-                        b"452 4.3.4 Message exceeds Split-MX size cap; retry via secondary MX\r\n",
-                    )
+                    .write_server_app(b"451 4.3.0 Server busy, try again shortly\r\n")
+                    .await;
+                tls.close().await;
+                return Ok(());
+            };
+
+            // Pre-DATA envelope spam screening (IP DNSBL + FCrDNS + SPF + HELO).
+            // Runs strictly on SMTP envelope metadata before entering blind DATA so
+            // zero message headers/body ever become visible to either MX enclave.
+            let envelope_verdict = if let Some(ref filter) = cfg.builtin_filter {
+                filter
+                    .scan_envelope(remote_ip, &state.helo, &mail_from)
+                    .await
+            } else {
+                mta_filter::InboundVerdict::default()
+            };
+            if envelope_verdict.reject {
+                drop(_data_permit);
+                state.reset_envelope();
+                declared_msg_size = None;
+                let _ = tls
+                    .write_server_app(b"554 5.7.1 Message rejected as spam\r\n")
+                    .await;
+                continue;
+            }
+
+            let sealed_record_max_bytes = cfg
+                .split_mx_config
+                .as_ref()
+                .map(|c| c.sealed_record_max_bytes)
+                .unwrap_or(crate::split_mx::DEFAULT_SPLIT_MX_SEALED_RECORD_MAX_BYTES)
+                .min(MAX_PHOENIX_DATA_BYTES);
+
+            if declared_msg_size.is_some_and(|s| s > sealed_record_max_bytes) {
+                let _ = tls
+                    .write_server_app(b"552 5.3.4 Message size exceeds fixed maximum\r\n")
                     .await;
                 tls.close().await;
                 return Ok(());
             }
 
-            let (sealed_a, sealed_b) = tls
-                .enter_blind_data_with_kt(
+            let (sealed_key_a, sealed_key_b) = tls
+                .enter_sealed_record_data_with_kt(
                     epoch.as_u8() as u32,
                     x25519_pub,
                     mlkem768_ek,
@@ -756,13 +825,11 @@ async fn run_split_mx_smtp_session(
                 .await
                 .map_err(map_err)?;
 
-            let double_masked = match tls.read_blind_data_to_eod(split_max_data_bytes).await {
+            let sealed_out = match tls.read_sealed_records_to_eod(sealed_record_max_bytes).await {
                 Ok(data) => data,
                 Err(err) if err == crate::split_mx_tls13::SPLIT_MX_DATA_SIZE_EXCEEDED_ERR => {
                     let _ = tls
-                        .write_server_app(
-                            b"452 4.3.4 Message exceeds Split-MX size cap; retry via secondary MX\r\n",
-                        )
+                        .write_server_app(b"552 5.3.4 Message size exceeds fixed maximum\r\n")
                         .await;
                     tls.close().await;
                     return Ok(());
@@ -770,36 +837,43 @@ async fn run_split_mx_smtp_session(
                 Err(err) => return Err(map_err(err)),
             };
 
-            let macs = tls
-                .commit_blind_data_macs(&double_masked)
-                .await
-                .map_err(map_err)?;
-
-            let ct_b64 = BASE64.encode(&double_masked);
+            let iv_b64 = BASE64.encode(&sealed_out.client_app_iv);
+            let preview_recs = select_split_mx_preview_records(&sealed_out.records);
             let msg_env = json!({
-                "version": 5,
-                "format": "split_mx_2pc_v1",
+                "version": 6,
+                "format": "split_mx_sealed_records_v1",
                 "kind": "message",
-                "sealed_eph_a": sealed_a.clone(),
-                "sealed_eph_b": sealed_b.clone(),
-                "ciphertext_b64": ct_b64.clone(),
-                "mac_a_b64": BASE64.encode(&macs.mac_a_message),
-                "mac_b_b64": BASE64.encode(&macs.mac_b_message),
+                "cipher_suite": elektrine_core::SPLIT_MX_SEALED_RECORDS_CIPHER_SUITE,
+                "client_app_iv_b64": iv_b64.clone(),
+                "start_seq": sealed_out.start_seq,
+                "sealed_key_a": sealed_key_a.clone(),
+                "sealed_key_b": sealed_key_b.clone(),
+                "records": sealed_out.records,
             });
             let preview_env = json!({
-                "version": 5,
-                "format": "split_mx_2pc_v1",
+                "version": 6,
+                "format": "split_mx_sealed_records_v1",
                 "kind": "preview",
-                "sealed_eph_a": sealed_a,
-                "sealed_eph_b": sealed_b,
-                "ciphertext_b64": ct_b64,
-                "mac_a_b64": BASE64.encode(&macs.mac_a_preview),
-                "mac_b_b64": BASE64.encode(&macs.mac_b_preview),
+                "cipher_suite": elektrine_core::SPLIT_MX_SEALED_RECORDS_CIPHER_SUITE,
+                "client_app_iv_b64": iv_b64,
+                "start_seq": sealed_out.start_seq,
+                "sealed_key_a": sealed_key_a,
+                "sealed_key_b": sealed_key_b,
+                "records": preview_recs,
             });
 
-            let mail_from = state.mail_from.as_deref().unwrap_or("");
+            drop(_data_permit);
             let delivery_token = ver.and_then(|v| v.delivery_token.clone());
             let ts_bucket = ver.map(|v| v.timestamp_bucket_secs).unwrap_or(0);
+            let spf_verdict = envelope_verdict
+                .spf
+                .clone()
+                .unwrap_or_else(|| "none".to_string());
+            let envelope_spam_score = if envelope_verdict.ran && envelope_verdict.score.is_finite() {
+                Some((envelope_verdict.score * 100.0).round() / 100.0)
+            } else {
+                None
+            };
             let mut payload = JsonMap::new();
             payload.insert("mta_edge_sealed".into(), JsonValue::Bool(true));
             payload.insert("split_mx_2pc".into(), JsonValue::Bool(true));
@@ -818,10 +892,16 @@ async fn run_split_mx_smtp_session(
                 "subject".into(),
                 JsonValue::String("Encrypted message".into()),
             );
-            payload.insert("spf".into(), JsonValue::String("none".into()));
+            payload.insert("spf".into(), JsonValue::String(spf_verdict.clone()));
             payload.insert("dkim".into(), JsonValue::String("none".into()));
             payload.insert("dmarc".into(), JsonValue::String("none".into()));
-            payload.insert("spam_score".into(), JsonValue::Null);
+            payload.insert(
+                "spam_score".into(),
+                match envelope_spam_score {
+                    Some(s) => json!(s),
+                    None => JsonValue::Null,
+                },
+            );
             if let Some(ref att_id) = cfg.attestation_identity {
                 let kt_tree_size = kt_proof.as_ref().and_then(|v| {
                     v.get("head")
@@ -830,13 +910,13 @@ async fn run_split_mx_smtp_session(
                         .and_then(|s| s.as_u64())
                 });
                 let meta = crate::attestation::SealReceiptMetadata {
-                    spf: Some("none".into()),
+                    spf: Some(spf_verdict),
                     dkim: Some("none".into()),
                     dmarc: Some("none".into()),
-                    spam_score: None,
+                    spam_score: envelope_spam_score,
                     kt_epoch: Some(epoch.as_u8()),
                     kt_tree_size,
-                    sender_hash: att_id.daily_sender_hash(mail_from),
+                    sender_hash: att_id.daily_sender_hash(&mail_from),
                 };
                 if let Some(receipt) =
                     att_id.sign_seal_receipt_with_metadata(&msg_env, ts_bucket, &meta)
@@ -848,9 +928,15 @@ async fn run_split_mx_smtp_session(
             payload.insert("client_encrypted_preview".into(), preview_env);
             payload.insert("attachments".into(), json!({}));
 
-            let body_bytes = serde_json::to_vec(&payload)
-                .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?;
-            let outcome = cfg.post_inbound_webhook(&body_bytes).await;
+            let outcome = if let Some(ghost_outcome) =
+                maybe_deliver_via_monarch_ghost_pool(cfg, ver, &payload, true).await?
+            {
+                Ok(ghost_outcome)
+            } else {
+                let body_bytes = serde_json::to_vec(&payload)
+                    .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?;
+                cfg.post_inbound_webhook(&body_bytes).await
+            };
             state.reset_envelope();
 
             match outcome {
@@ -2481,22 +2567,34 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
             );
         }
 
-        let body_res = serde_json::to_vec(&payload)
-            .map(Zeroizing::new)
-            .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())));
-        zeroize_json_map(&mut payload);
-        let mut body_bytes = body_res?;
-        let post_res = cfg.post_inbound_webhook(&body_bytes).await;
-        zeroize_with_fence(&mut *body_bytes);
-        let outcome = match post_res {
-            Ok(o) => o,
-            Err(err) => {
-                drop(parsed);
-                if let Ok(mut rb) = Arc::try_unwrap(raw_b64) {
-                    zeroize_with_fence(&mut *rb);
+        let outcome = if maybe_edge_seal.is_some()
+            && let Some(ghost_outcome) =
+                maybe_deliver_via_monarch_ghost_pool(cfg, cached_verification, &payload, false)
+                    .await
+                    .inspect_err(|_| {
+                        zeroize_json_map(&mut payload);
+                    })?
+        {
+            zeroize_json_map(&mut payload);
+            ghost_outcome
+        } else {
+            let body_res = serde_json::to_vec(&payload)
+                .map(Zeroizing::new)
+                .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())));
+            zeroize_json_map(&mut payload);
+            let mut body_bytes = body_res?;
+            let post_res = cfg.post_inbound_webhook(&body_bytes).await;
+            zeroize_with_fence(&mut *body_bytes);
+            match post_res {
+                Ok(o) => o,
+                Err(err) => {
+                    drop(parsed);
+                    if let Ok(mut rb) = Arc::try_unwrap(raw_b64) {
+                        zeroize_with_fence(&mut *rb);
+                    }
+                    compiler_fence(Ordering::SeqCst);
+                    return Err(err);
                 }
-                compiler_fence(Ordering::SeqCst);
-                return Err(err);
             }
         };
 
@@ -2513,6 +2611,68 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
     }
     compiler_fence(Ordering::SeqCst);
     Ok(overall)
+}
+
+/// When the recipient opted into Monarch Ghost Pool OMR inbound delivery,
+/// outer-seals the already-edge-sealed envelope into a blind CTX-AES-256-GCM
+/// CAS blob in SEV-SNP RAM, generates a fresh IND-CPA PVW LWE clue, and
+/// delivers to `/api/mta/monarch-ghost-deliver` with ZERO `delivery_token`,
+/// ZERO `mailbox_id`, and ZERO recipient address.
+pub(crate) async fn maybe_deliver_via_monarch_ghost_pool(
+    cfg: &PhoenixBridgeConfig,
+    ver: Option<&RecipientVerification>,
+    sealed_payload: &JsonMap<String, JsonValue>,
+    split_mx_2pc: bool,
+) -> Result<Option<WebhookDeliveryOutcome>, AirlockError> {
+    let Some(clue_pk_bytes) = ver.and_then(|v| v.omr_clue_public_key.as_deref()) else {
+        return Ok(None);
+    };
+    let clue_pk = elektrine_core::omr::OmrCluePublicKey::from_bytes(clue_pk_bytes).map_err(|_| {
+        AirlockError::Io(io::Error::other("invalid recipient OMR clue public key"))
+    })?;
+
+    // Strip all mailbox/recipient routing metadata before outer-sealing.
+    let mut inner = sealed_payload.clone();
+    inner.remove("delivery_token");
+    inner.remove("rcpt_to");
+    inner.remove("to");
+    let mut inner_bytes = Zeroizing::new(
+        serde_json::to_vec(&inner)
+            .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?,
+    );
+    zeroize_json_map(&mut inner);
+
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 3600;
+
+    let clue = elektrine_core::omr::omr_generate_clue(&clue_pk)
+        .map_err(|e| AirlockError::Io(io::Error::other(format!("omr clue generation failed: {e}"))))?;
+    let (pointer_256, cas_ciphertext) = elektrine_core::omr::seal_ghost_inbound_cas_envelope(
+        &inner_bytes,
+        epoch,
+        split_mx_2pc,
+    )
+    .map_err(|e| AirlockError::Io(io::Error::other(format!("omr cas seal failed: {e}"))))?;
+    zeroize_with_fence(&mut *inner_bytes);
+
+    let mut nullifier = [0u8; 32];
+    getrandom::fill(&mut nullifier)
+        .map_err(|e| AirlockError::Io(io::Error::other(format!("rln nullifier rng failed: {e}"))))?;
+
+    let ghost_req = json!({
+        "epoch": epoch,
+        "clue_b64": BASE64.encode(&clue.to_bytes()),
+        "payload_b64": BASE64.encode(&pointer_256),
+        "rln_nullifier_b64": BASE64.encode(&nullifier),
+        "cas_ciphertext_b64": BASE64.encode(&cas_ciphertext),
+    });
+    let body_bytes = serde_json::to_vec(&ghost_req)
+        .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?;
+    let outcome = cfg.post_monarch_ghost_deliver(&body_bytes).await?;
+    Ok(Some(outcome))
 }
 
 pub(crate) fn aggregate_webhook_outcomes(
@@ -2666,10 +2826,10 @@ mod unit_tests {
             threshold_cert_bundle: None,
             threshold_cert_store: None,
             allow_single_box_fallback: false,
-            max_data_bytes: crate::split_mx::DEFAULT_SPLIT_MX_MAX_DATA_BYTES,
+            sealed_record_max_bytes: crate::split_mx::DEFAULT_SPLIT_MX_SEALED_RECORD_MAX_BYTES,
         };
         assert!(!cfg.allow_single_box_fallback);
-        assert_eq!(cfg.max_data_bytes, 131_072);
+        assert_eq!(cfg.sealed_record_max_bytes, 26_214_400);
     }
 
     #[test]
@@ -2684,5 +2844,28 @@ mod unit_tests {
             None
         );
         assert_eq!(parse_mail_from_size_param("<bob@example.com>"), None);
+    }
+
+    #[test]
+    fn select_split_mx_preview_records_keeps_gmail_headers_and_bounds_large_mail() {
+        let make_rec = |raw_bytes: usize| elektrine_core::SealedTls13Record {
+            aad_b64: BASE64.encode(&[0x17, 0x03, 0x03, 0x00, 0x11]),
+            body_b64: BASE64.encode(&vec![0xaa; raw_bytes]),
+        };
+
+        // Gmail-style 3 small MTU-sized records (1419, 1419, 804) all fit under 16 KiB.
+        let gmail_recs = vec![make_rec(1419), make_rec(1419), make_rec(804)];
+        let gmail_preview = select_split_mx_preview_records(&gmail_recs);
+        assert_eq!(gmail_preview.len(), 3);
+
+        // Large attachment with 20 full 16 KiB records keeps only the leading record.
+        let huge_recs: Vec<_> = (0..20).map(|_| make_rec(16_384)).collect();
+        let huge_preview = select_split_mx_preview_records(&huge_recs);
+        assert_eq!(huge_preview.len(), 1);
+
+        // Medium 4 KiB records cap cleanly at 16 KiB (4 records).
+        let medium_recs: Vec<_> = (0..10).map(|_| make_rec(4_096)).collect();
+        let medium_preview = select_split_mx_preview_records(&medium_recs);
+        assert_eq!(medium_preview.len(), 4);
     }
 }

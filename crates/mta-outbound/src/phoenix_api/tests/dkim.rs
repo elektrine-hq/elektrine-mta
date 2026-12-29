@@ -1188,3 +1188,126 @@ async fn dkim_fails_closed_against_silent_plaintext_dkim_json_fallback() {
 
     let _ = fs::remove_dir_all(&tmp_dkim);
 }
+
+#[test]
+fn threshold_rsa2048_dkim_signs_valid_dkim_header_with_zero_ram_private_key() {
+    use ::monarch::{MonarchRsaDkimState, generate_rsa_dkim_ceremony};
+    use mail_auth::dkim::DkimSigner;
+    use mail_auth::headers::HeaderWriter;
+
+    let ceremony = generate_rsa_dkim_ceremony("dkim_rsa_elektrine_com", 3).unwrap();
+    let n1 = MonarchRsaDkimState::default();
+    let n2 = MonarchRsaDkimState::default();
+    let n3 = MonarchRsaDkimState::default();
+    n1.unseal_token(&ceremony.tokens[0].1).unwrap();
+    n2.unseal_token(&ceremony.tokens[1].1).unwrap();
+    n3.unseal_token(&ceremony.tokens[2].1).unwrap();
+
+    let modulus_be = BASE64.decode(ceremony.modulus_b64.as_bytes()).unwrap();
+    let cfg = ThresholdRsaDkimConfig {
+        domain: "elektrine.com".to_string(),
+        selector: "monarch".to_string(),
+        key_id: "dkim_rsa_elektrine_com".to_string(),
+        nodes: vec![
+            (1, "http://node1".to_string()),
+            (2, "http://node2".to_string()),
+            (3, "http://node3".to_string()),
+        ],
+        api_key: Zeroizing::new("test-key".to_string()),
+        modulus_be,
+    };
+
+    // Simulate node 1 being offline so quorum seamlessly uses pair (2, 3)!
+    let signer_key = ThresholdRsaSigningKey::new(|digest| {
+        cfg.sign_sha256_digest_with_transport(digest, |url, _path, body| {
+            let mut body_vec = body.to_vec();
+            match url {
+                "http://node1" => Err("node 1 unreachable".to_string()),
+                "http://node2" => {
+                    let (st, v) = n2.handle_sign_partial(&mut body_vec);
+                    assert_eq!(st, 200);
+                    Ok(v)
+                }
+                "http://node3" => {
+                    let (st, v) = n3.handle_sign_partial(&mut body_vec);
+                    assert_eq!(st, 200);
+                    Ok(v)
+                }
+                _ => Err("unknown node".to_string()),
+            }
+        })
+    });
+
+    let mime = b"From: alice@elektrine.com\r\nTo: bob@gmail.com\r\nSubject: Zero-RAM DKIM\r\nDate: Mon, 28 Dec 2026 12:00:00 +0000\r\n\r\nHello world\r\n";
+    let hdr = DkimSigner::from_key(signer_key)
+        .domain("elektrine.com")
+        .selector("monarch")
+        .headers(["From", "To", "Subject", "Date"])
+        .sign(mime)
+        .unwrap()
+        .to_header();
+    assert!(hdr.contains("a=rsa-sha256"), "expected rsa-sha256 header: {hdr}");
+    assert!(hdr.contains("d=elektrine.com"));
+    assert!(hdr.contains("s=monarch"));
+}
+
+#[test]
+fn hourly_outbound_seal_key_rotation_keeps_grace_window_and_retires_old_keys() {
+    use crate::phoenix_api::send::unseal_sealed_envelope_json_with_keys;
+    use elektrine_core::seal_outbound_payload_for_recipients;
+
+    let cfg = base_test_outbound_cfg("rotate-seal-key-test");
+    let srv = PhoenixOutboundServer::new(cfg).unwrap();
+
+    let key1 = srv.current_seal_key();
+    let key1_id = key1.key_id().to_string();
+    let att_hash1 = srv.attestation_identity.seal_key_sha256().unwrap();
+
+    let make_env = |k: &elektrine_core::OutboundEphemeralSealKey| {
+        let sealed = seal_outbound_payload_for_recipients(
+            &[(k.key_id(), *k.public_key_bytes())],
+            b"{\"from\":\"a@elektrine.com\"}",
+        )
+        .unwrap();
+        let rcpts: Vec<JsonValue> = sealed
+            .recipients
+            .iter()
+            .map(|r| {
+                json!({
+                    "key_id": r.key_id,
+                    "epk_x25519": BASE64.encode(&r.epk_x25519),
+                    "nonce": BASE64.encode(&r.nonce),
+                    "ciphertext": BASE64.encode(&r.ciphertext),
+                    "tag": BASE64.encode(&r.tag),
+                })
+            })
+            .collect();
+        json!({
+            "version": 1,
+            "algorithm": "X25519-XChaCha20-Poly1305",
+            "payload_nonce": BASE64.encode(&sealed.payload_nonce),
+            "ciphertext": BASE64.encode(&sealed.ciphertext),
+            "tag": BASE64.encode(&sealed.tag),
+            "recipients": rcpts,
+        })
+    };
+
+    let env1 = make_env(&key1);
+
+    // Rotation #1: key1 moves to `previous`, attestation updates to key2's digest,
+    // and in-flight envelopes sealed to key1 still decrypt cleanly!
+    let key2_id = srv.rotate_seal_key_now().unwrap();
+    assert_ne!(key1_id, key2_id);
+    let att_hash2 = srv.attestation_identity.seal_key_sha256().unwrap();
+    assert_ne!(att_hash1, att_hash2);
+    let plain1 = unseal_sealed_envelope_json_with_keys(&srv.seal_key_candidates(), &env1).unwrap();
+    assert_eq!(&*plain1, b"{\"from\":\"a@elektrine.com\"}");
+
+    // Rotation #2: key1 is evicted and zeroized; envelopes sealed to key1 now get 410 KeyRotated!
+    let key3_id = srv.rotate_seal_key_now().unwrap();
+    assert_ne!(key2_id, key3_id);
+    assert!(matches!(
+        unseal_sealed_envelope_json_with_keys(&srv.seal_key_candidates(), &env1),
+        Err(SendHttpError::KeyRotated410)
+    ));
+}

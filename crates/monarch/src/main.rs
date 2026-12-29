@@ -133,6 +133,32 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let monarch_cfg = MonarchBlindOracleConfig::from_env()?;
     let srv = MonarchServer::new(Zeroizing::new(api_key), monarch_cfg);
 
+    {
+        let srv_wd = Arc::clone(&srv);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let _ = srv_wd.enforce_deadman_switch();
+            }
+        });
+    }
+
+    if !srv.ra_identity_ready_or_off() {
+        let srv_ra = Arc::clone(&srv);
+        tokio::spawn(async move {
+            let delays = [2u64, 4, 8, 15, 30, 60];
+            for step in 0.. {
+                let secs = delays[step.min(delays.len() - 1)];
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                if srv_ra.ra_identity_ready_or_off() || srv_ra.ensure_ra_identity().is_some() {
+                    break;
+                }
+            }
+        });
+    }
+
     let addrs: Vec<String> = http_listen
         .split(',')
         .map(str::trim)

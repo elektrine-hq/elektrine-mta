@@ -341,7 +341,7 @@ fn parse_http_host_port(base_url: &str) -> Result<(String, String), String> {
     Ok((host_port.to_string(), addr))
 }
 
-fn http_post_json(
+pub fn http_post_json(
     base_url: &str,
     path: &str,
     api_key: &str,

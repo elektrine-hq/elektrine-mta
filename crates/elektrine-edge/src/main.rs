@@ -6,6 +6,7 @@ use std::time::Duration;
 use data_encoding::{BASE64, HEXLOWER_PERMISSIVE};
 use elektrine_edge::atomine::{AdaptiveAtomineGate, AdaptiveGateConfig, AtomineEdgeGate};
 use elektrine_edge::attest::{load_tls_spki_sha256, EdgeRuntimeIdentity};
+use elektrine_edge::blind_origin::BlindOriginUnsealer;
 use elektrine_edge::cache::DEFAULT_CACHE_MAX_BYTES;
 use elektrine_edge::config_sync::{
     is_bundle_expired, verify_config_bundle_response_with_keys,
@@ -15,6 +16,9 @@ use elektrine_edge::config_sync::{
 use elektrine_edge::ech::load_active_ech_b64;
 use elektrine_edge::enclave_tls::EdgeEnclaveTls;
 use elektrine_edge::masque::{serve_masque_udp_listener, MasqueConfig};
+use elektrine_edge::pow_l4::{
+    BlindL4ConnGuard, PowBlindL4Gate, ThresholdHandshakeGuard, serve_pow_l4_sync_listener,
+};
 use elektrine_edge::proxy::{build_tls_connector, forward_http, serve, EdgeProxyState, IpCidr};
 use elektrine_edge::sni_router::{
     SniRouterState, ThresholdTlsRouter, serve_quic_udp_router, serve_sni_router,
@@ -265,6 +269,7 @@ fn main() {
 }
 
 async fn async_main() {
+    elektrine_edge::threshold_tls::spawn_edge_monarch_ra_warmup();
     let site_name = env::var("EDGE_SITE_NAME").unwrap_or_else(|_| "edge-1".to_string());
     let listen_addr =
         env::var("EDGE_LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:18082".to_string());
@@ -610,6 +615,35 @@ async fn async_main() {
     }
     let origins = Arc::new(RwLock::new(OriginTable::default()));
     let metrics = Arc::new(EdgeMetrics::default());
+    let pow_l4_gate = Arc::new(PowBlindL4Gate::from_env());
+    let threshold_hs_guard = Arc::new(ThresholdHandshakeGuard::from_env());
+    let blind_l4_conn_guard = Arc::new(BlindL4ConnGuard::from_env());
+    let blind_origin_unsealer =
+        BlindOriginUnsealer::from_env(&site_name, &platform_cert_domain).map(Arc::new);
+    if let Ok(sync_listen) = env::var("EDGE_POW_L4_SYNC_LISTEN")
+        && !sync_listen.trim().is_empty()
+    {
+        match bind_udp_socket_with_v4_fallback(sync_listen.trim()).await {
+            Ok(sock) => {
+                let gate_clone = Arc::clone(&pow_l4_gate);
+                eprintln!(
+                    "[elektrine-edge] PoW-to-blind_l4 WireGuard sync listener bound on {}",
+                    sync_listen.trim()
+                );
+                tokio::spawn(async move {
+                    if let Err(err) = serve_pow_l4_sync_listener(sock, gate_clone).await {
+                        eprintln!("WARNING: [elektrine-edge] PoW-L4 sync listener exited: {err}");
+                    }
+                });
+            }
+            Err(err) => {
+                eprintln!(
+                    "WARNING: [elektrine-edge] failed binding EDGE_POW_L4_SYNC_LISTEN ({}): {err}",
+                    sync_listen.trim()
+                );
+            }
+        }
+    }
     let atomine_gate = Arc::new(AtomineEdgeGate::generate(atomine_difficulty));
     let source_hasher = Arc::new(EdgeSourceHasher::generate_with_epoch(
         site_hmac_secret.clone(),
@@ -622,6 +656,8 @@ async fn async_main() {
         let token_for_csr = token.clone();
         let id_store = shared_identity.clone();
         let origins_cloned = origins.clone();
+        let pow_l4_gate_for_sync = Arc::clone(&pow_l4_gate);
+        let blind_unsealer_for_sync = blind_origin_unsealer.clone();
         let metrics_cloned = metrics.clone();
         let ech_file_cloned = ech_config_file.clone();
         let ech_env_cloned = ech_env_fallback.clone();
@@ -841,8 +877,20 @@ async fn async_main() {
                                         );
                                     }
                                 }
+                                let unsealer_ref = blind_unsealer_for_sync.clone();
+                                let bundle_for_unseal = bundle.clone();
+                                let new_table = tokio::task::spawn_blocking(move || {
+                                    OriginTable::from_bundle_with_unsealer(
+                                        &bundle_for_unseal,
+                                        unsealer_ref.as_ref(),
+                                    )
+                                })
+                                .await
+                                .unwrap_or_else(|_| OriginTable::from_bundle(&bundle));
                                 if let Ok(mut guard) = origins_cloned.write() {
-                                    let new_table = OriginTable::from_bundle(&bundle);
+                                    if let Some(secret) = new_table.atomine_secret() {
+                                        pow_l4_gate_for_sync.sync_key_from_atomine_secret(secret);
+                                    }
                                     if !warned_cp_loop && new_table.lookup(&host_header).is_some() {
                                         warned_cp_loop = true;
                                         eprintln!(
@@ -1126,6 +1174,7 @@ async fn async_main() {
         .with_h3_enabled(h3_enabled)
         .with_threshold_tls_active(threshold_tls_active)
         .with_threshold_tls_resolver(threshold_tls_resolver.clone())
+        .with_pow_l4_gate(Arc::clone(&pow_l4_gate))
         .with_verified_crawler_cidrs(verified_crawler_cidrs);
     if let Some(sni_addr) = sni_listen_addr {
         let sni_listener = bind_tcp_listener_with_v4_fallback(&sni_addr)
@@ -1134,6 +1183,10 @@ async fn async_main() {
         let mut sni_state = SniRouterState::new(origins.clone(), metrics.clone(), l7_tls_backend)
             .with_platform_origin_url(default_ohttp_upstream.as_deref())
             .with_source_tracking(source_hasher.clone(), conn_sources.clone())
+            .with_pow_l4_gate(Arc::clone(&pow_l4_gate))
+            .with_threshold_handshake_guard(Arc::clone(&threshold_hs_guard))
+            .with_blind_l4_conn_guard(Arc::clone(&blind_l4_conn_guard))
+            .with_edge_intel(Arc::clone(&proxy_state.edge_intel))
             .with_limits(max_connections, stream_idle_timeout);
         if let Some(resolver) = threshold_tls_resolver {
             match build_threshold_p256_tls_acceptor(Arc::clone(&resolver)) {

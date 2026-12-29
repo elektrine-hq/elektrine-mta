@@ -596,6 +596,7 @@ pub struct RecipientVerification {
     pub private_storage: bool,
     pub edge_seal_required: bool,
     pub top_level_kt_proof: Option<JsonValue>,
+    pub omr_clue_public_key: Option<Vec<u8>>,
 }
 
 impl RecipientVerification {
@@ -1543,6 +1544,14 @@ pub(crate) fn parse_verify_recipient_response(
             } else {
                 None
             };
+            let omr_clue_public_key = if exists {
+                v.get("omr_clue_public_key_b64")
+                    .and_then(|s| s.as_str())
+                    .and_then(|s| BASE64.decode(s.trim().as_bytes()).ok())
+                    .filter(|b| b.len() == elektrine_core::omr::OMR_CLUE_PK_BYTES)
+            } else {
+                None
+            };
             Ok(RecipientVerification {
                 exists,
                 edge_seal,
@@ -1552,6 +1561,7 @@ pub(crate) fn parse_verify_recipient_response(
                 private_storage,
                 edge_seal_required,
                 top_level_kt_proof,
+                omr_clue_public_key,
             })
         }
         404 => Ok(RecipientVerification {
@@ -1563,6 +1573,7 @@ pub(crate) fn parse_verify_recipient_response(
             private_storage: false,
             edge_seal_required: false,
             top_level_kt_proof: None,
+            omr_clue_public_key: None,
         }),
         _ => Err(AirlockError::Io(io::Error::other(format!(
             "verify-recipient returned HTTP {status}"
@@ -1640,24 +1651,156 @@ impl PhoenixBridgeConfig {
             .map(|r| r.exists)
     }
 
-    pub async fn verify_recipient_with_seal(
+    fn is_candidate_stateless_burner_local(local: &str) -> bool {
+        let lower = local.trim().to_ascii_lowercase();
+        let is_v1 = lower.len() == 55
+            && lower
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'));
+        let is_v2 = lower.starts_with("b2")
+            && lower.len() >= 56
+            && lower
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'));
+        is_v1 || is_v2
+    }
+
+    async fn try_blind_verify_monarch_recipient(
         &self,
         email: &str,
-    ) -> Result<RecipientVerification, AirlockError> {
-        let body = serde_json::to_vec(&json!({ "email": email }))
+    ) -> Result<Option<(RecipientVerification, String)>, AirlockError> {
+        if !self.is_monarch_email_domain(email) {
+            return Ok(None);
+        }
+        let canonical = canonicalize_kt_non_burner_email(email);
+        let Some((local, domain)) = canonical.split_once('@') else {
+            return Ok(None);
+        };
+        if Self::is_candidate_stateless_burner_local(local) {
+            return Ok(None);
+        }
+
+        let point = elektrine_core::r255_hash_to_point("email", canonical.as_bytes());
+        let mut blind_bytes = elektrine_core::sample_nonzero_r255_scalar()
             .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?;
-        let (status, resp) = http_json_request(
+        let blind_scalar = elektrine_core::parse_r255_scalar_le(&blind_bytes)
+            .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?;
+        zeroize_with_fence(&mut *blind_bytes);
+        let blinded_pt = (point * blind_scalar).compress().to_bytes();
+        let blind_body = serde_json::to_vec(&json!({
+            "blinded_point": BASE64.encode(&blinded_pt),
+        }))
+        .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?;
+
+        let (blind_status, blind_resp) = http_json_request(
+            &self.https_connector,
+            &self.phoenix_base_url,
+            "POST",
+            "/api/mta/blind-route",
+            &self.phoenix_api_key,
+            Some(&blind_body),
+            Duration::from_secs(10),
+        )
+        .await?;
+
+        // Backward-compatible fallback if Phoenix hasn't rolled `/api/mta/blind-route` yet.
+        if blind_status == 404 {
+            return Ok(None);
+        }
+        if blind_status == 503 {
+            return Err(AirlockError::Io(io::Error::other(
+                "monarch blind-route oracle temporarily unavailable (503)",
+            )));
+        }
+        if blind_status != 200 {
+            return Err(AirlockError::Io(io::Error::other(format!(
+                "monarch blind-route returned HTTP {blind_status}"
+            ))));
+        }
+
+        let parsed: JsonValue = serde_json::from_slice(&blind_resp).map_err(|e| {
+            AirlockError::Io(io::Error::other(format!(
+                "invalid blind-route JSON response: {e}"
+            )))
+        })?;
+        let eval_b64 = parsed
+            .get("evaluated_point")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                AirlockError::Io(io::Error::other("missing evaluated_point in blind-route"))
+            })?;
+        let eval_vec = BASE64
+            .decode(eval_b64.trim().as_bytes())
+            .map_err(|_| AirlockError::Io(io::Error::other("invalid evaluated_point base64")))?;
+        let eval_arr: [u8; 32] = eval_vec.try_into().map_err(|_| {
+            AirlockError::Io(io::Error::other("evaluated_point must be 32 bytes"))
+        })?;
+        let eval_pt = elektrine_core::parse_r255_point(&eval_arr)
+            .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?;
+        let inv = blind_scalar.invert();
+        let unblinded_token = (eval_pt * inv).compress().to_bytes();
+
+        let mut verify_obj = serde_json::Map::new();
+        verify_obj.insert(
+            "blinded_route_token".to_string(),
+            JsonValue::String(BASE64.encode(&unblinded_token)),
+        );
+        verify_obj.insert("domain".to_string(), JsonValue::String(domain.to_string()));
+
+        if let Some(prev_b64) = parsed
+            .get("previous_evaluated_point")
+            .and_then(|v| v.as_str())
+            && let Ok(prev_vec) = BASE64.decode(prev_b64.trim().as_bytes())
+            && let Ok(prev_arr) = <[u8; 32]>::try_from(prev_vec)
+            && let Ok(prev_pt) = elektrine_core::parse_r255_point(&prev_arr)
+        {
+            let prev_unblinded = (prev_pt * inv).compress().to_bytes();
+            verify_obj.insert(
+                "previous_blinded_route_token".to_string(),
+                JsonValue::String(BASE64.encode(&prev_unblinded)),
+            );
+        }
+
+        let verify_body = serde_json::to_vec(&JsonValue::Object(verify_obj))
+            .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?;
+        let (v_status, v_resp) = http_json_request(
             &self.https_connector,
             &self.phoenix_base_url,
             "POST",
             "/api/mta/verify-recipient",
             &self.phoenix_api_key,
-            Some(&body),
+            Some(&verify_body),
             Duration::from_secs(10),
         )
         .await?;
 
-        let verified = parse_verify_recipient_response(status, &resp)?;
+        let verified = parse_verify_recipient_response(v_status, &v_resp)?;
+        let kt_target = format!("monarch-blind-route:{}", HEXLOWER.encode(&unblinded_token));
+        Ok(Some((verified, kt_target)))
+    }
+
+    pub async fn verify_recipient_with_seal(
+        &self,
+        email: &str,
+    ) -> Result<RecipientVerification, AirlockError> {
+        let (verified, kt_verify_email) =
+            if let Some((blind_ver, kt_target)) = self.try_blind_verify_monarch_recipient(email).await? {
+                (blind_ver, kt_target)
+            } else {
+                let body = serde_json::to_vec(&json!({ "email": email }))
+                    .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?;
+                let (status, resp) = http_json_request(
+                    &self.https_connector,
+                    &self.phoenix_base_url,
+                    "POST",
+                    "/api/mta/verify-recipient",
+                    &self.phoenix_api_key,
+                    Some(&body),
+                    Duration::from_secs(10),
+                )
+                .await?;
+                (parse_verify_recipient_response(status, &resp)?, email.to_string())
+            };
         if verified.exists && verified.edge_seal.is_none() {
             if self.must_refuse_plaintext(email, Some(&verified)) {
                 return Err(AirlockError::Io(io::Error::other(
@@ -1674,7 +1817,7 @@ impl PhoenixBridgeConfig {
                     max_future_skew_ms: self.kt_max_future_skew_ms,
                 };
                 if verify_standalone_kt_proof_shows_pq_key(
-                    email,
+                    &kt_verify_email,
                     kt_proof,
                     kt_key,
                     self.burner_master_key.as_deref().map(|k| &**k),
@@ -1704,7 +1847,7 @@ impl PhoenixBridgeConfig {
                 )?;
             }
             verify_edge_seal_kt_proof_with_policy(
-                email,
+                &kt_verify_email,
                 edge_seal,
                 kt_key,
                 self.burner_master_key.as_deref().map(|k| &**k),
@@ -1854,6 +1997,28 @@ impl PhoenixBridgeConfig {
             &self.phoenix_base_url,
             "POST",
             "/api/mta/inbound",
+            &self.phoenix_api_key,
+            Some(payload_bytes),
+            Duration::from_secs(30),
+        )
+        .await?;
+
+        match status {
+            200..=299 => Ok(WebhookDeliveryOutcome::Accepted250),
+            429 | 500..=599 => Ok(WebhookDeliveryOutcome::TempDefer451),
+            _ => Ok(WebhookDeliveryOutcome::PermReject550),
+        }
+    }
+
+    pub async fn post_monarch_ghost_deliver(
+        &self,
+        payload_bytes: &[u8],
+    ) -> Result<WebhookDeliveryOutcome, AirlockError> {
+        let (status, _) = http_json_request(
+            &self.https_connector,
+            &self.phoenix_base_url,
+            "POST",
+            "/api/mta/monarch-ghost-deliver",
             &self.phoenix_api_key,
             Some(payload_bytes),
             Duration::from_secs(30),

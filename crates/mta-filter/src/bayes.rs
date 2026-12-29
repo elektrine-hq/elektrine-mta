@@ -63,6 +63,22 @@ pub struct BayesStats {
     pub sealed: bool,
 }
 
+/// Anonymized aggregate bucket snapshot exported for client-side zero-knowledge
+/// scoring of blind Split-MX messages. Contains only bucket IDs and integer
+/// document counters; zero plaintext email tokens or user data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BayesModelSnapshot {
+    pub version: u32,
+    pub spam_docs: u32,
+    pub ham_docs: u32,
+    pub active: bool,
+    pub min_docs_per_class: u32,
+    pub min_bucket_obs: u32,
+    /// Sparse list of `[bucket_id, spam_count, ham_count]` with
+    /// `spam_count + ham_count >= BAYES_MIN_BUCKET_OBS`.
+    pub buckets: Vec<[u32; 3]>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct BayesPersistedState {
     version: u32,
@@ -307,6 +323,35 @@ impl BayesianModel {
             active: st.spam_docs >= BAYES_MIN_DOCS_PER_CLASS
                 && st.ham_docs >= BAYES_MIN_DOCS_PER_CLASS,
             sealed: self.state_path.is_some() && self.seal_key.is_some(),
+        }
+    }
+
+    /// Exports an anonymized aggregate snapshot of bucket counters so browser
+    /// clients can run the exact same Naive Bayes score locally on blind
+    /// Split-MX messages after decryption.
+    pub fn export_snapshot(&self) -> BayesModelSnapshot {
+        let st = self.state.read().unwrap();
+        let active = st.spam_docs >= BAYES_MIN_DOCS_PER_CLASS
+            && st.ham_docs >= BAYES_MIN_DOCS_PER_CLASS;
+        let buckets = st
+            .counts
+            .iter()
+            .filter_map(|(&bucket_id, &[s_cnt, h_cnt])| {
+                if s_cnt.saturating_add(h_cnt) >= BAYES_MIN_BUCKET_OBS {
+                    Some([u32::from(bucket_id), s_cnt, h_cnt])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        BayesModelSnapshot {
+            version: st.version.max(1),
+            spam_docs: st.spam_docs,
+            ham_docs: st.ham_docs,
+            active,
+            min_docs_per_class: BAYES_MIN_DOCS_PER_CLASS,
+            min_bucket_obs: BAYES_MIN_BUCKET_OBS,
+            buckets,
         }
     }
 }

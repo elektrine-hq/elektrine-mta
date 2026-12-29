@@ -21,6 +21,7 @@ use crate::oracle::{
     reshare_monarch_tokens,
 };
 use crate::p256_tls::generate_p256_ceremony;
+use crate::rsa_dkim::generate_rsa_dkim_ceremony;
 
 const ENV_FILE_PATHS: &[&str] = &[
     "/etc/elektrine-oracle.env",
@@ -39,12 +40,14 @@ pub fn maybe_dispatch_cli(args: &[String]) -> Option<Result<(), Box<dyn std::err
         "frost-seal" => Some(cmd_frost_seal(&args[2..])),
         "frost-sign" => Some(cmd_frost_sign(&args[2..])),
         "p256-keygen" => Some(cmd_p256_keygen(&args[2..])),
+        "rsa-dkim-keygen" => Some(cmd_rsa_dkim_keygen(&args[2..])),
         "reshare" => Some(cmd_reshare(&args[2..])),
         "rekey-delta" => Some(cmd_rekey_delta(&args[2..])),
         "init" | "install" => Some(cmd_init()),
         "unseal" => Some(cmd_unseal(&args[2..])),
         "retire-previous" => Some(cmd_retire_previous()),
         "seal" => Some(cmd_seal()),
+        "heartbeat" => Some(cmd_heartbeat(&args[2..])),
         "status" => Some(cmd_status()),
         "help" | "--help" | "-h" => {
             print_usage();
@@ -64,12 +67,15 @@ fn print_usage() {
            monarch frost-unseal [--refresh]               Load an mf1:... FROST share into locked RAM\n  \
            monarch frost-seal [key_id]                    Wipe one or all FROST key shares + ephemeral nonces from RAM\n  \
            monarch frost-sign <key_id> <file> [--out f]   Threshold-sign a file (e.g. frontend-manifest.json) via 2-of-3 Monarch FROST quorum\n  \
+           monarch p256-keygen <key_id> [t n]             Generate threshold ECDSA P-256 shares (default: 2 3, e.g. tls_p256, origin_seal, dnssec_*, acme_*)\n  \
+           monarch rsa-dkim-keygen <key_id> [n]           Generate 2-of-N additive-pair threshold RSA-2048 DKIM shares (default: 3)\n  \
            monarch reshare <new_t> <new_n> [--from-shamir]  Re-split existing shares into fresh shares for the SAME root key (e.g. 2-of-2 -> 2-of-3)\n  \
            monarch rekey-delta [--old-shamir] [--new-shamir] Compute instant zero-plaintext Ristretto255 rotation delta Δ between old and new token quorums\n  \
            sudo monarch init                              One-time Linux node setup (disables swap, installs systemd unit, boots sealed)\n  \
            monarch unseal [--rotate | --previous]         Load share into locked RAM (--rotate demotes active -> previous; --previous loads retiring key)\n  \
            monarch retire-previous                        Wipe retiring previous key share from RAM after rotation migration completes\n  \
            monarch seal                                   Wipe all key shares from RAM immediately without powering off\n  \
+           monarch heartbeat [ttl_secs]                   Renew the node's dead-man's switch timer over loopback\n  \
            monarch status                                 Show whether this node is SEALED or UNSEALED (active + previous + R255 slots)"
     );
 }
@@ -91,6 +97,29 @@ fn cmd_p256_keygen(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     println!("GROUP_PUBKEY_HEX={}", out.group_pubkey_hex);
     println!("SPKI_SHA256_HEX={}", out.spki_sha256_hex);
     for (nid, tok) in &out.node_tokens {
+        println!("# Node {nid}");
+        println!("{}", tok.as_str());
+    }
+    Ok(())
+}
+
+fn cmd_rsa_dkim_keygen(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let key_id = rest
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("dkim_rsa_elektrine_com");
+    let max_signers: u16 = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
+    let out = generate_rsa_dkim_ceremony(key_id, max_signers)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    println!(
+        "# Monarch 2-of-{} Threshold RSA-2048 DKIM ceremony ({})",
+        max_signers, out.key_id
+    );
+    println!("DKIM_DNS_TXT={}", out.dkim_dns_txt);
+    println!("SPKI_SHA256_HEX={}", out.spki_sha256_hex);
+    println!("MODULUS_B64={}", out.modulus_b64);
+    for (nid, tok) in &out.tokens {
         println!("# Node {nid}");
         println!("{}", tok.as_str());
     }
@@ -621,6 +650,33 @@ fn cmd_seal() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn cmd_heartbeat(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let api_key = find_configured_control_api_key().ok_or(
+        "Could not find MONARCH_ADMIN_API_KEY or MONARCH_ORACLE_API_KEY (try `sudo monarch heartbeat`)",
+    )?;
+    let body = match rest.first().and_then(|s| s.parse::<u64>().ok()) {
+        Some(ttl) => json!({ "ttl_secs": ttl }).to_string(),
+        None => "{}".to_string(),
+    };
+    let (status, resp_body) = loopback_http_request(
+        "POST",
+        "/api/v1/blind/heartbeat",
+        &api_key,
+        Some(body.as_bytes()),
+    )?;
+    if status == 200 {
+        let parsed: JsonValue = serde_json::from_str(&resp_body).unwrap_or(json!({}));
+        let rem = parsed
+            .get("deadman_remaining_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        println!("Dead-man's switch renewed ({rem}s remaining).");
+        Ok(())
+    } else {
+        Err(format!("heartbeat failed (HTTP {status}): {resp_body}").into())
+    }
+}
+
 fn cmd_status() -> Result<(), Box<dyn std::error::Error>> {
     let api_key = find_configured_control_api_key().ok_or(
         "Could not find MONARCH_ADMIN_API_KEY or MONARCH_ORACLE_API_KEY (try `sudo monarch status` if /etc/elektrine-oracle.env is 0600)",
@@ -667,6 +723,19 @@ fn cmd_status() -> Result<(), Box<dyn std::error::Error>> {
         if !names.is_empty() {
             println!("FROST KEYS UNSEALED: {}", names.join(", "));
         }
+    }
+    if let Some(reason) = parsed
+        .get("monarch_auto_seal_reason")
+        .and_then(|v| v.as_str())
+    {
+        println!("AUTO-SEALED: reason={reason}");
+    }
+    if parsed.get("deadman_enabled").and_then(|v| v.as_bool()) == Some(true) {
+        let rem = parsed
+            .get("deadman_remaining_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        println!("DEAD-MAN SWITCH: {rem}s remaining");
     }
     Ok(())
 }

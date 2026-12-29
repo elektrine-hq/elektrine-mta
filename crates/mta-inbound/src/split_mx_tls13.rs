@@ -10,8 +10,10 @@
 
 use std::sync::Arc;
 
+use data_encoding::BASE64;
 use elektrine_core::{
-    build_tls13_hkdf_expand_payload, build_tls13_server_cert_verify_preimage, hmac_sha256_slices,
+    MAX_SEALED_TLS13_RECORDS, SealedTls13Record, build_tls13_hkdf_expand_payload,
+    build_tls13_server_cert_verify_preimage, hmac_sha256_slices,
 };
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rustls::SignatureScheme;
@@ -23,9 +25,7 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use elektrine_core::zeroize_with_fence;
-use crate::split_mx::{
-    BlindDataRecordOutput, SplitMxBlindMacs, SplitMxPeerClient, SplitMxThresholdCertBundle,
-};
+use crate::split_mx::{SplitMxPeerClient, SplitMxThresholdCertBundle};
 
 #[derive(Clone)]
 pub enum SplitMxServerIdentity {
@@ -47,6 +47,12 @@ const TLS_VERSION_1_3: u16 = 0x0304;
 const MAX_TLS_RECORD_BYTES: usize = 16384 + 256;
 
 pub const SPLIT_MX_DATA_SIZE_EXCEEDED_ERR: &str = "blind DATA payload exceeds maximum message size";
+
+pub struct SealedRecordsDataOutput {
+    pub start_seq: u64,
+    pub client_app_iv: [u8; 12],
+    pub records: Vec<SealedTls13Record>,
+}
 
 pub enum SplitTlsAcceptOutcome<S> {
     Accepted(SplitMxTls13Session<S>),
@@ -537,6 +543,19 @@ pub async fn accept_split_mx_tls13<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(SplitTlsAcceptOutcome::Fallback { stream, peeked });
     }
 
+    // Connect to mx-2 before writing any TLS flight back to the sender so an
+    // unreachable secondary can fall back cleanly to single-enclave TLS with the
+    // exact untouched ClientHello bytes.
+    let mut peer = match SplitMxPeerClient::connect(peer_addr, hmac_key).await {
+        Ok(peer) => peer,
+        Err(_) => {
+            let mut peeked = Vec::with_capacity(5 + rec_body.len());
+            peeked.extend_from_slice(&hdr);
+            peeked.extend_from_slice(&rec_body);
+            return Ok(SplitTlsAcceptOutcome::Fallback { stream, peeked });
+        }
+    };
+
     // Handle RFC 8446 HelloRetryRequest if client offered X25519 in supported_groups
     // but sent another key_share (e.g., X25519MLKEM768 from OpenSSL 3.5+ / modern MTAs).
     let mut transcript = Sha256::new();
@@ -595,8 +614,6 @@ pub async fn accept_split_mx_tls13<S: AsyncRead + AsyncWrite + Unpin>(
         (ch2, u2)
     };
 
-    // Connect to mx-2 over WireGuard and establish dealerless Base OT + IKNP
-    let mut peer = SplitMxPeerClient::connect(peer_addr, hmac_key).await?;
     let server_x25519_u = peer.init_handshake(&client_x25519_u).await?;
 
     let sh_msg = build_server_hello(&ch.legacy_session_id, &server_x25519_u)?;
@@ -792,21 +809,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SplitMxTls13Session<S> {
         }
     }
 
-    /// Permanently latches the session into `BlindDataMode` on both `mx-1` and `mx-2`.
-    pub async fn enter_blind_data(
-        &mut self,
-        epoch: u32,
-        x25519_pub: &[u8; 32],
-        mlkem768_ek: &[u8; 1184],
-    ) -> Result<(JsonValue, JsonValue), String> {
-        self.enter_blind_data_with_kt(epoch, x25519_pub, mlkem768_ek, None)
-            .await
-    }
-
-    /// Permanently latches the session into `BlindDataMode` while forwarding the
-    /// recipient's Key Transparency proof so `mx-2` independently authenticates
-    /// the recipient's PQ public key before sealing `eph_b`.
-    pub async fn enter_blind_data_with_kt(
+    /// Permanently latches the session into `SealedRecordMode` on both `mx-1` and `mx-2`,
+    /// sealing `client_app_key_a` and `client_app_key_b` to the recipient's Hybrid PQ V4 key.
+    pub async fn enter_sealed_record_data_with_kt(
         &mut self,
         epoch: u32,
         x25519_pub: &[u8; 32],
@@ -814,58 +819,134 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SplitMxTls13Session<S> {
         kt_proof: Option<&JsonValue>,
     ) -> Result<(JsonValue, JsonValue), String> {
         self.peer
-            .enter_blind_data_with_kt(epoch, x25519_pub, mlkem768_ek, kt_proof)
+            .enter_sealed_record_data_with_kt(epoch, x25519_pub, mlkem768_ek, kt_proof)
             .await
     }
 
-    /// Executes the final dual-MAC authentication round with `mx-2` so both
-    /// `eph_a` and `eph_b` authenticate `kind || sealed_eph_a || sealed_eph_b || ciphertext`.
-    pub async fn commit_blind_data_macs(
+    /// Reads raw TLS 1.3 `AES-128-GCM` records untouched into RAM until the tiny
+    /// 2-block 2PC EOD detector sees `\r\n.\r\n` (zero per-block Yao GC on the body).
+    pub async fn read_sealed_records_to_eod(
         &mut self,
-        ciphertext: &[u8],
-    ) -> Result<SplitMxBlindMacs, String> {
-        self.peer.commit_blind_data_macs(ciphertext).await
-    }
+        max_bytes: usize,
+    ) -> Result<SealedRecordsDataOutput, String> {
+        struct PendingTailMeta {
+            seq: u64,
+            nonce: [u8; 12],
+            ct_len: usize,
+            tail_ct: Vec<u8>,
+        }
 
-    pub async fn read_blind_data_to_eod(&mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
-        let mut combined = Vec::new();
+        let start_seq = self.client_app_seq;
+        let mut records: Vec<SealedTls13Record> = Vec::new();
+        let mut total_bytes: usize = 0;
+        let mut prev_meta: Option<PendingTailMeta> = None;
+        let mut cur_meta: Option<PendingTailMeta> = None;
+        let mut last_checked_seq: Option<u64> = None;
+
         loop {
-            let (ctype, aad, body) = read_tls_record(&mut self.stream).await?;
-            if ctype == TLS_CONTENT_CHANGE_CIPHER_SPEC {
+            // Once at least one record has arrived, wait only briefly (25ms) for the
+            // next back-to-back record in a multi-record stream; when the sender pauses
+            // (waiting for SMTP `250 OK`), check ONLY the trailing 1-2 AES blocks for EOD!
+            let next_rec = if cur_meta.is_some() {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(25),
+                    read_tls_record(&mut self.stream),
+                )
+                .await
+                {
+                    Ok(res) => Some(res?),
+                    Err(_) => None,
+                }
+            } else {
+                Some(read_tls_record(&mut self.stream).await?)
+            };
+
+            if let Some((ctype, aad, body)) = next_rec {
+                if ctype == TLS_CONTENT_CHANGE_CIPHER_SPEC {
+                    continue;
+                }
+                if ctype != TLS_CONTENT_APPLICATION_DATA || body.len() < 17 {
+                    return Err("unexpected TLS record during sealed-record DATA".to_string());
+                }
+                if records.len() >= MAX_SEALED_TLS13_RECORDS {
+                    return Err(SPLIT_MX_DATA_SIZE_EXCEEDED_ERR.to_string());
+                }
+                let ct_len = body.len() - 16;
+                total_bytes = total_bytes.saturating_add(ct_len);
+                if total_bytes > max_bytes {
+                    return Err(SPLIT_MX_DATA_SIZE_EXCEEDED_ERR.to_string());
+                }
+                let seq = self.client_app_seq;
+                let nonce = compute_record_nonce(&self.client_app_iv, seq);
+                self.client_app_seq = self
+                    .client_app_seq
+                    .checked_add(1)
+                    .ok_or_else(|| "client app seq overflow".to_string())?;
+
+                let last_blk = (ct_len - 1) / 16;
+                let first_blk = last_blk.saturating_sub(1);
+                let tail_ct = body[first_blk * 16..ct_len].to_vec();
+
+                records.push(SealedTls13Record {
+                    aad_b64: BASE64.encode(&aad),
+                    body_b64: BASE64.encode(&body),
+                });
+                prev_meta = cur_meta.take();
+                cur_meta = Some(PendingTailMeta {
+                    seq,
+                    nonce,
+                    ct_len,
+                    tail_ct,
+                });
                 continue;
             }
-            if ctype != TLS_CONTENT_APPLICATION_DATA || body.len() < 17 {
-                return Err("unexpected TLS record during blind DATA".to_string());
+
+            // Sender paused: check the latest record (and previous record if latest is < 32B
+            // so `\r\n.\r\n` could straddle the record boundary).
+            let Some(cur) = cur_meta.take() else {
+                continue;
+            };
+            if let Some(prev) = prev_meta.take()
+                && cur.ct_len < 32
+                && last_checked_seq.is_none_or(|s| prev.seq > s)
+            {
+                let reset = last_checked_seq.is_some_and(|s| prev.seq != s + 1);
+                let is_eod = self
+                    .peer
+                    .check_sealed_record_eod(
+                        prev.seq,
+                        &prev.nonce,
+                        prev.ct_len,
+                        &prev.tail_ct,
+                        reset,
+                    )
+                    .await?;
+                last_checked_seq = Some(prev.seq);
+                if is_eod {
+                    return Ok(SealedRecordsDataOutput {
+                        start_seq,
+                        client_app_iv: self.client_app_iv,
+                        records,
+                    });
+                }
             }
-            let nonce = compute_record_nonce(&self.client_app_iv, self.client_app_seq);
-            self.client_app_seq = self
-                .client_app_seq
-                .checked_add(1)
-                .ok_or_else(|| "client app seq overflow".to_string())?;
-            let (ct, tag_slice) = body.split_at(body.len() - 16);
-            // Fast-reject before running 2PC GCM if this record alone pushes
-            // the minimum possible unpadded plaintext past `max_bytes`.
-            let min_record_payload = ct
-                .len()
-                .saturating_sub(1 + crate::split_mx::MAX_BLIND_TLS13_PADDING);
-            if combined.len().saturating_add(min_record_payload) > max_bytes {
-                return Err(SPLIT_MX_DATA_SIZE_EXCEEDED_ERR.to_string());
+
+            if last_checked_seq.is_none_or(|s| cur.seq > s) {
+                let reset = last_checked_seq.is_some_and(|s| cur.seq != s + 1);
+                let is_eod = self
+                    .peer
+                    .check_sealed_record_eod(cur.seq, &cur.nonce, cur.ct_len, &cur.tail_ct, reset)
+                    .await?;
+                last_checked_seq = Some(cur.seq);
+                if is_eod {
+                    return Ok(SealedRecordsDataOutput {
+                        start_seq,
+                        client_app_iv: self.client_app_iv,
+                        records,
+                    });
+                }
             }
-            let tag: [u8; 16] = tag_slice.try_into().unwrap();
-            let BlindDataRecordOutput {
-                double_masked_payload,
-                is_eod,
-            } = self
-                .peer
-                .decrypt_blind_data_record(&nonce, &aad, ct, &tag)
-                .await?;
-            if combined.len().saturating_add(double_masked_payload.len()) > max_bytes {
-                return Err(SPLIT_MX_DATA_SIZE_EXCEEDED_ERR.to_string());
-            }
-            combined.extend_from_slice(&double_masked_payload);
-            if is_eod {
-                return Ok(combined);
-            }
+            // Not EOD yet (transient network stall): wait for the next TLS record!
         }
     }
 
@@ -995,7 +1076,66 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SplitMxTls13Session<S> {
 mod tests {
     use super::*;
     use crate::enclave_tls::load_or_generate_enclave_tls;
-    use crate::split_mx::{SplitMxPeerServer, derive_recipient_mask_stream_at};
+    use crate::split_mx::SplitMxPeerServer;
+
+    fn unwrap_sealed_records_for_test(
+        recipient_kp: &elektrine_core::IndependentEpochKeypair,
+        sealed_a: &JsonValue,
+        sealed_b: &JsonValue,
+        out: &SealedRecordsDataOutput,
+    ) -> Vec<u8> {
+        let blob_a = BASE64
+            .decode(sealed_a["blob"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let blob_b = BASE64
+            .decode(sealed_b["blob"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let pt_a = elektrine_core::unseal_mailbox_hybrid_v4(
+            recipient_kp.secret_bundle(),
+            &blob_a,
+            elektrine_core::SPLIT_MX_KEY_SHARE_A_KIND,
+        )
+        .unwrap();
+        let pt_b = elektrine_core::unseal_mailbox_hybrid_v4(
+            recipient_kp.secret_bundle(),
+            &blob_b,
+            elektrine_core::SPLIT_MX_KEY_SHARE_B_KIND,
+        )
+        .unwrap();
+        let json_a: JsonValue = serde_json::from_slice(&pt_a).unwrap();
+        let json_b: JsonValue = serde_json::from_slice(&pt_b).unwrap();
+        let share_a = BASE64
+            .decode(json_a["key_share_b64"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let share_b = BASE64
+            .decode(json_b["key_share_b64"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let mut full_key = [0u8; 16];
+        for i in 0..16 {
+            full_key[i] = share_a[i] ^ share_b[i];
+        }
+        let cipher = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &full_key).unwrap());
+        let mut smtp_stream = Vec::new();
+        for (idx, rec) in out.records.iter().enumerate() {
+            let aad = BASE64.decode(rec.aad_b64.as_bytes()).unwrap();
+            let mut body = BASE64.decode(rec.body_b64.as_bytes()).unwrap();
+            let nonce = compute_record_nonce(&out.client_app_iv, out.start_seq + idx as u64);
+            let plain = cipher
+                .open_in_place(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(&aad[..]),
+                    &mut body,
+                )
+                .unwrap();
+            let mut end = plain.len();
+            while end > 0 && plain[end - 1] == 0 {
+                end -= 1;
+            }
+            assert_eq!(plain[end - 1], 0x17);
+            smtp_stream.extend_from_slice(&plain[..end - 1]);
+        }
+        smtp_stream
+    }
     use elektrine_core::{IndependentEpochKeypair, KeyEpoch, unseal_mailbox_hybrid_v4};
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -1102,33 +1242,32 @@ mod tests {
             let cmd_data = tls.read_envelope_app().await.unwrap().unwrap();
             assert_eq!(cmd_data, b"DATA\r\n");
 
-            // Permanently latch mx-2 into BlindDataMode before sending 354!
+            // Permanently latch mx-2 into SealedRecordMode before sending 354!
             let (sealed_a, sealed_b) = tls
-                .enter_blind_data(7, &recipient_xpub, &recipient_ek)
+                .enter_sealed_record_data_with_kt(7, &recipient_xpub, &recipient_ek, None)
                 .await
                 .unwrap();
             tls.write_server_app(b"354 End data with <CR><LF>.<CR><LF>\r\n")
                 .await
                 .unwrap();
 
-            let double_masked = tls.read_blind_data_to_eod(1024 * 1024).await.unwrap();
-            let macs = tls.commit_blind_data_macs(&double_masked).await.unwrap();
+            let sealed_out = tls.read_sealed_records_to_eod(1024 * 1024).await.unwrap();
             tls.write_server_app(b"250 2.0.0 Ok: 2PC split-MX sealed\r\n")
                 .await
                 .unwrap();
 
-            // Verify one-way ratchet: requesting envelope decryption after BlindDataMode MUST FAIL!
+            // Verify one-way ratchet: requesting envelope decryption after SealedRecordMode MUST FAIL!
             let ratchet_attempt = tls
                 .peer
                 .decrypt_envelope_record(&[0u8; 12], &[0x17, 3, 3, 0, 20], &[0u8; 4], &[0u8; 16])
                 .await;
             assert!(
                 ratchet_attempt.is_err(),
-                "mx-2 must refuse envelope opening after entering BlindDataMode"
+                "mx-2 must refuse envelope opening after entering SealedRecordMode"
             );
 
             tls.close().await;
-            (sealed_a, sealed_b, double_masked, macs)
+            (sealed_a, sealed_b, sealed_out)
         });
 
         // 5. Connect a REAL third-party rustls TLS 1.3 client!
@@ -1167,83 +1306,11 @@ mod tests {
         let n = cli_tls.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"250 2.0.0 Ok: 2PC split-MX sealed\r\n");
 
-        let (sealed_a, sealed_b, double_masked, macs) = mx1_task.await.unwrap();
+        let (sealed_a, sealed_b, sealed_out) = mx1_task.await.unwrap();
         srv_handle.abort();
 
-        // 6. Verify double_masked does NOT equal plaintext (blinded by BOTH mx-1 and mx-2!)
-        assert_ne!(double_masked.as_slice(), expected_email.as_slice());
-
-        // 7. Recipient unseals eph_a and eph_b with their private PQ vault key, verifies
-        //    both mac_a and mac_b, and recovers the exact email!
-        let unseal = |env: &JsonValue, kind: &str| -> [u8; 32] {
-            let blob = data_encoding::BASE64
-                .decode(env["blob"].as_str().unwrap().as_bytes())
-                .unwrap();
-            let plain =
-                unseal_mailbox_hybrid_v4(recipient_kp.secret_bundle(), &blob, kind).unwrap();
-            let parsed: JsonValue = serde_json::from_slice(&plain).unwrap();
-            data_encoding::BASE64
-                .decode(parsed["eph_b64"].as_str().unwrap().as_bytes())
-                .unwrap()
-                .try_into()
-                .unwrap()
-        };
-
-        let eph_a = unseal(&sealed_a, "split_mx_eph_a");
-        let eph_b = unseal(&sealed_b, "split_mx_eph_b");
-        let digest_a = crate::split_mx::canonical_sealed_eph_digest(&sealed_a).unwrap();
-        let digest_b = crate::split_mx::canonical_sealed_eph_digest(&sealed_b).unwrap();
-        assert_eq!(
-            macs.mac_a_message,
-            crate::split_mx::compute_split_mx_mac(
-                &eph_a,
-                b"mx1",
-                "message",
-                &digest_a,
-                &digest_b,
-                &double_masked
-            )
-        );
-        assert_eq!(
-            macs.mac_b_message,
-            crate::split_mx::compute_split_mx_mac(
-                &eph_b,
-                b"mx2",
-                "message",
-                &digest_a,
-                &digest_b,
-                &double_masked
-            )
-        );
-        assert_eq!(
-            macs.mac_a_preview,
-            crate::split_mx::compute_split_mx_mac(
-                &eph_a,
-                b"mx1",
-                "preview",
-                &digest_a,
-                &digest_b,
-                &double_masked
-            )
-        );
-        assert_eq!(
-            macs.mac_b_preview,
-            crate::split_mx::compute_split_mx_mac(
-                &eph_b,
-                b"mx2",
-                "preview",
-                &digest_a,
-                &digest_b,
-                &double_masked
-            )
-        );
-        assert_ne!(macs.mac_a_message, macs.mac_a_preview);
-        assert_ne!(macs.mac_b_message, macs.mac_b_preview);
-        let mask_a = derive_recipient_mask_stream_at(&eph_a, b"mx1", 0, double_masked.len());
-        let mask_b = derive_recipient_mask_stream_at(&eph_b, b"mx2", 0, double_masked.len());
-        let recovered: Vec<u8> = (0..double_masked.len())
-            .map(|i| double_masked[i] ^ mask_a[i] ^ mask_b[i])
-            .collect();
+        // 6. Recipient unseals both key shares and decrypts the untouched TLS 1.3 records!
+        let recovered = unwrap_sealed_records_for_test(&recipient_kp, &sealed_a, &sealed_b, &sealed_out);
         assert_eq!(recovered.as_slice(), expected_email.as_slice());
     }
 
@@ -1313,15 +1380,15 @@ mod tests {
             assert_eq!(data_cmd, b"DATA\r\n");
 
             let (sealed_a, sealed_b) = tls
-                .enter_blind_data(9, &recipient_xpub, &recipient_ek)
+                .enter_sealed_record_data_with_kt(9, &recipient_xpub, &recipient_ek, None)
                 .await
                 .unwrap();
             tls.write_server_app(b"354 Go ahead\r\n").await.unwrap();
 
-            let double_masked = tls.read_blind_data_to_eod(1024 * 1024).await.unwrap();
+            let sealed_out = tls.read_sealed_records_to_eod(1024 * 1024).await.unwrap();
             tls.write_server_app(b"250 Ok\r\n").await.unwrap();
             tls.close().await;
-            (sealed_a, sealed_b, double_masked)
+            (sealed_a, sealed_b, sealed_out)
         });
 
         let mut provider = rustls::crypto::ring::default_provider();
@@ -1361,30 +1428,9 @@ mod tests {
         let n = cli_tls.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"250 Ok\r\n");
 
-        let (sealed_a, sealed_b, double_masked) = mx1_task.await.unwrap();
+        let (sealed_a, sealed_b, sealed_out) = mx1_task.await.unwrap();
         srv_handle.abort();
-        assert_ne!(double_masked.as_slice(), expected_email.as_slice());
-
-        let unseal = |env: &JsonValue, kind: &str| -> [u8; 32] {
-            let blob = data_encoding::BASE64
-                .decode(env["blob"].as_str().unwrap().as_bytes())
-                .unwrap();
-            let plain =
-                unseal_mailbox_hybrid_v4(recipient_kp.secret_bundle(), &blob, kind).unwrap();
-            let parsed: JsonValue = serde_json::from_slice(&plain).unwrap();
-            data_encoding::BASE64
-                .decode(parsed["eph_b64"].as_str().unwrap().as_bytes())
-                .unwrap()
-                .try_into()
-                .unwrap()
-        };
-        let eph_a = unseal(&sealed_a, "split_mx_eph_a");
-        let eph_b = unseal(&sealed_b, "split_mx_eph_b");
-        let mask_a = derive_recipient_mask_stream_at(&eph_a, b"mx1", 0, double_masked.len());
-        let mask_b = derive_recipient_mask_stream_at(&eph_b, b"mx2", 0, double_masked.len());
-        let recovered: Vec<u8> = (0..double_masked.len())
-            .map(|i| double_masked[i] ^ mask_a[i] ^ mask_b[i])
-            .collect();
+        let recovered = unwrap_sealed_records_for_test(&recipient_kp, &sealed_a, &sealed_b, &sealed_out);
         assert_eq!(recovered.as_slice(), expected_email.as_slice());
     }
 
@@ -1714,7 +1760,7 @@ mod tests {
             );
             assert_eq!(tls.read_envelope_app().await.unwrap().unwrap(), b"DATA\r\n");
             let forged_res = tls
-                .enter_blind_data_with_kt(5, &attacker_xpub, &attacker_ek, Some(&kt_1))
+                .enter_sealed_record_data_with_kt(5, &attacker_xpub, &attacker_ek, Some(&kt_1))
                 .await;
             assert!(
                 forged_res.is_err(),
@@ -1775,15 +1821,14 @@ mod tests {
             );
             assert_eq!(tls.read_envelope_app().await.unwrap().unwrap(), b"DATA\r\n");
             let (sealed_a, sealed_b) = tls
-                .enter_blind_data_with_kt(5, &recipient_xpub, &recipient_ek, Some(&kt_2))
+                .enter_sealed_record_data_with_kt(5, &recipient_xpub, &recipient_ek, Some(&kt_2))
                 .await
                 .expect("valid KT proof for bob@elektrine.com must pass mx-2 verification");
             tls.write_server_app(b"354 Go\r\n").await.unwrap();
-            let double_masked = tls.read_blind_data_to_eod(1024 * 1024).await.unwrap();
-            let macs = tls.commit_blind_data_macs(&double_masked).await.unwrap();
+            let sealed_out = tls.read_sealed_records_to_eod(1024 * 1024).await.unwrap();
             tls.write_server_app(b"250 Ok\r\n").await.unwrap();
             tls.close().await;
-            (sealed_a, sealed_b, double_masked, macs)
+            (sealed_a, sealed_b, sealed_out)
         });
 
         let mut c2 = connector
@@ -1810,40 +1855,8 @@ mod tests {
         let n = c2.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"250 Ok\r\n");
 
-        let (sealed_a, sealed_b, double_masked, macs) = mx1_valid.await.unwrap();
-        let unseal = |env: &JsonValue, kind: &str| -> [u8; 32] {
-            let blob = data_encoding::BASE64
-                .decode(env["blob"].as_str().unwrap().as_bytes())
-                .unwrap();
-            let plain =
-                unseal_mailbox_hybrid_v4(recipient_kp.secret_bundle(), &blob, kind).unwrap();
-            let parsed: JsonValue = serde_json::from_slice(&plain).unwrap();
-            data_encoding::BASE64
-                .decode(parsed["eph_b64"].as_str().unwrap().as_bytes())
-                .unwrap()
-                .try_into()
-                .unwrap()
-        };
-        let eph_a = unseal(&sealed_a, "split_mx_eph_a");
-        let eph_b = unseal(&sealed_b, "split_mx_eph_b");
-        let digest_a = crate::split_mx::canonical_sealed_eph_digest(&sealed_a).unwrap();
-        let digest_b = crate::split_mx::canonical_sealed_eph_digest(&sealed_b).unwrap();
-        assert_eq!(
-            macs.mac_b_message,
-            crate::split_mx::compute_split_mx_mac(
-                &eph_b,
-                b"mx2",
-                "message",
-                &digest_a,
-                &digest_b,
-                &double_masked
-            )
-        );
-        let mask_a = derive_recipient_mask_stream_at(&eph_a, b"mx1", 0, double_masked.len());
-        let mask_b = derive_recipient_mask_stream_at(&eph_b, b"mx2", 0, double_masked.len());
-        let recovered: Vec<u8> = (0..double_masked.len())
-            .map(|i| double_masked[i] ^ mask_a[i] ^ mask_b[i])
-            .collect();
+        let (sealed_a, sealed_b, sealed_out) = mx1_valid.await.unwrap();
+        let recovered = unwrap_sealed_records_for_test(&recipient_kp, &sealed_a, &sealed_b, &sealed_out);
         assert_eq!(recovered.as_slice(), expected_body.as_slice());
 
         srv_handle.abort();
@@ -2092,6 +2105,166 @@ mod tests {
         let n = c3.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"451 4.3.0 Temporary processing error\r\n");
         mx1_downgrade.await.unwrap();
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn split_mx_sealed_records_delivers_256kib_email_without_body_gc() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let hmac_key = b"split-mx-sealed-records-e2e-key!".to_vec();
+
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        let peer_srv = Arc::new(SplitMxPeerServer::new(hmac_key.clone()).with_require_kt(false));
+        let srv_handle = tokio::spawn(async move {
+            let _ = peer_srv.serve(peer_listener).await;
+        });
+
+        let mat = load_or_generate_enclave_tls("mx.elektrine.com", None, None, None).unwrap();
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&mat.priv_key).unwrap();
+        let certified_key = Arc::new(CertifiedKey::new(mat.certs, signing_key));
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add(certified_key.cert[0].clone()).unwrap();
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+        let connector = TlsConnector::from(client_cfg);
+
+        let epoch = KeyEpoch::new(1).unwrap();
+        let recipient_kp = IndependentEpochKeypair::generate(epoch).unwrap();
+        let x25519_pub = *recipient_kp.secret_bundle().x25519_public_key();
+        let mlkem768_ek = *recipient_kp.secret_bundle().mlkem768_encapsulation_key();
+
+        let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_addr = smtp_listener.local_addr().unwrap();
+
+        // Build a 256 KiB email (2x larger than the 128 KiB Yao GC cap) with dot-stuffing.
+        let mut expected_email = b"From: alice@gmail.com\r\nTo: bob@elektrine.com\r\nSubject: Large Attachment\r\n\r\n.Dot line\r\n".to_vec();
+        expected_email.extend(vec![b'Z'; 256 * 1024]);
+        let mut wire_data = b"From: alice@gmail.com\r\nTo: bob@elektrine.com\r\nSubject: Large Attachment\r\n\r\n..Dot line\r\n".to_vec();
+        wire_data.extend(vec![b'Z'; 256 * 1024]);
+        wire_data.extend_from_slice(b"\r\n.\r\n");
+
+        let wire_for_client = wire_data.clone();
+        let mx1_task = tokio::spawn(async move {
+            let (sock, _) = smtp_listener.accept().await.unwrap();
+            let SplitTlsAcceptOutcome::Accepted(mut tls) = accept_split_mx_tls13(
+                sock,
+                SplitMxServerIdentity::Local(certified_key),
+                &peer_addr,
+                &hmac_key,
+            )
+            .await
+            .unwrap() else {
+                panic!("expected 2PC-TLS 1.3");
+            };
+            tls.write_server_app(b"220 mx\r\n").await.unwrap();
+            let _ = tls.read_envelope_app().await.unwrap().unwrap();
+            let _ = tls.read_envelope_app().await.unwrap().unwrap();
+            let _ = tls.read_envelope_app().await.unwrap().unwrap();
+            let (sealed_a, sealed_b) = tls
+                .enter_sealed_record_data_with_kt(1, &x25519_pub, &mlkem768_ek, None)
+                .await
+                .unwrap();
+            tls.write_server_app(b"354 Go\r\n").await.unwrap();
+            let out = tls
+                .read_sealed_records_to_eod(crate::split_mx::DEFAULT_SPLIT_MX_SEALED_RECORD_MAX_BYTES)
+                .await
+                .unwrap();
+            tls.write_server_app(b"250 2.0.0 Queued\r\n").await.unwrap();
+            tls.close().await;
+            (sealed_a, sealed_b, out)
+        });
+
+        let mut client = connector
+            .connect(
+                ServerName::try_from("mx.elektrine.com").unwrap(),
+                TcpStream::connect(smtp_addr).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let _ = client.read(&mut buf).await.unwrap();
+        client
+            .write_all(b"MAIL FROM:<alice@gmail.com> SIZE=262500\r\n")
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        client
+            .write_all(b"RCPT TO:<bob@elektrine.com>\r\n")
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        client.write_all(b"DATA\r\n").await.unwrap();
+        client.flush().await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"354 Go\r\n");
+
+        client.write_all(&wire_for_client).await.unwrap();
+        client.flush().await.unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"250 2.0.0 Queued\r\n");
+
+        let (sealed_a, sealed_b, out) = mx1_task.await.unwrap();
+        assert!(out.records.len() >= 16, "expected >=16 raw TLS 1.3 records");
+
+        // Recipient unseals key_a and key_b and decrypts every raw TLS 1.3 record natively!
+        let blob_a = BASE64
+            .decode(sealed_a["blob"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let blob_b = BASE64
+            .decode(sealed_b["blob"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let pt_a = unseal_mailbox_hybrid_v4(
+            recipient_kp.secret_bundle(),
+            &blob_a,
+            elektrine_core::SPLIT_MX_KEY_SHARE_A_KIND,
+        )
+        .unwrap();
+        let pt_b = unseal_mailbox_hybrid_v4(
+            recipient_kp.secret_bundle(),
+            &blob_b,
+            elektrine_core::SPLIT_MX_KEY_SHARE_B_KIND,
+        )
+        .unwrap();
+        let json_a: JsonValue = serde_json::from_slice(&pt_a).unwrap();
+        let json_b: JsonValue = serde_json::from_slice(&pt_b).unwrap();
+        let share_a = BASE64
+            .decode(json_a["key_share_b64"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let share_b = BASE64
+            .decode(json_b["key_share_b64"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let mut full_key = [0u8; 16];
+        for i in 0..16 {
+            full_key[i] = share_a[i] ^ share_b[i];
+        }
+
+        let cipher = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &full_key).unwrap());
+        let mut smtp_stream = Vec::new();
+        for (idx, rec) in out.records.iter().enumerate() {
+            let aad = BASE64.decode(rec.aad_b64.as_bytes()).unwrap();
+            let mut body = BASE64.decode(rec.body_b64.as_bytes()).unwrap();
+            let nonce = compute_record_nonce(&out.client_app_iv, out.start_seq + idx as u64);
+            let plain = cipher
+                .open_in_place(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::from(&aad[..]),
+                    &mut body,
+                )
+                .unwrap();
+            let mut end = plain.len();
+            while end > 0 && plain[end - 1] == 0 {
+                end -= 1;
+            }
+            assert_eq!(plain[end - 1], 0x17);
+            smtp_stream.extend_from_slice(&plain[..end - 1]);
+        }
+        let recovered = elektrine_core::unstuff_smtp_data_stream(&smtp_stream).unwrap();
+        assert_eq!(recovered, expected_email);
 
         srv_handle.abort();
     }

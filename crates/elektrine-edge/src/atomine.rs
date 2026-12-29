@@ -99,31 +99,10 @@ pub const EDGE_CHECK_SCRIPT: &str = r#"(async () => {
       requestAnimationFrame(() => { clearTimeout(timer); finish(); });
     });
   };
-  const waitForGuardArt = (timeoutMs = 250) => new Promise((r) => {
-    let done = false;
-    const finish = () => { if (!done) { done = true; r(); } };
-    const timer = setTimeout(finish, timeoutMs);
-    const img = new Image();
-    img.src = '/__atomine_gate/art/guard.webp?v=2';
-    const ready = () => {
-      if (typeof img.decode === 'function') {
-        img.decode().catch(() => {}).finally(() => { clearTimeout(timer); finish(); });
-      } else {
-        clearTimeout(timer);
-        finish();
-      }
-    };
-    if (img.complete) ready();
-    else {
-      img.onload = ready;
-      img.onerror = () => { clearTimeout(timer); finish(); };
-    }
-  });
   retryEl.addEventListener('click', () => window.location.reload());
   const startedAt = performance.now();
   const minDisplayMs = 400;
   statusEl.textContent = 'Checking browser...';
-  await waitForGuardArt(250);
   await yieldFrame(100);
   await yieldFrame(100);
   const prefix = new TextEncoder().encode(chal + ':');
@@ -176,6 +155,16 @@ const ASSET_GEIST_WOFF2: &[u8] = include_bytes!("../assets/Geist-latin.woff2");
 const ASSET_GEIST_MONO_WOFF2: &[u8] = include_bytes!("../assets/GeistMono-latin.woff2");
 const ASSET_GEIST_PIXEL_WOFF2: &[u8] = include_bytes!("../assets/GeistPixel-latin.woff2");
 const ASSET_GUARD_WEBP: &[u8] = include_bytes!("../assets/guard.webp");
+
+fn guard_webp_data_uri() -> &'static str {
+    static URI: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URI.get_or_init(|| {
+        format!(
+            "data:image/webp;base64,{}",
+            data_encoding::BASE64.encode(ASSET_GUARD_WEBP)
+        )
+    })
+}
 
 pub fn embedded_asset(path_with_query: &str) -> Option<(&'static str, &'static [u8])> {
     let path = path_with_query.split('?').next().unwrap_or(path_with_query);
@@ -400,6 +389,260 @@ impl AtomineEdgeGate {
         false
     }
 
+    pub fn issue_captcha_with_key(
+        &self,
+        host: &str,
+        user_agent: &str,
+        now_secs: u64,
+        shared_secret: Option<&[u8; 32]>,
+        require_pow: bool,
+    ) -> (String, String) {
+        const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let mut raw = [0u8; 14];
+        getrandom::fill(&mut raw).expect("OS CSPRNG unavailable for captcha");
+        let mut code = String::with_capacity(6);
+        for &b in &raw[..6] {
+            code.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+        }
+        let nonce_hex = HEXLOWER.encode(&raw[6..14]);
+        let exp = now_secs.saturating_add(ATOMINE_CHALLENGE_TTL_SECS);
+        let version = if require_pow { "c2" } else { "c1" };
+        let (scope_host, _) = cookie_scope(host);
+        let ua_hash = ua_sha256_hex(user_agent);
+        let msg = format!("{version}|captcha|{scope_host}|{ua_hash}|{exp}|{nonce_hex}|{code}");
+        let key = shared_secret.unwrap_or(&*self.secret);
+        let mac_hex = sign_hex_with_key(key, msg.as_bytes());
+        let token = format!("{version}.{exp}.{nonce_hex}.{mac_hex}");
+        let svg = render_captcha_svg(&code, &raw[6..14]);
+        (token, svg)
+    }
+
+    pub fn verify_captcha_with_key(
+        &self,
+        host: &str,
+        user_agent: &str,
+        token: &str,
+        answer: &str,
+        now_secs: u64,
+        shared_secret: Option<&[u8; 32]>,
+    ) -> Option<bool> {
+        let mut parts = token.trim().split('.');
+        let version = parts.next()?;
+        let require_pow = match version {
+            "c1" => false,
+            "c2" => true,
+            _ => return None,
+        };
+        let exp: u64 = parts.next()?.parse().ok()?;
+        let nonce_hex = parts.next()?;
+        let mac_hex = parts.next()?;
+        if parts.next().is_some() || now_secs > exp {
+            return None;
+        }
+        let clean: String = answer
+            .trim()
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if clean.len() != 6 {
+            return None;
+        }
+        let (scope_host, _) = cookie_scope(host);
+        let ua_hash = ua_sha256_hex(user_agent);
+        let msg = format!("{version}|captcha|{scope_host}|{ua_hash}|{exp}|{nonce_hex}|{clean}");
+        let key = shared_secret.unwrap_or(&*self.secret);
+        verify_hex_with_key(key, msg.as_bytes(), mac_hex).then_some(require_pow)
+    }
+
+    pub fn render_captcha_html_with_meta(
+        &self,
+        host: &str,
+        return_to: &str,
+        captcha_token: &str,
+        captcha_svg: &str,
+        pow_challenge: Option<&str>,
+        wasm_integrity_json: Option<&str>,
+    ) -> Vec<u8> {
+        let norm_host = normalize_host_for_bind(host);
+        let safe_host = escape_html(&norm_host);
+        let safe_ret = escape_html(&safe_return_to(return_to));
+        let safe_tok = escape_html(captcha_token);
+        let verify_path = ATOMINE_VERIFY_PATH;
+        let theme_script = EDGE_THEME_SCRIPT;
+        let wasm_meta_tag = match wasm_integrity_json.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(json) => format!(
+                "<meta name=\"elektrine-wasm-integrity\" content=\"{}\">\n",
+                escape_html(json)
+            ),
+            None => String::new(),
+        };
+        let (pow_inputs, pow_script, lead_text, btn_disabled) = match pow_challenge {
+            Some(chal) => {
+                let safe_chal = escape_html(chal);
+                let diff = chal
+                    .split('.')
+                    .nth(2)
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(self.difficulty);
+                let inputs = format!(
+                    r#"<input type="hidden" name="challenge" value="{safe_chal}">
+        <input type="hidden" name="solution" id="sol" value="">
+        <p class="status" id="pow-status">Running browser check...</p>"#
+                );
+                let script = format!(
+                    r#"<script>
+(async function() {{
+  const chal = {chal_json};
+  const diff = {diff};
+  const btn = document.getElementById("submit-btn");
+  const sol = document.getElementById("sol");
+  const st = document.getElementById("pow-status");
+  const enc = new TextEncoder();
+  const full = diff >> 3;
+  const rem = diff & 7;
+  const mask = rem ? (0xff << (8 - rem)) & 0xff : 0;
+  for (let n = 0; ; n++) {{
+    const h = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(chal + ":" + n)));
+    let ok = true;
+    for (let i = 0; i < full; i++) {{ if (h[i] !== 0) {{ ok = false; break; }} }}
+    if (ok && rem && (h[full] & mask) !== 0) ok = false;
+    if (ok) {{
+      sol.value = String(n);
+      if (btn) btn.disabled = false;
+      if (st) st.textContent = "Browser check complete.";
+      return;
+    }}
+    if ((n & 1023) === 0) await new Promise(r => setTimeout(r, 0));
+  }}
+}})();
+</script>"#,
+                    chal_json = serde_json::to_string(chal).unwrap_or_else(|_| "\"\"".to_string()),
+                );
+                (
+                    inputs,
+                    script,
+                    "Type the characters below to continue.",
+                    " disabled",
+                )
+            }
+            None => (
+                String::new(),
+                String::new(),
+                "Type the characters below to continue.",
+                "",
+            ),
+        };
+
+        format!(
+            r#"<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{wasm_meta_tag}<title>Security Check</title>
+<script>
+{theme_script}
+</script>
+<style>
+  html[data-theme="dark"] {{
+    color-scheme: dark;
+    --color-primary: #5ec8ff;
+    --color-primary-content: #03131f;
+    --color-base-100: #0c0f14;
+    --color-base-200: #131820;
+    --color-base-300: #222a35;
+    --color-base-content: #dce6f0;
+    --color-gray: #64748b;
+  }}
+  html[data-theme="light"] {{
+    color-scheme: light;
+    --color-primary: #0b6ef6;
+    --color-primary-content: #ffffff;
+    --color-base-100: #ffffff;
+    --color-base-200: #f6f8fa;
+    --color-base-300: #d8dee4;
+    --color-base-content: #111827;
+    --color-gray: #6b7280;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    padding: 1.5rem;
+    background: var(--color-base-100);
+    color: var(--color-base-content);
+    font: 14px/1.5 system-ui, -apple-system, sans-serif;
+  }}
+  .wrap {{ width: 100%; max-width: 24rem; }}
+  main {{
+    border: 1px solid var(--color-base-300);
+    background: var(--color-base-200);
+    padding: 1.5rem;
+  }}
+  h1 {{ margin: 0 0 .5rem; font-size: 1.125rem; }}
+  p {{ margin: 0 0 1rem; color: var(--color-gray); font-size: .875rem; }}
+  .captcha-box {{
+    display: flex;
+    justify-content: center;
+    margin: 0 0 1rem;
+    padding: .75rem;
+    border: 1px solid var(--color-base-300);
+    background: var(--color-base-100);
+    color: var(--color-base-content);
+  }}
+  input[type="text"] {{
+    width: 100%;
+    height: 2.5rem;
+    padding: 0 .75rem;
+    border: 1px solid var(--color-base-300);
+    background: var(--color-base-100);
+    color: var(--color-base-content);
+    font: 600 1rem/1 ui-monospace, monospace;
+    letter-spacing: .2em;
+    text-transform: uppercase;
+  }}
+  button {{
+    width: 100%;
+    height: 2.5rem;
+    margin-top: .75rem;
+    border: 0;
+    background: var(--color-primary);
+    color: var(--color-primary-content);
+    font: 600 .875rem/1 inherit;
+    cursor: pointer;
+  }}
+  button:disabled {{ opacity: .5; cursor: not-allowed; }}
+  .status {{ margin: .75rem 0 0; font-size: .75rem; }}
+  .host {{ margin: .75rem 0 0; text-align: center; font: .75rem ui-monospace, monospace; color: var(--color-gray); }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <main>
+    <h1>Security check</h1>
+    <p>{lead_text}</p>
+    <div class="captcha-box">{captcha_svg}</div>
+    <form method="post" action="{verify_path}">
+      <input type="hidden" name="captcha_token" value="{safe_tok}">
+      <input type="hidden" name="return_to" value="{safe_ret}">
+      {pow_inputs}
+      <input type="text" name="captcha_answer" autocomplete="off" spellcheck="false" maxlength="6" placeholder="Enter 6 characters" required autofocus>
+      <button type="submit" id="submit-btn"{btn_disabled}>Continue</button>
+    </form>
+  </main>
+  <p class="host">{safe_host}</p>
+</div>
+{pow_script}
+</body>
+</html>
+"#
+        )
+        .into_bytes()
+    }
+
     pub fn render_challenge_html(&self, host: &str, return_to: &str, challenge: &str) -> Vec<u8> {
         self.render_challenge_html_with_meta(host, return_to, challenge, None)
     }
@@ -428,6 +671,7 @@ impl AtomineEdgeGate {
         };
         let theme_script = EDGE_THEME_SCRIPT;
         let check_script = EDGE_CHECK_SCRIPT;
+        let guard_art_uri = guard_webp_data_uri();
 
         format!(
             r#"<!doctype html>
@@ -439,11 +683,11 @@ impl AtomineEdgeGate {
 <link rel="preload" as="font" type="font/woff2" crossorigin href="{asset_base}/__atomine_gate/fonts/Geist-latin.woff2">
 <link rel="preload" as="font" type="font/woff2" crossorigin href="{asset_base}/__atomine_gate/fonts/GeistMono-latin.woff2">
 <link rel="preload" as="font" type="font/woff2" crossorigin href="{asset_base}/__atomine_gate/fonts/GeistPixel-latin.woff2">
-<link rel="preload" as="image" href="{asset_base}/__atomine_gate/art/guard.webp?v=2">
 <script>
 {theme_script}
 </script>
 <style>
+  :root {{ --guard-art: url('{guard_art_uri}'); }}
   @font-face {{
     font-family: 'Geist';
     font-weight: 100 900;
@@ -555,7 +799,7 @@ impl AtomineEdgeGate {
     content: "";
     position: absolute;
     inset: 0;
-    background-image: url('{asset_base}/__atomine_gate/art/guard.webp?v=2');
+    background-image: var(--guard-art);
     background-position: center top;
     background-repeat: no-repeat;
     background-size: contain;
@@ -579,11 +823,11 @@ impl AtomineEdgeGate {
         transparent 62%,
         color-mix(in srgb, var(--color-primary) 12%, transparent) 100%
       );
-    -webkit-mask-image: url('{asset_base}/__atomine_gate/art/guard.webp?v=2');
+    -webkit-mask-image: var(--guard-art);
     -webkit-mask-position: center top;
     -webkit-mask-repeat: no-repeat;
     -webkit-mask-size: contain;
-    mask-image: url('{asset_base}/__atomine_gate/art/guard.webp?v=2');
+    mask-image: var(--guard-art);
     mask-position: center top;
     mask-repeat: no-repeat;
     mask-size: contain;
@@ -835,6 +1079,33 @@ fn verify_hex_with_key(key: &[u8; 32], msg: &[u8], provided_hex: &str) -> bool {
     mac.verify_slice(&provided).is_ok()
 }
 
+fn render_captcha_svg(code: &str, seed: &[u8]) -> String {
+    let mut parts = String::with_capacity(1024);
+    parts.push_str(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="220" height="68" viewBox="0 0 220 68" role="img" aria-label="Security code">"#,
+    );
+    for i in 0..4usize {
+        let s0 = seed[i % seed.len()] as i32;
+        let s1 = seed[(i + 3) % seed.len()] as i32;
+        let y1 = 10 + (s0 % 48);
+        let y2 = 10 + (s1 % 48);
+        parts.push_str(&format!(
+            r#"<line x1="6" y1="{y1}" x2="214" y2="{y2}" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.2"/>"#
+        ));
+    }
+    for (idx, ch) in code.chars().enumerate() {
+        let b = seed[idx % seed.len()] as i32;
+        let x = 22 + (idx as i32) * 32 + (b % 5) - 2;
+        let y = 44 + ((b >> 2) % 9) - 4;
+        let rot = ((b >> 3) % 27) - 13;
+        parts.push_str(&format!(
+            r#"<text x="{x}" y="{y}" fill="currentColor" font-family="ui-monospace, monospace" font-size="28" font-weight="700" transform="rotate({rot} {x} {y})">{ch}</text>"#
+        ));
+    }
+    parts.push_str("</svg>");
+    parts
+}
+
 pub fn has_leading_zero_bits(digest: &[u8; 32], difficulty: u8) -> bool {
     let mut rem = difficulty;
     for &b in digest {
@@ -1037,18 +1308,18 @@ mod tests {
     fn challenge_html_renders_branded_guard_art_and_square_corners() {
         let gate = AtomineEdgeGate::from_seed_for_test([0x11u8; 32], 18);
         let html = String::from_utf8(gate.render_challenge_html("elektrine.com", "/", "v1.1.18.aa.bb")).unwrap();
-        assert!(html.contains("/__atomine_gate/art/guard.webp"));
+        assert!(html.contains("data:image/webp;base64,"));
+        assert!(html.contains("background-image: var(--guard-art);"));
         assert!(html.contains("/__atomine_gate/fonts/GeistPixel-latin.woff2"));
         assert!(html.contains("border-radius: 0;"));
         assert!(!html.contains("border-radius: 12px"));
         assert!(!html.contains("border-radius: 8px"));
 
         let sub = String::from_utf8(gate.render_challenge_html("git.elektrine.com", "/", "v1.1.18.aa.bb")).unwrap();
-        assert!(sub.contains("/__atomine_gate/art/guard.webp"));
+        assert!(sub.contains("data:image/webp;base64,"));
         assert!(sub.contains("rel=\"preload\" as=\"font\" type=\"font/woff2\" crossorigin href=\"/__atomine_gate/fonts/Geist-latin.woff2\""));
         assert!(!sub.contains("elektrine-wasm-integrity"));
         assert!(html.contains("animation: gate-step .8s steps(1, end) infinite;"));
-        assert!(html.contains("waitForGuardArt"));
         assert!(html.contains("await yieldFrame();"));
     }
 

@@ -2868,3 +2868,131 @@ fn standalone_vrf_pq_kt_proof_verifies_without_double_hashing_and_rejects_tamper
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn inbound_hybrid_v4_emits_verified_ctx_tag_and_ghost_pool_routes_without_delivery_token() {
+    use elektrine_core::{
+        KeyEpoch, MasterVaultKey, omr, unseal_mailbox_hybrid_v4_with_ctx,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Verify Hybrid PQ V4 inbound edge seal attaches a verified CTX CMT-4 `ctx_tag`.
+    let mvk = MasterVaultKey::generate().unwrap();
+    let epoch = KeyEpoch::new(3).unwrap();
+    let (pk, sk) = mvk.derive_epoch_kem_keypair(epoch).unwrap();
+    let edge_seal = EdgeSealConfig::HybridPqV4 {
+        epoch,
+        x25519_pub: pk.x25519_pk,
+        mlkem768_ek: Box::new(pk.mlkem768_ek),
+        kt_proof: None,
+    };
+    let mut msg = JsonMap::new();
+    msg.insert("subject".into(), json!("Hello Ghost Pool"));
+    msg.insert("text_body".into(), json!("Confidential inbound payload"));
+    let (env, _) = seal_json_map_for_edge(msg, "message", &edge_seal).unwrap();
+    let blob = BASE64
+        .decode(env["blob"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let ctx_raw = BASE64
+        .decode(env["ctx_tag"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let ctx_arr: [u8; 32] = ctx_raw.try_into().unwrap();
+    let plain = unseal_mailbox_hybrid_v4_with_ctx(&sk, &blob, "message", Some(&ctx_arr)).unwrap();
+    assert!(std::str::from_utf8(&plain).unwrap().contains("Confidential inbound payload"));
+    let mut bad_ctx = ctx_arr;
+    bad_ctx[0] ^= 0x80;
+    assert!(unseal_mailbox_hybrid_v4_with_ctx(&sk, &blob, "message", Some(&bad_ctx)).is_err());
+
+    // 2. Verify parse_verify_recipient_response parses `omr_clue_public_key_b64` and
+    //    `maybe_deliver_via_monarch_ghost_pool` delivers to `/api/mta/monarch-ghost-deliver`
+    //    with ZERO `delivery_token`, ZERO `rcpt_to`, and a valid CTX-sealed CAS blob!
+    let (_omr_sk, omr_pk, _omr_det) = omr::omr_keygen().unwrap();
+    let omr_pk_bytes = omr_pk.to_bytes();
+    let verify_resp = serde_json::to_vec(&json!({
+        "exists": true,
+        "monarch": true,
+        "private_storage": true,
+        "edge_seal_required": true,
+        "delivery_token": "opaque-token-must-be-stripped",
+        "omr_clue_public_key_b64": BASE64.encode(&omr_pk_bytes),
+    }))
+    .unwrap();
+    let ver = parse_verify_recipient_response(200, &verify_resp).unwrap();
+    assert_eq!(ver.omr_clue_public_key.as_deref(), Some(omr_pk_bytes.as_slice()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(None::<(String, JsonValue)>));
+    let cap_srv = Arc::clone(&captured);
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (rh, mut wh) = sock.split();
+        let mut reader = BufReader::new(rh);
+        let mut req_line = String::new();
+        reader.read_line(&mut req_line).await.unwrap();
+        let mut content_len = 0usize;
+        let mut hdr_line = String::new();
+        loop {
+            hdr_line.clear();
+            let n = reader.read_line(&mut hdr_line).await.unwrap();
+            if n == 0 || hdr_line == "\r\n" || hdr_line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = hdr_line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_len = v.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+        let mut body_bytes = vec![0u8; content_len];
+        reader.read_exact(&mut body_bytes).await.unwrap();
+        let body: JsonValue = serde_json::from_slice(&body_bytes).unwrap();
+        *cap_srv.lock().unwrap() = Some((req_line, body));
+        let resp = b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+        wh.write_all(resp).await.unwrap();
+    });
+
+    let cfg = PhoenixBridgeConfig::new(
+        "mx.elektrine.com".into(),
+        format!("http://127.0.0.1:{}", addr.port()),
+        "test-key".into(),
+        None,
+        None,
+        false,
+        HashSet::from(["elektrine.com".to_string()]),
+    )
+    .unwrap();
+
+    let mut sealed_payload = JsonMap::new();
+    sealed_payload.insert("mta_edge_sealed".into(), json!(true));
+    sealed_payload.insert("delivery_token".into(), json!("opaque-token-must-be-stripped"));
+    sealed_payload.insert("rcpt_to".into(), json!("alice@monarch.elektrine.com"));
+    sealed_payload.insert("client_encrypted_payload".into(), env);
+
+    let outcome = maybe_deliver_via_monarch_ghost_pool(&cfg, Some(&ver), &sealed_payload, false)
+        .await
+        .unwrap();
+    assert_eq!(outcome, Some(WebhookDeliveryOutcome::Accepted250));
+    srv.await.unwrap();
+
+    let (req_line, ghost_body) = captured.lock().unwrap().clone().unwrap();
+    assert!(req_line.starts_with("POST /api/mta/monarch-ghost-deliver "));
+    assert!(ghost_body.get("delivery_token").is_none());
+    assert!(ghost_body.get("rcpt_to").is_none());
+    assert!(ghost_body.get("mailbox_id").is_none());
+
+    let ptr_bytes = BASE64
+        .decode(ghost_body["payload_b64"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let ptr_256: [u8; omr::OMR_PAYLOAD_LEN] = ptr_bytes.try_into().unwrap();
+    let cas_ct = BASE64
+        .decode(ghost_body["cas_ciphertext_b64"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let opened_inner = omr::open_ghost_inbound_cas_envelope(&ptr_256, &cas_ct).unwrap();
+    let opened_json: JsonValue = serde_json::from_slice(&opened_inner).unwrap();
+    assert_eq!(opened_json["mta_edge_sealed"], json!(true));
+    assert!(opened_json.get("delivery_token").is_none());
+    assert!(opened_json.get("rcpt_to").is_none());
+}

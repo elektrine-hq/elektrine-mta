@@ -393,17 +393,18 @@ where
                 .await?;
             }
             ("GET", "/api/v1/seal-key") => {
+                let seal_key = srv.current_seal_key();
                 let mut payload = json!({
                     "ok": true,
-                    "key_id": srv.seal_key_id(),
+                    "key_id": seal_key.key_id(),
                     "algorithm": "X25519-XChaCha20-Poly1305",
-                    "public_key": BASE64.encode(srv.seal_public_key_bytes()),
-                    "ed25519_pub": BASE64.encode(srv.seal_key.ed25519_public_key_bytes()),
-                    "signature": BASE64.encode(srv.seal_key.signature_bytes()),
+                    "public_key": BASE64.encode(seal_key.public_key_bytes()),
+                    "ed25519_pub": BASE64.encode(seal_key.ed25519_public_key_bytes()),
+                    "signature": BASE64.encode(seal_key.signature_bytes()),
                     "xwing_algorithm": OUTBOUND_XWING_SEAL_KEY_ALG,
-                    "xwing_public_key": BASE64.encode(srv.seal_key.xwing_public_key_bytes()),
-                    "xwing_signature": BASE64.encode(srv.seal_key.xwing_signature_bytes()),
-                    "bundle_signature": BASE64.encode(srv.seal_key.bundle_signature_bytes()),
+                    "xwing_public_key": BASE64.encode(seal_key.xwing_public_key_bytes()),
+                    "xwing_signature": BASE64.encode(seal_key.xwing_signature_bytes()),
+                    "bundle_signature": BASE64.encode(seal_key.bundle_signature_bytes()),
                 });
                 if !srv.oracle_only
                     && let Some(obj) = payload.as_object_mut()

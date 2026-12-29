@@ -6,6 +6,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::{HEXLOWER, HEXLOWER_PERMISSIVE};
 use elektrine_core::zeroize_with_fence;
+use elektrine_ra_peer::{
+    LocalRaIdentity, RaClientHello, RaPeerMode, RaSessionStore, RaVerifyPolicy,
+    handshake::DEFAULT_RA_HTTP_SESSION_TTL, parse_allowed_measurements_env, parse_ra_mode_env,
+    verify_ra_http_mac_hex,
+};
 use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -19,6 +24,7 @@ use zeroize::Zeroizing;
 use crate::frost::MonarchFrostState;
 use crate::oracle::{MonarchBlindOracleConfig, MonarchOracleState};
 use crate::p256_tls::MonarchP256State;
+use crate::rsa_dkim::MonarchRsaDkimState;
 
 pub const HTTP_PRE_AUTH_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HTTP_IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(65);
@@ -43,6 +49,8 @@ pub struct ParsedHttpHead {
     pub hmac_timestamp: Option<String>,
     pub hmac_nonce: Option<String>,
     pub hmac_signature: Option<String>,
+    pub ra_session_id: Option<String>,
+    pub ra_signature: Option<String>,
 }
 
 pub enum HttpHeadOutcome {
@@ -540,6 +548,8 @@ pub async fn read_http_head_with_timeouts<R: AsyncBufRead + Unpin>(
             let mut hmac_timestamp: Option<String> = None;
             let mut hmac_nonce: Option<String> = None;
             let mut hmac_signature: Option<String> = None;
+            let mut ra_session_id: Option<String> = None;
+            let mut ra_signature: Option<String> = None;
             let mut framing_ok = true;
 
             for hdr in req.headers {
@@ -594,6 +604,10 @@ pub async fn read_http_head_with_timeouts<R: AsyncBufRead + Unpin>(
                     hmac_nonce = Some(val.to_string());
                 } else if name.eq_ignore_ascii_case("x-elektrine-signature") {
                     hmac_signature = Some(val.to_string());
+                } else if name.eq_ignore_ascii_case("x-elektrine-ra-session") {
+                    ra_session_id = Some(val.to_string());
+                } else if name.eq_ignore_ascii_case("x-elektrine-ra-signature") {
+                    ra_signature = Some(val.to_string());
                 }
             }
 
@@ -607,6 +621,8 @@ pub async fn read_http_head_with_timeouts<R: AsyncBufRead + Unpin>(
                     hmac_timestamp,
                     hmac_nonce,
                     hmac_signature,
+                    ra_session_id,
+                    ra_signature,
                 })
             } else {
                 HttpHeadOutcome::InvalidFraming
@@ -700,6 +716,8 @@ pub fn is_monarch_control_path(path: &str) -> bool {
         "/api/v1/blind/unseal"
             | "/api/v1/blind/retire-previous"
             | "/api/v1/blind/seal"
+            | "/api/v1/blind/r255/pss/propose"
+            | "/api/v1/blind/r255/pss/apply"
             | "/api/v1/frost/unseal"
             | "/api/v1/frost/seal"
             | "/api/v1/frost/dkg/round1"
@@ -707,14 +725,19 @@ pub fn is_monarch_control_path(path: &str) -> bool {
             | "/api/v1/frost/dkg/finalize"
             | "/api/v1/p256/unseal"
             | "/api/v1/p256/seal"
+            | "/api/v1/p256/pss/propose"
+            | "/api/v1/p256/pss/apply"
+            | "/api/v1/p256/pss/recover-partial"
+            | "/api/v1/p256/pss/recover-install"
+            | "/api/v1/rsa-dkim/unseal"
+            | "/api/v1/rsa-dkim/seal"
     )
 }
 
-pub fn is_monarch_signing_path(path: &str) -> bool {
+pub fn is_monarch_p256_signing_path(path: &str) -> bool {
     matches!(
         path,
-        "/api/v1/frost/commit"
-            | "/api/v1/frost/sign"
+        "/api/v1/p256/ecdh-share"
             | "/api/v1/p256/sign/r1"
             | "/api/v1/p256/sign/r2"
             | "/api/v1/p256/sign/r3"
@@ -726,6 +749,13 @@ pub fn is_monarch_signing_path(path: &str) -> bool {
             | "/api/v1/p256/presign/r5"
             | "/api/v1/p256/presign/sign"
     )
+}
+
+pub fn is_monarch_signing_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/frost/commit" | "/api/v1/frost/sign" | "/api/v1/rsa-dkim/sign-partial"
+    ) || is_monarch_p256_signing_path(path)
 }
 
 /// Returns `true` iff `ip` is in RFC 6598 CGNAT (`100.64.0.0/10`, used by WireGuard/NetBird meshes),
@@ -789,6 +819,13 @@ pub struct MonarchServer {
     pub oracle: MonarchOracleState,
     pub frost: MonarchFrostState,
     pub p256: MonarchP256State,
+    pub rsa_dkim: MonarchRsaDkimState,
+    ra_mode: std::sync::RwLock<RaPeerMode>,
+    ra_identity: std::sync::RwLock<Option<Arc<LocalRaIdentity>>>,
+    ra_last_error: std::sync::RwLock<Option<String>>,
+    ra_retry_gate: std::sync::Mutex<Option<Instant>>,
+    ra_policy: std::sync::RwLock<RaVerifyPolicy>,
+    ra_sessions: RaSessionStore,
 }
 
 impl MonarchServer {
@@ -896,6 +933,25 @@ impl MonarchServer {
             }
             _ => (None, None, None, false),
         };
+        let ra_mode = parse_ra_mode_env("MONARCH_P256_RA_MODE", RaPeerMode::Auto);
+        let ra_allowed_meas =
+            parse_allowed_measurements_env("MONARCH_RA_ALLOWED_EDGE_MEASUREMENTS");
+        let ra_policy = RaVerifyPolicy::for_roles(&["edge"], ra_allowed_meas);
+        let (ra_identity, ra_last_error) = if ra_mode == RaPeerMode::Off {
+            (None, None)
+        } else {
+            match LocalRaIdentity::capture_live("monarch") {
+                Ok(id) => (Some(Arc::new(id)), None),
+                Err(err) => {
+                    if ra_mode == RaPeerMode::Required {
+                        eprintln!(
+                            "WARN: MONARCH_P256_RA_MODE=required initial SEV-SNP RA capture failed (will retry): {err}"
+                        );
+                    }
+                    (None, Some(err))
+                }
+            }
+        };
         Arc::new(Self {
             api_key_sha256,
             hmac_verifier,
@@ -915,7 +971,215 @@ impl MonarchServer {
             oracle: MonarchOracleState::new(&cfg),
             frost: MonarchFrostState::new(cfg.blind_rps, cfg.blind_burst),
             p256: MonarchP256State::new(cfg.blind_rps, cfg.blind_burst),
+            rsa_dkim: MonarchRsaDkimState::new(cfg.blind_rps, cfg.blind_burst),
+            ra_mode: std::sync::RwLock::new(ra_mode),
+            ra_identity: std::sync::RwLock::new(ra_identity),
+            ra_last_error: std::sync::RwLock::new(ra_last_error),
+            ra_retry_gate: std::sync::Mutex::new(None),
+            ra_policy: std::sync::RwLock::new(ra_policy),
+            ra_sessions: RaSessionStore::new(DEFAULT_RA_HTTP_SESSION_TTL),
         })
+    }
+
+    /// Checks the dead-man's switch and, if expired, seals ALL Monarch subsystems
+    /// (`oracle`, `frost`, `p256`, `rsa_dkim`) in RAM immediately.
+    pub fn enforce_deadman_switch(&self) -> bool {
+        if self.oracle.check_deadman_switch() {
+            self.frost.seal_all();
+            self.p256.seal_all();
+            self.rsa_dkim.seal_all();
+            return true;
+        }
+        false
+    }
+
+    pub fn seal_all_subsystems(&self, reason: &str) {
+        let _ = self.oracle.auto_seal(reason);
+        self.frost.seal_all();
+        self.p256.seal_all();
+        self.rsa_dkim.seal_all();
+    }
+
+    /// Configures Monarch's mutual AMD SEV-SNP RA peer authentication (used in tests
+    /// or explicit operator setups).
+    pub fn configure_ra_peer(
+        &self,
+        mode: RaPeerMode,
+        identity: Option<Arc<LocalRaIdentity>>,
+        policy: RaVerifyPolicy,
+    ) {
+        if let Ok(mut g) = self.ra_mode.write() {
+            *g = mode;
+        }
+        if let Ok(mut g) = self.ra_identity.write() {
+            *g = identity;
+        }
+        if let Ok(mut g) = self.ra_last_error.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.ra_policy.write() {
+            *g = policy;
+        }
+    }
+
+    /// Returns the live AMD SEV-SNP RA identity, retrying capture (throttled to
+    /// once per 5 seconds) if the initial boot capture raced `unbound.service` or
+    /// network readiness.
+    pub fn ensure_ra_identity(&self) -> Option<Arc<LocalRaIdentity>> {
+        let mode = self.ra_mode.read().map(|g| *g).unwrap_or(RaPeerMode::Auto);
+        if mode == RaPeerMode::Off {
+            return None;
+        }
+        if let Some(id) = self.ra_identity.read().ok().and_then(|g| g.clone()) {
+            return Some(id);
+        }
+        let Ok(mut gate) = self.ra_retry_gate.lock() else {
+            return None;
+        };
+        if let Some(id) = self.ra_identity.read().ok().and_then(|g| g.clone()) {
+            return Some(id);
+        }
+        let now = Instant::now();
+        if gate.is_some_and(|last| now.duration_since(last) < Duration::from_secs(5)) {
+            return None;
+        }
+        *gate = Some(now);
+        let capture_res = if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(|| LocalRaIdentity::capture_live("monarch"))
+        } else {
+            LocalRaIdentity::capture_live("monarch")
+        };
+        match capture_res {
+            Ok(id) => {
+                let arc = Arc::new(id);
+                if let Ok(mut g) = self.ra_identity.write() {
+                    *g = Some(Arc::clone(&arc));
+                }
+                if let Ok(mut g) = self.ra_last_error.write() {
+                    *g = None;
+                }
+                Some(arc)
+            }
+            Err(err) => {
+                if let Ok(mut g) = self.ra_last_error.write() {
+                    *g = Some(err);
+                }
+                None
+            }
+        }
+    }
+
+    /// Returns true once a live AMD SEV-SNP RA identity is ready or RA is disabled.
+    pub fn ra_identity_ready_or_off(&self) -> bool {
+        let mode = self.ra_mode.read().map(|g| *g).unwrap_or(RaPeerMode::Auto);
+        mode == RaPeerMode::Off
+            || self.ra_identity.read().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    fn verify_p256_ra_peer(
+        &self,
+        head: &ParsedHttpHead,
+        body: &[u8],
+        peer_is_control: bool,
+    ) -> Result<(), (u16, &'static str)> {
+        if peer_is_control {
+            return Ok(());
+        }
+        let mode = self.ra_mode.read().map(|g| *g).unwrap_or(RaPeerMode::Auto);
+        let has_sid = head.ra_session_id.is_some();
+        let has_sig = head.ra_signature.is_some();
+        if !has_sid && !has_sig {
+            if mode == RaPeerMode::Required {
+                return Err((403, "sev_snp_peer_attestation_required"));
+            }
+            return Ok(());
+        }
+        let (Some(sid), Some(sig)) = (head.ra_session_id.as_deref(), head.ra_signature.as_deref())
+        else {
+            return Err((403, "invalid_ra_signature"));
+        };
+        let Some(stored) = self.ra_sessions.get(sid) else {
+            return Err((403, "ra_session_expired"));
+        };
+        let ts = head.hmac_timestamp.as_deref().unwrap_or("");
+        let nonce = head.hmac_nonce.as_deref().unwrap_or("");
+        if !verify_ra_http_mac_hex(
+            &stored.session_mac_key,
+            sid,
+            &head.method,
+            &head.raw_target,
+            ts,
+            nonce,
+            body,
+            sig,
+        ) {
+            return Err((403, "invalid_ra_signature"));
+        }
+        Ok(())
+    }
+
+    fn handle_ra_handshake(&self, body: &[u8]) -> (u16, JsonValue) {
+        let mode = self.ra_mode.read().map(|g| *g).unwrap_or(RaPeerMode::Auto);
+        if mode == RaPeerMode::Off {
+            return (
+                404,
+                json!({"ok": false, "error": "ra_peer_disabled"}),
+            );
+        }
+        let id = match self.ensure_ra_identity() {
+            Some(id) => id,
+            None => {
+                let detail = self
+                    .ra_last_error
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone());
+                return (
+                    503,
+                    json!({"ok": false, "error": "monarch_ra_unavailable", "detail": detail}),
+                );
+            }
+        };
+        let policy = match self.ra_policy.read() {
+            Ok(g) => g.clone(),
+            Err(_) => {
+                return (
+                    500,
+                    json!({"ok": false, "error": "ra_policy_lock_error"}),
+                );
+            }
+        };
+        let c_hello: RaClientHello = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    400,
+                    json!({"ok": false, "error": format!("invalid ra client hello: {e}")}),
+                );
+            }
+        };
+        match id.respond_server_handshake("elektrine-edge-monarch-v1", &c_hello, &policy, None) {
+            Ok((s_hello, keys)) => {
+                let session_id = self.ra_sessions.insert(&keys);
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "session_id": session_id,
+                        "server_hello": s_hello,
+                    }),
+                )
+            }
+            Err(err) => {
+                self.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+                (
+                    403,
+                    json!({"ok": false, "error": format!("ra_peer_verification_failed: {err}")}),
+                )
+            }
+        }
     }
 
     pub fn verify_api_key(&self, candidate: Option<&str>) -> bool {
@@ -999,6 +1263,18 @@ impl MonarchServer {
                     ControlPeerKind::Remote => None,
                 };
             }
+            if path == "/api/v1/ra/handshake" {
+            if self.verify_api_key(candidate_api_key) {
+                return Some((&self.oracle_signing_hmac_verifier, false));
+            }
+            return None;
+        }
+        if self.verify_api_key(candidate_api_key) {
+                return Some((&self.oracle_signing_hmac_verifier, false));
+            }
+            return None;
+        }
+        if path == "/api/v1/ra/handshake" {
             if self.verify_api_key(candidate_api_key) {
                 return Some((&self.oracle_signing_hmac_verifier, false));
             }
@@ -1009,7 +1285,11 @@ impl MonarchServer {
         }
         if matches!(
             path,
-            "/status" | "/api/v1/p256/keys" | "/api/v1/p256/tweaked-pubkey"
+            "/status"
+                | "/api/v1/blind/heartbeat"
+                | "/api/v1/p256/keys"
+                | "/api/v1/p256/tweaked-pubkey"
+                | "/api/v1/rsa-dkim/keys"
         ) && let Some(ref admin_verifier) = self.admin_hmac_verifier
             && self.verify_admin_api_key(candidate_api_key)
         {
@@ -1252,6 +1532,27 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
 
         conn_authenticated = true;
 
+        // Enforce dead-man's switch before handling any signing/oracle request.
+        if path != "/status" && path != "/metrics" && path != "/api/v1/blind/heartbeat" {
+            let _ = srv.enforce_deadman_switch();
+        }
+
+        if is_monarch_p256_signing_path(path)
+            && let Err((status, err_code)) =
+                srv.verify_p256_ra_peer(&head, &body, peer_is_control)
+        {
+            zeroize_with_fence(&mut *body);
+            srv.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+            write_json_response(
+                &mut write_half,
+                status,
+                &json!({"success": false, "error": err_code}),
+                keep_alive,
+            )
+            .await?;
+            continue;
+        }
+
         match (head.method.as_str(), path) {
             ("GET", "/status") => {
                 let mut status_obj = json!({
@@ -1259,6 +1560,10 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     "role": "monarch-oracle",
                     "started_at": srv.started_at_iso,
                     "oracle_only": true,
+                    "ra_peer_mode": srv.ra_mode.read().map(|g| g.as_str()).unwrap_or("auto"),
+                    "ra_peer_ready": srv.ra_identity.read().map(|g| g.is_some()).unwrap_or(false),
+                    "ra_peer_error": srv.ra_last_error.read().ok().and_then(|g| g.clone()),
+                    "ra_attested_sessions": srv.ra_sessions.active_count(),
                 });
                 srv.oracle.populate_status_fields(&mut status_obj);
                 srv.frost.populate_status_fields(&mut status_obj);
@@ -1267,23 +1572,64 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         "p256_keys".to_string(),
                         json!(srv.p256.loaded_key_summaries()),
                     );
+                    obj.insert(
+                        "rsa_dkim_keys".to_string(),
+                        json!(srv.rsa_dkim.loaded_key_summaries()),
+                    );
                 }
                 write_json_response(&mut write_half, 200, &status_obj, keep_alive).await?;
             }
+            ("POST", "/api/v1/ra/handshake") => {
+                let (status, resp_json) = srv.handle_ra_handshake(&body);
+                zeroize_with_fence(&mut *body);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
             ("POST", "/api/v1/blind/eval") => {
                 let (status, resp_json) = srv.oracle.handle_eval(body).await;
+                if status == 503 && resp_json["error"] == "monarch_auto_sealed" {
+                    srv.frost.seal_all();
+                    srv.p256.seal_all();
+                    srv.rsa_dkim.seal_all();
+                }
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/eval-r255") => {
                 let (status, resp_json) = srv.oracle.handle_eval_r255(body).await;
+                if status == 503 && resp_json["error"] == "monarch_auto_sealed" {
+                    srv.frost.seal_all();
+                    srv.p256.seal_all();
+                    srv.rsa_dkim.seal_all();
+                }
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/burner-encode") => {
                 let (status, resp_json) = srv.oracle.handle_burner_encode(body);
+                if status == 503 && resp_json["error"] == "monarch_auto_sealed" {
+                    srv.frost.seal_all();
+                    srv.p256.seal_all();
+                    srv.rsa_dkim.seal_all();
+                }
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/burner-decode") => {
                 let (status, resp_json) = srv.oracle.handle_burner_decode(body);
+                if status == 503 && resp_json["error"] == "monarch_auto_sealed" {
+                    srv.frost.seal_all();
+                    srv.p256.seal_all();
+                    srv.rsa_dkim.seal_all();
+                }
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/blind/heartbeat") => {
+                let (status, resp_json) = srv.oracle.handle_heartbeat(body, peer_is_control);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/blind/r255/pss/propose") => {
+                let (status, resp_json) = srv.oracle.handle_r255_pss_propose(body, peer_is_control);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/blind/r255/pss/apply") => {
+                let (status, resp_json) = srv.oracle.handle_r255_pss_apply(body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
             ("POST", "/api/v1/blind/unseal") => {
@@ -1387,12 +1733,53 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     srv.p256.handle_presign_sign(&mut body, peer_is_control);
                 write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
             }
+            ("POST", "/api/v1/p256/ecdh-share") => {
+                let (status, resp_json) = srv.p256.handle_ecdh_share(&mut body);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/pss/propose") => {
+                let (status, resp_json) = srv.p256.handle_pss_propose(&mut body, peer_is_control);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/pss/apply") => {
+                let (status, resp_json) = srv.p256.handle_pss_apply(&mut body, peer_is_control);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/pss/recover-partial") => {
+                let (status, resp_json) =
+                    srv.p256.handle_pss_recover_partial(&mut body, peer_is_control);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/p256/pss/recover-install") => {
+                let (status, resp_json) =
+                    srv.p256.handle_pss_recover_install(&mut body, peer_is_control);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("GET", "/api/v1/rsa-dkim/keys") => {
+                let (status, resp_json) = srv.rsa_dkim.handle_list_keys();
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/rsa-dkim/unseal") => {
+                let (status, resp_json) = srv.rsa_dkim.handle_unseal(&mut body, peer_is_control);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/rsa-dkim/seal") => {
+                let (status, resp_json) = srv.rsa_dkim.handle_seal(&mut body, peer_is_control);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
+            ("POST", "/api/v1/rsa-dkim/sign-partial") => {
+                let (status, resp_json) = srv.rsa_dkim.handle_sign_partial(&mut body);
+                write_json_response(&mut write_half, status, &resp_json, keep_alive).await?;
+            }
             (
                 _,
                 "/api/v1/blind/eval"
                 | "/api/v1/blind/eval-r255"
                 | "/api/v1/blind/burner-encode"
                 | "/api/v1/blind/burner-decode"
+                | "/api/v1/blind/heartbeat"
+                | "/api/v1/blind/r255/pss/propose"
+                | "/api/v1/blind/r255/pss/apply"
                 | "/api/v1/blind/unseal"
                 | "/api/v1/blind/retire-previous"
                 | "/api/v1/blind/seal"
@@ -1417,7 +1804,17 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 | "/api/v1/p256/presign/r3"
                 | "/api/v1/p256/presign/r4"
                 | "/api/v1/p256/presign/r5"
-                | "/api/v1/p256/presign/sign",
+                | "/api/v1/ra/handshake"
+                | "/api/v1/p256/presign/sign"
+                | "/api/v1/p256/ecdh-share"
+                | "/api/v1/p256/pss/propose"
+                | "/api/v1/p256/pss/apply"
+                | "/api/v1/p256/pss/recover-partial"
+                | "/api/v1/p256/pss/recover-install"
+                | "/api/v1/rsa-dkim/keys"
+                | "/api/v1/rsa-dkim/unseal"
+                | "/api/v1/rsa-dkim/seal"
+                | "/api/v1/rsa-dkim/sign-partial",
             ) => {
                 zeroize_with_fence(&mut *body);
                 write_json_response(
@@ -1437,11 +1834,17 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                      monarch_http_auth_failures_total {}\n\
                      # TYPE monarch_http_rate_limited_total counter\n\
                      monarch_http_rate_limited_total {}\n\
+                     # TYPE monarch_auto_seals_total counter\n\
+                     monarch_auto_seals_total {}\n\
+                     # TYPE monarch_queries_last_hour gauge\n\
+                     monarch_queries_last_hour {}\n\
                      # TYPE monarch_uptime_seconds gauge\n\
                      monarch_uptime_seconds {}\n",
                     srv.requests_total.load(Ordering::Relaxed),
                     srv.auth_failures_total.load(Ordering::Relaxed),
                     srv.oracle.rate_limited_count(),
+                    srv.oracle.auto_seals_count(),
+                    srv.oracle.queries_last_hour(),
                     uptime,
                 );
                 write_raw_response(
@@ -2300,6 +2703,8 @@ mod tests {
             hmac_timestamp: Some(i64::MIN.to_string()),
             hmac_nonce: Some("nonce-12345678".to_string()),
             hmac_signature: Some("0".repeat(64)),
+            ra_session_id: None,
+            ra_signature: None,
         };
         assert_eq!(
             verifier.preflight_headers(&head),

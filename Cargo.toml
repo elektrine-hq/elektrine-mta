@@ -5,7 +5,7 @@ members = [
     "crates/elektrine-dns-mirror",
     "crates/elektrine-edge",
     "crates/elektrine-node-apps",
-    "crates/fission-origin",
+    "crates/elektrine-ra-peer",
     "crates/monarch",
     "crates/mta-filter",
     "crates/mta-inbound",
@@ -23,6 +23,7 @@ publish = false
 
 [workspace.dependencies]
 elektrine-core = { path = "crates/elektrine-core", default-features = false }
+elektrine-ra-peer = { path = "crates/elektrine-ra-peer" }
 monarch = { path = "crates/monarch" }
 mta-filter = { path = "crates/mta-filter" }
 

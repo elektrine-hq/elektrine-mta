@@ -128,6 +128,7 @@ pub(crate) fn seal_json_map_for_edge(
                 "ct_mlkem768": BASE64.encode(&sealed.ct_mlkem768),
                 "nonce": BASE64.encode(&sealed.nonce),
                 "tag": BASE64.encode(&sealed.tag),
+                "ctx_tag": BASE64.encode(&sealed.ctx_tag),
                 "blob": BASE64.encode(&sealed.blob),
             });
             Ok((env, blob_len))

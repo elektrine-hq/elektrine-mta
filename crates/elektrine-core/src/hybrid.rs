@@ -857,6 +857,15 @@ pub(crate) fn unseal_uniform_hybrid_from(
     blob: &[u8],
     aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    unseal_uniform_hybrid_from_with_ctx(secret, blob, aad, None)
+}
+
+pub(crate) fn unseal_uniform_hybrid_from_with_ctx(
+    secret: &HybridSecretKeyBundle,
+    blob: &[u8],
+    aad: &[u8],
+    expected_ctx_tag: Option<&[u8; 32]>,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     let total_len = blob.len();
     if total_len <= HYBRID_ENVELOPE_OVERHEAD + 4 {
         return Err(CoreError::MalformedEnvelope);
@@ -877,8 +886,9 @@ pub(crate) fn unseal_uniform_hybrid_from(
     epk.copy_from_slice(&blob[2..34]);
     let mut ct_mlkem = [0u8; MLKEM768_CT_LEN];
     ct_mlkem.copy_from_slice(&blob[34..34 + MLKEM768_CT_LEN]);
-    let nonce = XNonce::try_from(&blob[34 + MLKEM768_CT_LEN..header_prefix_len])
-        .map_err(|_| CoreError::MalformedEnvelope)?;
+    let mut nonce_raw = [0u8; XCHACHA_NONCE_LEN];
+    nonce_raw.copy_from_slice(&blob[34 + MLKEM768_CT_LEN..header_prefix_len]);
+    let nonce = XNonce::from(nonce_raw);
 
     let mut aead_key = decapsulate_hybrid_pq(secret, &epk, &ct_mlkem)?;
 
@@ -886,6 +896,25 @@ pub(crate) fn unseal_uniform_hybrid_from(
     full_aad.extend_from_slice(&blob[..header_prefix_len]);
     full_aad.extend_from_slice(&(total_len as u32).to_be_bytes());
     full_aad.extend_from_slice(aad);
+
+    if let Some(expected_ctx) = expected_ctx_tag {
+        let raw_tag = &blob[total_len - crate::AEAD_TAG_LEN..];
+        let mut raw_tag_arr = [0u8; crate::AEAD_TAG_LEN];
+        raw_tag_arr.copy_from_slice(raw_tag);
+        if crate::ctx_aead::verify_ctx_cmt4_tag(
+            &aead_key,
+            &nonce_raw,
+            &full_aad,
+            &raw_tag_arr,
+            expected_ctx,
+        )
+        .is_err()
+        {
+            zeroize_with_fence(&mut *aead_key);
+            zeroize_with_fence(&mut full_aad);
+            return Err(CoreError::AeadOpenFailed);
+        }
+    }
 
     let cipher = XChaCha20Poly1305::new((&*aead_key).into());
     let open_res = cipher.decrypt(

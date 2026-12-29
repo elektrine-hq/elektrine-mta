@@ -46,6 +46,30 @@ pub enum SendHttpError {
     Status(u16, String),
 }
 
+pub(crate) fn unseal_sealed_envelope_json_with_keys(
+    seal_keys: &[Arc<OutboundEphemeralSealKey>],
+    env_val: &JsonValue,
+) -> Result<Zeroizing<Vec<u8>>, SendHttpError> {
+    let mut saw_rotated = false;
+    for key in seal_keys {
+        match unseal_sealed_envelope_json_with_key(key, env_val) {
+            Ok(plain) => return Ok(plain),
+            Err(SendHttpError::KeyRotated410) => {
+                saw_rotated = true;
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    if saw_rotated {
+        Err(SendHttpError::KeyRotated410)
+    } else {
+        Err(SendHttpError::Status(
+            500,
+            "no outbound seal keys available".into(),
+        ))
+    }
+}
+
 pub(crate) fn unseal_sealed_envelope_json_with_key(
     seal_key: &OutboundEphemeralSealKey,
     env_val: &JsonValue,
@@ -170,6 +194,17 @@ impl PhoenixOutboundServer {
                 .and_then(|v| v.as_str())
                 .map(extract_angle_or_bare_email)
                 .filter(|s| !s.is_empty());
+            let expected_sender_sha256_binding = parsed_val
+                .get("expected_sender_sha256")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            let expected_sender_salt_binding = parsed_val
+                .get("expected_sender_salt")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let expected_domain_binding = parsed_val
                 .get("expected_domain")
                 .and_then(|v| v.as_str())
@@ -182,9 +217,9 @@ impl PhoenixOutboundServer {
                 });
             let env_owned = env_val.clone();
             drop(parsed_val);
-            let seal_key = Arc::clone(&self.seal_key);
+            let seal_keys = self.seal_key_candidates();
             let inner_plain = tokio::task::spawn_blocking(move || {
-                unseal_sealed_envelope_json_with_key(&seal_key, &env_owned)
+                unseal_sealed_envelope_json_with_keys(&seal_keys, &env_owned)
             })
             .await
             .map_err(|e| {
@@ -218,6 +253,8 @@ impl PhoenixOutboundServer {
                     self.http_send_delivery_deadline,
                     content_sha256,
                     expected_sender_binding.as_deref(),
+                    expected_sender_sha256_binding.as_deref(),
+                    expected_sender_salt_binding.as_deref(),
                     expected_domain_binding.as_deref(),
                 )
                 .await
@@ -233,6 +270,8 @@ impl PhoenixOutboundServer {
             body_budget_permit,
             self.http_send_delivery_deadline,
             content_sha256,
+            None,
+            None,
             None,
             None,
         )
@@ -270,10 +309,13 @@ impl PhoenixOutboundServer {
             content_sha256,
             None,
             None,
+            None,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_send_payload_outcome_inner_bound(
         &self,
         mut body_bytes: Zeroizing<Vec<u8>>,
@@ -281,6 +323,8 @@ impl PhoenixOutboundServer {
         send_delivery_deadline: Duration,
         content_sha256: Option<String>,
         expected_sender: Option<&str>,
+        expected_sender_sha256: Option<&str>,
+        expected_sender_salt: Option<&str>,
         expected_domain: Option<&str>,
     ) -> Result<SendDispatchOutcome, (u16, String)> {
         let mut req: SendApiRequest = serde_json::from_slice(&body_bytes)
@@ -337,13 +381,58 @@ impl PhoenixOutboundServer {
                 .and_then(|f| extract_email_domain(&extract_angle_or_bare_email(f)))
         });
 
-        if let Some(exp_sender) = expected_sender
-            && !envelope_from.eq_ignore_ascii_case(exp_sender)
-        {
-            return Err((
-                400,
-                "inner envelope sender does not match authenticated outer expected_sender".into(),
-            ));
+        if let Some(exp_sender) = expected_sender {
+            if !envelope_from.eq_ignore_ascii_case(exp_sender) {
+                return Err((
+                    403,
+                    "inner envelope sender does not match authenticated outer expected_sender"
+                        .into(),
+                ));
+            }
+            if let Some(hdr_from) = req.from.as_deref().map(extract_angle_or_bare_email)
+                && !hdr_from.is_empty()
+                && !hdr_from.eq_ignore_ascii_case(exp_sender)
+            {
+                return Err((
+                    403,
+                    "inner From header does not match authenticated outer expected_sender".into(),
+                ));
+            }
+        }
+        if let Some(exp_hash_hex) = expected_sender_sha256 {
+            use sha2::{Digest, Sha256};
+            use subtle::ConstantTimeEq;
+
+            let salt = expected_sender_salt.unwrap_or("");
+            let compute_sender_hash = |addr: &str| -> String {
+                let canonical = addr.trim().to_ascii_lowercase();
+                let mut h = Sha256::new();
+                h.update(b"elektrine-outbound-sender-v1|");
+                h.update(salt.as_bytes());
+                h.update(b"|");
+                h.update(canonical.as_bytes());
+                data_encoding::HEXLOWER.encode(&h.finalize())
+            };
+            let actual_env_hash = compute_sender_hash(&envelope_from);
+            if !bool::from(actual_env_hash.as_bytes().ct_eq(exp_hash_hex.as_bytes())) {
+                return Err((
+                    403,
+                    "inner envelope sender hash does not match authenticated expected_sender_sha256"
+                        .into(),
+                ));
+            }
+            if let Some(hdr_from) = req.from.as_deref().map(extract_angle_or_bare_email)
+                && !hdr_from.is_empty()
+            {
+                let actual_hdr_hash = compute_sender_hash(&hdr_from);
+                if !bool::from(actual_hdr_hash.as_bytes().ct_eq(exp_hash_hex.as_bytes())) {
+                    return Err((
+                        403,
+                        "inner From header hash does not match authenticated expected_sender_sha256"
+                            .into(),
+                    ));
+                }
+            }
         }
         if let Some(exp_dom) = expected_domain {
             let actual_dom = explicit_sign_domain

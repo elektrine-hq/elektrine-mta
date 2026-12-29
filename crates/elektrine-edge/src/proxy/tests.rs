@@ -1149,7 +1149,7 @@ fn format_utc_hour(unix_secs: u64) -> String {
 }
 
 #[tokio::test]
-async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_attested_rln() {
+async fn atomine_gate_blocks_auth_header_bypass_and_allows_attested_rln() {
     use data_encoding::BASE64URL_NOPAD;
     use ed25519_dalek::{Signer, SigningKey};
     use elektrine_core::attested_rln::{
@@ -1157,40 +1157,8 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
         canonical_root_bundle_payload, commit_identity, derive_scope, fe4_to_hex,
         hash_message, merkle_root_and_path, prove_rln,
     };
-    use rsa::pkcs8::EncodePublicKey;
-    use rsa::pss::SigningKey as RsaPssSigningKey;
-    use rsa::signature::{RandomizedSigner, SignatureEncoding};
-    use rsa::{PrivateKey, PublicKey};
-    use sha2::Sha384;
 
     use crate::attested_rln::{AttestedRlnEnvelope, RlnTrustedKeyEntry};
-    use crate::privacy_pass::{
-        TOKEN_INPUT_LEN, TOKEN_TYPE_BLIND_RSA, expected_challenge_digest,
-    };
-
-    struct DetRng(u64);
-    impl rsa::rand_core::TryRng for DetRng {
-        type Error = core::convert::Infallible;
-        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-            Ok(self.try_next_u64()? as u32)
-        }
-        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            Ok(x)
-        }
-        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-            for chunk in dst.chunks_mut(8) {
-                let bytes = self.try_next_u64()?.to_le_bytes();
-                chunk.copy_from_slice(&bytes[..chunk.len()]);
-            }
-            Ok(())
-        }
-    }
-    impl rsa::rand_core::TryCryptoRng for DetRng {}
 
     let origin_hits = Arc::new(AtomicUsize::new(0));
     let hits_bg = origin_hits.clone();
@@ -1203,26 +1171,6 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
             let _ = write_http_response(&mut sock, 200, "text/plain", b"ORIGIN_SECRET").await;
         }
     });
-
-    // Build Privacy Pass RSA keypair & valid token for `gated.example`.
-    let mut rng = DetRng(0xCAFE_BABE_1234_5678);
-    let priv_key = PrivateKey::new(&mut rng, 2048).unwrap();
-    let pub_key = PublicKey::from(&priv_key);
-    let spki_der = pub_key.to_public_key_der().unwrap().into_vec();
-    let spki_b64 = BASE64URL_NOPAD.encode(&spki_der);
-    let kid: [u8; 32] = Sha256::digest(&spki_der).into();
-    let nonce = [0x19u8; 32];
-    let challenge_digest = expected_challenge_digest("gated.example");
-    let mut token_input = Vec::with_capacity(TOKEN_INPUT_LEN);
-    token_input.extend_from_slice(&TOKEN_TYPE_BLIND_RSA.to_be_bytes());
-    token_input.extend_from_slice(&nonce);
-    token_input.extend_from_slice(&challenge_digest);
-    token_input.extend_from_slice(&kid);
-    let rsa_signer = RsaPssSigningKey::<Sha384>::new(priv_key);
-    let sig = rsa_signer.sign_with_rng(&mut rng, &token_input);
-    let mut pp_token = token_input;
-    pp_token.extend_from_slice(&sig.to_bytes());
-    let pp_auth_hdr = format!("PrivateToken token=\"{}\"", BASE64URL_NOPAD.encode(&pp_token));
 
     // Build Attested RLN trusted issuer key + valid proof + same-slot double-spend proof.
     let rln_sk = SigningKey::from_bytes(&[0x61u8; 32]);
@@ -1300,7 +1248,6 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
     gated.atomine_gate = true;
     let mut table = OriginTable::default();
     table.insert_for_test(gated);
-    table.set_privacy_pass_keys_for_test(vec![spki_b64]);
     table.set_attested_rln_keys_for_test(
         vec![RlnTrustedKeyEntry {
             key_id: "monarch-test".to_string(),
@@ -1358,24 +1305,7 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
     assert!(bad_rln_resp.contains("rln_rejected"));
     assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
 
-    // 3. Valid Privacy Pass token passes straight through to origin (and replay is rejected).
-    let mut c_pp = TcpStream::connect(edge_addr).await.unwrap();
-    let pp_req = format!(
-        "GET /app HTTP/1.1\r\nHost: gated.example\r\nAuthorization: {pp_auth_hdr}\r\nConnection: close\r\n\r\n"
-    );
-    c_pp.write_all(pp_req.as_bytes()).await.unwrap();
-    let pp_resp = String::from_utf8_lossy(&read_raw_http_response(&mut c_pp).await).into_owned();
-    assert!(pp_resp.ends_with("ORIGIN_SECRET"), "valid Privacy Pass failed: {pp_resp}");
-    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
-
-    let mut c_pp_replay = TcpStream::connect(edge_addr).await.unwrap();
-    c_pp_replay.write_all(pp_req.as_bytes()).await.unwrap();
-    let pp_replay_resp =
-        String::from_utf8_lossy(&read_raw_http_response(&mut c_pp_replay).await).into_owned();
-    assert!(!pp_replay_resp.contains("ORIGIN_SECRET"));
-    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
-
-    // 4. Valid Attested RLN proof rejects mismatched request path/method, passes on exact
+    // 3. Valid Attested RLN proof rejects mismatched request path/method, passes on exact
     //    "{METHOD} {path}", and same-slot double-spend on a second path triggers Shamir slash (403).
     let mut c_rln_wrong = TcpStream::connect(edge_addr).await.unwrap();
     let rln_req_wrong = format!(
@@ -1386,7 +1316,7 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
         String::from_utf8_lossy(&read_raw_http_response(&mut c_rln_wrong).await).into_owned();
     assert!(rln_resp_wrong.starts_with("HTTP/1.1 403 "), "resp={rln_resp_wrong}");
     assert!(rln_resp_wrong.contains("request_binding_mismatch"), "resp={rln_resp_wrong}");
-    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
 
     let mut c_rln1 = TcpStream::connect(edge_addr).await.unwrap();
     let rln_req1 = format!(
@@ -1396,7 +1326,7 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
     let rln_resp1 =
         String::from_utf8_lossy(&read_raw_http_response(&mut c_rln1).await).into_owned();
     assert!(rln_resp1.ends_with("ORIGIN_SECRET"), "valid AttestedRLN failed: {rln_resp1}");
-    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
 
     let mut c_rln2 = TcpStream::connect(edge_addr).await.unwrap();
     let rln_req2 = format!(
@@ -1407,7 +1337,7 @@ async fn atomine_gate_blocks_auth_header_bypass_and_allows_privacy_pass_and_atte
         String::from_utf8_lossy(&read_raw_http_response(&mut c_rln2).await).into_owned();
     assert!(rln_resp2.starts_with("HTTP/1.1 403 "), "expected slash 403, got {rln_resp2}");
     assert!(rln_resp2.contains("rln_slashed"), "expected rln_slashed, got {rln_resp2}");
-    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -3678,4 +3608,157 @@ async fn copy_with_idle_timeout_flushes_buffered_tls_writer_before_next_read() {
     drop(upstream_write);
     let copied = copy_task.await.unwrap().unwrap();
     assert_eq!(copied, b"phx_join_reply_tail".len() as u64);
+}
+
+#[tokio::test]
+async fn billing_paused_returns_503_without_origin_dial_and_meters_forwarded_bytes_only() {
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let origin_hits_bg = Arc::clone(&origin_hits);
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = origin_listener.accept().await else {
+                break;
+            };
+            origin_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 2048];
+            let _ = s.read(&mut req_buf).await;
+            let body = b"METERED_ORIGIN_BODY_PAYLOAD";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.write_all(body).await;
+            let _ = s.shutdown().await;
+        }
+    });
+
+    let bundle = crate::config_sync::ConfigBundle {
+        origins: vec![
+            OriginEntry {
+                host: "paused.example".to_string(),
+                origin_type: "public".to_string(),
+                origin_scheme: Some("http".to_string()),
+                origin_host: Some("127.0.0.1".to_string()),
+                origin_port: Some(origin_port),
+                atomine_gate: false,
+                billing_paused: true,
+                ..OriginEntry::default()
+            },
+            OriginEntry {
+                host: "gated.example".to_string(),
+                origin_type: "public".to_string(),
+                origin_scheme: Some("http".to_string()),
+                origin_host: Some("127.0.0.1".to_string()),
+                origin_port: Some(origin_port),
+                atomine_gate: true,
+                billing_paused: false,
+                ..OriginEntry::default()
+            },
+            OriginEntry {
+                host: "active.example".to_string(),
+                origin_type: "public".to_string(),
+                origin_scheme: Some("http".to_string()),
+                origin_host: Some("127.0.0.1".to_string()),
+                origin_port: Some(origin_port),
+                atomine_gate: false,
+                billing_paused: false,
+                ..OriginEntry::default()
+            },
+            OriginEntry {
+                host: "elektrine.com".to_string(),
+                origin_type: "platform".to_string(),
+                origin_scheme: Some("http".to_string()),
+                origin_host: Some("127.0.0.1".to_string()),
+                origin_port: Some(origin_port),
+                atomine_gate: false,
+                billing_paused: true, // must be clamped to false for platform hosts
+                ..OriginEntry::default()
+            },
+        ],
+        ..crate::config_sync::ConfigBundle::default()
+    };
+
+    let metrics = Arc::new(EdgeMetrics::default());
+    let table = OriginTable::from_bundle(&bundle);
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-billing-test", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::clone(&metrics),
+        Some(format!("http://127.0.0.1:{origin_port}")),
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(true, Arc::new(AtomineEdgeGate::generate(4)));
+
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, state).await;
+    });
+
+    // 1. Paused customer domain gets clean 503 Bandwidth Limit Reached, 0 origin dials, 0 forwarded_bytes.
+    let mut c1 = TcpStream::connect(edge_addr).await.unwrap();
+    c1.write_all(b"GET / HTTP/1.1\r\nHost: paused.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r1 = parse_http_response(&read_raw_http_response(&mut c1).await).unwrap();
+    assert_eq!(r1.status, 503);
+    assert!(
+        String::from_utf8_lossy(&r1.body).contains("Bandwidth Limit Reached"),
+        "expected Bandwidth Limit Reached page, got {:?}",
+        String::from_utf8_lossy(&r1.body)
+    );
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    // 2. PoW-challenged request on gated.example never dials origin and bills 0 forwarded_bytes.
+    let mut c2 = TcpStream::connect(edge_addr).await.unwrap();
+    c2.write_all(
+        b"GET / HTTP/1.1\r\nHost: gated.example\r\nAccept: text/html\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let r2 = parse_http_response(&read_raw_http_response(&mut c2).await).unwrap();
+    assert_eq!(r2.status, 200);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0);
+
+    // 3. Forwarded active customer request hits origin and bills forwarded_bytes.
+    let mut c3 = TcpStream::connect(edge_addr).await.unwrap();
+    c3.write_all(b"GET /hello HTTP/1.1\r\nHost: active.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r3 = parse_http_response(&read_raw_http_response(&mut c3).await).unwrap();
+    assert_eq!(r3.status, 200);
+    assert_eq!(r3.body, b"METERED_ORIGIN_BODY_PAYLOAD");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
+
+    // 4. Platform host ignores billing_paused=true via enforce_platform_invariants().
+    let mut c4 = TcpStream::connect(edge_addr).await.unwrap();
+    c4.write_all(b"GET /health HTTP/1.1\r\nHost: elektrine.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r4 = parse_http_response(&read_raw_http_response(&mut c4).await).unwrap();
+    assert_eq!(r4.status, 200);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+
+    let snap = metrics.snapshot();
+    assert_eq!(
+        snap["per_host"]["paused.example"]["forwarded_bytes"]
+            .as_u64()
+            .unwrap_or(0),
+        0
+    );
+    assert_eq!(
+        snap["per_host"]["gated.example"]["forwarded_bytes"]
+            .as_u64()
+            .unwrap_or(0),
+        0
+    );
+    assert!(
+        snap["per_host"]["active.example"]["forwarded_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            >= b"METERED_ORIGIN_BODY_PAYLOAD".len() as u64
+    );
 }

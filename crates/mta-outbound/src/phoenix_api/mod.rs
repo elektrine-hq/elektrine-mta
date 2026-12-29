@@ -79,7 +79,7 @@ mod send;
 mod smtp_delivery;
 mod webhook;
 
-pub use dkim::{DkimDomainError, LoadedDomainDkim};
+pub use dkim::{DkimDomainError, LoadedDomainDkim, ThresholdRsaDkimConfig, ThresholdRsaSigningKey};
 pub(crate) use http_server::*;
 pub(crate) use mime_builder::*;
 pub use monarch::{
@@ -131,6 +131,15 @@ pub struct PhoenixOutboundConfig {
     pub smtp_port_override: Option<u16>,
 }
 
+pub const DEFAULT_OUTBOUND_SEAL_KEY_ROTATE_SECS: u64 = 3600;
+
+struct OutboundSealKeyRing {
+    current: Arc<OutboundEphemeralSealKey>,
+    previous: Option<Arc<OutboundEphemeralSealKey>>,
+    identity_seed: Option<Zeroizing<[u8; 32]>>,
+    rotated_at: Instant,
+}
+
 pub struct PhoenixOutboundServer {
     pub mx_hostname: String,
     pub primary_domain: String,
@@ -151,6 +160,7 @@ pub struct PhoenixOutboundServer {
     default_dkim_selector: String,
     dkim_keys: RwLock<HashMap<String, Arc<LoadedDomainDkim>>>,
     frost_dkim: RwLock<Option<Arc<dkim::FrostEd25519DkimConfig>>>,
+    threshold_rsa_dkim: RwLock<Option<Arc<dkim::ThresholdRsaDkimConfig>>>,
     dkim_write_mutex: Mutex<()>,
     builtin_filter_enabled: bool,
     builtin_filter_reject_score: f64,
@@ -170,7 +180,7 @@ pub struct PhoenixOutboundServer {
     mta_sts_cache: Mutex<MtaStsPolicyCache>,
     http_semaphore: Arc<Semaphore>,
     http_body_budget_semaphore: Arc<Semaphore>,
-    seal_key: Arc<OutboundEphemeralSealKey>,
+    seal_key_ring: std::sync::RwLock<OutboundSealKeyRing>,
     pub attestation_identity: Arc<crate::attestation::OutboundAttestationIdentity>,
     pub monarch: MonarchOracleState,
     pub oracle_only: bool,
@@ -183,18 +193,16 @@ pub struct PhoenixOutboundServer {
     phoenix_webhook: std::sync::RwLock<Option<PhoenixWebhookConfig>>,
 }
 
-pub(crate) fn resolve_seal_key_from_seed_env(
+pub(crate) fn parse_identity_seed_env(
     raw_seed_hex: Option<&str>,
-) -> Result<OutboundEphemeralSealKey, DispatcherError> {
+) -> Result<Option<Zeroizing<[u8; 32]>>, DispatcherError> {
     let Some(raw) = raw_seed_hex else {
-        return OutboundEphemeralSealKey::generate().map_err(DispatcherError::Crypto);
+        return Ok(None);
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return OutboundEphemeralSealKey::generate().map_err(DispatcherError::Crypto);
+        return Ok(None);
     }
-    // LOW-7: Fail closed when MTA_IDENTITY_ED25519_SEED_HEX is explicitly set
-    // but malformed, rather than silently generating a random identity key.
     let mut seed_vec = Zeroizing::new(
         data_encoding::HEXLOWER_PERMISSIVE
             .decode(trimmed.as_bytes())
@@ -211,8 +219,18 @@ pub(crate) fn resolve_seal_key_from_seed_env(
         ))
     })?;
     zeroize_with_fence(&mut *seed_vec);
-    OutboundEphemeralSealKey::generate_with_identity_seed(Zeroizing::new(seed_arr))
-        .map_err(DispatcherError::Crypto)
+    Ok(Some(Zeroizing::new(seed_arr)))
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_seal_key_from_seed_env(
+    raw_seed_hex: Option<&str>,
+) -> Result<OutboundEphemeralSealKey, DispatcherError> {
+    match parse_identity_seed_env(raw_seed_hex)? {
+        Some(seed) => OutboundEphemeralSealKey::generate_with_identity_seed(seed)
+            .map_err(DispatcherError::Crypto),
+        None => OutboundEphemeralSealKey::generate().map_err(DispatcherError::Crypto),
+    }
 }
 
 impl PhoenixOutboundServer {
@@ -325,7 +343,12 @@ impl PhoenixOutboundServer {
         }
 
         let seed_env = std::env::var("MTA_IDENTITY_ED25519_SEED_HEX").ok();
-        let seal_key = resolve_seal_key_from_seed_env(seed_env.as_deref())?;
+        let identity_seed = parse_identity_seed_env(seed_env.as_deref())?;
+        let seal_key = match identity_seed.as_ref() {
+            Some(seed) => OutboundEphemeralSealKey::generate_with_identity_seed(seed.clone())
+                .map_err(DispatcherError::Crypto)?,
+            None => OutboundEphemeralSealKey::generate().map_err(DispatcherError::Crypto)?,
+        };
         let seal_key_sha256 = crate::attestation::seal_key_bundle_sha256_hex(
             seal_key.key_id(),
             &BASE64.encode(seal_key.public_key_bytes()),
@@ -389,6 +412,8 @@ impl PhoenixOutboundServer {
 
         let primary_domain = cfg.primary_domain.to_ascii_lowercase();
         let frost_dkim_cfg = dkim::FrostEd25519DkimConfig::from_env(&primary_domain).map(Arc::new);
+        let threshold_rsa_dkim_cfg =
+            dkim::ThresholdRsaDkimConfig::from_env(&primary_domain).map(Arc::new);
 
         let srv = Arc::new(Self {
             mx_hostname: cfg.mx_hostname,
@@ -410,6 +435,7 @@ impl PhoenixOutboundServer {
             default_dkim_selector: cfg.default_dkim_selector,
             dkim_keys: RwLock::new(initial_keys),
             frost_dkim: RwLock::new(frost_dkim_cfg),
+            threshold_rsa_dkim: RwLock::new(threshold_rsa_dkim_cfg),
             dkim_write_mutex: Mutex::new(()),
             builtin_filter_enabled,
             builtin_filter_reject_score,
@@ -428,7 +454,12 @@ impl PhoenixOutboundServer {
             mta_sts_cache: Mutex::new(MtaStsPolicyCache::new()),
             http_semaphore: Arc::new(Semaphore::new(MAX_HTTP_API_CONCURRENT_CONNECTIONS)),
             http_body_budget_semaphore: Arc::new(Semaphore::new(MAX_INFLIGHT_HTTP_BODY_BYTES)),
-            seal_key: Arc::new(seal_key),
+            seal_key_ring: std::sync::RwLock::new(OutboundSealKeyRing {
+                current: Arc::new(seal_key),
+                previous: None,
+                identity_seed,
+                rotated_at: Instant::now(),
+            }),
             attestation_identity: Arc::new(attestation_identity),
             monarch: MonarchOracleState::new(&monarch),
             oracle_only: monarch.oracle_only,
@@ -488,25 +519,99 @@ impl PhoenixOutboundServer {
         self.monarch.previous_r255_canary_hex()
     }
 
-    pub fn seal_key_id(&self) -> &str {
-        self.seal_key.key_id()
+    pub fn current_seal_key(&self) -> Arc<OutboundEphemeralSealKey> {
+        let guard = self.seal_key_ring.read().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&guard.current)
     }
 
-    pub fn seal_public_key_bytes(&self) -> &[u8; 32] {
-        self.seal_key.public_key_bytes()
+    pub fn seal_key_candidates(&self) -> Vec<Arc<OutboundEphemeralSealKey>> {
+        let guard = self.seal_key_ring.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(2);
+        out.push(Arc::clone(&guard.current));
+        if let Some(ref prev) = guard.previous {
+            out.push(Arc::clone(prev));
+        }
+        out
+    }
+
+    /// Rotates the outbound X25519 + X-Wing ephemeral seal key in locked RAM,
+    /// demoting the active key to `previous` for one grace window and dropping
+    /// (zeroizing) any older key to bound RAM exposure on `tee.fail`.
+    pub fn rotate_seal_key_now(&self) -> Result<String, DispatcherError> {
+        let seed_opt = {
+            let guard = self.seal_key_ring.read().unwrap_or_else(|e| e.into_inner());
+            guard.identity_seed.clone()
+        };
+        let fresh = match seed_opt {
+            Some(seed) => OutboundEphemeralSealKey::generate_with_identity_seed(seed)
+                .map_err(DispatcherError::Crypto)?,
+            None => OutboundEphemeralSealKey::generate().map_err(DispatcherError::Crypto)?,
+        };
+        let new_key_id = fresh.key_id().to_string();
+        let new_digest = crate::attestation::seal_key_bundle_sha256_hex(
+            fresh.key_id(),
+            &BASE64.encode(fresh.public_key_bytes()),
+            &BASE64.encode(fresh.xwing_public_key_bytes()),
+            &BASE64.encode(fresh.ed25519_public_key_bytes()),
+        );
+        let new_arc = Arc::new(fresh);
+        let retired = {
+            let mut guard = self
+                .seal_key_ring
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev_cur = Arc::clone(&guard.current);
+            let old_prev = guard.previous.replace(prev_cur);
+            guard.current = new_arc;
+            guard.rotated_at = Instant::now();
+            old_prev
+        };
+        drop(retired);
+        self.attestation_identity.update_seal_key_sha256(new_digest);
+        Ok(new_key_id)
+    }
+
+    pub fn spawn_seal_key_rotator(self: &Arc<Self>) {
+        let interval_secs = std::env::var("OUTBOUND_SEAL_KEY_ROTATE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_OUTBOUND_SEAL_KEY_ROTATE_SECS);
+        if interval_secs == 0 {
+            return;
+        }
+        let srv = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs.max(60)));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if let Err(err) = srv.rotate_seal_key_now() {
+                    eprintln!("WARN: mta-outbound hourly seal key rotation failed: {err}");
+                }
+            }
+        });
+    }
+
+    pub fn seal_key_id(&self) -> String {
+        self.current_seal_key().key_id().to_string()
+    }
+
+    pub fn seal_public_key_bytes(&self) -> [u8; 32] {
+        *self.current_seal_key().public_key_bytes()
     }
 
     pub fn seal_key_descriptor_json(&self) -> JsonValue {
+        let key = self.current_seal_key();
         json!({
-            "key_id": self.seal_key.key_id(),
+            "key_id": key.key_id(),
             "algorithm": "X25519-XChaCha20-Poly1305",
-            "public_key": BASE64.encode(self.seal_key.public_key_bytes()),
-            "ed25519_pub": BASE64.encode(self.seal_key.ed25519_public_key_bytes()),
-            "signature": BASE64.encode(self.seal_key.signature_bytes()),
+            "public_key": BASE64.encode(key.public_key_bytes()),
+            "ed25519_pub": BASE64.encode(key.ed25519_public_key_bytes()),
+            "signature": BASE64.encode(key.signature_bytes()),
             "xwing_algorithm": OUTBOUND_XWING_SEAL_KEY_ALG,
-            "xwing_public_key": BASE64.encode(self.seal_key.xwing_public_key_bytes()),
-            "xwing_signature": BASE64.encode(self.seal_key.xwing_signature_bytes()),
-            "bundle_signature": BASE64.encode(self.seal_key.bundle_signature_bytes()),
+            "xwing_public_key": BASE64.encode(key.xwing_public_key_bytes()),
+            "xwing_signature": BASE64.encode(key.xwing_signature_bytes()),
+            "bundle_signature": BASE64.encode(key.bundle_signature_bytes()),
         })
     }
 

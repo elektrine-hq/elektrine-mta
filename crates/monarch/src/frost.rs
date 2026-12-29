@@ -536,6 +536,7 @@ pub struct MonarchFrostState {
     dkg_peer_identities: RwLock<BTreeMap<u16, [u8; 32]>>,
     kt_state: Mutex<Option<KtMonotonicState>>,
     smt_state: Mutex<Option<KtMonotonicState>>,
+    kt_witness_state: Mutex<BTreeMap<String, KtMonotonicState>>,
     kt_state_seq: Mutex<u64>,
     kt_state_file: Option<PathBuf>,
     kt_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
@@ -634,7 +635,8 @@ fn is_control_only_frost_key(key_id: &str) -> bool {
 /// `edge_cp`, `dkim`, `dnssec`, and any unknown keys default CLOSED and require
 /// explicit allowlisting via `MONARCH_FROST_ORACLE_ALLOWED_KEYS` (or admin control).
 fn is_default_allowed_oracle_key(key_id: &str) -> bool {
-    matches!(key_id, "kt_log" | "rln_root" | "tls_cert") || key_id.starts_with("tls_cert_")
+    matches!(key_id, "kt_log" | "kt_witness" | "rln_root" | "tls_cert")
+        || key_id.starts_with("tls_cert_")
 }
 
 impl MonarchFrostState {
@@ -754,6 +756,7 @@ impl MonarchFrostState {
             dkg_peer_identities: RwLock::new(parse_dkg_peer_identities_env()),
             kt_state: Mutex::new(kt_loaded),
             smt_state: Mutex::new(smt_loaded),
+            kt_witness_state: Mutex::new(BTreeMap::new()),
             kt_state_seq: Mutex::new(seq_loaded),
             kt_state_file,
             kt_state_hmac_key,
@@ -1151,6 +1154,15 @@ impl MonarchFrostState {
             Ok(resp) => (200, resp),
             Err(msg) => (400, json!({ "error": msg })),
         }
+    }
+
+    /// Immediately wipes all loaded FROST key shares and ephemeral nonces from RAM
+    /// (used by dead-man's switch and emergency auto-seal). Preserves anti-rollback state.
+    pub fn seal_all(&self) {
+        let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
+        let mut nonces = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
+        keys.clear();
+        nonces.clear();
     }
 
     pub fn handle_seal(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
@@ -2224,6 +2236,70 @@ impl MonarchFrostState {
             }
         }
 
+        // Enforce kt_witness C2SP cosignature/v1 format and per-origin monotonic
+        // anti-rollback / anti-equivocation before emitting a signature share.
+        if key_id == "kt_witness" {
+            let Some((origin, _timestamp_sec, tree_size, root_hash)) =
+                extract_c2sp_cosignature_v1_state(&message)
+            else {
+                return (
+                    400,
+                    json!({
+                        "error": "kt_witness signing policy requires valid C2SP cosignature/v1 checkpoint payload",
+                    }),
+                );
+            };
+            let mut guard = self
+                .kt_witness_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.get(&origin) {
+                if tree_size < prev.last_tree_size {
+                    return (
+                        409,
+                        json!({
+                            "error": "kt_witness anti-rollback policy rejected tree_size below high-water mark",
+                            "origin": origin,
+                            "observed_tree_size": tree_size,
+                            "high_water_tree_size": prev.last_tree_size,
+                        }),
+                    );
+                }
+                if tree_size == prev.last_tree_size && root_hash != prev.last_root_hash {
+                    return (
+                        409,
+                        json!({
+                            "error": "kt_witness anti-equivocation policy rejected conflicting root_hash for tree_size",
+                            "origin": origin,
+                            "tree_size": tree_size,
+                        }),
+                    );
+                }
+            }
+            let sig_share = match frost_sign_share(&key_share, entry.nonces, &commitments, &message)
+            {
+                Ok(s) => s,
+                Err(e) => return (400, json!({ "error": e.to_string() })),
+            };
+            guard.insert(
+                origin,
+                KtMonotonicState {
+                    last_tree_size: tree_size,
+                    last_root_hash: root_hash,
+                },
+            );
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "key_id": key_id,
+                    "node_id": sig_share.node_id,
+                    "sig_share_hex": HEXLOWER.encode(&sig_share.share),
+                    "group_pubkey_hex": HEXLOWER.encode(&key_share.group_public_key_bytes()),
+                }),
+            );
+        }
+
         // Enforce kt_log anti-rollback and anti-equivocation policy atomically across
         // concurrent signing requests (covers KT heads, C2SP checkpoints, DSSE PAE,
         // and SMT directory roots). Persistence MUST be configured and HMAC-authenticated
@@ -3009,6 +3085,30 @@ pub fn is_allowed_non_tree_kt_message(message: &[u8], peer_is_control: bool) -> 
     }
 
     false
+}
+
+/// Parses `(origin, timestamp_sec, tree_size, root_hash)` from a standard C2SP
+/// `cosignature/v1` signed text payload:
+/// `"cosignature/v1\ntime <uint>\n<origin>\n<tree_size>\n<base64(32B root)>\n"`
+pub fn extract_c2sp_cosignature_v1_state(message: &[u8]) -> Option<(String, u64, u64, [u8; 32])> {
+    let text = std::str::from_utf8(message).ok()?;
+    let rest = text.strip_prefix("cosignature/v1\ntime ")?;
+    let nl = rest.find('\n')?;
+    let ts_str = &rest[..nl];
+    if ts_str.is_empty()
+        || !ts_str.bytes().all(|b| b.is_ascii_digit())
+        || (ts_str.len() > 1 && ts_str.starts_with('0'))
+    {
+        return None;
+    }
+    let timestamp_sec: u64 = ts_str.parse().ok()?;
+    if timestamp_sec == 0 {
+        return None;
+    }
+    let body = &rest[nl + 1..];
+    let (tree_size, root_hash) = parse_c2sp_checkpoint_body(body.as_bytes())?;
+    let origin = body.split('\n').next()?.to_string();
+    Some((origin, timestamp_sec, tree_size, root_hash))
 }
 
 fn parse_c2sp_checkpoint_body(bytes: &[u8]) -> Option<(u64, [u8; 32])> {
@@ -4587,5 +4687,74 @@ mod tests {
 
         let _ = fs::remove_file(&p1);
         let _ = fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn kt_witness_defaults_allowed_on_oracle_plane_with_c2sp_policy_and_anti_rollback() {
+        let cer = generate_frost_ceremony("kt_witness", 2, 3).unwrap();
+        let n1 = MonarchFrostState::default();
+        let n2 = MonarchFrostState::default();
+        n1.unseal_token(&cer.node_tokens[0].1, false).unwrap();
+        n2.unseal_token(&cer.node_tokens[1].1, false).unwrap();
+
+        let sign_witness = |msg: &[u8]| -> u16 {
+            let mut b1 = serde_json::to_vec(&json!({"key_id": "kt_witness"})).unwrap();
+            let (s1, c1) = n1.handle_commit(&mut b1, false);
+            assert_eq!(s1, 200, "kt_witness commit must succeed on default oracle plane");
+            let mut b2 = serde_json::to_vec(&json!({"key_id": "kt_witness"})).unwrap();
+            let (s2, c2) = n2.handle_commit(&mut b2, false);
+            assert_eq!(s2, 200);
+            let mut req = serde_json::to_vec(&json!({
+                "key_id": "kt_witness",
+                "nonce_id": c1["nonce_id"],
+                "message_b64": BASE64.encode(msg),
+                "commitments": [
+                    {"node_id": c1["node_id"], "hiding_hex": c1["hiding_hex"], "binding_hex": c1["binding_hex"]},
+                    {"node_id": c2["node_id"], "hiding_hex": c2["hiding_hex"], "binding_hex": c2["binding_hex"]}
+                ],
+            }))
+            .unwrap();
+            n1.handle_sign(&mut req, false).0
+        };
+
+        // Arbitrary or bare checkpoint payloads without cosignature/v1 header are rejected (400).
+        assert_eq!(sign_witness(b"arbitrary-payload"), 400);
+        let bare_cp = format!("elektrine.com/kt/v1\n10\n{}\n", BASE64.encode(&[0x11u8; 32]));
+        assert_eq!(sign_witness(bare_cp.as_bytes()), 400);
+
+        // Valid C2SP cosignature/v1 payload succeeds (200).
+        let cosig_10 = format!(
+            "cosignature/v1\ntime 1798539000\nelektrine.com/kt/v1\n10\n{}\n",
+            BASE64.encode(&[0x11u8; 32])
+        );
+        assert_eq!(sign_witness(cosig_10.as_bytes()), 200);
+
+        // Re-signing identical (origin, tree_size=10, root) at a newer timestamp succeeds (200).
+        let cosig_10_same = format!(
+            "cosignature/v1\ntime 1798539060\nelektrine.com/kt/v1\n10\n{}\n",
+            BASE64.encode(&[0x11u8; 32])
+        );
+        assert_eq!(sign_witness(cosig_10_same.as_bytes()), 200);
+
+        // Equivocation (same tree_size=10, different root) is rejected (409).
+        let cosig_10_evil = format!(
+            "cosignature/v1\ntime 1798539090\nelektrine.com/kt/v1\n10\n{}\n",
+            BASE64.encode(&[0x22u8; 32])
+        );
+        assert_eq!(sign_witness(cosig_10_evil.as_bytes()), 409);
+
+        // Rollback (tree_size=9 < 10) is rejected (409).
+        let cosig_9 = format!(
+            "cosignature/v1\ntime 1798539120\nelektrine.com/kt/v1\n9\n{}\n",
+            BASE64.encode(&[0x33u8; 32])
+        );
+        assert_eq!(sign_witness(cosig_9.as_bytes()), 409);
+
+        // Advancing tree_size=11 succeeds (200).
+        let cosig_11 = format!(
+            "cosignature/v1\ntime 1798539180\nelektrine.com/kt/v1\n11\n{}\n",
+            BASE64.encode(&[0x44u8; 32])
+        );
+        assert_eq!(sign_witness(cosig_11.as_bytes()), 200);
     }
 }

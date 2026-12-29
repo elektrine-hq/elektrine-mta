@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
+use crate::edge_intel::{
+    ip_in_cidr, ip_matches_exact, normalize_asn, normalize_continent, normalize_country,
+    PeerClassification,
+};
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RuleMatch {
     #[serde(default)]
@@ -49,6 +54,20 @@ pub struct HeaderRewrites {
     pub response: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenyReason {
+    Waf,
+    Geo,
+    Acl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomineGateMode {
+    Pow,
+    Captcha,
+    Both,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleOutcome {
     Allow {
@@ -57,6 +76,7 @@ pub enum RuleOutcome {
         force_atomine_gate: bool,
         bypass_atomine_gate: bool,
         atomine_difficulty: Option<u8>,
+        atomine_mode: Option<AtomineGateMode>,
     },
     Redirect {
         status: u16,
@@ -65,6 +85,7 @@ pub enum RuleOutcome {
     Deny {
         status: u16,
         message: &'static str,
+        reason: DenyReason,
     },
     RateLimited {
         retry_after_secs: u64,
@@ -206,6 +227,7 @@ impl EdgeRateLimiter {
 pub struct WafRequestContext<'a> {
     pub headers: &'a [(String, String)],
     pub body: Option<&'a [u8]>,
+    pub peer_intel: Option<&'a PeerClassification>,
 }
 
 const MAX_WAF_PERCENT_DECODE_ROUNDS: usize = 4;
@@ -256,6 +278,8 @@ pub fn evaluate_rules_with_context(
     let mut force_atomine_gate = false;
     let mut bypass_atomine_gate = false;
     let mut atomine_difficulty: Option<u8> = None;
+    let mut atomine_mode: Option<AtomineGateMode> = None;
+    let peer_intel = waf_ctx.and_then(|c| c.peer_intel);
 
     for rule in rules {
         if !rule_matches(rule, &bare_host, method, path_only) {
@@ -293,6 +317,44 @@ pub fn evaluate_rules_with_context(
                     };
                 }
             }
+            "geo_block" => {
+                if let Some(intel) = peer_intel
+                    && geo_block_matches(&rule.action, intel)
+                {
+                    return RuleOutcome::Deny {
+                        status: 403,
+                        message: "Forbidden\n",
+                        reason: DenyReason::Geo,
+                    };
+                }
+            }
+            "network_acl" => {
+                if let Some(intel) = peer_intel
+                    && network_acl_matches(&rule.action, intel)
+                {
+                    let effect = rule
+                        .action
+                        .get("effect")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("deny")
+                        .trim();
+                    if effect.eq_ignore_ascii_case("allow") {
+                        return RuleOutcome::Allow {
+                            rewrites,
+                            cache: cache_policy,
+                            force_atomine_gate,
+                            bypass_atomine_gate,
+                            atomine_difficulty,
+                            atomine_mode,
+                        };
+                    }
+                    return RuleOutcome::Deny {
+                        status: 403,
+                        message: "Forbidden\n",
+                        reason: DenyReason::Acl,
+                    };
+                }
+            }
             "waf_basic" => {
                 let custom_patterns: Vec<String> = rule
                     .action
@@ -312,6 +374,7 @@ pub fn evaluate_rules_with_context(
                     return RuleOutcome::Deny {
                         status: 403,
                         message: "Forbidden\n",
+                        reason: DenyReason::Waf,
                     };
                 }
             }
@@ -341,6 +404,9 @@ pub fn evaluate_rules_with_context(
                 }
             }
             "atomine_gate" => {
+                if !atomine_audience_matches(&rule.action, peer_intel) {
+                    continue;
+                }
                 force_atomine_gate = true;
                 bypass_atomine_gate = false;
                 if let Some(d) = rule
@@ -348,9 +414,11 @@ pub fn evaluate_rules_with_context(
                     .get("difficulty")
                     .and_then(|v| v.as_u64())
                     .and_then(|n| u8::try_from(n).ok())
+                    .filter(|&d| d > 0)
                 {
                     atomine_difficulty = Some(d.clamp(1, 26));
                 }
+                atomine_mode = Some(parse_atomine_mode(&rule.action));
             }
             "bypass_atomine" | "bypass_challenge" => {
                 bypass_atomine_gate = true;
@@ -396,6 +464,122 @@ pub fn evaluate_rules_with_context(
         force_atomine_gate,
         bypass_atomine_gate,
         atomine_difficulty,
+        atomine_mode,
+    }
+}
+
+fn json_string_list(action: &serde_json::Value, key: &str) -> Vec<String> {
+    match action.get(key) {
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| match v {
+                serde_json::Value::String(s) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect(),
+        Some(serde_json::Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Vec::new()
+            } else {
+                vec![t.to_string()]
+            }
+        }
+        Some(serde_json::Value::Number(n)) => vec![n.to_string()],
+        _ => Vec::new(),
+    }
+}
+
+fn geo_block_matches(action: &serde_json::Value, intel: &PeerClassification) -> bool {
+    if let Some(ref peer_country) = intel.country {
+        for raw in json_string_list(action, "countries") {
+            if let Some(code) = normalize_country(&raw)
+                && code == *peer_country
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(ref peer_continent) = intel.continent {
+        for raw in json_string_list(action, "continents") {
+            if let Some(code) = normalize_continent(&raw)
+                && code == peer_continent.as_str()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn network_acl_matches(action: &serde_json::Value, intel: &PeerClassification) -> bool {
+    if let Some(ip) = intel.ip {
+        if json_string_list(action, "ips")
+            .iter()
+            .any(|cand| ip_matches_exact(ip, cand))
+        {
+            return true;
+        }
+        if json_string_list(action, "cidrs")
+            .iter()
+            .any(|cidr| ip_in_cidr(ip, cidr))
+        {
+            return true;
+        }
+    }
+    if let Some(asn) = intel.asn
+        && json_string_list(action, "asns")
+            .iter()
+            .filter_map(|s| normalize_asn(s))
+            .any(|target| target == asn)
+    {
+        return true;
+    }
+    json_string_list(action, "categories")
+        .iter()
+        .any(|cat| intel.has_category(cat))
+}
+
+fn atomine_audience_matches(
+    action: &serde_json::Value,
+    peer_intel: Option<&PeerClassification>,
+) -> bool {
+    let audience = action
+        .get("audience")
+        .and_then(|v| v.as_str())
+        .unwrap_or("all")
+        .trim();
+    if !audience.eq_ignore_ascii_case("suspicious") {
+        return true;
+    }
+    let Some(intel) = peer_intel else {
+        return false;
+    };
+    let configured = json_string_list(action, "suspicious");
+    if configured.is_empty() {
+        return intel.has_category("datacenter")
+            || intel.has_category("vpn")
+            || intel.has_category("tor");
+    }
+    configured.iter().any(|cat| intel.has_category(cat))
+}
+
+fn parse_atomine_mode(action: &serde_json::Value) -> AtomineGateMode {
+    match action
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("pow")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "captcha" => AtomineGateMode::Captcha,
+        "both" => AtomineGateMode::Both,
+        _ => AtomineGateMode::Pow,
     }
 }
 
@@ -746,6 +930,7 @@ mod tests {
         let hdr_ctx = WafRequestContext {
             headers: &bad_headers,
             body: None,
+            peer_intel: None,
         };
         assert!(matches!(
             evaluate_rules_with_context(
@@ -763,6 +948,7 @@ mod tests {
         let body_ctx = WafRequestContext {
             headers: &[],
             body: Some(b"query=1+UNION%2520SELECT+password"),
+            peer_intel: None,
         };
         assert!(matches!(
             evaluate_rules_with_context(
@@ -812,5 +998,137 @@ mod tests {
         assert_eq!(tag_a_day1, tag_a_day1_again);
         assert_ne!(tag_a_day1, tag_b_day1);
         assert_ne!(tag_a_day1, tag_a_day2);
+    }
+
+    #[test]
+    fn enforces_geo_block_network_acl_and_gate_audience_and_mode() {
+        let rl = EdgeRateLimiter::default();
+        let rules = vec![
+            mk_rule(
+                1,
+                10,
+                RuleMatch {
+                    path_prefix: Some("/".to_string()),
+                    ..Default::default()
+                },
+                serde_json::json!({"type": "network_acl", "effect": "allow", "ips": ["203.0.113.5"]}),
+            ),
+            mk_rule(
+                2,
+                20,
+                RuleMatch {
+                    path_prefix: Some("/".to_string()),
+                    ..Default::default()
+                },
+                serde_json::json!({"type": "network_acl", "effect": "deny", "cidrs": ["203.0.113.0/24"], "categories": ["tor"]}),
+            ),
+            mk_rule(
+                3,
+                30,
+                RuleMatch {
+                    path_prefix: Some("/".to_string()),
+                    ..Default::default()
+                },
+                serde_json::json!({"type": "geo_block", "countries": ["KP"], "continents": ["AN"]}),
+            ),
+            mk_rule(
+                4,
+                40,
+                RuleMatch {
+                    path_prefix: Some("/protected".to_string()),
+                    ..Default::default()
+                },
+                serde_json::json!({"type": "atomine_gate", "audience": "suspicious", "suspicious": ["vpn"], "mode": "captcha"}),
+            ),
+        ];
+
+        // Exact allow ACL short-circuits before deny CIDR
+        let allowed_peer = PeerClassification {
+            ip: Some("203.0.113.5".parse().unwrap()),
+            country: Some("KP".to_string()),
+            continent: Some("AS".to_string()),
+            asn: None,
+            categories: vec!["tor"],
+        };
+        let ctx_allow = WafRequestContext {
+            headers: &[],
+            body: None,
+            peer_intel: Some(&allowed_peer),
+        };
+        assert!(matches!(
+            evaluate_rules_with_context(&rules, &rl, "example.com", "GET", "/", "s", 100, Some(&ctx_allow)),
+            RuleOutcome::Allow { .. }
+        ));
+
+        // CIDR / category deny ACL blocks with DenyReason::Acl
+        let denied_peer = PeerClassification {
+            ip: Some("203.0.113.9".parse().unwrap()),
+            country: Some("US".to_string()),
+            continent: Some("NA".to_string()),
+            asn: None,
+            categories: vec![],
+        };
+        let ctx_acl = WafRequestContext {
+            headers: &[],
+            body: None,
+            peer_intel: Some(&denied_peer),
+        };
+        assert!(matches!(
+            evaluate_rules_with_context(&rules, &rl, "example.com", "GET", "/", "s", 100, Some(&ctx_acl)),
+            RuleOutcome::Deny { status: 403, reason: DenyReason::Acl, .. }
+        ));
+
+        // Geo block blocks matching country with DenyReason::Geo
+        let geo_peer = PeerClassification {
+            ip: Some("198.51.100.10".parse().unwrap()),
+            country: Some("KP".to_string()),
+            continent: Some("AS".to_string()),
+            asn: None,
+            categories: vec![],
+        };
+        let ctx_geo = WafRequestContext {
+            headers: &[],
+            body: None,
+            peer_intel: Some(&geo_peer),
+        };
+        assert!(matches!(
+            evaluate_rules_with_context(&rules, &rl, "example.com", "GET", "/", "s", 100, Some(&ctx_geo)),
+            RuleOutcome::Deny { status: 403, reason: DenyReason::Geo, .. }
+        ));
+
+        // Suspicious-only captcha gate skips clean visitors and triggers for VPN visitors
+        let clean_peer = PeerClassification {
+            ip: Some("198.51.100.20".parse().unwrap()),
+            country: Some("DE".to_string()),
+            continent: Some("EU".to_string()),
+            asn: Some(3320),
+            categories: vec![],
+        };
+        let ctx_clean = WafRequestContext {
+            headers: &[],
+            body: None,
+            peer_intel: Some(&clean_peer),
+        };
+        assert!(matches!(
+            evaluate_rules_with_context(&rules, &rl, "example.com", "GET", "/protected", "s", 100, Some(&ctx_clean)),
+            RuleOutcome::Allow { force_atomine_gate: false, atomine_mode: None, .. }
+        ));
+
+        let vpn_peer = PeerClassification {
+            ip: Some("198.51.100.21".parse().unwrap()),
+            country: Some("DE".to_string()),
+            continent: Some("EU".to_string()),
+            asn: Some(64512),
+            categories: vec!["vpn"],
+        };
+        let ctx_vpn = WafRequestContext {
+            headers: &[],
+            body: None,
+            peer_intel: Some(&vpn_peer),
+        };
+        assert!(matches!(
+            evaluate_rules_with_context(&rules, &rl, "example.com", "GET", "/protected", "s", 100, Some(&ctx_vpn)),
+            RuleOutcome::Allow { force_atomine_gate: true, atomine_mode: Some(AtomineGateMode::Captcha), .. }
+        ));
     }
 }

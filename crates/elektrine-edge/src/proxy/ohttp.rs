@@ -556,6 +556,7 @@ async fn evaluate_ohttp_origin_policy_and_gate(
     let waf_ctx = WafRequestContext {
         headers: &inner.headers,
         body: (!inner.body.is_empty()).then_some(inner.body.as_slice()),
+        peer_intel: None,
     };
 
     let (rule_blocked, force_gate, bypass_gate) = if !rules_snapshot.is_empty() {
@@ -581,7 +582,7 @@ async fn evaluate_ohttp_origin_policy_and_gate(
                 false,
                 false,
             ),
-            RuleOutcome::Deny { status, message } => (
+            RuleOutcome::Deny { status, message, .. } => (
                 Some(BhttpResponse {
                     status,
                     headers: vec![("content-type".to_string(), "text/plain".to_string())],
@@ -690,21 +691,15 @@ async fn evaluate_ohttp_origin_policy_and_gate(
                     body: body.into_bytes(),
                 })
             }
-            AtomineGateVerdict::Challenge { pp_first_b64, .. } => {
+            AtomineGateVerdict::Challenge { .. } => {
                 state
                     .metrics
                     .atomine_blocked
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let mut hdrs = vec![
+                let hdrs = vec![
                     ("content-type".to_string(), "text/plain".to_string()),
                     ("cache-control".to_string(), "no-store".to_string()),
                 ];
-                if let Some(key_b64) = pp_first_b64.as_deref() {
-                    hdrs.push((
-                        "www-authenticate".to_string(),
-                        build_www_authenticate_header(&inner.authority, key_b64),
-                    ));
-                }
                 Some(BhttpResponse {
                     status: 403,
                     headers: hdrs,

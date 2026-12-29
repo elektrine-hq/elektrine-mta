@@ -12,20 +12,19 @@ Elektrine.
   GF(256) Shamir secret sharing, RFC 9458 OHTTP + BHTTP, Privacy Pass blind RSA
   vouchers, Attested RLN STARKs, OPAQUE, and BLAKE3 franking).
 - `crates/elektrine-edge`: RAM-only edge proxy (`elektrine-edge`) supporting
-  `blind_l4` SNI TCP passthrough, HTTP/1.1 & WebSocket L7 proxying with SSRF
+  `blind_l4` SNI TCP passthrough, dynamic `pow_blind_l4` PoW-to-blind-L4 handoff,
+  blind control-plane origin unsealing, HTTP/1.1 & WebSocket L7 proxying with SSRF
   blocking, Monarch 2-of-N Threshold TLS, Edge Rules, bounded RAM GET cache,
-  Atomine PoW / Privacy Pass / Attested RLN gating, ECH config reload, Caddy
+  Atomine PoW / Attested RLN gating, ECH config reload, Caddy
   on-demand TLS checks, `/dev/sev-guest` attestation, and RFC 9458 OHTTP
   relay/gateway.
 - `crates/elektrine-dns-mirror`: Lightweight RAM-only authoritative DNS mirror
   for dedicated edge/Compute nodes.
 - `crates/elektrine-node-apps`: Self-hosted node daemon for `arblarg_node`,
   `social_pds`, and `ap_relay` Compute roles.
-- `crates/fission-origin`: Origin sidecar proxy and SRI shell builder for
-  m-of-m XOR request splitting behind multiple edge PoPs.
 - `crates/monarch`: Standalone RAM-locked blind oracle and threshold signing
   daemon/CLI (`monarch`) supporting threshold VOPRF, AES-SIV burner encoding,
-  FROST Ed25519, and 2-of-N P-256 Threshold TLS.
+  FROST Ed25519, 2-of-N P-256 Threshold TLS/DNSSEC/ACME/PSS, and 2-of-N Threshold RSA-2048 DKIM.
 - `crates/mta-filter`: In-process pure-Rust mail filter (SPF/DKIM/DMARC/FCrDNS,
   DNSBL/URIBL, archive/magic-byte inspection, static spam classifier, and
   TEE-sealed online hashed-feature Bayesian model) used by `mta-inbound` and

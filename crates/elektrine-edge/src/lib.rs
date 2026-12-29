@@ -1,12 +1,15 @@
 pub mod atomine;
 pub mod attested_rln;
 pub mod attest;
+pub mod blind_origin;
 pub mod cache;
 pub mod config_sync;
 pub mod ech;
+pub mod edge_intel;
 pub mod enclave_tls;
 pub mod masque;
-pub mod privacy_pass;
+pub mod pir;
+pub mod pow_l4;
 pub mod proxy;
 pub mod rules;
 pub mod sni_router;

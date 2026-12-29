@@ -108,6 +108,41 @@ pub fn sample_nonzero_r255_scalar() -> Result<Zeroizing<[u8; R255_SCALAR_LEN]>, 
     Ok(out)
 }
 
+/// Client-side Ristretto255 OPRF blind: computes `B = r * H(domain_tag, canonical_input)`
+/// and returns `(compressed_B, zeroizing_scalar_r_le)`.
+pub fn r255_client_blind_input(
+    domain_tag: &str,
+    canonical_input: &[u8],
+) -> Result<([u8; R255_ELEMENT_LEN], Zeroizing<[u8; R255_SCALAR_LEN]>), CoreError> {
+    let point = r255_hash_to_point(domain_tag, canonical_input);
+    let blind_le = sample_nonzero_r255_scalar()?;
+    let mut blind = parse_r255_scalar_le(&blind_le)?;
+    let blinded = (point * blind).compress().to_bytes();
+    zeroize_with_fence(&mut blind);
+    if blinded == [0u8; R255_ELEMENT_LEN] {
+        return Err(CoreError::InvalidVoprfElement);
+    }
+    Ok((blinded, blind_le))
+}
+
+/// Client-side Ristretto255 OPRF unblind: computes `C = r^{-1} * Z` from an oracle-evaluated
+/// point `Z = k * B = k * r * H(x)` and the original blinding scalar `r`.
+pub fn r255_client_unblind_point(
+    evaluated_bytes: &[u8; R255_ELEMENT_LEN],
+    blind_scalar_le: &[u8; R255_SCALAR_LEN],
+) -> Result<[u8; R255_ELEMENT_LEN], CoreError> {
+    let eval_pt = parse_r255_point(evaluated_bytes)?;
+    let mut blind = parse_r255_scalar_le(blind_scalar_le)?;
+    let mut inv = blind.invert();
+    zeroize_with_fence(&mut blind);
+    let unblinded = (eval_pt * inv).compress().to_bytes();
+    zeroize_with_fence(&mut inv);
+    if unblinded == [0u8; R255_ELEMENT_LEN] {
+        return Err(CoreError::InvalidVoprfElement);
+    }
+    Ok(unblinded)
+}
+
 impl RistrettoOracleNodeKey {
     pub fn from_secret_seed(seed: &[u8], node_id: u16) -> Self {
         let info = format!("elektrine-monarch-r255-scalar-v2:{node_id}");
@@ -150,6 +185,29 @@ impl RistrettoOracleNodeKey {
 
     pub fn to_scalar_le_zeroizing(&self) -> Zeroizing<[u8; R255_SCALAR_LEN]> {
         Zeroizing::new(self.scalar_k.to_bytes())
+    }
+
+    /// Applies verified Feldman VSS zero-constant PSS delta shares to refresh this
+    /// node's Shamir share in RAM without changing the threshold group secret `K`.
+    pub fn apply_pss_deltas(
+        &self,
+        contributions: &[([u8; R255_SCALAR_LEN], Vec<[u8; R255_ELEMENT_LEN]>)],
+    ) -> Result<Self, CoreError> {
+        if contributions.is_empty() || contributions.len() > 16 {
+            return Err(CoreError::InvalidVoprfScalar);
+        }
+        let mut total_delta = Scalar::ZERO;
+        for (delta_le, commitments) in contributions {
+            r255_verify_pss_delta(self.node_id, delta_le, commitments)?;
+            let d = parse_r255_scalar_le_allow_zero(delta_le)?;
+            total_delta += d;
+        }
+        let new_scalar = self.scalar_k + total_delta;
+        zeroize_with_fence(&mut total_delta);
+        if new_scalar == Scalar::ZERO {
+            return Err(CoreError::InvalidVoprfScalar);
+        }
+        Ok(Self::from_validated_scalar(new_scalar, self.node_id))
     }
 
     pub fn evaluate(
@@ -513,6 +571,135 @@ pub fn r255_apply_rekey_delta(
     Ok(updated)
 }
 
+fn parse_r255_scalar_le_allow_zero(bytes: &[u8; R255_SCALAR_LEN]) -> Result<Scalar, CoreError> {
+    let s: Option<Scalar> = Scalar::from_canonical_bytes(*bytes).into();
+    s.ok_or(CoreError::InvalidVoprfScalar)
+}
+
+pub struct R255PssContribution {
+    pub sender_node_id: u16,
+    pub threshold: u16,
+    pub commitments: Vec<[u8; R255_ELEMENT_LEN]>,
+    pub deltas: Vec<(u16, Zeroizing<[u8; R255_SCALAR_LEN]>)>,
+}
+
+/// Generates a Feldman VSS zero-constant polynomial contribution of degree `threshold - 1`:
+/// `g(x) = a_1 * x + a_2 * x^2 + ... + a_{t-1} * x^{t-1} mod l` (with `g(0) = 0`),
+/// publishing commitments `C_m = a_m * G` and shares `delta_i = g(i) mod l` for `i in 1..=max_signers`.
+pub fn r255_pss_generate_contribution(
+    sender_node_id: u16,
+    threshold: u16,
+    max_signers: u16,
+) -> Result<R255PssContribution, CoreError> {
+    if sender_node_id == 0 || threshold < 2 || max_signers < threshold || max_signers > 16 {
+        return Err(CoreError::InvalidVoprfScalar);
+    }
+    let deg = (threshold - 1) as usize;
+    let mut coeffs: Vec<Scalar> = Vec::with_capacity(deg);
+    let mut commitments: Vec<[u8; R255_ELEMENT_LEN]> = Vec::with_capacity(deg);
+    for _ in 0..deg {
+        let mut raw = sample_nonzero_r255_scalar()?;
+        let c = parse_r255_scalar_le(&raw)?;
+        zeroize_with_fence(&mut *raw);
+        let comm = (RISTRETTO_BASEPOINT_POINT * c).compress().to_bytes();
+        coeffs.push(c);
+        commitments.push(comm);
+    }
+
+    let mut deltas = Vec::with_capacity(max_signers as usize);
+    for recv_id in 1..=max_signers {
+        let x = Scalar::from(recv_id as u64);
+        let mut x_pow = x;
+        let mut acc = Scalar::ZERO;
+        for c in &coeffs {
+            acc += *c * x_pow;
+            x_pow *= x;
+        }
+        let delta_bytes = Zeroizing::new(acc.to_bytes());
+        zeroize_with_fence(&mut acc);
+        deltas.push((recv_id, delta_bytes));
+    }
+    for c in &mut coeffs {
+        zeroize_with_fence(c);
+    }
+
+    Ok(R255PssContribution {
+        sender_node_id,
+        threshold,
+        commitments,
+        deltas,
+    })
+}
+
+/// Verifies that `delta_le * G == sum_{m=1}^{t-1} (receiver_node_id^m * commitments[m-1])`,
+/// cryptographically guaranteeing the sender's polynomial has constant term `g(0) = 0`.
+pub fn r255_verify_pss_delta(
+    receiver_node_id: u16,
+    delta_le: &[u8; R255_SCALAR_LEN],
+    commitments: &[[u8; R255_ELEMENT_LEN]],
+) -> Result<(), CoreError> {
+    if receiver_node_id == 0 || commitments.is_empty() || commitments.len() > 15 {
+        return Err(CoreError::InvalidVoprfElement);
+    }
+    let delta = parse_r255_scalar_le_allow_zero(delta_le)?;
+    let lhs = RISTRETTO_BASEPOINT_POINT * delta;
+
+    let x = Scalar::from(receiver_node_id as u64);
+    let mut x_pow = x;
+    let mut rhs = RistrettoPoint::default();
+    for comm_bytes in commitments {
+        let c_pt = parse_r255_point(comm_bytes)?;
+        rhs += c_pt * x_pow;
+        x_pow *= x;
+    }
+
+    if lhs != rhs {
+        return Err(CoreError::InvalidShamirShard);
+    }
+    Ok(())
+}
+
+/// Computes the invariant Shamir group public key `Y = sum_i lambda_i * Y_i` at `x = 0`
+/// from a quorum of `(node_id, verifying_pubkey)` pairs.
+pub fn r255_interpolate_group_pubkey(
+    shares: &[(u16, [u8; R255_ELEMENT_LEN])],
+) -> Result<[u8; R255_ELEMENT_LEN], CoreError> {
+    if shares.is_empty() {
+        return Err(CoreError::InvalidVoprfElement);
+    }
+    let mut parsed = Vec::with_capacity(shares.len());
+    for (idx, (id, pk)) in shares.iter().enumerate() {
+        if *id == 0 || shares[..idx].iter().any(|(prev_id, _)| prev_id == id) {
+            return Err(CoreError::InvalidVoprfElement);
+        }
+        parsed.push((*id, parse_r255_point(pk)?));
+    }
+    let mut acc = RistrettoPoint::default();
+    for i in 0..parsed.len() {
+        let xi = Scalar::from(parsed[i].0 as u64);
+        let mut num = Scalar::ONE;
+        let mut den = Scalar::ONE;
+        for j in 0..parsed.len() {
+            if i == j {
+                continue;
+            }
+            let xj = Scalar::from(parsed[j].0 as u64);
+            num *= xj;
+            den *= xj - xi;
+        }
+        if den == Scalar::ZERO {
+            return Err(CoreError::InvalidVoprfElement);
+        }
+        let lambda = num * den.invert();
+        acc += parsed[i].1 * lambda;
+    }
+    let out = acc.compress().to_bytes();
+    if out == [0u8; R255_ELEMENT_LEN] {
+        return Err(CoreError::InvalidVoprfElement);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,5 +796,96 @@ mod tests {
             "a2ac40aa972b1946f32d255c845a967ffc234d436700b8d34fc557924a1c3e5f"
         );
         assert_eq!(z_rekeyed, key2.evaluate(&p_bytes).unwrap());
+    }
+
+    #[test]
+    fn r255_pss_proactive_refresh_preserves_group_secret_and_rotates_shares() {
+        let master = sample_nonzero_r255_scalar().unwrap();
+        let shares = r255_shamir_split_scalar(&master, 2, &[1, 2, 3]).unwrap();
+        let nodes: Vec<RistrettoOracleNodeKey> = shares
+            .iter()
+            .map(|(nid, s)| RistrettoOracleNodeKey::from_raw_scalar_le(s, *nid).unwrap())
+            .collect();
+
+        let group_pk_before = r255_interpolate_group_pubkey(&[
+            (1, *nodes[0].public_key_bytes()),
+            (2, *nodes[1].public_key_bytes()),
+        ])
+        .unwrap();
+
+        let contribs: Vec<R255PssContribution> = [1u16, 2, 3]
+            .iter()
+            .map(|&nid| r255_pss_generate_contribution(nid, 2, 3).unwrap())
+            .collect();
+
+        let mut refreshed = Vec::new();
+        for node in &nodes {
+            let my_inputs: Vec<([u8; R255_SCALAR_LEN], Vec<[u8; R255_ELEMENT_LEN]>)> = contribs
+                .iter()
+                .map(|c| {
+                    let delta = c
+                        .deltas
+                        .iter()
+                        .find(|(recv, _)| *recv == node.node_id())
+                        .unwrap()
+                        .1
+                        .clone();
+                    (*delta, c.commitments.clone())
+                })
+                .collect();
+            let updated = node.apply_pss_deltas(&my_inputs).unwrap();
+            assert_ne!(updated.public_key_bytes(), node.public_key_bytes());
+            refreshed.push(updated);
+        }
+
+        // All pairs reconstruct the exact same master scalar and group pubkey.
+        for (a, b) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            let rec = r255_shamir_reconstruct_scalar(&[
+                (refreshed[a].node_id(), *refreshed[a].to_scalar_le_zeroizing()),
+                (refreshed[b].node_id(), *refreshed[b].to_scalar_le_zeroizing()),
+            ])
+            .unwrap();
+            assert_eq!(*rec, *master);
+
+            let gpk = r255_interpolate_group_pubkey(&[
+                (refreshed[a].node_id(), *refreshed[a].public_key_bytes()),
+                (refreshed[b].node_id(), *refreshed[b].public_key_bytes()),
+            ])
+            .unwrap();
+            assert_eq!(gpk, group_pk_before);
+        }
+
+        // Cross-epoch combination (old share 1 + new share 2) fails to reconstruct master.
+        let mixed = r255_shamir_reconstruct_scalar(&[
+            (nodes[0].node_id(), *nodes[0].to_scalar_le_zeroizing()),
+            (refreshed[1].node_id(), *refreshed[1].to_scalar_le_zeroizing()),
+        ])
+        .unwrap();
+        assert_ne!(*mixed, *master);
+
+        // Tampered delta is rejected fail-closed.
+        let mut bad_delta = *contribs[0].deltas[0].1;
+        bad_delta[0] ^= 0x01;
+        assert!(
+            nodes[0]
+                .apply_pss_deltas(&[(bad_delta, contribs[0].commitments.clone())])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn r255_client_blind_and_unblind_matches_direct_evaluation() {
+        let alice_pt = r255_hash_to_point("username", b"alice").compress().to_bytes();
+        assert_eq!(
+            HEXLOWER.encode(&alice_pt),
+            "c61f4deb3fb80c1aab17381f2e3b310c4b42690304c296b5b9d3fb049fa52a58"
+        );
+        let oracle = RistrettoOracleNodeKey::from_secret_seed(b"elektrine-client-blind-test", 1);
+        let (blinded, blind_le) = r255_client_blind_input("username", b"alice").unwrap();
+        assert_ne!(blinded, alice_pt);
+        let evaluated = oracle.evaluate(&blinded).unwrap();
+        let unblinded = r255_client_unblind_point(&evaluated, &blind_le).unwrap();
+        let direct = oracle.evaluate(&alice_pt).unwrap();
+        assert_eq!(unblinded, direct);
     }
 }

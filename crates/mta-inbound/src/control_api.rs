@@ -378,6 +378,10 @@ pub fn dispatch_request(
             Some(model) => (200, json!({"ok": true, "stats": model.stats()})),
             None => (503, json!({"ok": false, "error": "filter_disabled"})),
         },
+        ("GET", "/api/v1/bayes/model") => match &state.bayes {
+            Some(model) => (200, json!({"ok": true, "model": model.export_snapshot()})),
+            None => (503, json!({"ok": false, "error": "filter_disabled"})),
+        },
         ("POST", "/api/v1/bayes/train") => {
             let Some(model) = &state.bayes else {
                 return (503, json!({"ok": false, "error": "filter_disabled"}));
@@ -515,6 +519,25 @@ mod tests {
         assert_eq!(s, 200);
         assert_eq!(train["stats"]["spam_docs"], json!(1));
         assert_eq!(train["stats"]["active_buckets"], json!(3));
+
+        // Second training observation activates those buckets in export_snapshot (min_obs = 2)
+        let (s, _) = dispatch_request(
+            &state,
+            "POST",
+            "/api/v1/bayes/train",
+            auth,
+            br#"{"label":"spam","buckets":[12,345]}"#,
+        );
+        assert_eq!(s, 200);
+
+        let (s, model_resp) = dispatch_request(&state, "GET", "/api/v1/bayes/model", auth, b"");
+        assert_eq!(s, 200);
+        assert_eq!(model_resp["ok"], json!(true));
+        assert_eq!(model_resp["model"]["spam_docs"], json!(2));
+        assert_eq!(
+            model_resp["model"]["buckets"],
+            json!([[12, 2, 0], [345, 2, 0]])
+        );
 
         let (s, _) = dispatch_request(
             &state,

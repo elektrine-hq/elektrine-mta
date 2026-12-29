@@ -735,6 +735,7 @@ async fn monarch_blind_oracle_token_bucket_rate_limiter_429() {
         blind_burst: 3.0,
         oracle_only: true,
         ephemeral_r255_locked: false,
+        ..Default::default()
     };
 
     let srv =
@@ -834,6 +835,7 @@ async fn monarch_ram_only_unseal_seal_and_tmpfs_file_unlink() {
         blind_burst: 1000.0,
         oracle_only: true,
         ephemeral_r255_locked: false,
+        ..Default::default()
     };
     let srv = PhoenixOutboundServer::new_with_monarch(
         base_test_outbound_cfg("unseal-api-key"),
@@ -1018,6 +1020,7 @@ async fn monarch_dual_slot_rotation_retire_and_reshare_tokens() {
         blind_burst: 1000.0,
         oracle_only: true,
         ephemeral_r255_locked: false,
+        ..Default::default()
     };
     let srv =
         PhoenixOutboundServer::new_with_monarch(base_test_outbound_cfg("rot-api-key"), sealed_cfg)

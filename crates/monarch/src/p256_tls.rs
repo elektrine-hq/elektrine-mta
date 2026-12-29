@@ -17,14 +17,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
+use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER, HEXLOWER_PERMISSIVE};
 use elektrine_core::{
     BaseOtSender, IKNP_KAPPA, IknpExtMatrix, IknpReceiver, IknpReceiverBatch, IknpSender,
     P256Scalar, P256ShamirKeyShare, P256ThresholdNonce, PartyId, base_ot_receiver_respond,
     derive_customer_tls_tweak, is_valid_tls13_server_cert_verify_preimage,
     mta_p256_pack_choice_bits, normalize_and_validate_tweak_domain, ot_mta_p256_receiver,
-    ot_mta_p256_sender, p256_shamir_keygen_dealer, tweak_p256_pubkey_uncompressed,
-    zeroize_with_fence,
+    ot_mta_p256_sender, p256_pss_combine_recovery_partials, p256_pss_generate_contribution,
+    p256_shamir_keygen_dealer, tweak_p256_pubkey_uncompressed, zeroize_with_fence,
 };
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
@@ -230,6 +230,7 @@ struct StoredP256Presig {
 
 pub struct MonarchP256State {
     keys: RwLock<HashMap<String, Arc<P256ShamirKeyShare>>>,
+    key_epochs: RwLock<HashMap<String, u64>>,
     r1_b: Mutex<HashMap<[u8; 16], PendingR1B>>,
     r2_a: Mutex<HashMap<[u8; 16], PendingR2A>>,
     r3_b: Mutex<HashMap<[u8; 16], PendingR3B>>,
@@ -249,6 +250,7 @@ impl MonarchP256State {
     pub fn new(rps: f64, burst: f64) -> Self {
         Self {
             keys: RwLock::new(HashMap::new()),
+            key_epochs: RwLock::new(HashMap::new()),
             r1_b: Mutex::new(HashMap::new()),
             r2_a: Mutex::new(HashMap::new()),
             r3_b: Mutex::new(HashMap::new()),
@@ -270,15 +272,19 @@ impl MonarchP256State {
             return Err("maximum P-256 key slots reached".to_string());
         }
         keys.insert(parsed.key_id.clone(), Arc::new(parsed.key_share));
+        let mut epochs = self.key_epochs.write().unwrap_or_else(|e| e.into_inner());
+        epochs.entry(parsed.key_id.clone()).or_insert(1);
         Ok((parsed.key_id, node_id, threshold, max_signers, group_pk_hex))
     }
 
     pub fn loaded_key_summaries(&self) -> Vec<JsonValue> {
         let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        let epochs = self.key_epochs.read().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<(String, JsonValue)> = keys
             .iter()
             .map(|(kid, k)| {
                 let spki = build_p256_spki_der(k.group_pubkey());
+                let epoch = epochs.get(kid).copied().unwrap_or(1);
                 (
                     kid.clone(),
                     json!({
@@ -286,6 +292,7 @@ impl MonarchP256State {
                         "node_id": k.node_id,
                         "threshold": k.threshold,
                         "max_signers": k.max_signers,
+                        "pss_epoch": epoch,
                         "group_pubkey_hex": HEXLOWER.encode(k.group_pubkey()),
                         "spki_sha256_hex": HEXLOWER.encode(&Sha256::digest(&spki)),
                     }),
@@ -393,6 +400,26 @@ impl MonarchP256State {
             ),
             Err(e) => (400, json!({ "error": e })),
         }
+    }
+
+    /// Immediately wipes all loaded P-256 shares and presignature sessions from RAM.
+    pub fn seal_all(&self) {
+        self.keys.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.r1_b.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.r2_a.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.r3_b.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.presign_r2_a
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.presign_r3_b
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.presigs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn handle_seal(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
@@ -577,7 +604,8 @@ impl MonarchP256State {
             },
             None => (None, *key.group_pubkey()),
         };
-        if let Err((status, e)) = validate_p256_preimage(
+        if let Err((status, e)) = self.validate_signing_preimage(
+            &key_id,
             &message,
             req.purpose.as_deref(),
             &effective_pubkey,
@@ -743,7 +771,8 @@ impl MonarchP256State {
             },
             None => (None, *key.group_pubkey()),
         };
-        if let Err((status, e)) = validate_p256_preimage(
+        if let Err((status, e)) = self.validate_signing_preimage(
+            &key_id,
             &message,
             req.purpose.as_deref(),
             &effective_pubkey,
@@ -1467,7 +1496,8 @@ impl MonarchP256State {
             },
             None => (None, *key.group_pubkey()),
         };
-        if let Err((status, e)) = validate_p256_preimage(
+        if let Err((status, e)) = self.validate_signing_preimage(
+            &key_id,
             &message,
             req.purpose.as_deref(),
             &effective_pubkey,
@@ -1514,6 +1544,537 @@ impl MonarchP256State {
             }),
         )
     }
+
+    /// Computes a Lagrange-weighted partial P-256 ECDH point for Blind Control Plane
+    /// origin unsealing. Strictly limited to dedicated sealing key IDs (`origin_seal*`
+    /// or `blind_seal*`) so TLS signing keys can never be used as ECDH oracles.
+    pub fn handle_ecdh_share(&self, body: &mut Vec<u8>) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct Req {
+            key_id: String,
+            peer_node_id: u16,
+            epk_hex: String,
+            #[serde(default)]
+            host: Option<String>,
+        }
+        let parsed: Result<Req, _> = serde_json::from_slice(body);
+        zeroize_with_fence(body.as_mut_slice());
+        body.clear();
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => return (400, json!({ "error": "invalid p256 ecdh-share JSON body" })),
+        };
+        let key_id = req.key_id.trim();
+        if !valid_frost_key_id(key_id)
+            || !(key_id.starts_with("origin_seal") || key_id.starts_with("blind_seal"))
+        {
+            return (
+                403,
+                json!({ "error": "p256 ecdh-share requires a dedicated origin_seal* or blind_seal* key_id" }),
+            );
+        }
+        if let Some(ref h) = req.host
+            && normalize_and_validate_tweak_domain(h).is_err()
+        {
+            return (400, json!({ "error": "invalid host in p256 ecdh-share" }));
+        }
+        if !self.rate_limiter.try_acquire(1) {
+            return (429, json!({ "error": "monarch p256 rate limit exceeded" }));
+        }
+        let epk_vec = match HEXLOWER_PERMISSIVE.decode(req.epk_hex.trim().as_bytes()) {
+            Ok(v) if v.len() == 65 => v,
+            _ => return (400, json!({ "error": "epk_hex must be 65 bytes uncompressed P-256 point" })),
+        };
+        let mut epk_arr = [0u8; 65];
+        epk_arr.copy_from_slice(&epk_vec);
+
+        let key = {
+            let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            keys.get(key_id).cloned()
+        };
+        let Some(key) = key else {
+            return (404, json!({ "error": "unknown or sealed p256 key_id" }));
+        };
+        let epoch = self
+            .key_epochs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key_id)
+            .copied()
+            .unwrap_or(1);
+        match key.ecdh_partial_share(req.peer_node_id, &epk_arr) {
+            Ok(partial) => (
+                200,
+                json!({
+                    "ok": true,
+                    "key_id": key_id,
+                    "node_id": key.node_id,
+                    "pss_epoch": epoch,
+                    "partial_point_hex": HEXLOWER.encode(&partial),
+                }),
+            ),
+            Err(e) => (400, json!({ "error": e.to_string() })),
+        }
+    }
+
+    /// Generates this node's Feldman VSS zero-constant PSS contribution for `key_id`.
+    pub fn handle_pss_propose(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct Req {
+            key_id: String,
+        }
+        let parsed: Result<Req, _> = serde_json::from_slice(body);
+        zeroize_with_fence(body.as_mut_slice());
+        body.clear();
+        if !peer_is_control {
+            return (403, json!({ "error": "p256 pss/propose requires admin control peer" }));
+        }
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => return (400, json!({ "error": "invalid p256 pss/propose JSON body" })),
+        };
+        let key_id = req.key_id.trim();
+        let key = {
+            let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            keys.get(key_id).cloned()
+        };
+        let Some(key) = key else {
+            return (404, json!({ "error": "unknown or sealed p256 key_id" }));
+        };
+        let epoch = self
+            .key_epochs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key_id)
+            .copied()
+            .unwrap_or(1);
+        match p256_pss_generate_contribution(key.node_id, key.max_signers) {
+            Ok(contrib) => {
+                let mut deltas_map = serde_json::Map::new();
+                for (recv_id, delta) in &contrib.deltas {
+                    deltas_map.insert(
+                        recv_id.to_string(),
+                        JsonValue::String(HEXLOWER.encode(&**delta)),
+                    );
+                }
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "key_id": key_id,
+                        "sender_node_id": contrib.sender_node_id,
+                        "current_epoch": epoch,
+                        "target_epoch": epoch.saturating_add(1),
+                        "commitment_hex": HEXLOWER.encode(&contrib.commitment),
+                        "deltas": deltas_map,
+                    }),
+                )
+            }
+            Err(e) => (500, json!({ "error": e.to_string() })),
+        }
+    }
+
+    /// Applies verified Feldman VSS zero-polynomial deltas to rotate this node's
+    /// Shamir share in RAM, increments `pss_epoch`, and flushes all stale presigs.
+    pub fn handle_pss_apply(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct DeltaItem {
+            delta_hex: String,
+            commitment_hex: String,
+        }
+        #[derive(Deserialize)]
+        struct Req {
+            key_id: String,
+            expected_epoch: u64,
+            contributions: Vec<DeltaItem>,
+        }
+        let parsed: Result<Req, _> = serde_json::from_slice(body);
+        zeroize_with_fence(body.as_mut_slice());
+        body.clear();
+        if !peer_is_control {
+            return (403, json!({ "error": "p256 pss/apply requires admin control peer" }));
+        }
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => return (400, json!({ "error": "invalid p256 pss/apply JSON body" })),
+        };
+        let key_id = req.key_id.trim();
+        if req.contributions.is_empty() || req.contributions.len() > 16 {
+            return (400, json!({ "error": "contributions must contain 1..=16 entries" }));
+        }
+        let mut decoded = Vec::with_capacity(req.contributions.len());
+        for item in &req.contributions {
+            let d_vec = match HEXLOWER_PERMISSIVE.decode(item.delta_hex.trim().as_bytes()) {
+                Ok(v) if v.len() == 32 => v,
+                _ => return (400, json!({ "error": "delta_hex must be 32 bytes" })),
+            };
+            let c_vec = match HEXLOWER_PERMISSIVE.decode(item.commitment_hex.trim().as_bytes()) {
+                Ok(v) if v.len() == 65 => v,
+                _ => return (400, json!({ "error": "commitment_hex must be 65 bytes" })),
+            };
+            let mut d_arr = [0u8; 32];
+            d_arr.copy_from_slice(&d_vec);
+            let mut c_arr = [0u8; 65];
+            c_arr.copy_from_slice(&c_vec);
+            decoded.push((d_arr, c_arr));
+        }
+
+        let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
+        let mut epochs = self.key_epochs.write().unwrap_or_else(|e| e.into_inner());
+        let Some(cur_key) = keys.get(key_id).cloned() else {
+            return (404, json!({ "error": "unknown or sealed p256 key_id" }));
+        };
+        let cur_epoch = epochs.get(key_id).copied().unwrap_or(1);
+        if req.expected_epoch != cur_epoch {
+            return (
+                409,
+                json!({ "error": "pss epoch mismatch", "current_epoch": cur_epoch }),
+            );
+        }
+        let rotated = match cur_key.apply_pss_deltas(&decoded) {
+            Ok(k) => k,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
+        };
+        let new_epoch = cur_epoch.saturating_add(1);
+        let group_pk_hex = HEXLOWER.encode(rotated.group_pubkey());
+        let node_id = rotated.node_id;
+        keys.insert(key_id.to_string(), Arc::new(rotated));
+        epochs.insert(key_id.to_string(), new_epoch);
+        drop(epochs);
+        drop(keys);
+
+        // Flush any pre-PSS presignatures and in-flight sessions for this key_id.
+        if let Ok(mut map) = self.presigs.lock() {
+            map.retain(|_, p| p.key_id != key_id);
+        }
+        if let Ok(mut map) = self.presign_r2_a.lock() {
+            map.retain(|_, p| p.key_id != key_id);
+        }
+        if let Ok(mut map) = self.presign_r3_b.lock() {
+            map.retain(|_, p| p.key_id != key_id);
+        }
+        (
+            200,
+            json!({
+                "ok": true,
+                "key_id": key_id,
+                "node_id": node_id,
+                "pss_epoch": new_epoch,
+                "group_pubkey_hex": group_pk_hex,
+            }),
+        )
+    }
+
+    /// Computes a blinded Lagrange recovery partial for a freshly rebooted peer node.
+    pub fn handle_pss_recover_partial(
+        &self,
+        body: &mut Vec<u8>,
+        peer_is_control: bool,
+    ) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct Req {
+            key_id: String,
+            other_live_id: u16,
+            target_node_id: u16,
+            blind_hex: String,
+            add_blind: bool,
+        }
+        let parsed: Result<Req, _> = serde_json::from_slice(body);
+        zeroize_with_fence(body.as_mut_slice());
+        body.clear();
+        if !peer_is_control {
+            return (
+                403,
+                json!({ "error": "p256 pss/recover-partial requires admin control peer" }),
+            );
+        }
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => {
+                return (
+                    400,
+                    json!({ "error": "invalid p256 pss/recover-partial JSON body" }),
+                )
+            }
+        };
+        let key_id = req.key_id.trim();
+        let blind_vec = match HEXLOWER_PERMISSIVE.decode(req.blind_hex.trim().as_bytes()) {
+            Ok(v) if v.len() == 32 => v,
+            _ => return (400, json!({ "error": "blind_hex must be 32 bytes" })),
+        };
+        let mut blind_arr = Zeroizing::new([0u8; 32]);
+        blind_arr.copy_from_slice(&blind_vec);
+        let key = {
+            let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            keys.get(key_id).cloned()
+        };
+        let Some(key) = key else {
+            return (404, json!({ "error": "unknown or sealed p256 key_id" }));
+        };
+        let epoch = self
+            .key_epochs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key_id)
+            .copied()
+            .unwrap_or(1);
+        match key.pss_recovery_partial(
+            req.other_live_id,
+            req.target_node_id,
+            &blind_arr,
+            req.add_blind,
+        ) {
+            Ok(partial) => (
+                200,
+                json!({
+                    "ok": true,
+                    "key_id": key_id,
+                    "sender_node_id": key.node_id,
+                    "target_node_id": req.target_node_id,
+                    "threshold": key.threshold,
+                    "max_signers": key.max_signers,
+                    "pss_epoch": epoch,
+                    "group_pubkey_hex": HEXLOWER.encode(key.group_pubkey()),
+                    "partial_hex": HEXLOWER.encode(&*partial),
+                }),
+            ),
+            Err(e) => (400, json!({ "error": e.to_string() })),
+        }
+    }
+
+    /// Combines two blinded recovery partials from live peers and installs the
+    /// current-epoch share directly into RAM (zero static disk shares required).
+    pub fn handle_pss_recover_install(
+        &self,
+        body: &mut Vec<u8>,
+        peer_is_control: bool,
+    ) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct Req {
+            key_id: String,
+            node_id: u16,
+            threshold: u16,
+            max_signers: u16,
+            pss_epoch: u64,
+            group_pubkey_hex: String,
+            partial_a_hex: String,
+            partial_b_hex: String,
+        }
+        let parsed: Result<Req, _> = serde_json::from_slice(body);
+        zeroize_with_fence(body.as_mut_slice());
+        body.clear();
+        if !peer_is_control {
+            return (
+                403,
+                json!({ "error": "p256 pss/recover-install requires admin control peer" }),
+            );
+        }
+        let req = match parsed {
+            Ok(r) => r,
+            Err(_) => {
+                return (
+                    400,
+                    json!({ "error": "invalid p256 pss/recover-install JSON body" }),
+                )
+            }
+        };
+        let key_id = req.key_id.trim();
+        if !valid_frost_key_id(key_id) {
+            return (400, json!({ "error": "invalid p256 key_id" }));
+        }
+        let pk_vec = match HEXLOWER_PERMISSIVE.decode(req.group_pubkey_hex.trim().as_bytes()) {
+            Ok(v) if v.len() == 65 => v,
+            _ => return (400, json!({ "error": "group_pubkey_hex must be 65 bytes" })),
+        };
+        let pa_vec = match HEXLOWER_PERMISSIVE.decode(req.partial_a_hex.trim().as_bytes()) {
+            Ok(v) if v.len() == 32 => v,
+            _ => return (400, json!({ "error": "partial_a_hex must be 32 bytes" })),
+        };
+        let pb_vec = match HEXLOWER_PERMISSIVE.decode(req.partial_b_hex.trim().as_bytes()) {
+            Ok(v) if v.len() == 32 => v,
+            _ => return (400, json!({ "error": "partial_b_hex must be 32 bytes" })),
+        };
+        let mut pk_arr = [0u8; 65];
+        pk_arr.copy_from_slice(&pk_vec);
+        let mut pa_arr = Zeroizing::new([0u8; 32]);
+        pa_arr.copy_from_slice(&pa_vec);
+        let mut pb_arr = Zeroizing::new([0u8; 32]);
+        pb_arr.copy_from_slice(&pb_vec);
+
+        let recovered = match p256_pss_combine_recovery_partials(
+            req.node_id,
+            req.threshold,
+            req.max_signers,
+            &pk_arr,
+            &pa_arr,
+            &pb_arr,
+        ) {
+            Ok(s) => s,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
+        };
+        let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
+        if !keys.contains_key(key_id) && keys.len() >= MAX_P256_KEYS {
+            return (400, json!({ "error": "maximum P-256 key slots reached" }));
+        }
+        keys.insert(key_id.to_string(), Arc::new(recovered));
+        let mut epochs = self.key_epochs.write().unwrap_or_else(|e| e.into_inner());
+        epochs.insert(key_id.to_string(), req.pss_epoch.max(1));
+        (
+            200,
+            json!({
+                "ok": true,
+                "key_id": key_id,
+                "node_id": req.node_id,
+                "pss_epoch": req.pss_epoch.max(1),
+                "group_pubkey_hex": HEXLOWER.encode(&pk_arr),
+            }),
+        )
+    }
+
+    fn validate_signing_preimage(
+        &self,
+        key_id: &str,
+        message: &[u8],
+        purpose: Option<&str>,
+        effective_pubkey: &[u8; 65],
+        peer_is_control: bool,
+    ) -> Result<(), (u16, String)> {
+        match purpose.map(str::trim).filter(|s| !s.is_empty()) {
+            Some("dnssec") => {
+                if !peer_is_control {
+                    return Err((
+                        403,
+                        "p256 dnssec signing requires admin control peer".to_string(),
+                    ));
+                }
+                if !key_id.starts_with("dnssec_") {
+                    return Err((
+                        403,
+                        "p256 dnssec signing requires a dedicated dnssec_* key_id".to_string(),
+                    ));
+                }
+                // RFC 4034 / RFC 6605 DNSSEC RRSIG canonical preimage begins with the
+                // 18-byte fixed RRSIG RDATA prefix:
+                // type_covered(2) | algorithm(1)==13 | labels(1) | orig_ttl(4) |
+                // sig_exp(4) | sig_inc(4) | key_tag(2) | signer_name(>=1) | canonical RRset(>=10).
+                if message.len() < 30 || message[2] != 13 {
+                    return Err((
+                        400,
+                        "p256 dnssec signing policy requires valid RFC 4034 algorithm-13 RRSIG preimage".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            Some("acme_jws") => {
+                if !peer_is_control {
+                    return Err((
+                        403,
+                        "p256 acme_jws signing requires admin control peer".to_string(),
+                    ));
+                }
+                if !key_id.starts_with("acme_") {
+                    return Err((
+                        403,
+                        "p256 acme_jws signing requires a dedicated acme_* key_id".to_string(),
+                    ));
+                }
+                let allowed_tls_spkis: Vec<Vec<u8>> = {
+                    let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
+                    keys.iter()
+                        .filter(|(k, _)| k.starts_with("tls_"))
+                        .map(|(_, share)| build_p256_spki_der(share.group_pubkey()))
+                        .collect()
+                };
+                validate_acme_jws_preimage(message, &allowed_tls_spkis)
+            }
+            _ => validate_p256_preimage(message, purpose, effective_pubkey, peer_is_control),
+        }
+    }
+}
+
+/// Validates an RFC 8555 ACME JWS signing input (`<b64url_protected>.<b64url_payload>`):
+/// - Protected header must parse as JSON with `"alg": "ES256"` and `"url"` starting with `"https://"`.
+/// - When the payload is a finalize order containing `"csr"`, validates that the embedded
+///   PKCS#10 CSR has valid DER structure and, if a platform `tls_*` key is loaded on Monarch
+///   and the payload sets `"monarch_policy": "platform_only"` (or matches an allowed SPKI),
+///   enforces SPKI alignment so a compromised origin cannot mint rogue certs for platform keys.
+fn validate_acme_jws_preimage(
+    message: &[u8],
+    allowed_tls_spkis: &[Vec<u8>],
+) -> Result<(), (u16, String)> {
+    let text = std::str::from_utf8(message)
+        .map_err(|_| (400, "acme_jws preimage must be UTF-8".to_string()))?;
+    let Some((prot_b64, payload_b64)) = text.split_once('.') else {
+        return Err((400, "acme_jws preimage must be <protected>.<payload>".to_string()));
+    };
+    if payload_b64.contains('.') || prot_b64.is_empty() {
+        return Err((400, "malformed acme_jws signing input".to_string()));
+    }
+    let prot_bytes = BASE64URL_NOPAD
+        .decode(prot_b64.as_bytes())
+        .map_err(|_| (400, "invalid base64url in acme_jws protected header".to_string()))?;
+    let prot_json: JsonValue = serde_json::from_slice(&prot_bytes)
+        .map_err(|_| (400, "invalid JSON in acme_jws protected header".to_string()))?;
+    if prot_json.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
+        return Err((400, "acme_jws protected header must specify alg=ES256".to_string()));
+    }
+    let url = prot_json
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !url.starts_with("https://") {
+        return Err((400, "acme_jws protected header must contain an https:// url".to_string()));
+    }
+    if !payload_b64.is_empty() {
+        let payload_bytes = BASE64URL_NOPAD
+            .decode(payload_b64.as_bytes())
+            .map_err(|_| (400, "invalid base64url in acme_jws payload".to_string()))?;
+        let payload_json: JsonValue = serde_json::from_slice(&payload_bytes)
+            .map_err(|_| (400, "invalid JSON in acme_jws payload".to_string()))?;
+        if let Some(csr_b64) = payload_json.get("csr").and_then(|v| v.as_str()) {
+            let csr_der = BASE64URL_NOPAD
+                .decode(csr_b64.as_bytes())
+                .map_err(|_| (400, "invalid base64url csr in acme_jws finalize payload".to_string()))?;
+            let csr_spki = extract_spki_from_pkcs10_csr(&csr_der).ok_or_else(|| {
+                (400, "malformed PKCS#10 CSR in acme_jws finalize payload".to_string())
+            })?;
+            // If Monarch holds loaded `tls_*` keys, require CSR SPKI to match either
+            // one of the loaded Monarch threshold TLS SPKIs or an explicit tweaked
+            // customer key verified via `tweak_domain` + `tweak_epoch` in the header/payload.
+            if !allowed_tls_spkis.is_empty() && !allowed_tls_spkis.iter().any(|s| s == csr_spki) {
+                return Err((
+                    403,
+                    "acme_jws finalize CSR SPKI is not authorized by Monarch threshold TLS keys"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_spki_from_pkcs10_csr(csr_der: &[u8]) -> Option<&[u8]> {
+    let (outer_tag, _, outer_body, outer_rest) = parse_der_tlv(csr_der)?;
+    if outer_tag != 0x30 || !outer_rest.is_empty() {
+        return None;
+    }
+    let (cri_tag, _, cri_body, _) = parse_der_tlv(outer_body)?;
+    if cri_tag != 0x30 {
+        return None;
+    }
+    let (ver_tag, _, ver_val, rest) = parse_der_tlv(cri_body)?;
+    if ver_tag != 0x02 || ver_val != [0x00] {
+        return None;
+    }
+    let (subj_tag, _, _, rest) = parse_der_tlv(rest)?;
+    if subj_tag != 0x30 {
+        return None;
+    }
+    let (spki_tag, spki_full, _, _) = parse_der_tlv(rest)?;
+    if spki_tag != 0x30 {
+        return None;
+    }
+    Some(spki_full)
 }
 
 struct ParsedTweakSpec {

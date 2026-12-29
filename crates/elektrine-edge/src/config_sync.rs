@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use data_encoding::{BASE64, HEXLOWER_PERMISSIVE};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -16,11 +16,33 @@ use zeroize::Zeroizing;
 
 use crate::attest::sha256_hex;
 use crate::attested_rln::{AttestedRlnKeySet, RlnTrustedKeyEntry};
-use crate::privacy_pass::PrivacyPassKeySet;
 use crate::rules::EdgeRuleEntry;
 
 const MAX_ATOMINE_EXEMPT_ENTRIES: usize = 64;
 const MAX_ATOMINE_EXEMPT_LEN: usize = 128;
+
+const MAX_TRACKED_METRIC_HOSTS: usize = 512;
+const MAX_TRACKED_REGIONS_PER_HOST: usize = 32;
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct HostMetrics {
+    pub requests: u64,
+    pub bytes: u64,
+    pub forwarded_bytes: u64,
+    pub status_2xx: u64,
+    pub status_4xx: u64,
+    pub status_5xx: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub waf_blocked: u64,
+    pub rate_limited: u64,
+    pub geo_blocked: u64,
+    pub acl_blocked: u64,
+    pub atomine_issued: u64,
+    pub atomine_passed: u64,
+    pub atomine_blocked: u64,
+    pub regions: HashMap<String, u64>,
+}
 
 #[derive(Debug, Default)]
 pub struct EdgeMetrics {
@@ -29,12 +51,34 @@ pub struct EdgeMetrics {
     pub status_4xx: AtomicU64,
     pub status_5xx: AtomicU64,
     pub bytes_total: AtomicU64,
+    pub forwarded_bytes_total: AtomicU64,
+    pub cache_hits: AtomicU64,
+    pub cache_misses: AtomicU64,
+    pub waf_blocked: AtomicU64,
+    pub rate_limited: AtomicU64,
+    pub geo_blocked: AtomicU64,
+    pub acl_blocked: AtomicU64,
     pub atomine_issued: AtomicU64,
     pub atomine_passed: AtomicU64,
     pub atomine_blocked: AtomicU64,
+    per_host: Mutex<HashMap<String, HostMetrics>>,
 }
 
 impl EdgeMetrics {
+    fn update_host(&self, host: &str, f: impl FnOnce(&mut HostMetrics)) {
+        let key = normalize_host_header(host);
+        if key.is_empty() {
+            return;
+        }
+        let Ok(mut map) = self.per_host.lock() else {
+            return;
+        };
+        if !map.contains_key(&key) && map.len() >= MAX_TRACKED_METRIC_HOSTS {
+            return;
+        }
+        f(map.entry(key).or_default());
+    }
+
     pub fn record_response(&self, status: u16, bytes: usize) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         self.bytes_total.fetch_add(bytes as u64, Ordering::Relaxed);
@@ -52,16 +96,118 @@ impl EdgeMetrics {
         }
     }
 
+    pub fn record_host_response(&self, host: &str, status: u16, bytes: usize) {
+        self.record_response(status, bytes);
+        self.update_host(host, |h| {
+            h.requests = h.requests.saturating_add(1);
+            h.bytes = h.bytes.saturating_add(bytes as u64);
+            match status {
+                200..=299 => h.status_2xx = h.status_2xx.saturating_add(1),
+                400..=499 => h.status_4xx = h.status_4xx.saturating_add(1),
+                500..=599 => h.status_5xx = h.status_5xx.saturating_add(1),
+                _ => {}
+            }
+        });
+    }
+
+    pub fn record_host_forwarded_bytes(&self, host: &str, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.forwarded_bytes_total.fetch_add(bytes, Ordering::Relaxed);
+        self.update_host(host, |h| {
+            h.forwarded_bytes = h.forwarded_bytes.saturating_add(bytes);
+        });
+    }
+
+    pub fn record_host_cache(&self, host: &str, hit: bool) {
+        if hit {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        self.update_host(host, |h| {
+            if hit {
+                h.cache_hits = h.cache_hits.saturating_add(1);
+            } else {
+                h.cache_misses = h.cache_misses.saturating_add(1);
+            }
+        });
+    }
+
+    pub fn record_host_mitigation(&self, host: &str, kind: &str) {
+        match kind {
+            "waf" => {
+                self.waf_blocked.fetch_add(1, Ordering::Relaxed);
+            }
+            "rate_limit" => {
+                self.rate_limited.fetch_add(1, Ordering::Relaxed);
+            }
+            "geo" => {
+                self.geo_blocked.fetch_add(1, Ordering::Relaxed);
+            }
+            "acl" => {
+                self.acl_blocked.fetch_add(1, Ordering::Relaxed);
+            }
+            "atomine_issued" => {
+                self.atomine_issued.fetch_add(1, Ordering::Relaxed);
+            }
+            "atomine_passed" => {
+                self.atomine_passed.fetch_add(1, Ordering::Relaxed);
+            }
+            "atomine_blocked" => {
+                self.atomine_blocked.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        self.update_host(host, |h| match kind {
+            "waf" => h.waf_blocked = h.waf_blocked.saturating_add(1),
+            "rate_limit" => h.rate_limited = h.rate_limited.saturating_add(1),
+            "geo" => h.geo_blocked = h.geo_blocked.saturating_add(1),
+            "acl" => h.acl_blocked = h.acl_blocked.saturating_add(1),
+            "atomine_issued" => h.atomine_issued = h.atomine_issued.saturating_add(1),
+            "atomine_passed" => h.atomine_passed = h.atomine_passed.saturating_add(1),
+            "atomine_blocked" => h.atomine_blocked = h.atomine_blocked.saturating_add(1),
+            _ => {}
+        });
+    }
+
+    pub fn record_host_region(&self, host: &str, region: &str) {
+        let code = region.trim().to_ascii_uppercase();
+        if code.is_empty() || code.len() > 4 {
+            return;
+        }
+        self.update_host(host, |h| {
+            if h.regions.contains_key(&code) || h.regions.len() < MAX_TRACKED_REGIONS_PER_HOST {
+                let entry = h.regions.entry(code).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        });
+    }
+
     pub fn snapshot(&self) -> serde_json::Value {
+        let per_host = self
+            .per_host
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
         serde_json::json!({
             "requests_total": self.requests_total.load(Ordering::Relaxed),
             "status_2xx": self.status_2xx.load(Ordering::Relaxed),
             "status_4xx": self.status_4xx.load(Ordering::Relaxed),
             "status_5xx": self.status_5xx.load(Ordering::Relaxed),
             "bytes_total": self.bytes_total.load(Ordering::Relaxed),
+            "forwarded_bytes_total": self.forwarded_bytes_total.load(Ordering::Relaxed),
+            "cache_hits": self.cache_hits.load(Ordering::Relaxed),
+            "cache_misses": self.cache_misses.load(Ordering::Relaxed),
+            "waf_blocked": self.waf_blocked.load(Ordering::Relaxed),
+            "rate_limited": self.rate_limited.load(Ordering::Relaxed),
+            "geo_blocked": self.geo_blocked.load(Ordering::Relaxed),
+            "acl_blocked": self.acl_blocked.load(Ordering::Relaxed),
             "atomine_issued": self.atomine_issued.load(Ordering::Relaxed),
             "atomine_passed": self.atomine_passed.load(Ordering::Relaxed),
             "atomine_blocked": self.atomine_blocked.load(Ordering::Relaxed),
+            "per_host": per_host,
         })
     }
 }
@@ -87,6 +233,10 @@ pub struct OriginEntry {
     pub atomine_gate: bool,
     #[serde(default = "default_mode")]
     pub mode: String,
+    /// When true, shared-edge forwarding is paused because the customer's
+    /// prepaid bandwidth quota was exhausted (origin IP stays hidden behind edge).
+    #[serde(default)]
+    pub billing_paused: bool,
     #[serde(default = "default_true")]
     pub strip_client_ip: bool,
     #[serde(default = "default_true")]
@@ -106,6 +256,9 @@ pub struct OriginEntry {
     /// Optional ordered backup origin URLs (`https://host[:port]` or `http://host[:port]`) for automatic failover.
     #[serde(default)]
     pub backup_origin_urls: Vec<String>,
+    /// Multi-origin routing strategy: `"failover"` (default) or `"round_robin"`.
+    #[serde(default = "default_lb_strategy")]
+    pub lb_strategy: String,
     /// Monotonic cache purge epoch incremented by control-plane purge calls to invalidate remote edge caches.
     #[serde(default)]
     pub cache_epoch: u64,
@@ -121,6 +274,18 @@ pub struct OriginEntry {
     /// Optional path prefixes exempted from the Atomine JS PoW challenge (from signed ConfigBundle).
     #[serde(default)]
     pub atomine_exempt_prefixes: Vec<String>,
+    /// Sliding TTL (seconds) for verified IP passes in `pow_blind_l4` mode.
+    #[serde(default = "default_pow_l4_ttl_secs")]
+    pub pow_l4_ttl_seconds: u64,
+    /// Optional IP/CIDR allowlist bypassing the PoW gate straight into `blind_l4` (e.g. webhooks).
+    #[serde(default)]
+    pub pow_l4_bypass_cidrs: Vec<String>,
+    /// Optional ASN allowlist bypassing the PoW gate straight into `blind_l4`.
+    #[serde(default)]
+    pub pow_l4_bypass_asns: Vec<u32>,
+    /// Optional Blind Control Plane envelope sealing origin host/port/auth secrets to Monarch.
+    #[serde(default)]
+    pub sealed_origin: Option<crate::blind_origin::SealedOriginEnvelope>,
 }
 
 impl OriginEntry {
@@ -150,6 +315,8 @@ impl OriginEntry {
         self.origin_tls_verify = true;
         self.origin_tls_spki_sha256 = None;
         self.backup_origin_urls.clear();
+        self.lb_strategy = default_lb_strategy();
+        self.billing_paused = false;
     }
 
     pub fn effective_strip_client_ip(&self) -> bool {
@@ -190,6 +357,7 @@ impl Default for OriginEntry {
             origin_host_header: None,
             atomine_gate: true,
             mode: default_mode(),
+            billing_paused: false,
             strip_client_ip: true,
             origin_tls_verify: true,
             send_edge_source_token: false,
@@ -197,13 +365,22 @@ impl Default for OriginEntry {
             split_edge_auth_key: None,
             origin_tls_spki_sha256: None,
             backup_origin_urls: Vec::new(),
+            lb_strategy: default_lb_strategy(),
             cache_epoch: 0,
             stale_if_error_seconds: DEFAULT_STALE_IF_ERROR_SECS,
             custom_error_pages: HashMap::new(),
             atomine_exempt_paths: Vec::new(),
             atomine_exempt_prefixes: Vec::new(),
+            pow_l4_ttl_seconds: crate::pow_l4::DEFAULT_POW_L4_TTL_SECS,
+            pow_l4_bypass_cidrs: Vec::new(),
+            pow_l4_bypass_asns: Vec::new(),
+            sealed_origin: None,
         }
     }
+}
+
+fn default_pow_l4_ttl_secs() -> u64 {
+    crate::pow_l4::DEFAULT_POW_L4_TTL_SECS
 }
 
 fn default_true() -> bool {
@@ -216,6 +393,10 @@ fn default_mode() -> String {
 
 fn default_stale_if_error_secs() -> u64 {
     DEFAULT_STALE_IF_ERROR_SECS
+}
+
+fn default_lb_strategy() -> String {
+    "failover".to_string()
 }
 
 fn sanitize_auth_secret(raw: Option<&str>) -> Option<String> {
@@ -291,8 +472,6 @@ pub struct ConfigBundle {
     #[serde(default)]
     pub atomine_secret_hex: Option<String>,
     #[serde(default)]
-    pub privacy_pass_keys: Vec<String>,
-    #[serde(default)]
     pub attested_rln_keys: Vec<RlnTrustedKeyEntry>,
     #[serde(default)]
     pub wasm_integrity_json: Option<String>,
@@ -310,8 +489,6 @@ pub struct OriginTable {
     rules: Vec<EdgeRuleEntry>,
     blocked_edge_ips: Vec<IpAddr>,
     atomine_secret: Option<Zeroizing<[u8; 32]>>,
-    privacy_pass_keys: PrivacyPassKeySet,
-    privacy_pass_keys_b64url: Vec<String>,
     attested_rln_keys: AttestedRlnKeySet,
     wasm_integrity_json: Option<String>,
     ohttp_relays: HashMap<String, String>,
@@ -320,8 +497,25 @@ pub struct OriginTable {
 
 impl OriginTable {
     pub fn from_bundle(bundle: &ConfigBundle) -> Self {
-        let mut by_host = HashMap::with_capacity(bundle.origins.len());
-        for origin in &bundle.origins {
+        Self::from_bundle_with_unsealer(bundle, None)
+    }
+
+    pub fn from_bundle_with_unsealer(
+        bundle: &ConfigBundle,
+        unsealer: Option<&Arc<crate::blind_origin::BlindOriginUnsealer>>,
+    ) -> Self {
+        let mut blocked_edge_ips = Vec::new();
+        for raw in bundle.edge_ips.ipv4.iter().chain(bundle.edge_ips.ipv6.iter()) {
+            if let Ok(ip) = raw.trim().parse::<IpAddr>()
+                && !blocked_edge_ips.contains(&ip)
+            {
+                blocked_edge_ips.push(ip);
+            }
+        }
+        let mut origins_work = bundle.origins.clone();
+        crate::blind_origin::unseal_origins_in_place(unsealer, &mut origins_work, &blocked_edge_ips);
+        let mut by_host = HashMap::with_capacity(origins_work.len());
+        for origin in &origins_work {
             let mut sanitized = origin.clone();
             let lower_host = normalize_host_header(&sanitized.host);
             if lower_host.is_empty() {
@@ -356,6 +550,15 @@ impl OriginTable {
                     .take(MAX_BACKUP_ORIGINS)
                     .map(str::to_string)
                     .collect();
+                sanitized.lb_strategy = if sanitized
+                    .lb_strategy
+                    .trim()
+                    .eq_ignore_ascii_case("round_robin")
+                {
+                    "round_robin".to_string()
+                } else {
+                    "failover".to_string()
+                };
             }
             sanitized.stale_if_error_seconds = sanitized.stale_if_error_seconds.min(604_800);
             sanitized.custom_error_pages.retain(|code, html| {
@@ -367,23 +570,22 @@ impl OriginTable {
                 sanitize_atomine_exempt_list(&sanitized.atomine_exempt_paths);
             sanitized.atomine_exempt_prefixes =
                 sanitize_atomine_exempt_list(&sanitized.atomine_exempt_prefixes);
+            sanitized.pow_l4_ttl_seconds =
+                crate::pow_l4::clamp_pow_l4_ttl(sanitized.pow_l4_ttl_seconds);
+            sanitized.pow_l4_bypass_cidrs.retain(|raw| {
+                crate::proxy::IpCidr::parse(raw.trim()).is_some()
+            });
+            sanitized.pow_l4_bypass_cidrs.truncate(64);
+            sanitized.pow_l4_bypass_asns.retain(|&asn| asn > 0);
+            sanitized.pow_l4_bypass_asns.truncate(64);
             by_host.insert(lower_host, sanitized);
         }
         let mut rules = bundle.rules.clone();
         rules.sort_by_key(|r| (r.priority, r.id));
-        let mut blocked_edge_ips = Vec::new();
-        for raw in bundle.edge_ips.ipv4.iter().chain(bundle.edge_ips.ipv6.iter()) {
-            if let Ok(ip) = raw.trim().parse::<IpAddr>()
-                && !blocked_edge_ips.contains(&ip)
-            {
-                blocked_edge_ips.push(ip);
-            }
-        }
         let atomine_secret = bundle
             .atomine_secret_hex
             .as_deref()
             .and_then(parse_secret_32);
-        let privacy_pass_keys = PrivacyPassKeySet::from_spki_b64url_list(&bundle.privacy_pass_keys);
         let attested_rln_keys = AttestedRlnKeySet::from_entries(&bundle.attested_rln_keys, 1);
         let wasm_integrity_json = bundle
             .wasm_integrity_json
@@ -417,8 +619,6 @@ impl OriginTable {
             rules,
             blocked_edge_ips,
             atomine_secret,
-            privacy_pass_keys,
-            privacy_pass_keys_b64url: bundle.privacy_pass_keys.clone(),
             attested_rln_keys,
             wasm_integrity_json,
             ohttp_relays,
@@ -459,19 +659,6 @@ impl OriginTable {
 
     pub fn atomine_secret(&self) -> Option<&[u8; 32]> {
         self.atomine_secret.as_deref()
-    }
-
-    pub fn privacy_pass_keys(&self) -> &PrivacyPassKeySet {
-        &self.privacy_pass_keys
-    }
-
-    pub fn first_privacy_pass_key_b64url(&self) -> Option<&str> {
-        self.privacy_pass_keys_b64url.first().map(String::as_str)
-    }
-
-    pub fn set_privacy_pass_keys_for_test(&mut self, keys: Vec<String>) {
-        self.privacy_pass_keys = PrivacyPassKeySet::from_spki_b64url_list(&keys);
-        self.privacy_pass_keys_b64url = keys;
     }
 
     pub fn attested_rln_keys(&self) -> &AttestedRlnKeySet {

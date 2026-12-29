@@ -26,7 +26,10 @@ use crate::{
     AEAD_TAG_LEN, CoreError, CoreRng, HYBRID_ENVELOPE_OVERHEAD, MLKEM768_CT_LEN, MLKEM768_EK_LEN,
     SUITE_HYBRID_X25519_MLKEM768_XCHACHA20, X25519_KEY_LEN, XCHACHA_NONCE_LEN,
     XWING_CIPHERTEXT_LEN, XWING_PUBLIC_KEY_LEN, XWingSecretKey, fill_random,
-    hybrid::{HybridSecretKeyBundle, derive_hybrid_combiner_key, unseal_uniform_hybrid_from},
+    hybrid::{
+        HybridSecretKeyBundle, derive_hybrid_combiner_key, unseal_uniform_hybrid_from,
+        unseal_uniform_hybrid_from_with_ctx,
+    },
     vault::KeyEpoch,
     vouchers::boxed_uint_to_fixed_be,
     xwing_encapsulate, zeroize_with_fence,
@@ -61,6 +64,7 @@ pub struct HybridEdgeSealOutput {
     pub nonce: [u8; XCHACHA_NONCE_LEN],
     pub ciphertext: Vec<u8>,
     pub tag: [u8; AEAD_TAG_LEN],
+    pub ctx_tag: [u8; 32],
     pub blob: Vec<u8>,
 }
 
@@ -71,6 +75,7 @@ pub struct HybridEdgeBlobOutput {
     pub ct_mlkem768: [u8; MLKEM768_CT_LEN],
     pub nonce: [u8; XCHACHA_NONCE_LEN],
     pub tag: [u8; AEAD_TAG_LEN],
+    pub ctx_tag: [u8; 32],
     pub blob: Vec<u8>,
 }
 
@@ -167,17 +172,23 @@ pub fn seal_mailbox_hybrid_v4_blob(
         },
     );
 
-    zeroize_with_fence(&mut *aead_key);
-    zeroize_with_fence(&mut *frame);
-    zeroize_with_fence(&mut full_aad);
-
-    let mut ct_and_tag = seal_res.map_err(|_| CoreError::AeadSealFailed)?;
-    if ct_and_tag.len() < AEAD_TAG_LEN {
-        return Err(CoreError::AeadSealFailed);
-    }
+    let mut ct_and_tag = match seal_res {
+        Ok(v) if v.len() >= AEAD_TAG_LEN => v,
+        _ => {
+            zeroize_with_fence(&mut *aead_key);
+            zeroize_with_fence(&mut *frame);
+            zeroize_with_fence(&mut full_aad);
+            return Err(CoreError::AeadSealFailed);
+        }
+    };
     let ct_only_len = ct_and_tag.len() - AEAD_TAG_LEN;
     let mut tag = [0u8; AEAD_TAG_LEN];
     tag.copy_from_slice(&ct_and_tag[ct_only_len..]);
+    let ctx_tag = crate::ctx_aead::compute_ctx_cmt4_tag(&aead_key, &nonce, &full_aad, &tag);
+
+    zeroize_with_fence(&mut *aead_key);
+    zeroize_with_fence(&mut *frame);
+    zeroize_with_fence(&mut full_aad);
 
     let mut blob = Vec::with_capacity(total_len);
     blob.extend_from_slice(&header_prefix);
@@ -189,6 +200,7 @@ pub fn seal_mailbox_hybrid_v4_blob(
         ct_mlkem768: ct_bytes,
         nonce,
         tag,
+        ctx_tag,
         blob,
     })
 }
@@ -212,6 +224,7 @@ pub fn seal_mailbox_hybrid_v4(
         nonce: out.nonce,
         ciphertext,
         tag: out.tag,
+        ctx_tag: out.ctx_tag,
         blob: out.blob,
     })
 }
@@ -225,18 +238,38 @@ pub fn unseal_mailbox_hybrid_v4(
     unseal_uniform_hybrid_from(secret, blob, caller_aad.as_bytes())
 }
 
+pub fn unseal_mailbox_hybrid_v4_with_ctx(
+    secret: &HybridSecretKeyBundle,
+    blob: &[u8],
+    kind: &str,
+    expected_ctx_tag: Option<&[u8; 32]>,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    let caller_aad = mailbox_hybrid_v4_caller_aad(kind);
+    unseal_uniform_hybrid_from_with_ctx(secret, blob, caller_aad.as_bytes(), expected_ctx_tag)
+}
+
 pub fn unseal_mailbox_hybrid_v4_with_raw_keys(
     x25519_sk_bytes: &[u8],
     mlkem768_sk_bytes: &[u8],
     blob: &[u8],
     kind: &str,
 ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    unseal_mailbox_hybrid_v4_with_raw_keys_and_ctx(x25519_sk_bytes, mlkem768_sk_bytes, blob, kind, None)
+}
+
+pub fn unseal_mailbox_hybrid_v4_with_raw_keys_and_ctx(
+    x25519_sk_bytes: &[u8],
+    mlkem768_sk_bytes: &[u8],
+    blob: &[u8],
+    kind: &str,
+    expected_ctx_tag: Option<&[u8; 32]>,
+) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     if blob.is_empty() {
         return Err(CoreError::MalformedEnvelope);
     }
     let epoch = KeyEpoch::new(blob[0])?;
     let secret = HybridSecretKeyBundle::from_raw_keys(epoch, x25519_sk_bytes, mlkem768_sk_bytes)?;
-    unseal_mailbox_hybrid_v4(&secret, blob, kind)
+    unseal_mailbox_hybrid_v4_with_ctx(&secret, blob, kind, expected_ctx_tag)
 }
 
 pub fn xchacha20_poly1305_seal(

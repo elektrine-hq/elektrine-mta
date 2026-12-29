@@ -9,14 +9,19 @@ pub mod dnsbl;
 pub mod heuristics;
 
 use crate::attachments::{parse_unfolded_headers, scan_attachments, split_headers_body};
-use crate::auth::{AuthSummary, build_authenticator, parse_dns_servers_env, verify_inbound_auth};
+use crate::auth::{
+    AuthSummary, build_authenticator, parse_dns_servers_env, verify_envelope_auth,
+    verify_inbound_auth,
+};
 use crate::bayes::BayesianModel;
 use crate::classifier::classify_text;
 use crate::dnsbl::{
     DnsblZone, check_dnsbls, default_ip_zones, default_uri_zones, extract_uri_domains,
     parse_zones_env,
 };
-use crate::heuristics::{evaluate_inbound_heuristics, evaluate_outbound_heuristics};
+use crate::heuristics::{
+    evaluate_envelope_heuristics, evaluate_inbound_heuristics, evaluate_outbound_heuristics,
+};
 use mail_auth::MessageAuthenticator;
 use serde::Serialize;
 use std::net::{IpAddr, SocketAddr};
@@ -166,6 +171,89 @@ impl MailFilter {
 
     pub fn mode(&self) -> FilterMode {
         self.cfg.mode
+    }
+
+    /// Scans ONLY pre-DATA SMTP envelope signals (IP DNSBLs, FCrDNS, SPF, and
+    /// HELO sanity) with zero access to message headers or body. Used on the
+    /// blind Split-MX TLS 1.3 path right before entering `DATA` so botnet/spam
+    /// sources are rejected or scored without weakening zero-knowledge DATA.
+    pub async fn scan_envelope(
+        &self,
+        remote_ip: IpAddr,
+        helo: &str,
+        mail_from: &str,
+    ) -> InboundVerdict {
+        if self.cfg.mode == FilterMode::Off {
+            return InboundVerdict::default();
+        }
+        let full_mode = self.cfg.mode == FilterMode::Builtin;
+        let auth = verify_envelope_auth(
+            &self.authenticator,
+            remote_ip,
+            helo,
+            &self.cfg.mx_hostname,
+            mail_from,
+            full_mode && self.cfg.check_iprev,
+        )
+        .await;
+        self.evaluate_envelope_with_auth(remote_ip, helo, auth).await
+    }
+
+    /// Evaluates pre-DATA envelope rules using a precomputed `AuthSummary`.
+    pub async fn evaluate_envelope_with_auth(
+        &self,
+        remote_ip: IpAddr,
+        helo: &str,
+        auth: AuthSummary,
+    ) -> InboundVerdict {
+        if self.cfg.mode == FilterMode::Off {
+            return InboundVerdict::default();
+        }
+        let full_mode = self.cfg.mode == FilterMode::Builtin;
+        let mut score = 0.0f64;
+        let mut symbols = Vec::new();
+
+        if full_mode {
+            for h in evaluate_envelope_heuristics(helo, &auth) {
+                score += h.score;
+                symbols.push(SymbolHit {
+                    symbol: h.symbol.to_string(),
+                    score: h.score,
+                    detail: h.detail,
+                });
+            }
+
+            if !self.cfg.ip_dnsbls.is_empty() {
+                for hit in check_dnsbls(
+                    self.authenticator.resolver(),
+                    remote_ip,
+                    &self.cfg.ip_dnsbls,
+                    &[],
+                    &[],
+                )
+                .await
+                {
+                    score += hit.score;
+                    symbols.push(SymbolHit {
+                        symbol: hit.symbol,
+                        score: hit.score,
+                        detail: hit.detail,
+                    });
+                }
+            }
+        }
+
+        let reject = full_mode && score >= self.cfg.reject_score;
+        InboundVerdict {
+            ran: true,
+            reject,
+            score,
+            spf: auth.spf,
+            dkim: None,
+            dmarc: None,
+            dkim_domains: Vec::new(),
+            symbols,
+        }
     }
 
     /// Scans an inbound SMTP message in RAM with full SPF/DKIM/DMARC,
@@ -458,5 +546,46 @@ mod tests {
         // Outbound local scan blocks executables & phishing, allows normal mail with zero network
         assert_eq!(filter.scan_outbound(clean), OutboundVerdict::Allow);
         assert_eq!(filter.scan_outbound(exe_msg), OutboundVerdict::Reject);
+    }
+
+    #[tokio::test]
+    async fn envelope_filter_scores_spf_iprev_and_helo_without_reading_body() {
+        let mut cfg = FilterConfig::local_only("mx.elektrine.com");
+        cfg.reject_score = 8.5;
+        let filter = MailFilter::new(cfg).unwrap();
+
+        let good = filter
+            .evaluate_envelope_with_auth(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+                "mail.partner.org",
+                AuthSummary {
+                    spf: Some("pass".into()),
+                    iprev_pass: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(good.ran);
+        assert!(!good.reject);
+        assert_eq!(good.spf.as_deref(), Some("pass"));
+        assert!(good.score < 0.0);
+
+        let spammy = filter
+            .evaluate_envelope_with_auth(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
+                "localhost",
+                AuthSummary {
+                    spf: Some("fail".into()),
+                    iprev_pass: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(spammy.ran);
+        assert!(spammy.reject, "expected reject on SPF fail + bad HELO + no rDNS: {spammy:?}");
+        assert_eq!(spammy.spf.as_deref(), Some("fail"));
+        assert!(spammy.score >= 8.5);
+        assert!(spammy.dkim.is_none());
+        assert!(spammy.dmarc.is_none());
     }
 }

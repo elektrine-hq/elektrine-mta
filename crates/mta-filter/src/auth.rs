@@ -85,6 +85,77 @@ pub fn parse_dns_servers_env(raw: Option<&str>) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// Evaluates ONLY pre-DATA SMTP envelope authentication: SPF (`remote_ip`, `helo`,
+/// `mail_from`) and optional FCrDNS (`iprev`). Safe to run on blind Split-MX
+/// connections before `DATA` begins with zero access to message headers or body.
+pub async fn verify_envelope_auth(
+    auth: &MessageAuthenticator,
+    remote_ip: IpAddr,
+    helo: &str,
+    mx_hostname: &str,
+    mail_from: &str,
+    check_iprev: bool,
+) -> AuthSummary {
+    verify_envelope_auth_with_cache::<NoCache>(
+        auth,
+        None,
+        remote_ip,
+        helo,
+        mx_hostname,
+        mail_from,
+        check_iprev,
+    )
+    .await
+}
+
+pub async fn verify_envelope_auth_with_cache<'x, C: DnsCache + 'x>(
+    auth: &MessageAuthenticator,
+    cache: Option<&'x C>,
+    remote_ip: IpAddr,
+    helo: &str,
+    mx_hostname: &str,
+    mail_from: &str,
+    check_iprev: bool,
+) -> AuthSummary {
+    let mail_from_domain = mail_from
+        .rsplit_once('@')
+        .map(|(_, d)| d.trim())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| helo.trim());
+
+    let spf_params = SpfParameters::new(remote_ip, mail_from_domain, helo, mx_hostname, mail_from);
+    let spf_output = match cache {
+        Some(c) => auth.verify_spf(Parameters::new(spf_params).with_cache(c)).await,
+        None => auth.verify_spf(spf_params).await,
+    };
+
+    let spf = match spf_output.result() {
+        SpfResult::Pass => Some("pass".to_string()),
+        SpfResult::Fail => Some("fail".to_string()),
+        SpfResult::SoftFail => Some("softfail".to_string()),
+        _ => None,
+    };
+
+    let iprev_pass = if check_iprev {
+        let out = match cache {
+            Some(c) => auth.verify_iprev(Parameters::new(remote_ip).with_cache(c)).await,
+            None => auth.verify_iprev(remote_ip).await,
+        };
+        Some(out.result == IprevResult::Pass)
+    } else {
+        None
+    };
+
+    AuthSummary {
+        spf,
+        dkim: None,
+        dmarc: None,
+        dmarc_policy: None,
+        dkim_domains: Vec::new(),
+        iprev_pass,
+    }
+}
+
 /// Evaluates SPF, DKIM, DMARC, and FCrDNS (`iprev`) for an inbound SMTP message.
 pub async fn verify_inbound_auth(
     auth: &MessageAuthenticator,

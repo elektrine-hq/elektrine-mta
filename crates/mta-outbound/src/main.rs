@@ -236,6 +236,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         },
         monarch_cfg,
     )?;
+    if !oracle_only {
+        srv.spawn_seal_key_rotator();
+    }
 
     let addrs: Vec<String> = http_listen
         .split(',')
