@@ -23,6 +23,8 @@
 //!
 //! Matches `Elektrine.Monarch.Omr` (Elixir) and `omr_client.js` (JS) byte-for-byte.
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
@@ -767,52 +769,6 @@ pub struct OmrScanDigest {
     pub bucket_cts: Vec<BfvCiphertext>,
 }
 
-fn sample_sparse_ternary_secret(weight: usize) -> Result<[i64; OMR_N], CoreError> {
-    let mut s = [0i64; OMR_N];
-    let mut placed = 0usize;
-    let mut buf = [0u8; 2];
-    while placed < weight {
-        fill_random(&mut buf)?;
-        let idx = (buf[0] as usize) % OMR_N;
-        if s[idx] == 0 {
-            s[idx] = if buf[1] & 1 == 0 { 1 } else { -1 };
-            placed += 1;
-        }
-    }
-    Ok(s)
-}
-
-fn sample_small_error() -> Result<[i64; OMR_N], CoreError> {
-    let mut e = [0i64; OMR_N];
-    let mut buf = [0u8; OMR_N];
-    fill_random(&mut buf)?;
-    for i in 0..OMR_N {
-        // Centered binomial B(2, 0.5) - 1 -> {-1 (1/4), 0 (1/2), +1 (1/4)}
-        let b0 = (buf[i] & 1) as i64;
-        let b1 = ((buf[i] >> 1) & 1) as i64;
-        e[i] = b0 - b1;
-    }
-    Ok(e)
-}
-
-fn bfv_encrypt_scalar(
-    pre: &CrtPrecomp,
-    s_poly: &RnsPoly,
-    m_mod_t: u16,
-) -> Result<BfvCiphertext, CoreError> {
-    let a = RnsPoly::random_uniform()?;
-    let e = RnsPoly::from_signed_small(&sample_small_error()?);
-    let a_s = a.mul_mod_q(s_poly);
-    let mut c0 = e.sub(&a_s);
-    let m = (m_mod_t as u64) % OMR_T;
-    for l in 0..OMR_Q_LIMBS {
-        let ql = OMR_PRIMES[l].0;
-        let delta_m = mul_mod(pre.delta_limbs[l], m, ql);
-        c0.limbs[l][0] = add_mod(c0.limbs[l][0], delta_m, ql);
-    }
-    Ok(BfvCiphertext { c0, c1: a })
-}
-
 fn bfv_add_plain_scalar(pre: &CrtPrecomp, ct: &BfvCiphertext, m_mod_t: u16) -> BfvCiphertext {
     let mut out = ct.clone();
     let m = (m_mod_t as u64) % OMR_T;
@@ -1033,6 +989,20 @@ impl OmrCluePublicKey {
     }
 }
 
+impl OmrDetectionKey {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let ct_len = 2 * OMR_Q_LIMBS * OMR_N * 8;
+        let mut out = Vec::with_capacity((self.enc_lwe_s.len() + self.rlk.len()) * ct_len);
+        for ct in &self.enc_lwe_s {
+            out.extend_from_slice(&ct.to_bytes());
+        }
+        for ct in &self.rlk {
+            out.extend_from_slice(&ct.to_bytes());
+        }
+        out
+    }
+}
+
 impl OmrClue {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(OMR_CLUE_BYTES);
@@ -1210,17 +1180,158 @@ pub fn open_ghost_inbound_cas_envelope(
     res
 }
 
-/// Generates `(OmrSecretKey, OmrCluePublicKey, OmrDetectionKey)`.
-pub fn omr_keygen() -> Result<(OmrSecretKey, OmrCluePublicKey, OmrDetectionKey), CoreError> {
+/// Deterministic SHA-256 counter DRBG for cross-device (Browser + elektrined)
+/// OMR key derivation from a 32-byte vault seed.
+struct Sha256CtrDrbg {
+    seed: [u8; 32],
+    counter: u32,
+    buf: [u8; 32],
+    pos: usize,
+}
+
+impl Sha256CtrDrbg {
+    fn new(seed: [u8; 32]) -> Self {
+        Self {
+            seed,
+            counter: 0,
+            buf: [0u8; 32],
+            pos: 32,
+        }
+    }
+
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), CoreError> {
+        let mut idx = 0usize;
+        while idx < out.len() {
+            if self.pos >= 32 {
+                let mut h = Sha256::new();
+                h.update(b"elektrine:omr:drbg:v1|");
+                h.update(self.seed);
+                h.update(self.counter.to_be_bytes());
+                self.buf.copy_from_slice(&h.finalize());
+                self.counter = self.counter.wrapping_add(1);
+                self.pos = 0;
+            }
+            let take = (out.len() - idx).min(32 - self.pos);
+            out[idx..idx + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            idx += take;
+        }
+        Ok(())
+    }
+}
+
+/// Derives deterministic `(omr_seed_32, key_handle_hex_32)` from a 32-byte
+/// vault email feature key so Browser Webmail and `elektrined` share the exact
+/// same OMR Ghost Pool identity without persisting OMR secret keys on disk.
+pub fn derive_omr_seed_and_handle(email_key: &[u8; 32]) -> ([u8; 32], String) {
+    let mut hs = Sha256::new();
+    hs.update(b"elektrine:omr:seed:v1|");
+    hs.update(email_key);
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&hs.finalize());
+
+    let mut hh = Sha256::new();
+    hh.update(b"elektrine:omr:handle:v1|");
+    hh.update(email_key);
+    let hd = hh.finalize();
+    let handle: String = hd[..16].iter().map(|b| format!("{b:02x}")).collect();
+    (seed, handle)
+}
+
+fn rns_random_uniform_with<F>(rng: &mut F) -> Result<RnsPoly, CoreError>
+where
+    F: FnMut(&mut [u8]) -> Result<(), CoreError>,
+{
+    let mut p = RnsPoly::zero();
+    for l in 0..OMR_Q_LIMBS {
+        let ql = OMR_PRIMES[l].0;
+        for i in 0..OMR_N {
+            let mut buf = [0u8; 8];
+            rng(&mut buf)?;
+            p.limbs[l][i] = u64::from_le_bytes(buf) % ql;
+        }
+    }
+    Ok(p)
+}
+
+fn sample_sparse_ternary_secret_with<F>(weight: usize, rng: &mut F) -> Result<[i64; OMR_N], CoreError>
+where
+    F: FnMut(&mut [u8]) -> Result<(), CoreError>,
+{
+    let mut s = [0i64; OMR_N];
+    let mut placed = 0usize;
+    let mut buf = [0u8; 2];
+    while placed < weight {
+        rng(&mut buf)?;
+        let idx = (buf[0] as usize) % OMR_N;
+        if s[idx] == 0 {
+            s[idx] = if buf[1] & 1 == 0 { 1 } else { -1 };
+            placed += 1;
+        }
+    }
+    Ok(s)
+}
+
+fn sample_small_error_with<F>(rng: &mut F) -> Result<[i64; OMR_N], CoreError>
+where
+    F: FnMut(&mut [u8]) -> Result<(), CoreError>,
+{
+    let mut e = [0i64; OMR_N];
+    let mut buf = [0u8; OMR_N];
+    rng(&mut buf)?;
+    for i in 0..OMR_N {
+        let b0 = (buf[i] & 1) as i64;
+        let b1 = ((buf[i] >> 1) & 1) as i64;
+        e[i] = b0 - b1;
+    }
+    Ok(e)
+}
+
+fn bfv_encrypt_scalar_with<F>(
+    pre: &CrtPrecomp,
+    s_poly: &RnsPoly,
+    m_mod_t: u16,
+    rng: &mut F,
+) -> Result<BfvCiphertext, CoreError>
+where
+    F: FnMut(&mut [u8]) -> Result<(), CoreError>,
+{
+    let a = rns_random_uniform_with(rng)?;
+    let e = RnsPoly::from_signed_small(&sample_small_error_with(rng)?);
+    let a_s = a.mul_mod_q(s_poly);
+    let mut c0 = e.sub(&a_s);
+    let m = (m_mod_t as u64) % OMR_T;
+    for l in 0..OMR_Q_LIMBS {
+        let ql = OMR_PRIMES[l].0;
+        let delta_m = mul_mod(pre.delta_limbs[l], m, ql);
+        c0.limbs[l][0] = add_mod(c0.limbs[l][0], delta_m, ql);
+    }
+    Ok(BfvCiphertext { c0, c1: a })
+}
+
+#[cfg(test)]
+fn bfv_encrypt_scalar(
+    pre: &CrtPrecomp,
+    s_poly: &RnsPoly,
+    m_mod_t: u16,
+) -> Result<BfvCiphertext, CoreError> {
+    bfv_encrypt_scalar_with(pre, s_poly, m_mod_t, &mut fill_random)
+}
+
+fn omr_keygen_with_rng<F>(
+    mut rng: F,
+) -> Result<(OmrSecretKey, OmrCluePublicKey, OmrDetectionKey), CoreError>
+where
+    F: FnMut(&mut [u8]) -> Result<(), CoreError>,
+{
     let pre = CrtPrecomp::new();
-    let bfv_s = sample_sparse_ternary_secret(64)?;
+    let bfv_s = sample_sparse_ternary_secret_with(64, &mut rng)?;
     let s_poly = RnsPoly::from_signed_small(&bfv_s);
     let s2_poly = s_poly.mul_mod_q(&s_poly);
 
-    // Sample ternary LWE secret s_lwe in {-1, 0, 1}^64 represented mod 257
     let mut lwe_s = [0u16; OMR_LWE_N];
     let mut s_rand = [0u8; OMR_LWE_N];
-    fill_random(&mut s_rand)?;
+    rng(&mut s_rand)?;
     for i in 0..OMR_LWE_N {
         lwe_s[i] = match s_rand[i] & 3 {
             0 => 1,
@@ -1229,12 +1340,11 @@ pub fn omr_keygen() -> Result<(OmrSecretKey, OmrCluePublicKey, OmrDetectionKey),
         };
     }
 
-    // Build PVW clue public key (A_pk, b_pk = A_pk * s_lwe + e_pk mod 257)
     let mut a_rows = Vec::with_capacity(OMR_LWE_M);
     let mut b_col = Vec::with_capacity(OMR_LWE_M);
     let mut row_rand = [0u8; OMR_LWE_N * 2 + 1];
     for _ in 0..OMR_LWE_M {
-        fill_random(&mut row_rand)?;
+        rng(&mut row_rand)?;
         let mut row = [0u16; OMR_LWE_N];
         let mut dot = 0u64;
         for j in 0..OMR_LWE_N {
@@ -1244,23 +1354,21 @@ pub fn omr_keygen() -> Result<(OmrSecretKey, OmrCluePublicKey, OmrDetectionKey),
         }
         let e_b0 = (row_rand[OMR_LWE_N * 2] & 1) as i64;
         let e_b1 = ((row_rand[OMR_LWE_N * 2] >> 1) & 1) as i64;
-        let e = e_b0 - e_b1; // {-1 (1/4), 0 (1/2), +1 (1/4)}
+        let e = e_b0 - e_b1;
         let b_val = ((dot as i64 + e).rem_euclid(OMR_T as i64)) as u16;
         a_rows.push(row);
         b_col.push(b_val);
     }
 
-    // Encrypt each LWE secret coordinate under BFV
     let mut enc_lwe_s = Vec::with_capacity(OMR_LWE_N);
     for &sj in &lwe_s {
-        enc_lwe_s.push(bfv_encrypt_scalar(&pre, &s_poly, sj)?);
+        enc_lwe_s.push(bfv_encrypt_scalar_with(&pre, &s_poly, sj, &mut rng)?);
     }
 
-    // Build 5-digit relinearization key rlk[d] = (-a_d * s + e_d + B^d * s^2, a_d)
     let mut rlk = Vec::with_capacity(OMR_RLK_DIGITS);
     for d in 0..OMR_RLK_DIGITS {
-        let a = RnsPoly::random_uniform()?;
-        let e = RnsPoly::from_signed_small(&sample_small_error()?);
+        let a = rns_random_uniform_with(&mut rng)?;
+        let e = RnsPoly::from_signed_small(&sample_small_error_with(&mut rng)?);
         let mut c0 = e.sub(&a.mul_mod_q(&s_poly));
         for l in 0..OMR_Q_LIMBS {
             let ql = OMR_PRIMES[l].0;
@@ -1278,6 +1386,20 @@ pub fn omr_keygen() -> Result<(OmrSecretKey, OmrCluePublicKey, OmrDetectionKey),
         OmrCluePublicKey { a_rows, b_col },
         OmrDetectionKey { enc_lwe_s, rlk },
     ))
+}
+
+/// Deterministically derives `(OmrSecretKey, OmrCluePublicKey, OmrDetectionKey)`
+/// from a 32-byte seed (matching `omrKeygenFromSeed` in `omr_client.js` byte-for-byte).
+pub fn omr_keygen_from_seed(
+    seed: &[u8; 32],
+) -> Result<(OmrSecretKey, OmrCluePublicKey, OmrDetectionKey), CoreError> {
+    let mut drbg = Sha256CtrDrbg::new(*seed);
+    omr_keygen_with_rng(|buf| drbg.fill(buf))
+}
+
+/// Generates `(OmrSecretKey, OmrCluePublicKey, OmrDetectionKey)`.
+pub fn omr_keygen() -> Result<(OmrSecretKey, OmrCluePublicKey, OmrDetectionKey), CoreError> {
+    omr_keygen_with_rng(fill_random)
 }
 
 /// Sender creates an IND-CPA PVW LWE clue of `0` under recipient's `clue_pk`.
