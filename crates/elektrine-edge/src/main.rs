@@ -226,9 +226,14 @@ fn attach_startup_xdp_and_drop_caps() {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     if xdp_enabled {
         let xdp_iface = env::var("EDGE_XDP_INTERFACE").unwrap_or_else(|_| "eth0".to_string());
+        let pow_l4_sync_port: Option<u16> = env::var("EDGE_POW_L4_SYNC_LISTEN")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<std::net::SocketAddr>().ok())
+            .map(|addr| addr.port());
         let xdp_policy = elektrine_edge::xdp::XdpPolicy::default()
             .with_extra_tcp_ports(tcp_forward_rules.iter().map(|r| r.listen_port))
-            .with_extra_udp_ports(masque_cfg.listen_port());
+            .with_extra_udp_ports(masque_cfg.listen_port())
+            .with_extra_udp_ports(pow_l4_sync_port);
         match elektrine_edge::xdp::try_attach_xdp_with_mode(&xdp_iface, &xdp_policy) {
             Ok((fd, mode)) => {
                 eprintln!("[elektrine-edge] attached eBPF/XDP DDoS guard to {xdp_iface} (fd={fd}, mode={mode})")
@@ -380,10 +385,27 @@ async fn async_main() {
         .ok()
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
         .unwrap_or(true);
-    let atomine_difficulty: u8 = env::var("EDGE_ATOMINE_DIFFICULTY")
+    let atomine_algorithm = env::var("EDGE_ATOMINE_POW_ALGORITHM")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|v| elektrine_edge::atomine::PowAlgorithm::from_str_lossy(&v))
+        .unwrap_or(if edge_production {
+            elektrine_edge::atomine::PowAlgorithm::Argon2id
+        } else {
+            elektrine_edge::atomine::PowAlgorithm::Sha256
+        });
+    let atomine_sha256_difficulty: u8 = env::var("EDGE_ATOMINE_DIFFICULTY")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(18);
+    let atomine_argon2_difficulty: u8 = env::var("EDGE_ATOMINE_ARGON2_DIFFICULTY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(elektrine_edge::atomine::ATOMINE_DEFAULT_ARGON2_DIFFICULTY);
+    let atomine_difficulty = match atomine_algorithm {
+        elektrine_edge::atomine::PowAlgorithm::Argon2id => atomine_argon2_difficulty.clamp(1, 16),
+        elektrine_edge::atomine::PowAlgorithm::Sha256 => atomine_sha256_difficulty.clamp(1, 26),
+    };
     let adaptive_gate_enabled = env::var("EDGE_ADAPTIVE_GATE_ENABLED")
         .ok()
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
@@ -400,10 +422,15 @@ async fn async_main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(120);
+    let default_adaptive_max = match atomine_algorithm {
+        elektrine_edge::atomine::PowAlgorithm::Argon2id => 12,
+        elektrine_edge::atomine::PowAlgorithm::Sha256 => 22,
+    };
     let adaptive_gate_max_difficulty: u8 = env::var("EDGE_ADAPTIVE_GATE_MAX_DIFFICULTY")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(22);
+        .unwrap_or(default_adaptive_max)
+        .clamp(1, atomine_algorithm.max_difficulty());
     let adaptive_gate = if adaptive_gate_enabled
         && (adaptive_gate_rps > 0 || adaptive_gate_per_source_rps > 0)
     {
@@ -644,7 +671,10 @@ async fn async_main() {
             }
         }
     }
-    let atomine_gate = Arc::new(AtomineEdgeGate::generate(atomine_difficulty));
+    let atomine_gate = Arc::new(AtomineEdgeGate::generate_with_algorithm(
+        atomine_difficulty,
+        atomine_algorithm,
+    ));
     let source_hasher = Arc::new(EdgeSourceHasher::generate_with_epoch(
         site_hmac_secret.clone(),
         source_token_epoch_secs,

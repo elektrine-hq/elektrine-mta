@@ -65,11 +65,13 @@ const RL_RULE_OHTTP: u64 = u64::MAX - 2;
 const RL_RULE_EXEMPT_DEFAULT: u64 = u64::MAX - 3;
 const RL_RULE_LINK_PREVIEW_BOT: u64 = u64::MAX - 4;
 const RL_RULE_SEO_CRAWLER: u64 = u64::MAX - 5;
+const RL_RULE_ATOMINE_VERIFY: u64 = u64::MAX - 6;
 const DEFAULT_UNFURL_RATE_LIMIT_PER_MIN: u64 = 30;
 const DEFAULT_OHTTP_RATE_LIMIT_PER_MIN: u64 = 120;
 const DEFAULT_EXEMPT_RATE_LIMIT_PER_MIN: u64 = 300;
 const DEFAULT_LINK_PREVIEW_RATE_LIMIT_PER_MIN: u64 = 30;
 const DEFAULT_SEO_CRAWLER_RATE_LIMIT_PER_MIN: u64 = 60;
+const DEFAULT_ATOMINE_VERIFY_RATE_LIMIT_PER_MIN: u64 = 30;
 const LINK_PREVIEW_CACHE_TTL_SECS: u64 = 300;
 const MAX_LINK_PREVIEW_HTML_BYTES: usize = 512 * 1024;
 const MAX_LINK_PREVIEW_IMAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -1350,13 +1352,33 @@ async fn handle_atomine_verify<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<(), ()> {
     let host = first_header(&head.headers, "host").unwrap_or("");
     let ua = first_header(&head.headers, "user-agent").unwrap_or("");
+    let (source_token, _) = resolve_source_token(peer_ip, &head.headers, state);
+    let now = AtomineEdgeGate::unix_now();
+    if !state.rate_limiter.check_and_increment(
+        RL_RULE_ATOMINE_VERIFY,
+        host,
+        &source_token,
+        now,
+        60,
+        DEFAULT_ATOMINE_VERIFY_RATE_LIMIT_PER_MIN,
+    ) {
+        state.metrics.record_host_mitigation(host, "rate_limit");
+        let body = b"<h1>Too Many Requests</h1><p>Please wait and try again.</p>";
+        state.metrics.record_host_response(host, 429, body.len());
+        let resp = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html; charset=utf-8\r\nRetry-After: 5\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+        stream.write_all(body).await.map_err(|_| ())?;
+        return stream.flush().await.map_err(|_| ());
+    }
     let form = parse_form_urlencoded(body);
     let challenge = form.get("challenge").map(String::as_str).unwrap_or("");
     let solution = form.get("solution").map(String::as_str).unwrap_or("");
     let captcha_token = form.get("captcha_token").map(String::as_str).unwrap_or("");
     let captcha_answer = form.get("captcha_answer").map(String::as_str).unwrap_or("");
     let return_to = safe_return_to(form.get("return_to").map(String::as_str).unwrap_or("/"));
-    let now = AtomineEdgeGate::unix_now();
 
     let shared_secret = state
         .origins
@@ -1652,7 +1674,15 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         None
     };
     let is_pow_blind_l4 = state.pow_gate_only || origin.mode == "pow_blind_l4";
-    let effective_difficulty = rule_difficulty.into_iter().chain(adaptive_diff).max();
+    let normalized_rule_diff = rule_difficulty.map(|d| {
+        if state.atomine_gate.algorithm == crate::atomine::PowAlgorithm::Argon2id && d > 14 {
+            // Translate legacy SHA-256 scale rule difficulties (16..26) onto Argon2id scale (8..12).
+            (8 + d.saturating_sub(16) / 2).clamp(1, 12)
+        } else {
+            d
+        }
+    });
+    let effective_difficulty = normalized_rule_diff.into_iter().chain(adaptive_diff).max();
     let gate_active = is_pow_blind_l4
         || (is_public_or_platform
             && state.atomine_gate_enabled

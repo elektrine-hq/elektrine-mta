@@ -10,6 +10,40 @@ pub const ATOMINE_COOKIE_NAME: &str = "_elektrine_edge_pow";
 pub const ATOMINE_VERIFY_PATH: &str = "/__atomine_edge/verify";
 pub const ATOMINE_CHALLENGE_TTL_SECS: u64 = 300;
 pub const ATOMINE_CLEARANCE_TTL_SECS: u64 = 86_400;
+pub const ATOMINE_ARGON2_M_KIB: u32 = 256;
+pub const ATOMINE_ARGON2_T_COST: u32 = 1;
+pub const ATOMINE_ARGON2_P_COST: u32 = 1;
+pub const ATOMINE_DEFAULT_ARGON2_DIFFICULTY: u8 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PowAlgorithm {
+    #[default]
+    Sha256,
+    Argon2id,
+}
+
+impl PowAlgorithm {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "argon2id" => Self::Argon2id,
+            _ => Self::Sha256,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+            Self::Argon2id => "argon2id",
+        }
+    }
+
+    pub const fn max_difficulty(self) -> u8 {
+        match self {
+            Self::Sha256 => 26,
+            Self::Argon2id => 16,
+        }
+    }
+}
 
 /// Static inline theme boot script rendered by the edge Atomine Gate page.
 /// Keep in sync with `ElektrineWeb.AtomineGate.inline_scripts/0` so the signed
@@ -25,16 +59,21 @@ pub const EDGE_THEME_SCRIPT: &str = r#"(() => {
   }
 })();"#;
 
-/// Static inline SHA-256 proof-of-work solver script rendered by the edge
-/// Atomine Gate page. Keep in sync with `ElektrineWeb.AtomineGate.inline_scripts/0`
-/// so the signed frontend manifest allowlists its SHA-256 hash for Nerve.
+/// Static inline SHA-256 and RFC 9106 Argon2id proof-of-work solver script
+/// rendered by the edge Atomine Gate page. Keep in sync with
+/// `ElektrineWeb.AtomineGate.inline_scripts/0` so the signed frontend manifest
+/// allowlists its SHA-256 hash for Nerve.
 pub const EDGE_CHECK_SCRIPT: &str = r#"(async () => {
   const form = document.getElementById('f');
   const chal = form.dataset.challenge;
   const diff = Number.parseInt(form.dataset.difficulty, 10);
+  const algo = form.dataset.algorithm || 'sha256';
+  const submitBtnId = form.dataset.submitBtn || '';
   const solEl = document.getElementById('sol');
   const statusEl = document.getElementById('status');
   const retryEl = document.getElementById('retry');
+  const submitBtn = submitBtnId ? document.getElementById(submitBtnId) : null;
+  const enc = new TextEncoder();
   const K = new Int32Array([
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
     0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -78,6 +117,26 @@ pub const EDGE_CHECK_SCRIPT: &str = r#"(async () => {
     words[0] = h0; words[1] = h1; words[2] = h2; words[3] = h3;
     words[4] = h4; words[5] = h5; words[6] = h6; words[7] = h7;
   };
+  const sha256Bytes = (bytes) => {
+    const len = bytes.length;
+    const total = ((len + 9 + 63) >> 6) << 6;
+    const buf = new Uint8Array(total);
+    buf.set(bytes, 0);
+    buf[len] = 0x80;
+    const hi = Math.floor(len / 0x20000000), lo = (len << 3) >>> 0;
+    buf[total - 8] = (hi >>> 24) & 0xff; buf[total - 7] = (hi >>> 16) & 0xff;
+    buf[total - 6] = (hi >>> 8) & 0xff; buf[total - 5] = hi & 0xff;
+    buf[total - 4] = (lo >>> 24) & 0xff; buf[total - 3] = (lo >>> 16) & 0xff;
+    buf[total - 2] = (lo >>> 8) & 0xff; buf[total - 1] = lo & 0xff;
+    compress(buf, total);
+    const out = new Uint8Array(32);
+    for (let i = 0; i < 8; i++) {
+      const v = words[i];
+      out[i * 4] = (v >>> 24) & 0xff; out[i * 4 + 1] = (v >>> 16) & 0xff;
+      out[i * 4 + 2] = (v >>> 8) & 0xff; out[i * 4 + 3] = v & 0xff;
+    }
+    return out;
+  };
   const hasZeros = (bits) => {
     let rem = bits;
     for (let i = 0; i < 8; i++) {
@@ -87,6 +146,197 @@ pub const EDGE_CHECK_SCRIPT: &str = r#"(async () => {
       rem -= 32;
     }
     return rem <= 0;
+  };
+  const hasZerosBytes = (bytes, bits) => {
+    let rem = bits;
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
+      if (b === 0) { rem -= 8; if (rem <= 0) return true; continue; }
+      const z = Math.clz32(b) - 24;
+      return z >= rem;
+    }
+    return rem <= 0;
+  };
+  const makeArgon2id = () => {
+    const B2_IV = new Uint32Array([
+      0xf3bcc908,0x6a09e667,0x84caa73b,0xbb67ae85,0xfe94f82b,0x3c6ef372,0x5f1d36f1,0xa54ff53a,
+      0xade682d1,0x510e527f,0x2b3e6c1f,0x9b05688c,0xfb41bd6b,0x1f83d9ab,0x137e2179,0x5be0cd19
+    ]);
+    const B2_SIGMA = new Uint8Array([
+      0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3,
+      11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4,7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8,
+      9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13,2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9,
+      12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11,13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10,
+      6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5,10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0,
+      0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3
+    ]);
+    const b2v = new Uint32Array(32), b2m = new Uint32Array(32), b2h = new Uint32Array(16), b2blk = new Uint8Array(128);
+    const b2G = (a, b, c, d, xL, xH, yL, yH) => {
+      let aL = b2v[a], aH = b2v[a + 1], bL = b2v[b], bH = b2v[b + 1];
+      let cL = b2v[c], cH = b2v[c + 1], dL = b2v[d], dH = b2v[d + 1];
+      let tL, tH;
+      tL = (aL + bL) >>> 0; tH = (aH + bH + (tL < aL ? 1 : 0)) >>> 0;
+      aL = (tL + xL) >>> 0; aH = (tH + xH + (aL < tL ? 1 : 0)) >>> 0;
+      dL = (dL ^ aL) >>> 0; dH = (dH ^ aH) >>> 0; tL = dL; dL = dH; dH = tL;
+      cL = (cL + dL) >>> 0; cH = (cH + dH + (cL < dL ? 1 : 0)) >>> 0;
+      bL = (bL ^ cL) >>> 0; bH = (bH ^ cH) >>> 0; tL = ((bL >>> 24) | (bH << 8)) >>> 0; bH = ((bH >>> 24) | (bL << 8)) >>> 0; bL = tL;
+      tL = (aL + bL) >>> 0; tH = (aH + bH + (tL < aL ? 1 : 0)) >>> 0;
+      aL = (tL + yL) >>> 0; aH = (tH + yH + (aL < tL ? 1 : 0)) >>> 0;
+      dL = (dL ^ aL) >>> 0; dH = (dH ^ aH) >>> 0; tL = ((dL >>> 16) | (dH << 16)) >>> 0; dH = ((dH >>> 16) | (dL << 16)) >>> 0; dL = tL;
+      cL = (cL + dL) >>> 0; cH = (cH + dH + (cL < dL ? 1 : 0)) >>> 0;
+      bL = (bL ^ cL) >>> 0; bH = (bH ^ cH) >>> 0; tL = ((bH >>> 31) | (bL << 1)) >>> 0; bH = ((bL >>> 31) | (bH << 1)) >>> 0; bL = tL;
+      b2v[a] = aL; b2v[a + 1] = aH; b2v[b] = bL; b2v[b + 1] = bH;
+      b2v[c] = cL; b2v[c + 1] = cH; b2v[d] = dL; b2v[d + 1] = dH;
+    };
+    const blake2b = (input, outLen) => {
+      b2h.set(B2_IV);
+      b2h[0] ^= 0x01010000 ^ outLen;
+      let pos = 0, tL = 0, tH = 0;
+      const total = input.length;
+      const b2c = (last) => {
+        for (let i = 0; i < 16; i++) {
+          const o = i << 3;
+          b2m[i * 2] = (b2blk[o] | (b2blk[o + 1] << 8) | (b2blk[o + 2] << 16) | (b2blk[o + 3] << 24)) >>> 0;
+          b2m[i * 2 + 1] = (b2blk[o + 4] | (b2blk[o + 5] << 8) | (b2blk[o + 6] << 16) | (b2blk[o + 7] << 24)) >>> 0;
+        }
+        for (let i = 0; i < 16; i++) { b2v[i] = b2h[i]; b2v[i + 16] = B2_IV[i]; }
+        b2v[24] ^= tL; b2v[25] ^= tH;
+        if (last) { b2v[28] = ~b2v[28] >>> 0; b2v[29] = ~b2v[29] >>> 0; }
+        for (let r = 0; r < 12; r++) {
+          const s = r << 4;
+          b2G(0,8,16,24,b2m[B2_SIGMA[s]*2],b2m[B2_SIGMA[s]*2+1],b2m[B2_SIGMA[s+1]*2],b2m[B2_SIGMA[s+1]*2+1]);
+          b2G(2,10,18,26,b2m[B2_SIGMA[s+2]*2],b2m[B2_SIGMA[s+2]*2+1],b2m[B2_SIGMA[s+3]*2],b2m[B2_SIGMA[s+3]*2+1]);
+          b2G(4,12,20,28,b2m[B2_SIGMA[s+4]*2],b2m[B2_SIGMA[s+4]*2+1],b2m[B2_SIGMA[s+5]*2],b2m[B2_SIGMA[s+5]*2+1]);
+          b2G(6,14,22,30,b2m[B2_SIGMA[s+6]*2],b2m[B2_SIGMA[s+6]*2+1],b2m[B2_SIGMA[s+7]*2],b2m[B2_SIGMA[s+7]*2+1]);
+          b2G(0,10,20,30,b2m[B2_SIGMA[s+8]*2],b2m[B2_SIGMA[s+8]*2+1],b2m[B2_SIGMA[s+9]*2],b2m[B2_SIGMA[s+9]*2+1]);
+          b2G(2,12,22,24,b2m[B2_SIGMA[s+10]*2],b2m[B2_SIGMA[s+10]*2+1],b2m[B2_SIGMA[s+11]*2],b2m[B2_SIGMA[s+11]*2+1]);
+          b2G(4,14,16,26,b2m[B2_SIGMA[s+12]*2],b2m[B2_SIGMA[s+12]*2+1],b2m[B2_SIGMA[s+13]*2],b2m[B2_SIGMA[s+13]*2+1]);
+          b2G(6,8,18,28,b2m[B2_SIGMA[s+14]*2],b2m[B2_SIGMA[s+14]*2+1],b2m[B2_SIGMA[s+15]*2],b2m[B2_SIGMA[s+15]*2+1]);
+        }
+        for (let i = 0; i < 16; i++) b2h[i] ^= b2v[i] ^ b2v[i + 16];
+      };
+      while (total - pos > 128) {
+        b2blk.set(input.subarray(pos, pos + 128), 0);
+        pos += 128;
+        const nL = (tL + 128) >>> 0; if (nL < tL) tH = (tH + 1) >>> 0; tL = nL;
+        b2c(false);
+      }
+      const rem = total - pos;
+      b2blk.fill(0);
+      b2blk.set(input.subarray(pos, total), 0);
+      const nL = (tL + rem) >>> 0; if (nL < tL) tH = (tH + 1) >>> 0; tL = nL;
+      b2c(true);
+      const out = new Uint8Array(outLen);
+      for (let i = 0; i < outLen; i++) out[i] = (b2h[i >> 2] >>> ((i & 3) << 3)) & 0xff;
+      return out;
+    };
+    const blake2bLong = (input, outLen) => {
+      const buf = new Uint8Array(4 + input.length);
+      buf[0] = outLen & 0xff; buf[1] = (outLen >>> 8) & 0xff; buf[2] = (outLen >>> 16) & 0xff; buf[3] = (outLen >>> 24) & 0xff;
+      buf.set(input, 4);
+      if (outLen <= 64) return blake2b(buf, outLen);
+      const out = new Uint8Array(outLen);
+      let v = blake2b(buf, 64);
+      out.set(v.subarray(0, 32), 0);
+      let pos = 32;
+      while (outLen - pos > 64) { v = blake2b(v, 64); out.set(v.subarray(0, 32), pos); pos += 32; }
+      out.set(blake2b(v, outLen - pos), pos);
+      return out;
+    };
+    const aMem = new Uint32Array(256 * 256), aTmp = new Uint32Array(256), aAddr = new Uint32Array(256), aZero = new Uint32Array(256), aIn = new Uint32Array(256);
+    const mulLow2 = (a, b) => {
+      const a0 = a & 0xffff, a1 = a >>> 16, b0 = b & 0xffff, b1 = b >>> 16;
+      const p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+      const mid = (p00 >>> 16) + (p01 & 0xffff) + (p10 & 0xffff);
+      const lo = ((p00 & 0xffff) | ((mid & 0xffff) << 16)) >>> 0;
+      const hi = (p11 + (p01 >>> 16) + (p10 >>> 16) + (mid >>> 16)) >>> 0;
+      return [(lo << 1) >>> 0, ((hi << 1) | (lo >>> 31)) >>> 0];
+    };
+    const aGB = (v, a, b, c, d) => {
+      let aL = v[a], aH = v[a + 1], bL = v[b], bH = v[b + 1];
+      let cL = v[c], cH = v[c + 1], dL = v[d], dH = v[d + 1];
+      let mL, mH, tL, tH;
+      [mL, mH] = mulLow2(aL, bL);
+      tL = (aL + bL) >>> 0; tH = (aH + bH + (tL < aL ? 1 : 0)) >>> 0;
+      aL = (tL + mL) >>> 0; aH = (tH + mH + (aL < tL ? 1 : 0)) >>> 0;
+      dL = (dL ^ aL) >>> 0; dH = (dH ^ aH) >>> 0; tL = dL; dL = dH; dH = tL;
+      [mL, mH] = mulLow2(cL, dL);
+      tL = (cL + dL) >>> 0; tH = (cH + dH + (tL < cL ? 1 : 0)) >>> 0;
+      cL = (tL + mL) >>> 0; cH = (tH + mH + (cL < tL ? 1 : 0)) >>> 0;
+      bL = (bL ^ cL) >>> 0; bH = (bH ^ cH) >>> 0; tL = ((bL >>> 24) | (bH << 8)) >>> 0; bH = ((bH >>> 24) | (bL << 8)) >>> 0; bL = tL;
+      [mL, mH] = mulLow2(aL, bL);
+      tL = (aL + bL) >>> 0; tH = (aH + bH + (tL < aL ? 1 : 0)) >>> 0;
+      aL = (tL + mL) >>> 0; aH = (tH + mH + (aL < tL ? 1 : 0)) >>> 0;
+      dL = (dL ^ aL) >>> 0; dH = (dH ^ aH) >>> 0; tL = ((dL >>> 16) | (dH << 16)) >>> 0; dH = ((dH >>> 16) | (dL << 16)) >>> 0; dL = tL;
+      [mL, mH] = mulLow2(cL, dL);
+      tL = (cL + dL) >>> 0; tH = (cH + dH + (tL < cL ? 1 : 0)) >>> 0;
+      cL = (tL + mL) >>> 0; cH = (tH + mH + (cL < tL ? 1 : 0)) >>> 0;
+      bL = (bL ^ cL) >>> 0; bH = (bH ^ cH) >>> 0; tL = ((bH >>> 31) | (bL << 1)) >>> 0; bH = ((bL >>> 31) | (bH << 1)) >>> 0; bL = tL;
+      v[a] = aL; v[a + 1] = aH; v[b] = bL; v[b + 1] = bH;
+      v[c] = cL; v[c + 1] = cH; v[d] = dL; v[d + 1] = dH;
+    };
+    const aP = (v, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15) => {
+      aGB(v,s0,s4,s8,s12); aGB(v,s1,s5,s9,s13); aGB(v,s2,s6,s10,s14); aGB(v,s3,s7,s11,s15);
+      aGB(v,s0,s5,s10,s15); aGB(v,s1,s6,s11,s12); aGB(v,s2,s7,s8,s13); aGB(v,s3,s4,s9,s14);
+    };
+    const aCompress = (x, xOff, y, yOff, out, outOff) => {
+      for (let i = 0; i < 256; i++) aTmp[i] = x[xOff + i] ^ y[yOff + i];
+      for (let i = 0; i < 256; i++) out[outOff + i] = aTmp[i];
+      for (let i = 0; i < 8; i++) {
+        const b = i << 5;
+        aP(aTmp,b,b+2,b+4,b+6,b+8,b+10,b+12,b+14,b+16,b+18,b+20,b+22,b+24,b+26,b+28,b+30);
+      }
+      for (let i = 0; i < 8; i++) {
+        const b = i << 2;
+        aP(aTmp,b,b+2,b+32,b+34,b+64,b+66,b+96,b+98,b+128,b+130,b+160,b+162,b+192,b+194,b+224,b+226);
+      }
+      for (let i = 0; i < 256; i++) out[outOff + i] ^= aTmp[i];
+    };
+    const bIn = new Uint8Array(72), lastBlk = new Uint8Array(1024);
+    return (pwdBytes, salt16) => {
+      const h0in = new Uint8Array(40 + pwdBytes.length + salt16.length);
+      const dv = new DataView(h0in.buffer);
+      dv.setUint32(0, 1, true); dv.setUint32(4, 32, true); dv.setUint32(8, 256, true);
+      dv.setUint32(12, 1, true); dv.setUint32(16, 0x13, true); dv.setUint32(20, 2, true);
+      dv.setUint32(24, pwdBytes.length, true); h0in.set(pwdBytes, 28);
+      const so = 28 + pwdBytes.length;
+      dv.setUint32(so, salt16.length, true); h0in.set(salt16, so + 4);
+      bIn.set(blake2b(h0in, 64), 0);
+      for (let idx = 0; idx < 2; idx++) {
+        bIn[64] = idx; bIn[65] = 0; bIn[66] = 0; bIn[67] = 0;
+        const blk = blake2bLong(bIn, 1024);
+        const base = idx << 8;
+        for (let i = 0; i < 256; i++) {
+          const k = i << 2;
+          aMem[base + i] = (blk[k] | (blk[k + 1] << 8) | (blk[k + 2] << 16) | (blk[k + 3] << 24)) >>> 0;
+        }
+      }
+      for (let slice = 0; slice < 4; slice++) {
+        const dataIndep = slice < 2;
+        if (dataIndep) {
+          aIn.fill(0); aIn[4] = slice; aIn[6] = 256; aIn[8] = 1; aIn[10] = 2; aIn[12] = 1;
+          aCompress(aZero, 0, aIn, 0, aAddr, 0);
+          aCompress(aZero, 0, aAddr, 0, aAddr, 0);
+        }
+        const start = slice === 0 ? 2 : 0;
+        for (let idx = start; idx < 64; idx++) {
+          const cur = (slice << 6) + idx;
+          const prev = cur - 1;
+          const j1 = dataIndep ? aAddr[idx << 1] : aMem[prev << 8];
+          const refArea = slice === 0 ? idx - 1 : (slice << 6) + idx - 1;
+          const j1Big = BigInt(j1);
+          const y = Number((j1Big * j1Big) >> 32n);
+          const z = Number((BigInt(refArea) * BigInt(y)) >> 32n);
+          aCompress(aMem, prev << 8, aMem, (refArea - 1 - z) << 8, aMem, cur << 8);
+        }
+      }
+      const lastOff = 255 << 8;
+      for (let i = 0; i < 256; i++) {
+        const w = aMem[lastOff + i], k = i << 2;
+        lastBlk[k] = w & 0xff; lastBlk[k + 1] = (w >>> 8) & 0xff; lastBlk[k + 2] = (w >>> 16) & 0xff; lastBlk[k + 3] = (w >>> 24) & 0xff;
+      }
+      return blake2bLong(lastBlk, 32);
+    };
   };
   const yieldFrame = (timeoutMs = 50) => {
     if (typeof requestAnimationFrame !== 'function' || document.visibilityState === 'hidden') {
@@ -99,18 +349,49 @@ pub const EDGE_CHECK_SCRIPT: &str = r#"(async () => {
       requestAnimationFrame(() => { clearTimeout(timer); finish(); });
     });
   };
-  retryEl.addEventListener('click', () => window.location.reload());
+  if (retryEl) retryEl.addEventListener('click', () => window.location.reload());
   const startedAt = performance.now();
   const minDisplayMs = 400;
-  statusEl.textContent = 'Checking browser...';
+  if (statusEl) statusEl.textContent = 'Checking browser...';
   await yieldFrame(100);
   await yieldFrame(100);
-  const prefix = new TextEncoder().encode(chal + ':');
+  const finishSolution = async (sol) => {
+    solEl.value = sol;
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      if (statusEl) statusEl.textContent = 'Browser check complete.';
+      return;
+    }
+    form.dataset.state = 'done';
+    document.documentElement.dataset.gateState = 'done';
+    if (statusEl) statusEl.textContent = 'Verified. Continuing...';
+    const remaining = minDisplayMs - (performance.now() - startedAt);
+    if (remaining > 0) await new Promise((r) => setTimeout(r, remaining));
+    await yieldFrame(50);
+    form.submit();
+  };
+  let sliceStart = performance.now();
+  if (algo === 'argon2id') {
+    const salt16 = sha256Bytes(enc.encode(chal)).slice(0, 16);
+    const argon2id256 = makeArgon2id();
+    for (let n = 0; ; n++) {
+      const sol = String(n);
+      const digest = argon2id256(enc.encode(sol), salt16);
+      if (hasZerosBytes(digest, diff)) { await finishSolution(sol); return; }
+      if ((n & 1) === 1 && performance.now() - sliceStart >= 12) {
+        if (statusEl && performance.now() - startedAt > 300) {
+          statusEl.textContent = 'Checking browser (' + (n + 1).toLocaleString() + ')...';
+        }
+        await yieldFrame();
+        sliceStart = performance.now();
+      }
+    }
+  }
+  const prefix = enc.encode(chal + ':');
   const prefixLen = prefix.length;
   const maxTotal = ((prefixLen + 20 + 9 + 63) >> 6) << 6;
   const buf = new Uint8Array(maxTotal);
   buf.set(prefix, 0);
-  let sliceStart = performance.now();
   for (let n = 0; ; n++) {
     const sol = String(n);
     const solLen = sol.length;
@@ -130,19 +411,9 @@ pub const EDGE_CHECK_SCRIPT: &str = r#"(async () => {
     buf[total - 2] = (bitLenLo >>> 8) & 0xff;
     buf[total - 1] = bitLenLo & 0xff;
     compress(buf, total);
-    if (hasZeros(diff)) {
-      solEl.value = sol;
-      form.dataset.state = 'done';
-      document.documentElement.dataset.gateState = 'done';
-      statusEl.textContent = 'Verified. Continuing...';
-      const remaining = minDisplayMs - (performance.now() - startedAt);
-      if (remaining > 0) await new Promise((r) => setTimeout(r, remaining));
-      await yieldFrame(50);
-      form.submit();
-      return;
-    }
+    if (hasZeros(diff)) { await finishSolution(sol); return; }
     if ((n & 1023) === 1023 && performance.now() - sliceStart >= 12) {
-      if (performance.now() - startedAt > 300) {
+      if (statusEl && performance.now() - startedAt > 300) {
         statusEl.textContent = 'Checking browser (' + (n + 1).toLocaleString() + ')...';
       }
       await yieldFrame();
@@ -194,23 +465,39 @@ pub fn cookie_scope(host: &str) -> (String, Option<&'static str>) {
 pub struct AtomineEdgeGate {
     secret: Zeroizing<[u8; 32]>,
     pub difficulty: u8,
+    pub algorithm: PowAlgorithm,
 }
 
 impl AtomineEdgeGate {
     pub fn generate(difficulty: u8) -> Self {
+        Self::generate_with_algorithm(difficulty, PowAlgorithm::Sha256)
+    }
+
+    pub fn generate_with_algorithm(difficulty: u8, algorithm: PowAlgorithm) -> Self {
         let mut secret = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *secret).expect("OS CSPRNG unavailable for Atomine edge secret");
         Self {
             secret,
-            difficulty: difficulty.clamp(1, 26),
+            difficulty: difficulty.clamp(1, algorithm.max_difficulty()),
+            algorithm,
         }
     }
 
     #[cfg(test)]
     pub fn from_seed_for_test(secret: [u8; 32], difficulty: u8) -> Self {
+        Self::from_seed_with_algorithm_for_test(secret, difficulty, PowAlgorithm::Sha256)
+    }
+
+    #[cfg(test)]
+    pub fn from_seed_with_algorithm_for_test(
+        secret: [u8; 32],
+        difficulty: u8,
+        algorithm: PowAlgorithm,
+    ) -> Self {
         Self {
             secret: Zeroizing::new(secret),
-            difficulty: difficulty.clamp(1, 26),
+            difficulty: difficulty.clamp(1, algorithm.max_difficulty()),
+            algorithm,
         }
     }
 
@@ -243,8 +530,9 @@ impl AtomineEdgeGate {
         shared_secret: Option<&[u8; 32]>,
         difficulty_override: Option<u8>,
     ) -> String {
+        let max_diff = self.algorithm.max_difficulty();
         let diff = difficulty_override
-            .map(|d| d.max(self.difficulty).clamp(1, 26))
+            .map(|d| d.max(self.difficulty).clamp(1, max_diff))
             .unwrap_or(self.difficulty);
         let exp = now_secs.saturating_add(ATOMINE_CHALLENGE_TTL_SECS);
         let mut nonce = [0u8; 16];
@@ -252,12 +540,20 @@ impl AtomineEdgeGate {
         let nonce_hex = HEXLOWER.encode(&nonce);
         let (scope_host, _) = cookie_scope(host);
         let ua_hash = ua_sha256_hex(user_agent);
-        let msg = format!(
-            "v1|chal|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}"
-        );
         let key = shared_secret.unwrap_or(&*self.secret);
-        let mac_hex = sign_hex_with_key(key, msg.as_bytes());
-        format!("v1.{exp}.{diff}.{nonce_hex}.{mac_hex}")
+        match self.algorithm {
+            PowAlgorithm::Sha256 => {
+                let msg = format!("v1|chal|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}");
+                let mac_hex = sign_hex_with_key(key, msg.as_bytes());
+                format!("v1.{exp}.{diff}.{nonce_hex}.{mac_hex}")
+            }
+            PowAlgorithm::Argon2id => {
+                let msg =
+                    format!("v2|chal|argon2id|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}");
+                let mac_hex = sign_hex_with_key(key, msg.as_bytes());
+                format!("v2.{exp}.{diff}.{nonce_hex}.{mac_hex}")
+            }
+        }
     }
 
     pub fn verify_solution(
@@ -280,9 +576,12 @@ impl AtomineEdgeGate {
         now_secs: u64,
         shared_secret: Option<&[u8; 32]>,
     ) -> bool {
-        let mut parts = challenge.trim().split('.');
-        let Some("v1") = parts.next() else {
-            return false;
+        let trimmed_chal = challenge.trim();
+        let mut parts = trimmed_chal.split('.');
+        let chal_algo = match parts.next() {
+            Some("v1") if self.algorithm == PowAlgorithm::Sha256 => PowAlgorithm::Sha256,
+            Some("v2") if self.algorithm == PowAlgorithm::Argon2id => PowAlgorithm::Argon2id,
+            _ => return false,
         };
         let Some(exp_str) = parts.next() else {
             return false;
@@ -309,7 +608,11 @@ impl AtomineEdgeGate {
         let Ok(diff) = diff_str.parse::<u8>() else {
             return false;
         };
-        if diff < self.difficulty || !(1..=32).contains(&diff) {
+        let max_valid = match chal_algo {
+            PowAlgorithm::Sha256 => 32,
+            PowAlgorithm::Argon2id => 16,
+        };
+        if diff < self.difficulty || !(1..=max_valid).contains(&diff) {
             return false;
         }
 
@@ -320,15 +623,39 @@ impl AtomineEdgeGate {
 
         let (scope_host, _) = cookie_scope(host);
         let ua_hash = ua_sha256_hex(user_agent);
-        let msg = format!("v1|chal|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}");
+        let msg = match chal_algo {
+            PowAlgorithm::Sha256 => {
+                format!("v1|chal|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}")
+            }
+            PowAlgorithm::Argon2id => {
+                format!("v2|chal|argon2id|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}")
+            }
+        };
         let key = shared_secret.unwrap_or(&*self.secret);
         if !verify_hex_with_key(key, msg.as_bytes(), mac_hex) {
             return false;
         }
 
-        let pow_input = format!("{}:{trimmed_sol}", challenge.trim());
-        let digest: [u8; 32] = Sha256::digest(pow_input.as_bytes()).into();
-        has_leading_zero_bits(&digest, diff)
+        match chal_algo {
+            PowAlgorithm::Sha256 => {
+                let pow_input = format!("{trimmed_chal}:{trimmed_sol}");
+                let digest: [u8; 32] = Sha256::digest(pow_input.as_bytes()).into();
+                has_leading_zero_bits(&digest, diff)
+            }
+            PowAlgorithm::Argon2id => {
+                let salt_full: [u8; 32] = Sha256::digest(trimmed_chal.as_bytes()).into();
+                match elektrine_core::vault::derive_argon2id_raw(
+                    trimmed_sol.as_bytes(),
+                    &salt_full[..16],
+                    ATOMINE_ARGON2_M_KIB,
+                    ATOMINE_ARGON2_T_COST,
+                    ATOMINE_ARGON2_P_COST,
+                ) {
+                    Ok(digest) => has_leading_zero_bits(&*digest, diff),
+                    Err(_) => false,
+                }
+            }
+        }
     }
 
     pub fn issue_clearance_cookie(&self, host: &str, user_agent: &str, now_secs: u64) -> String {
@@ -477,49 +804,22 @@ impl AtomineEdgeGate {
             ),
             None => String::new(),
         };
-        let (pow_inputs, pow_script, lead_text, btn_disabled) = match pow_challenge {
+        let (form_attrs, pow_inputs, pow_script, lead_text, btn_disabled) = match pow_challenge {
             Some(chal) => {
                 let safe_chal = escape_html(chal);
-                let diff = chal
-                    .split('.')
-                    .nth(2)
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .unwrap_or(self.difficulty);
+                let (algo, diff) = parse_challenge_meta(chal, self.difficulty, self.algorithm);
+                let algo_str = algo.as_str();
+                let attrs = format!(
+                    r#" id="f" data-challenge="{safe_chal}" data-difficulty="{diff}" data-algorithm="{algo_str}" data-submit-btn="submit-btn""#
+                );
                 let inputs = format!(
                     r#"<input type="hidden" name="challenge" value="{safe_chal}">
         <input type="hidden" name="solution" id="sol" value="">
-        <p class="status" id="pow-status">Running browser check...</p>"#
+        <p class="status" id="status">Running browser check...</p>"#
                 );
-                let script = format!(
-                    r#"<script>
-(async function() {{
-  const chal = {chal_json};
-  const diff = {diff};
-  const btn = document.getElementById("submit-btn");
-  const sol = document.getElementById("sol");
-  const st = document.getElementById("pow-status");
-  const enc = new TextEncoder();
-  const full = diff >> 3;
-  const rem = diff & 7;
-  const mask = rem ? (0xff << (8 - rem)) & 0xff : 0;
-  for (let n = 0; ; n++) {{
-    const h = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(chal + ":" + n)));
-    let ok = true;
-    for (let i = 0; i < full; i++) {{ if (h[i] !== 0) {{ ok = false; break; }} }}
-    if (ok && rem && (h[full] & mask) !== 0) ok = false;
-    if (ok) {{
-      sol.value = String(n);
-      if (btn) btn.disabled = false;
-      if (st) st.textContent = "Browser check complete.";
-      return;
-    }}
-    if ((n & 1023) === 0) await new Promise(r => setTimeout(r, 0));
-  }}
-}})();
-</script>"#,
-                    chal_json = serde_json::to_string(chal).unwrap_or_else(|_| "\"\"".to_string()),
-                );
+                let script = format!("<script>\n{EDGE_CHECK_SCRIPT}\n</script>");
                 (
+                    attrs,
                     inputs,
                     script,
                     "Type the characters below to continue.",
@@ -527,6 +827,7 @@ impl AtomineEdgeGate {
                 )
             }
             None => (
+                String::new(),
                 String::new(),
                 String::new(),
                 "Type the characters below to continue.",
@@ -625,7 +926,7 @@ impl AtomineEdgeGate {
     <h1>Security check</h1>
     <p>{lead_text}</p>
     <div class="captcha-box">{captcha_svg}</div>
-    <form method="post" action="{verify_path}">
+    <form{form_attrs} method="post" action="{verify_path}">
       <input type="hidden" name="captcha_token" value="{safe_tok}">
       <input type="hidden" name="return_to" value="{safe_ret}">
       {pow_inputs}
@@ -658,10 +959,29 @@ impl AtomineEdgeGate {
         let safe_host = escape_html(&norm_host);
         let safe_ret = escape_html(&safe_return_to(return_to));
         let safe_chal = escape_html(challenge);
-        let diff = self.difficulty;
+        let (algo, diff) = parse_challenge_meta(challenge, self.difficulty, self.algorithm);
+        let algo_str = algo.as_str();
         let verify_path = ATOMINE_VERIFY_PATH;
         let asset_base = "";
-        let shell_script = escape_html(&render_shell_solver_script(challenge, diff));
+        let noscript_body = match algo {
+            PowAlgorithm::Sha256 => {
+                let shell_script = escape_html(&render_shell_solver_script(challenge, diff));
+                format!(
+                    r#"<form method="post" action="{verify_path}">
+          <input type="hidden" name="challenge" value="{safe_chal}">
+          <input type="hidden" name="return_to" value="{safe_ret}">
+          <p>Save the script below, run it with sh, and paste the number it prints.</p>
+          <pre>{shell_script}</pre>
+          <label for="sol-ns">Result</label>
+          <input id="sol-ns" type="text" name="solution" autocomplete="off">
+          <button type="submit">Continue</button>
+        </form>"#
+                )
+            }
+            PowAlgorithm::Argon2id => {
+                "<p>JavaScript is required to complete this security check, or authenticate with Attested RLN.</p>".to_string()
+            }
+        };
         let wasm_meta_tag = match wasm_integrity_json.map(str::trim).filter(|s| !s.is_empty()) {
             Some(json) => format!(
                 "<meta name=\"elektrine-wasm-integrity\" content=\"{}\">\n",
@@ -992,7 +1312,7 @@ impl AtomineEdgeGate {
         </div>
       </div>
       <p class="lead">This browser will run a short check on this device, then continue.</p>
-      <form id="f" method="post" action="{verify_path}" data-challenge="{safe_chal}" data-difficulty="{diff}" data-state="working">
+      <form id="f" method="post" action="{verify_path}" data-challenge="{safe_chal}" data-difficulty="{diff}" data-algorithm="{algo_str}" data-state="working">
         <input type="hidden" name="challenge" value="{safe_chal}">
         <input type="hidden" name="solution" id="sol" value="">
         <input type="hidden" name="return_to" value="{safe_ret}">
@@ -1006,15 +1326,7 @@ impl AtomineEdgeGate {
       </form>
       <noscript>
         <style>.js-only {{ display: none; }}</style>
-        <form method="post" action="{verify_path}">
-          <input type="hidden" name="challenge" value="{safe_chal}">
-          <input type="hidden" name="return_to" value="{safe_ret}">
-          <p>Save the script below, run it with sh, and paste the number it prints.</p>
-          <pre>{shell_script}</pre>
-          <label for="sol-ns">Result</label>
-          <input id="sol-ns" type="text" name="solution" autocomplete="off">
-          <button type="submit">Continue</button>
-        </form>
+        {noscript_body}
       </noscript>
     </div>
   </main>
@@ -1029,6 +1341,25 @@ impl AtomineEdgeGate {
         )
         .into_bytes()
     }
+}
+
+fn parse_challenge_meta(
+    challenge: &str,
+    default_difficulty: u8,
+    default_algorithm: PowAlgorithm,
+) -> (PowAlgorithm, u8) {
+    let mut parts = challenge.trim().split('.');
+    let algo = match parts.next() {
+        Some("v2") => PowAlgorithm::Argon2id,
+        Some("v1") => PowAlgorithm::Sha256,
+        _ => default_algorithm,
+    };
+    let diff = parts
+        .nth(1)
+        .and_then(|s| s.parse::<u8>().ok())
+        .map(|d| d.clamp(1, algo.max_difficulty()))
+        .unwrap_or_else(|| default_difficulty.clamp(1, algo.max_difficulty()));
+    (algo, diff)
 }
 
 fn verify_clearance_value(
@@ -1469,6 +1800,152 @@ mod tests {
 
         // After hold_secs elapses with quiet traffic, under-attack disengages cleanly
         assert_eq!(adaptive.observe("sigkill.is", "clean-reader", now + 120, 16), None);
+    }
+
+    fn solve_argon2id_pow(challenge: &str, diff: u8) -> String {
+        let salt_full: [u8; 32] = Sha256::digest(challenge.as_bytes()).into();
+        for n in 0u64.. {
+            let candidate = n.to_string();
+            let digest = elektrine_core::vault::derive_argon2id_raw(
+                candidate.as_bytes(),
+                &salt_full[..16],
+                ATOMINE_ARGON2_M_KIB,
+                ATOMINE_ARGON2_T_COST,
+                ATOMINE_ARGON2_P_COST,
+            )
+            .expect("argon2id derive");
+            if has_leading_zero_bits(&*digest, diff) {
+                return candidate;
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn argon2id_pow_challenge_verify_and_downgrade_rejection() {
+        // Cross-check RFC 9106 Argon2id (t=1, m=256 KiB, p=1, dkLen=32) vector
+        // against the inline JS solver and Elixir Atomine.Pow.
+        let vec_digest = elektrine_core::vault::derive_argon2id_raw(
+            b"0",
+            b"0123456789abcdef",
+            ATOMINE_ARGON2_M_KIB,
+            ATOMINE_ARGON2_T_COST,
+            ATOMINE_ARGON2_P_COST,
+        )
+        .expect("argon2id vector");
+        assert_eq!(
+            HEXLOWER.encode(&*vec_digest),
+            "85c3152d380e4aa74a30554877abd32bc35d426cbb6cf9c9640ce566011bfb52"
+        );
+
+        let shared = [0x44u8; 32];
+        let a2_gate =
+            AtomineEdgeGate::from_seed_with_algorithm_for_test(shared, 4, PowAlgorithm::Argon2id);
+        let sha_gate =
+            AtomineEdgeGate::from_seed_with_algorithm_for_test(shared, 4, PowAlgorithm::Sha256);
+        let now = 1_750_000_000;
+        let ua = "Mozilla/5.0 Argon2Test";
+
+        let a2_chal = a2_gate.issue_challenge_with_key("elektrine.com", ua, now, Some(&shared));
+        assert!(a2_chal.starts_with("v2."));
+        let a2_sol = solve_argon2id_pow(&a2_chal, 4);
+
+        assert!(a2_gate.verify_solution_with_key(
+            "elektrine.com:443",
+            ua,
+            &a2_chal,
+            &a2_sol,
+            now + 5,
+            Some(&shared),
+        ));
+        assert!(!a2_gate.verify_solution_with_key(
+            "other.example",
+            ua,
+            &a2_chal,
+            &a2_sol,
+            now + 5,
+            Some(&shared),
+        ));
+        assert!(!a2_gate.verify_solution_with_key(
+            "elektrine.com",
+            "OtherUA",
+            &a2_chal,
+            &a2_sol,
+            now + 5,
+            Some(&shared),
+        ));
+
+        // Cross-algorithm downgrade / confusion must fail closed in both directions.
+        let sha_chal = sha_gate.issue_challenge_with_key("elektrine.com", ua, now, Some(&shared));
+        assert!(sha_chal.starts_with("v1."));
+        let sha_sol = solve_pow(&sha_chal, 4);
+        assert!(sha_gate.verify_solution_with_key(
+            "elektrine.com",
+            ua,
+            &sha_chal,
+            &sha_sol,
+            now + 5,
+            Some(&shared),
+        ));
+        assert!(!a2_gate.verify_solution_with_key(
+            "elektrine.com",
+            ua,
+            &sha_chal,
+            &sha_sol,
+            now + 5,
+            Some(&shared),
+        ));
+        assert!(!sha_gate.verify_solution_with_key(
+            "elektrine.com",
+            ua,
+            &a2_chal,
+            &a2_sol,
+            now + 5,
+            Some(&shared),
+        ));
+    }
+
+    #[test]
+    fn render_challenge_and_captcha_html_respect_adaptive_difficulty_and_algorithm() {
+        let gate = AtomineEdgeGate::from_seed_with_algorithm_for_test(
+            [0x22u8; 32],
+            8,
+            PowAlgorithm::Argon2id,
+        );
+        let chal = gate.issue_challenge_with_difficulty(
+            "elektrine.com",
+            "Mozilla/5.0",
+            1_750_000_000,
+            None,
+            Some(10),
+        );
+        let html = String::from_utf8(gate.render_challenge_html("elektrine.com", "/", &chal))
+            .expect("utf8 challenge html");
+        assert!(html.contains(r#"data-algorithm="argon2id""#));
+        assert!(html.contains(r#"data-difficulty="10""#));
+        assert!(!html.contains("openssl dgst -sha256"));
+        assert!(html.contains("JavaScript is required"));
+
+        let (tok, svg) = gate.issue_captcha_with_key(
+            "elektrine.com",
+            "Mozilla/5.0",
+            1_750_000_000,
+            None,
+            true,
+        );
+        let captcha_html = String::from_utf8(gate.render_captcha_html_with_meta(
+            "elektrine.com",
+            "/",
+            &tok,
+            &svg,
+            Some(&chal),
+            None,
+        ))
+        .expect("utf8 captcha html");
+        assert!(captcha_html.contains(r#"data-algorithm="argon2id""#));
+        assert!(captcha_html.contains(r#"data-difficulty="10""#));
+        assert!(captcha_html.contains(r#"data-submit-btn="submit-btn""#));
+        assert!(captcha_html.contains(EDGE_CHECK_SCRIPT));
     }
 }
 
