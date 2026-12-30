@@ -1628,6 +1628,14 @@ pub(crate) fn parse_smtp_auth_response(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct MonarchBlindRouteTokens {
+    pub domain: String,
+    pub unblinded_token: [u8; 32],
+    pub previous_unblinded_token: Option<[u8; 32]>,
+    pub kt_target: String,
+}
+
 impl PhoenixBridgeConfig {
     pub async fn publish_ram_attestation(
         &self,
@@ -1665,10 +1673,15 @@ impl PhoenixBridgeConfig {
         is_v1 || is_v2
     }
 
-    async fn try_blind_verify_monarch_recipient(
+    /// Blindly evaluates `email` against Phoenix `/api/mta/blind-route` using a
+    /// fresh random Ristretto255 blinding scalar and returns the deterministic
+    /// unblinded lookup token(s) plus the `"monarch-blind-route:<hex>"` KT VRF
+    /// verification target. Used by both `mx-1` (recipient lookup) and `mx-2`
+    /// (independent Split-MX KT verification on `EnterSealedRecordData`).
+    pub async fn blind_monarch_route_tokens(
         &self,
         email: &str,
-    ) -> Result<Option<(RecipientVerification, String)>, AirlockError> {
+    ) -> Result<Option<MonarchBlindRouteTokens>, AirlockError> {
         if !self.is_monarch_email_domain(email) {
             return Ok(None);
         }
@@ -1740,21 +1753,43 @@ impl PhoenixBridgeConfig {
         let inv = blind_scalar.invert();
         let unblinded_token = (eval_pt * inv).compress().to_bytes();
 
-        let mut verify_obj = serde_json::Map::new();
-        verify_obj.insert(
-            "blinded_route_token".to_string(),
-            JsonValue::String(BASE64.encode(&unblinded_token)),
-        );
-        verify_obj.insert("domain".to_string(), JsonValue::String(domain.to_string()));
-
-        if let Some(prev_b64) = parsed
+        let previous_unblinded_token = if let Some(prev_b64) = parsed
             .get("previous_evaluated_point")
             .and_then(|v| v.as_str())
             && let Ok(prev_vec) = BASE64.decode(prev_b64.trim().as_bytes())
             && let Ok(prev_arr) = <[u8; 32]>::try_from(prev_vec)
             && let Ok(prev_pt) = elektrine_core::parse_r255_point(&prev_arr)
         {
-            let prev_unblinded = (prev_pt * inv).compress().to_bytes();
+            Some((prev_pt * inv).compress().to_bytes())
+        } else {
+            None
+        };
+
+        let kt_target = format!("monarch-blind-route:{}", HEXLOWER.encode(&unblinded_token));
+        Ok(Some(MonarchBlindRouteTokens {
+            domain: domain.to_string(),
+            unblinded_token,
+            previous_unblinded_token,
+            kt_target,
+        }))
+    }
+
+    async fn try_blind_verify_monarch_recipient(
+        &self,
+        email: &str,
+    ) -> Result<Option<(RecipientVerification, String)>, AirlockError> {
+        let Some(tokens) = self.blind_monarch_route_tokens(email).await? else {
+            return Ok(None);
+        };
+
+        let mut verify_obj = serde_json::Map::new();
+        verify_obj.insert(
+            "blinded_route_token".to_string(),
+            JsonValue::String(BASE64.encode(&tokens.unblinded_token)),
+        );
+        verify_obj.insert("domain".to_string(), JsonValue::String(tokens.domain));
+
+        if let Some(prev_unblinded) = tokens.previous_unblinded_token {
             verify_obj.insert(
                 "previous_blinded_route_token".to_string(),
                 JsonValue::String(BASE64.encode(&prev_unblinded)),
@@ -1775,8 +1810,7 @@ impl PhoenixBridgeConfig {
         .await?;
 
         let verified = parse_verify_recipient_response(v_status, &v_resp)?;
-        let kt_target = format!("monarch-blind-route:{}", HEXLOWER.encode(&unblinded_token));
-        Ok(Some((verified, kt_target)))
+        Ok(Some((verified, tokens.kt_target)))
     }
 
     pub async fn verify_recipient_with_seal(

@@ -1863,6 +1863,353 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mx2_verifies_monarch_blind_route_vrf_kt_proof_on_enter_blind_data() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use elektrine_core::{
+            kt_vrf_key_commitment, parse_r255_point, parse_r255_scalar_le, r255_hash_to_point,
+            r255_vrf_prove,
+        };
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // Fixed Monarch VOPRF oracle scalar k for mock POST /api/mta/blind-route.
+        let mut oracle_sk_bytes = [0u8; 32];
+        oracle_sk_bytes[0] = 0x37;
+        oracle_sk_bytes[31] = 0x02;
+        let oracle_sk = parse_r255_scalar_le(&oracle_sk_bytes).unwrap();
+
+        let blind_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blind_addr = blind_listener.local_addr().unwrap();
+        let blind_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let blind_calls_srv = Arc::clone(&blind_calls);
+        let blind_srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = blind_listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&blind_calls_srv);
+                tokio::spawn(async move {
+                    let (rh, mut wh) = stream.into_split();
+                    let mut reader = BufReader::new(rh);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                    let mut body_bytes = vec![0u8; content_len];
+                    if reader.read_exact(&mut body_bytes).await.is_err() {
+                        return;
+                    }
+                    let body: JsonValue = serde_json::from_slice(&body_bytes).unwrap();
+                    assert!(
+                        req_line.starts_with("POST /api/mta/blind-route "),
+                        "unexpected request to mock blind-route: {req_line}"
+                    );
+                    assert!(
+                        body.get("email").is_none(),
+                        "blind-route request must never leak plaintext email"
+                    );
+                    let pt_b64 = body["blinded_point"].as_str().unwrap();
+                    let pt_vec = data_encoding::BASE64.decode(pt_b64.as_bytes()).unwrap();
+                    let pt_arr: [u8; 32] = pt_vec.try_into().unwrap();
+                    let blinded = parse_r255_point(&pt_arr).unwrap();
+                    let evaluated = (blinded * oracle_sk).compress().to_bytes();
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let resp_body = serde_json::to_vec(&serde_json::json!({
+                        "evaluated_point": data_encoding::BASE64.encode(&evaluated),
+                    }))
+                    .unwrap();
+                    let resp_head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = wh.write_all(resp_head.as_bytes()).await;
+                    let _ = wh.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let kt_signing = SigningKey::from_bytes(&[0x73u8; 32]);
+        let kt_verifying = kt_signing.verifying_key();
+        let mut vrf_sk_le = [0u8; 32];
+        vrf_sk_le[0] = 0x2a;
+        vrf_sk_le[31] = 0x01;
+
+        let recipient_kp = IndependentEpochKeypair::generate(KeyEpoch::new(1).unwrap()).unwrap();
+        let recipient_xpub = recipient_kp.public_bundle().x25519_pk;
+        let recipient_ek = recipient_kp.public_bundle().mlkem768_ek;
+
+        let mut combined_pk = Vec::with_capacity(32 + 1184);
+        combined_pk.extend_from_slice(&recipient_xpub);
+        combined_pk.extend_from_slice(&recipient_ek);
+        let fp: [u8; 32] = Sha256::digest(&combined_pk).into();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let make_monarch_vrf_kt_proof = |canonical_email: &str| {
+            let unblinded = (r255_hash_to_point("email", canonical_email.as_bytes()) * oracle_sk)
+                .compress()
+                .to_bytes();
+            let kt_target = format!(
+                "monarch-blind-route:{}",
+                data_encoding::HEXLOWER.encode(&unblinded)
+            );
+            let (vrf_proof, vrf_index, vrf_pub) = r255_vrf_prove(&vrf_sk_le, &kt_target).unwrap();
+            let mut endorse_msg = Vec::with_capacity(23 + 32);
+            endorse_msg.extend_from_slice(b"elektrine-kt-vrf-key-v1");
+            endorse_msg.extend_from_slice(&vrf_pub);
+            let vrf_sig = kt_signing.sign(&endorse_msg);
+            let commitment = kt_vrf_key_commitment(&vrf_index, 3u8, &fp);
+
+            let mut leaf = Vec::with_capacity(75);
+            leaf.push(3u8);
+            leaf.extend_from_slice(&vrf_index);
+            leaf.push(3u8);
+            leaf.push(32u8);
+            leaf.extend_from_slice(&commitment);
+            leaf.extend_from_slice(&now_ms.to_be_bytes());
+
+            let mut leaf_hasher = Sha256::new();
+            leaf_hasher.update([0x00u8]);
+            leaf_hasher.update(&leaf);
+            let root: [u8; 32] = leaf_hasher.finalize().into();
+
+            let mut sth_msg = Vec::new();
+            sth_msg.extend_from_slice(b"elektrine-kt-head-v1");
+            sth_msg.extend_from_slice(&1u64.to_be_bytes());
+            sth_msg.extend_from_slice(&root);
+            sth_msg.extend_from_slice(&now_ms.to_be_bytes());
+            let sth_sig = kt_signing.sign(&sth_msg);
+
+            serde_json::json!({
+                "version": 3,
+                "head": {
+                    "size": 1,
+                    "timestamp": now_ms,
+                    "root": data_encoding::BASE64.encode(&root),
+                    "signature": data_encoding::BASE64.encode(&sth_sig.to_bytes()),
+                    "vrf_public_key": data_encoding::BASE64.encode(&vrf_pub),
+                    "vrf_signature": data_encoding::BASE64.encode(&vrf_sig.to_bytes()),
+                },
+                "proof": {
+                    "version": 3,
+                    "leaf": data_encoding::BASE64.encode(&leaf),
+                    "position": 0,
+                    "path": [],
+                    "vrf_index": data_encoding::BASE64.encode(&vrf_index),
+                    "vrf_proof": data_encoding::BASE64.encode(&vrf_proof),
+                    "vrf_public_key": data_encoding::BASE64.encode(&vrf_pub),
+                    "vrf_signature": data_encoding::BASE64.encode(&vrf_sig.to_bytes()),
+                }
+            })
+        };
+
+        let alice_kt_proof = make_monarch_vrf_kt_proof("alice@murderkube.com");
+        let bob_kt_proof = make_monarch_vrf_kt_proof("bob@murderkube.com");
+
+        let mut bridge = crate::phoenix_bridge::PhoenixBridgeConfig::new(
+            "mx2.elektrine.com".into(),
+            format!("http://127.0.0.1:{}", blind_addr.port()),
+            "test-api-key".into(),
+            None,
+            None,
+            false,
+            std::collections::HashSet::from(["elektrine.com".to_string(), "murderkube.com".to_string()]),
+        )
+        .unwrap();
+        bridge.monarch_email_domains =
+            std::collections::HashSet::from(["murderkube.com".to_string()]);
+        let bridge = Arc::new(bridge);
+
+        let hmac_key = b"split-mx-monarch-blind-kt-test-32b".to_vec();
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        let peer_srv = Arc::new(
+            SplitMxPeerServer::new(hmac_key.clone())
+                .with_kt_verifying_key(kt_verifying)
+                .with_phoenix_bridge(bridge),
+        );
+        let srv_handle = tokio::spawn(async move {
+            let _ = peer_srv.serve(peer_listener).await;
+        });
+
+        let mat = load_or_generate_enclave_tls("mx.elektrine.com", None, None, None).unwrap();
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&mat.priv_key).unwrap();
+        let cert_key = Arc::new(CertifiedKey::new(mat.certs, signing_key));
+
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.cipher_suites = vec![rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256];
+        let cli_cfg = Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptTestCert))
+                .with_no_client_auth(),
+        );
+        let connector = TlsConnector::from(cli_cfg);
+
+        // Case 1: Compromised mx-1 presents bob's blind-route KT proof for alice@murderkube.com -> REJECTED!
+        let smtp_listener_1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_addr_1 = smtp_listener_1.local_addr().unwrap();
+        let peer_addr_1 = peer_addr.clone();
+        let hmac_1 = hmac_key.clone();
+        let ck_1 = Arc::clone(&cert_key);
+        let mx1_wrong_rcpt = tokio::spawn(async move {
+            let (tcp, _) = smtp_listener_1.accept().await.unwrap();
+            let SplitTlsAcceptOutcome::Accepted(mut tls) = accept_split_mx_tls13(
+                tcp,
+                SplitMxServerIdentity::Local(ck_1),
+                &peer_addr_1,
+                &hmac_1,
+            )
+            .await
+            .unwrap() else {
+                panic!("expected 2PC-TLS 1.3");
+            };
+            tls.write_server_app(b"220 mx\r\n").await.unwrap();
+            assert_eq!(
+                tls.read_envelope_app().await.unwrap().unwrap(),
+                b"MAIL FROM:<sender@gmail.com>\r\n"
+            );
+            assert_eq!(
+                tls.read_envelope_app().await.unwrap().unwrap(),
+                b"RCPT TO:<alice+tag@murderkube.com>\r\n"
+            );
+            assert_eq!(tls.read_envelope_app().await.unwrap().unwrap(), b"DATA\r\n");
+            let wrong_res = tls
+                .enter_sealed_record_data_with_kt(
+                    1,
+                    &recipient_xpub,
+                    &recipient_ek,
+                    Some(&bob_kt_proof),
+                )
+                .await;
+            assert!(
+                wrong_res.is_err(),
+                "mx-2 must reject mismatched Monarch blind-route KT proof"
+            );
+        });
+
+        let mut c1 = connector
+            .connect(
+                ServerName::try_from("mx.elektrine.com").unwrap(),
+                TcpStream::connect(smtp_addr_1).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let _ = c1.read(&mut buf).await.unwrap();
+        c1.write_all(b"MAIL FROM:<sender@gmail.com>\r\n")
+            .await
+            .unwrap();
+        c1.flush().await.unwrap();
+        c1.write_all(b"RCPT TO:<alice+tag@murderkube.com>\r\n")
+            .await
+            .unwrap();
+        c1.flush().await.unwrap();
+        c1.write_all(b"DATA\r\n").await.unwrap();
+        c1.flush().await.unwrap();
+        mx1_wrong_rcpt.await.unwrap();
+
+        // Case 2: Valid Monarch blind-route VRF KT proof passes mx-2 independently via /api/mta/blind-route!
+        let smtp_listener_2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_addr_2 = smtp_listener_2.local_addr().unwrap();
+        let expected_body = b"Subject: Monarch\r\n\r\nHello Monarch over Split-MX!\r\n.\r\n";
+
+        let mx1_valid = tokio::spawn(async move {
+            let (tcp, _) = smtp_listener_2.accept().await.unwrap();
+            let SplitTlsAcceptOutcome::Accepted(mut tls) = accept_split_mx_tls13(
+                tcp,
+                SplitMxServerIdentity::Local(cert_key),
+                &peer_addr,
+                &hmac_key,
+            )
+            .await
+            .unwrap() else {
+                panic!("expected 2PC-TLS 1.3");
+            };
+            tls.write_server_app(b"220 mx\r\n").await.unwrap();
+            assert_eq!(
+                tls.read_envelope_app().await.unwrap().unwrap(),
+                b"MAIL FROM:<sender@gmail.com>\r\n"
+            );
+            assert_eq!(
+                tls.read_envelope_app().await.unwrap().unwrap(),
+                b"RCPT TO:<alice+tag@murderkube.com>\r\n"
+            );
+            assert_eq!(tls.read_envelope_app().await.unwrap().unwrap(), b"DATA\r\n");
+            let (sealed_a, sealed_b) = tls
+                .enter_sealed_record_data_with_kt(
+                    1,
+                    &recipient_xpub,
+                    &recipient_ek,
+                    Some(&alice_kt_proof),
+                )
+                .await
+                .expect("valid Monarch blind-route VRF KT proof must pass mx-2");
+            tls.write_server_app(b"354 Go\r\n").await.unwrap();
+            let sealed_out = tls.read_sealed_records_to_eod(1024 * 1024).await.unwrap();
+            tls.write_server_app(b"250 Ok\r\n").await.unwrap();
+            tls.close().await;
+            (sealed_a, sealed_b, sealed_out)
+        });
+
+        let mut c2 = connector
+            .connect(
+                ServerName::try_from("mx.elektrine.com").unwrap(),
+                TcpStream::connect(smtp_addr_2).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = c2.read(&mut buf).await.unwrap();
+        c2.write_all(b"MAIL FROM:<sender@gmail.com>\r\n")
+            .await
+            .unwrap();
+        c2.flush().await.unwrap();
+        c2.write_all(b"RCPT TO:<alice+tag@murderkube.com>\r\n")
+            .await
+            .unwrap();
+        c2.flush().await.unwrap();
+        c2.write_all(b"DATA\r\n").await.unwrap();
+        c2.flush().await.unwrap();
+        let _ = c2.read(&mut buf).await.unwrap();
+        c2.write_all(expected_body).await.unwrap();
+        c2.flush().await.unwrap();
+        let n = c2.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"250 Ok\r\n");
+
+        let (sealed_a, sealed_b, sealed_out) = mx1_valid.await.unwrap();
+        let recovered =
+            unwrap_sealed_records_for_test(&recipient_kp, &sealed_a, &sealed_b, &sealed_out);
+        assert_eq!(recovered.as_slice(), expected_body.as_slice());
+        assert!(
+            blind_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "mx-2 must independently invoke /api/mta/blind-route for each session"
+        );
+
+        srv_handle.abort();
+        blind_srv.abort();
+    }
+
+    #[tokio::test]
     async fn split_mx_verified_plaintext_fallback_delivers_non_pq_and_blocks_pq_downgrade() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let hmac_key = b"split-mx-plaintext-fallback-test-key".to_vec();

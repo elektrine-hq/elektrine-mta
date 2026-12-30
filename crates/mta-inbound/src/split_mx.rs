@@ -2419,6 +2419,7 @@ pub struct SplitMxPeerServer {
     require_kt: bool,
     burner_master_key: Option<Zeroizing<[u8; 64]>>,
     allowed_csr_hosts: Vec<String>,
+    phoenix_bridge: Option<Arc<crate::phoenix_bridge::PhoenixBridgeConfig>>,
     plaintext_fallback_verifier: Option<PlaintextFallbackVerifier>,
     ra_config: SplitMxRaConfig,
 }
@@ -2462,6 +2463,7 @@ impl SplitMxPeerServer {
             require_kt: false,
             burner_master_key: None,
             allowed_csr_hosts: Vec::new(),
+            phoenix_bridge: None,
             plaintext_fallback_verifier: None,
             ra_config: SplitMxRaConfig::disabled(),
         }
@@ -2478,6 +2480,7 @@ impl SplitMxPeerServer {
             require_kt: !allow_unverified_kt_from_env(),
             burner_master_key: load_split_mx_burner_key_from_env(),
             allowed_csr_hosts: load_split_mx_allowed_csr_hosts_from_env(),
+            phoenix_bridge: None,
             plaintext_fallback_verifier: None,
             ra_config: default_split_mx_ra_config().clone(),
         }
@@ -2495,6 +2498,7 @@ impl SplitMxPeerServer {
         mut self,
         bridge: Arc<crate::phoenix_bridge::PhoenixBridgeConfig>,
     ) -> Self {
+        self.phoenix_bridge = Some(Arc::clone(&bridge));
         self.plaintext_fallback_verifier = Some(Arc::new(move |rcpt: &str| {
             let bridge = Arc::clone(&bridge);
             let rcpt = rcpt.to_string();
@@ -2987,6 +2991,27 @@ impl SplitMxPeerServer {
                             "EnterSealedRecordData requires prior RCPT TO in SMTP envelope when KT verification is enabled"
                                 .to_string()
                         })?;
+                        // For Monarch email domains, mx-1 and Phoenix bind VRF KT
+                        // proofs to "monarch-blind-route:<hex(unblinded_token)>" so
+                        // Phoenix never sees plaintext recipient addresses. mx-2
+                        // independently blinds its 2PC-decrypted envelope RCPT TO
+                        // against /api/mta/blind-route so it verifies the exact KT
+                        // target without trusting mx-1.
+                        let kt_target = if let Some(ref bridge) = self.phoenix_bridge
+                            && bridge.is_monarch_email_domain(rcpt)
+                        {
+                            match bridge.blind_monarch_route_tokens(rcpt).await {
+                                Ok(Some(tokens)) => tokens.kt_target,
+                                Ok(None) => rcpt.to_string(),
+                                Err(e) => {
+                                    return Err(format!(
+                                        "EnterSealedRecordData Monarch blind-route KT target resolution failed: {e}"
+                                    ));
+                                }
+                            }
+                        } else {
+                            rcpt.to_string()
+                        };
                         let edge_seal = crate::phoenix_bridge::EdgeSealConfig::HybridPqV4 {
                             epoch: key_epoch,
                             x25519_pub: xpub,
@@ -2994,7 +3019,7 @@ impl SplitMxPeerServer {
                             kt_proof,
                         };
                         crate::phoenix_bridge::verify_edge_seal_kt_proof_with_burner(
-                            rcpt,
+                            &kt_target,
                             &edge_seal,
                             kt_key,
                             self.burner_master_key.as_deref(),
