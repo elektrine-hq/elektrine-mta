@@ -41,6 +41,8 @@ pub struct VerifiedNodeEnv {
     pub hostname: String,
     pub roles_csv: String,
     pub rspamd_enabled: bool,
+    pub isolation_level: String,
+    pub control_plane_admin_mode: String,
     pub computed_role_mask_digest: String,
 }
 
@@ -295,6 +297,34 @@ fn validate_roles(raw: &str) -> Result<String, String> {
 pub fn compute_role_mask_digest(sorted_roles_csv: &str, rspamd_enabled: bool) -> String {
     let rspamd_str = if rspamd_enabled { "true" } else { "false" };
     let canonical = format!("elektrine-node-roles-v1:{sorted_roles_csv}:rspamd={rspamd_str}");
+    HEXLOWER.encode(&Sha256::digest(canonical.as_bytes()))
+}
+
+pub fn compute_role_mask_digest_with_isolation(
+    sorted_roles_csv: &str,
+    rspamd_enabled: bool,
+    isolation_level: &str,
+    control_plane_admin_mode: &str,
+) -> String {
+    let iso = isolation_level.trim().to_ascii_lowercase();
+    let admin = control_plane_admin_mode.trim().to_ascii_lowercase();
+    if iso.is_empty() && admin.is_empty() {
+        return compute_role_mask_digest(sorted_roles_csv, rspamd_enabled);
+    }
+    let rspamd_str = if rspamd_enabled { "true" } else { "false" };
+    let effective_iso = if iso.is_empty() {
+        "operator_managed_tee"
+    } else {
+        iso.as_str()
+    };
+    let effective_admin = if admin.is_empty() {
+        "enabled"
+    } else {
+        admin.as_str()
+    };
+    let canonical = format!(
+        "elektrine-node-roles-v2:{sorted_roles_csv}:rspamd={rspamd_str}:isolation={effective_iso}:admin={effective_admin}"
+    );
     HEXLOWER.encode(&Sha256::digest(canonical.as_bytes()))
 }
 
@@ -666,14 +696,34 @@ pub fn verify_node_env_str(content: &str, require_digest: bool) -> Result<Verifi
 
     let roles_csv = validate_roles(get("NODE_ROLES"))?;
     let has_mta = roles_csv.split(',').any(|r| r == "mta_relay");
+    let has_admin_mutable_role = roles_csv
+        .split(',')
+        .any(|r| matches!(r, "arblarg_node" | "social_pds"));
+    if isolation_level == "hardware_isolated"
+        && admin_mode == "enabled"
+        && has_admin_mutable_role
+    {
+        return Err(
+            "NODE_ISOLATION_LEVEL=hardware_isolated conflicts with NODE_CONTROL_PLANE_ADMIN_MODE=enabled for admin-mutable roles"
+                .to_string(),
+        );
+    }
     let rspamd_enabled = normalize_bool(get("NODE_RSPAMD_ENABLED")) && has_mta;
-    let computed_digest = compute_role_mask_digest(&roles_csv, rspamd_enabled);
+    let computed_v1 = compute_role_mask_digest(&roles_csv, rspamd_enabled);
+    let computed_digest = compute_role_mask_digest_with_isolation(
+        &roles_csv,
+        rspamd_enabled,
+        isolation_level,
+        admin_mode,
+    );
 
     let provided_digest = get("NODE_ROLE_MASK_DIGEST").trim().to_ascii_lowercase();
     if !provided_digest.is_empty() {
-        if provided_digest.len() != computed_digest.len()
-            || !bool::from(provided_digest.as_bytes().ct_eq(computed_digest.as_bytes()))
-        {
+        let matches_current = provided_digest.len() == computed_digest.len()
+            && bool::from(provided_digest.as_bytes().ct_eq(computed_digest.as_bytes()));
+        let matches_v1 = provided_digest.len() == computed_v1.len()
+            && bool::from(provided_digest.as_bytes().ct_eq(computed_v1.as_bytes()));
+        if !matches_current && !matches_v1 {
             return Err(format!(
                 "role_mask_digest mismatch (expected={provided_digest}, computed={computed_digest})"
             ));
@@ -687,6 +737,8 @@ pub fn verify_node_env_str(content: &str, require_digest: bool) -> Result<Verifi
         hostname,
         roles_csv,
         rspamd_enabled,
+        isolation_level: isolation_level.to_string(),
+        control_plane_admin_mode: admin_mode.to_string(),
         computed_role_mask_digest: computed_digest,
     })
 }
@@ -915,5 +967,42 @@ mod tests {
             valid_env("mta_relay", false)
         );
         assert!(verify_node_env_str(&bad_mode, true).is_err());
+
+        // hardware_isolated + enabled is rejected when admin-mutable roles are enabled.
+        let conflict = format!(
+            "{}NODE_ISOLATION_LEVEL=hardware_isolated\nNODE_CONTROL_PLANE_ADMIN_MODE=enabled\n",
+            valid_env("arblarg_node", false)
+        );
+        assert!(verify_node_env_str(&conflict, true).is_err());
+
+        // v2 role mask digest binds isolation_level and control_plane_admin_mode.
+        let d1 = compute_role_mask_digest_with_isolation(
+            "arblarg_node",
+            false,
+            "hardware_isolated",
+            "disabled",
+        );
+        let d2 = compute_role_mask_digest_with_isolation(
+            "arblarg_node",
+            false,
+            "operator_managed_tee",
+            "enabled",
+        );
+        assert_ne!(d1, d2);
+        let v2_env = format!(
+            "NODE_PUBLIC_ID=nod_abcdef123456\n\
+             NODE_HOSTNAME=chat-1.nodes.elektrine.com\n\
+             NODE_ROLES=arblarg_node\n\
+             NODE_RSPAMD_ENABLED=false\n\
+             NODE_ISOLATION_LEVEL=hardware_isolated\n\
+             NODE_CONTROL_PLANE_ADMIN_MODE=disabled\n\
+             NODE_ROLE_MASK_DIGEST={d1}\n\
+             NODE_API_KEY=secret_key_12345\n\
+             ELEKTRINE_API_BASE_URL=https://elektrine.com\n"
+        );
+        let parsed_v2 = verify_node_env_str(&v2_env, true).unwrap();
+        assert_eq!(parsed_v2.isolation_level, "hardware_isolated");
+        assert_eq!(parsed_v2.control_plane_admin_mode, "disabled");
+        assert_eq!(parsed_v2.computed_role_mask_digest, d1);
     }
 }

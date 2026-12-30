@@ -596,6 +596,7 @@ pub struct RecipientVerification {
     pub private_storage: bool,
     pub edge_seal_required: bool,
     pub top_level_kt_proof: Option<JsonValue>,
+    pub kt_non_membership_proof: Option<JsonValue>,
     pub omr_clue_public_key: Option<Vec<u8>>,
 }
 
@@ -1341,6 +1342,435 @@ pub fn parse_kt_witness_pubkeys_env(
 
 pub const DEFAULT_KT_CHECKPOINT_ORIGIN: &str = "elektrine.com/kt/v1";
 
+const KT_SMT_LEAF_PREFIX: &[u8] = b"elektrine-kt-smt-leaf-v1:";
+const KT_SMT_NODE_PREFIX: &[u8] = b"elektrine-kt-smt-node-v1:";
+const KT_SMT_ROOT_SIG_PREFIX: &[u8] = b"elektrine-kt-smt-root-v1:";
+
+fn kt_smt_empty_hashes() -> &'static [[u8; 32]; 257] {
+    static EMPTY: OnceLock<[[u8; 32]; 257]> = OnceLock::new();
+    EMPTY.get_or_init(|| {
+        let mut table = [[0u8; 32]; 257];
+        for h in 1..=256 {
+            let mut buf = Vec::with_capacity(KT_SMT_NODE_PREFIX.len() + 64);
+            buf.extend_from_slice(KT_SMT_NODE_PREFIX);
+            buf.extend_from_slice(&table[h - 1]);
+            buf.extend_from_slice(&table[h - 1]);
+            table[h] = sha256_bytes(&buf);
+        }
+        table
+    })
+}
+
+#[inline]
+fn kt_smt_bit_at(buf: &[u8; 32], depth: usize) -> u8 {
+    let byte_idx = depth / 8;
+    let bit_offset = 7 - (depth % 8);
+    (buf[byte_idx] >> bit_offset) & 1
+}
+
+fn kt_smt_leaf_hash(key: &[u8; 32], value: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(KT_SMT_LEAF_PREFIX.len() + 64);
+    buf.extend_from_slice(KT_SMT_LEAF_PREFIX);
+    buf.extend_from_slice(key);
+    buf.extend_from_slice(value);
+    sha256_bytes(&buf)
+}
+
+fn kt_smt_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(KT_SMT_NODE_PREFIX.len() + 64);
+    buf.extend_from_slice(KT_SMT_NODE_PREFIX);
+    buf.extend_from_slice(left);
+    buf.extend_from_slice(right);
+    sha256_bytes(&buf)
+}
+
+fn verify_kt_smt_merkle_path(
+    root: &[u8; 32],
+    key: &[u8; 32],
+    value: Option<&[u8; 32]>,
+    bitmask: &[u8; 32],
+    siblings: &[[u8; 32]],
+) -> Result<(), AirlockError> {
+    let empty = kt_smt_empty_hashes();
+    let mut depth_siblings = [[0u8; 32]; 256];
+    let mut sib_idx = 0usize;
+    for depth in 0..256 {
+        if kt_smt_bit_at(bitmask, depth) == 1 {
+            let Some(sib) = siblings.get(sib_idx) else {
+                return Err(AirlockError::Io(io::Error::other(
+                    "KT SMT bitmask references more siblings than provided",
+                )));
+            };
+            depth_siblings[depth] = *sib;
+            sib_idx += 1;
+        } else {
+            depth_siblings[depth] = empty[255 - depth];
+        }
+    }
+    if sib_idx != siblings.len() {
+        return Err(AirlockError::Io(io::Error::other(
+            "KT SMT proof has unused trailing siblings",
+        )));
+    }
+    let mut acc = match value {
+        None => empty[0],
+        Some(v) => kt_smt_leaf_hash(key, v),
+    };
+    for depth in (0..256).rev() {
+        if kt_smt_bit_at(key, depth) == 0 {
+            acc = kt_smt_node_hash(&acc, &depth_siblings[depth]);
+        } else {
+            acc = kt_smt_node_hash(&depth_siblings[depth], &acc);
+        }
+    }
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(&acc[..], &root[..])) {
+        return Err(AirlockError::Io(io::Error::other(
+            "KT SMT Merkle path did not match signed SMT root",
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies a signed (and optionally C2SP-witnessed) Key Transparency 256-bit
+/// Sparse Merkle Tree non-membership proof (or verified latest non-PQ RSA leaf
+/// match), confirming cryptographically that `email` has NO active Hybrid PQ-KEM
+/// (`kind == 3`) key logged in Key Transparency before allowing plaintext fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_kt_smt_non_membership_proof(
+    email: &str,
+    smt_val: &JsonValue,
+    edge_seal: Option<&EdgeSealConfig>,
+    kt_key: &KtVerifyingKey,
+    burner_master_key: Option<&[u8; 64]>,
+    witness_pubkeys: &[(String, KtVerifyingKey)],
+    witness_quorum: usize,
+    expected_origin: &str,
+    freshness: KtFreshnessWindow,
+    monotonic_state: Option<&StdMutex<KtMonotonicState>>,
+) -> Result<(), AirlockError> {
+    if matches!(edge_seal, Some(EdgeSealConfig::HybridPqV4 { .. })) {
+        return Err(AirlockError::Io(io::Error::other(
+            "KT non-membership proof refused for HybridPqV4 recipient",
+        )));
+    }
+    let obj = smt_val
+        .as_object()
+        .ok_or_else(|| AirlockError::Io(io::Error::other("KT SMT proof must be a JSON object")))?;
+
+    let decode_b64_exact = |field: &str, len: usize| -> Result<Vec<u8>, AirlockError> {
+        let s = obj
+            .get(field)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| AirlockError::Io(io::Error::other(format!("missing KT SMT {field}"))))?;
+        let bytes = BASE64
+            .decode(s.trim().as_bytes())
+            .map_err(|_| AirlockError::Io(io::Error::other(format!("invalid base64 KT SMT {field}"))))?;
+        if bytes.len() != len {
+            return Err(AirlockError::Io(io::Error::other(format!(
+                "KT SMT {field} must be {len} bytes"
+            ))));
+        }
+        Ok(bytes)
+    };
+
+    let root_b64 = obj
+        .get("root")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .ok_or_else(|| AirlockError::Io(io::Error::other("missing KT SMT root")))?;
+    let root: [u8; 32] = decode_b64_exact("root", 32)?.try_into().unwrap();
+    let tree_size = obj
+        .get("tree_size")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("missing KT SMT tree_size")))?;
+    let sig_arr: [u8; 64] = decode_b64_exact("signature", 64)?.try_into().unwrap();
+    let key: [u8; 32] = decode_b64_exact("key", 32)?.try_into().unwrap();
+    let bitmask: [u8; 32] = decode_b64_exact("bitmask", 32)?.try_into().unwrap();
+
+    if let Some(pk_str) = obj.get("public_key").and_then(|v| v.as_str()) {
+        let pk_bytes = BASE64
+            .decode(pk_str.trim().as_bytes())
+            .map_err(|_| AirlockError::Io(io::Error::other("invalid KT SMT public_key base64")))?;
+        if pk_bytes.as_slice() != kt_key.to_bytes().as_slice() {
+            return Err(AirlockError::Io(io::Error::other(
+                "KT SMT public_key does not match pinned KT verifying key",
+            )));
+        }
+    }
+
+    // 1. Verify strict Ed25519 signature over `elektrine-kt-smt-root-v1:` || u64_be(tree_size) || root.
+    let mut root_msg = Vec::with_capacity(KT_SMT_ROOT_SIG_PREFIX.len() + 8 + 32);
+    root_msg.extend_from_slice(KT_SMT_ROOT_SIG_PREFIX);
+    root_msg.extend_from_slice(&tree_size.to_be_bytes());
+    root_msg.extend_from_slice(&root);
+    let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+    kt_key
+        .verify_strict(&root_msg, &sig)
+        .map_err(|_| AirlockError::Io(io::Error::other("KT SMT root Ed25519 signature invalid")))?;
+
+    // 2. Verify SMT lookup key matches recipient's canonical address hash or verified VRF index.
+    let kt_target_addr = compute_kt_target_addr(email, burner_master_key);
+    let has_vrf = obj.get("vrf_proof").is_some_and(|v| !v.is_null());
+    if has_vrf {
+        let vrf_pub: [u8; 32] = decode_b64_exact("vrf_public_key", 32)?.try_into().unwrap();
+        let vrf_sig: [u8; 64] = decode_b64_exact("vrf_signature", 64)?.try_into().unwrap();
+        let vrf_proof: [u8; KT_VRF_PROOF_LEN] = decode_b64_exact("vrf_proof", KT_VRF_PROOF_LEN)?
+            .try_into()
+            .unwrap();
+        elektrine_core::verify_kt_vrf_key_endorsement(kt_key, &vrf_pub, &vrf_sig).map_err(|_| {
+            AirlockError::Io(io::Error::other("KT SMT VRF key endorsement invalid"))
+        })?;
+        let vrf_index = elektrine_core::r255_vrf_verify(&vrf_pub, &kt_target_addr, &vrf_proof)
+            .map_err(|_| AirlockError::Io(io::Error::other("KT SMT VRF proof invalid")))?;
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(&key[..], &vrf_index[..])) {
+            return Err(AirlockError::Io(io::Error::other(
+                "KT SMT key does not match recipient VRF index",
+            )));
+        }
+    } else {
+        let mut addr_in = Vec::with_capacity(13 + kt_target_addr.len());
+        addr_in.extend_from_slice(b"elektrine-kt:");
+        addr_in.extend_from_slice(kt_target_addr.as_bytes());
+        let expected_key = sha256_bytes(&addr_in);
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(&key[..], &expected_key[..])) {
+            return Err(AirlockError::Io(io::Error::other(
+                "KT SMT key does not match canonical recipient address hash",
+            )));
+        }
+    }
+
+    // 3. Enforce monotonic tree_size and PQ pin anti-downgrade.
+    if let Some(state_lock) = monotonic_state {
+        let guard = state_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_recipient_pq_pinned(&kt_target_addr) {
+            return Err(AirlockError::Io(io::Error::other(
+                "recipient is PQ-pinned in KT monotonic state; non-membership refused",
+            )));
+        }
+        if tree_size < guard.max_tree_size {
+            return Err(AirlockError::Io(io::Error::other(
+                "KT SMT tree_size rolled back below highest seen tree_size",
+            )));
+        }
+    }
+
+    // 4. Verify witness cosignatures binding the SMT root when witness quorum > 0.
+    if witness_quorum > 0 {
+        let checkpoint = obj
+            .get("checkpoint")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                obj.get("head")
+                    .and_then(|h| h.get("checkpoint"))
+                    .and_then(|v| v.as_str())
+            })
+            .ok_or_else(|| {
+                AirlockError::Io(io::Error::other(
+                    "missing witnessed C2SP checkpoint in KT SMT non-membership proof",
+                ))
+            })?;
+        verify_c2sp_smt_witness_checkpoint(
+            checkpoint,
+            expected_origin,
+            tree_size,
+            root_b64,
+            witness_pubkeys,
+            witness_quorum,
+            freshness,
+        )?;
+    }
+
+    // 5. Decode siblings and verify the 256-bit SMT path for absence (or verified non-PQ RSA leaf).
+    let raw_siblings = obj
+        .get("siblings")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("missing KT SMT siblings array")))?;
+    if raw_siblings.len() > 256 {
+        return Err(AirlockError::Io(io::Error::other(
+            "KT SMT siblings array exceeds 256 entries",
+        )));
+    }
+    let mut siblings = Vec::with_capacity(raw_siblings.len());
+    for entry in raw_siblings {
+        let s = entry
+            .as_str()
+            .ok_or_else(|| AirlockError::Io(io::Error::other("non-string KT SMT sibling")))?;
+        let arr: [u8; 32] = BASE64
+            .decode(s.trim().as_bytes())
+            .map_err(|_| AirlockError::Io(io::Error::other("invalid base64 KT SMT sibling")))?
+            .try_into()
+            .map_err(|_| AirlockError::Io(io::Error::other("KT SMT sibling must be 32 bytes")))?;
+        siblings.push(arr);
+    }
+
+    let status = obj
+        .get("status")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AirlockError::Io(io::Error::other("missing KT SMT status")))?;
+    match status {
+        "absent" => {
+            if obj.get("value").is_some_and(|v| !v.is_null()) {
+                return Err(AirlockError::Io(io::Error::other(
+                    "KT SMT absent proof must have null value",
+                )));
+            }
+            verify_kt_smt_merkle_path(&root, &key, None, &bitmask, &siblings)?;
+            Ok(())
+        }
+        "included" => {
+            // Only allowed for a verified legacy RSA-OAEP-v2 recipient whose latest
+            // SMT value matches the verified kind==2 RSA KT leaf (proving no PQ leaf exists).
+            let Some(EdgeSealConfig::RsaOaepV2 {
+                kt_proof: Some(rsa_kt),
+                ..
+            }) = edge_seal
+            else {
+                return Err(AirlockError::Io(io::Error::other(
+                    "KT SMT shows recipient has logged key; plaintext fallback refused",
+                )));
+            };
+            let val_arr: [u8; 32] = decode_b64_exact("value", 32)?.try_into().unwrap();
+            verify_kt_smt_merkle_path(&root, &key, Some(&val_arr), &bitmask, &siblings)?;
+            let leaf_b64 = rsa_kt
+                .get("proof")
+                .and_then(|p| p.get("leaf"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    AirlockError::Io(io::Error::other("missing proof.leaf in RSA edge_seal kt_proof"))
+                })?;
+            let leaf = BASE64
+                .decode(leaf_b64.trim().as_bytes())
+                .map_err(|_| AirlockError::Io(io::Error::other("invalid RSA KT leaf base64")))?;
+            if leaf.len() < 35 || leaf[33] != 2 {
+                return Err(AirlockError::Io(io::Error::other(
+                    "KT SMT included leaf is not a legacy RSA (kind=2) leaf",
+                )));
+            }
+            let mut leaf_in = Vec::with_capacity(1 + leaf.len());
+            leaf_in.push(0x00u8);
+            leaf_in.extend_from_slice(&leaf);
+            let leaf_hash = sha256_bytes(&leaf_in);
+            if !bool::from(subtle::ConstantTimeEq::ct_eq(&leaf_hash[..], &val_arr[..])) {
+                return Err(AirlockError::Io(io::Error::other(
+                    "KT SMT latest leaf hash does not match verified RSA leaf (possible PQ downgrade)",
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(AirlockError::Io(io::Error::other(
+            "invalid KT SMT status (expected absent or included)",
+        ))),
+    }
+}
+
+fn verify_c2sp_smt_witness_checkpoint(
+    checkpoint: &str,
+    expected_origin: &str,
+    expected_size: u64,
+    expected_smt_root_b64: &str,
+    witness_pubkeys: &[(String, KtVerifyingKey)],
+    quorum: usize,
+    freshness: KtFreshnessWindow,
+) -> Result<(), AirlockError> {
+    let expected_origin = expected_origin.trim();
+    if expected_origin.is_empty() {
+        return Err(AirlockError::Io(io::Error::other(
+            "expected KT checkpoint origin must not be empty",
+        )));
+    }
+    if witness_pubkeys.len() < quorum {
+        return Err(AirlockError::Io(io::Error::other(
+            "configured KT witness pubkeys fewer than required quorum",
+        )));
+    }
+    let (body_part, sig_part) = checkpoint
+        .split_once("\n\n")
+        .ok_or_else(|| AirlockError::Io(io::Error::other("malformed C2SP SMT checkpoint note")))?;
+    let body_with_nl = format!("{body_part}\n");
+    let body_lines: Vec<&str> = body_part.lines().collect();
+    if body_lines.len() < 3 {
+        return Err(AirlockError::Io(io::Error::other(
+            "incomplete C2SP SMT checkpoint body",
+        )));
+    }
+    let cp_origin = body_lines[0].trim();
+    let smt_origin = format!("{expected_origin}/smt");
+    let cp_size: u64 = body_lines[1].trim().parse().map_err(|_| {
+        AirlockError::Io(io::Error::other("invalid tree size in C2SP SMT checkpoint"))
+    })?;
+    let cp_root = body_lines[2].trim();
+    if cp_size != expected_size {
+        return Err(AirlockError::Io(io::Error::other(
+            "C2SP SMT checkpoint size does not match SMT proof tree_size",
+        )));
+    }
+    let root_bound = if cp_origin == smt_origin || cp_origin == expected_origin {
+        cp_root == expected_smt_root_b64
+            || body_lines[3..]
+                .iter()
+                .any(|ext| ext.trim() == format!("smt_root:{expected_smt_root_b64}"))
+    } else {
+        false
+    };
+    if !root_bound {
+        return Err(AirlockError::Io(io::Error::other(
+            "C2SP checkpoint does not bind KT SMT root and origin",
+        )));
+    }
+
+    let mut verified_names: HashSet<String> = HashSet::new();
+    for line in sig_part.lines() {
+        let Some(rest) = line.strip_prefix("\u{2014} ") else {
+            continue;
+        };
+        let Some((name, sig_b64)) = rest.split_once(' ') else {
+            continue;
+        };
+        let Some((_, vk)) = witness_pubkeys.iter().find(|(n, _)| n == name) else {
+            continue;
+        };
+        let Ok(raw) = BASE64.decode(sig_b64.trim().as_bytes()) else {
+            continue;
+        };
+        if raw.len() != 4 + 8 + 64 {
+            continue;
+        }
+        if !valid_c2sp_witness_key_id(&raw[0..4], name, vk) {
+            continue;
+        }
+        let ts = u64::from_be_bytes(raw[4..12].try_into().unwrap());
+        if ts == 0 {
+            continue;
+        }
+        let ts_ms = ts.saturating_mul(1_000);
+        if ts_ms > freshness.now_ms.saturating_add(freshness.max_future_skew_ms)
+            || freshness.now_ms > ts_ms.saturating_add(freshness.max_past_age_ms)
+        {
+            continue;
+        }
+        let sig_arr: [u8; 64] = raw[12..76].try_into().unwrap();
+        let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+        let msg_v1 = format!("cosignature/v1\ntime {ts}\n{body_with_nl}");
+        let mut msg_legacy = body_with_nl.as_bytes().to_vec();
+        msg_legacy.extend_from_slice(&ts.to_be_bytes());
+        if vk.verify_strict(msg_v1.as_bytes(), &sig).is_ok()
+            || vk.verify_strict(&msg_legacy, &sig).is_ok()
+        {
+            verified_names.insert(name.to_string());
+        }
+    }
+
+    if verified_names.len() < quorum {
+        return Err(AirlockError::Io(io::Error::other(format!(
+            "insufficient valid KT SMT witness cosignatures: got {}, required {quorum}",
+            verified_names.len()
+        ))));
+    }
+    Ok(())
+}
+
 fn valid_c2sp_witness_key_id(kid: &[u8], name: &str, vk: &KtVerifyingKey) -> bool {
     if kid.len() != 4 {
         return false;
@@ -1544,6 +1974,15 @@ pub(crate) fn parse_verify_recipient_response(
             } else {
                 None
             };
+            let kt_non_membership_proof = if exists {
+                v.get("kt_non_membership_proof")
+                    .or_else(|| v.get("smt_proof"))
+                    .or_else(|| v.get("directory_proof"))
+                    .filter(|val| !val.is_null())
+                    .cloned()
+            } else {
+                None
+            };
             let omr_clue_public_key = if exists {
                 v.get("omr_clue_public_key_b64")
                     .and_then(|s| s.as_str())
@@ -1561,6 +2000,7 @@ pub(crate) fn parse_verify_recipient_response(
                 private_storage,
                 edge_seal_required,
                 top_level_kt_proof,
+                kt_non_membership_proof,
                 omr_clue_public_key,
             })
         }
@@ -1573,6 +2013,7 @@ pub(crate) fn parse_verify_recipient_response(
             private_storage: false,
             edge_seal_required: false,
             top_level_kt_proof: None,
+            kt_non_membership_proof: None,
             omr_clue_public_key: None,
         }),
         _ => Err(AirlockError::Io(io::Error::other(format!(
@@ -1862,6 +2303,28 @@ impl PhoenixBridgeConfig {
                     )));
                 }
             }
+            if let (Some(kt_key), Some(smt_proof)) = (
+                self.kt_verify_pubkey.as_ref(),
+                verified.kt_non_membership_proof.as_ref(),
+            ) {
+                let freshness = KtFreshnessWindow {
+                    now_ms: current_unix_ms(),
+                    max_past_age_ms: self.kt_max_sth_age_ms,
+                    max_future_skew_ms: self.kt_max_future_skew_ms,
+                };
+                verify_kt_smt_non_membership_proof(
+                    &kt_verify_email,
+                    smt_proof,
+                    None,
+                    kt_key,
+                    self.burner_master_key.as_deref().map(|k| &**k),
+                    &self.kt_witness_pubkeys,
+                    self.kt_witness_quorum,
+                    &self.kt_checkpoint_origin,
+                    freshness,
+                    Some(&self.kt_monotonic_state),
+                )?;
+            }
         }
         if let (Some(kt_key), Some(edge_seal)) =
             (self.kt_verify_pubkey.as_ref(), verified.edge_seal.as_ref())
@@ -1890,6 +2353,111 @@ impl PhoenixBridgeConfig {
             )?;
         }
         Ok(verified)
+    }
+
+    /// Queries Phoenix's `/api/v1/kt/directory-proof` endpoint for a signed
+    /// 256-bit Sparse Merkle Tree inclusion/non-membership proof for `email`.
+    pub async fn fetch_kt_directory_proof(&self, email: &str) -> Result<JsonValue, AirlockError> {
+        let canonical = compute_kt_target_addr(email, self.burner_master_key.as_deref().map(|k| &**k));
+        let mut encoded = String::with_capacity(canonical.len() * 3);
+        for b in canonical.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                encoded.push(b as char);
+            } else {
+                encoded.push_str(&format!("%{:02X}", b));
+            }
+        }
+        let path = format!("/api/v1/kt/directory-proof?address={encoded}");
+        let (status, resp) = http_json_request(
+            &self.https_connector,
+            &self.phoenix_base_url,
+            "GET",
+            &path,
+            &self.phoenix_api_key,
+            None,
+            Duration::from_secs(10),
+        )
+        .await?;
+        if status != 200 {
+            return Err(AirlockError::Io(io::Error::other(format!(
+                "KT directory-proof returned HTTP {status}"
+            ))));
+        }
+        serde_json::from_slice::<JsonValue>(&resp).map_err(|e| {
+            AirlockError::Io(io::Error::other(format!(
+                "invalid KT directory-proof JSON: {e}"
+            )))
+        })
+    }
+
+    /// Fail-closed cryptographic verification required before `OpenPlaintextFallback`
+    /// releases `client_app_key_b`: verifies a signed (and witnessed when quorum > 0)
+    /// Key Transparency SMT non-membership proof confirming `email` has NO logged
+    /// Hybrid PQ-KEM key in Key Transparency.
+    pub async fn verify_plaintext_fallback_kt_non_membership(
+        &self,
+        email: &str,
+        ver: &RecipientVerification,
+        supplied_smt_proof: Option<&JsonValue>,
+        fallback_kt_key: Option<&KtVerifyingKey>,
+        require_kt: bool,
+    ) -> Result<(), AirlockError> {
+        if !ver.exists {
+            return Err(AirlockError::Io(io::Error::other(
+                "plaintext fallback refused: unknown recipient",
+            )));
+        }
+        if matches!(ver.edge_seal, Some(EdgeSealConfig::HybridPqV4 { .. })) {
+            return Err(AirlockError::Io(io::Error::other(
+                "plaintext fallback refused: recipient has HybridPqV4 key",
+            )));
+        }
+        if ver.edge_seal.is_none() && self.must_refuse_plaintext(email, Some(ver)) {
+            return Err(AirlockError::Io(io::Error::other(
+                "plaintext fallback refused: edge_seal required for recipient",
+            )));
+        }
+        let kt_key = self.kt_verify_pubkey.as_ref().or(fallback_kt_key);
+        let Some(kt_key) = kt_key else {
+            if require_kt {
+                return Err(AirlockError::Io(io::Error::other(
+                    "plaintext fallback failed closed: KT verification required but no KT verifying key configured",
+                )));
+            }
+            return Ok(());
+        };
+
+        let fetched_proof;
+        let smt_proof = if let Some(p) = ver.kt_non_membership_proof.as_ref() {
+            p
+        } else if let Some(p) = supplied_smt_proof {
+            p
+        } else {
+            fetched_proof = self.fetch_kt_directory_proof(email).await.map_err(|e| {
+                AirlockError::Io(io::Error::other(format!(
+                    "plaintext fallback failed closed: missing verified KT SMT non-membership proof ({e})"
+                )))
+            })?;
+            &fetched_proof
+        };
+
+        let freshness = KtFreshnessWindow {
+            now_ms: current_unix_ms(),
+            max_past_age_ms: self.kt_max_sth_age_ms,
+            max_future_skew_ms: self.kt_max_future_skew_ms,
+        };
+        verify_kt_smt_non_membership_proof(
+            email,
+            smt_proof,
+            ver.edge_seal.as_ref(),
+            kt_key,
+            self.burner_master_key.as_deref().map(|k| &**k),
+            &self.kt_witness_pubkeys,
+            self.kt_witness_quorum,
+            &self.kt_checkpoint_origin,
+            freshness,
+            Some(&self.kt_monotonic_state),
+        )
     }
 
     pub async fn verify_smtp_auth(

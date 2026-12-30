@@ -45,6 +45,7 @@ const TLS_CIPHER_AES_128_GCM_SHA256: u16 = 0x1301;
 const TLS_GROUP_X25519: u16 = 0x001d;
 const TLS_VERSION_1_3: u16 = 0x0304;
 const MAX_TLS_RECORD_BYTES: usize = 16384 + 256;
+const SPLIT_MX_RECORD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub const SPLIT_MX_DATA_SIZE_EXCEEDED_ERR: &str = "blind DATA payload exceeds maximum message size";
 
@@ -771,9 +772,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SplitMxTls13Session<S> {
     /// using interactive 2PC AES-128-GCM. Returns `Ok(None)` on clean close_notify/EOF.
     pub async fn read_envelope_app(&mut self) -> Result<Option<Vec<u8>>, String> {
         loop {
-            let (ctype, aad, body) = match read_tls_record(&mut self.stream).await {
-                Ok(r) => r,
-                Err(_) => return Ok(None),
+            let (ctype, aad, body) = match tokio::time::timeout(
+                SPLIT_MX_RECORD_READ_TIMEOUT,
+                read_tls_record(&mut self.stream),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) => return Ok(None),
+                Err(_) => return Err("TLS record read timed out during SMTP envelope".to_string()),
             };
             if ctype == TLS_CONTENT_CHANGE_CIPHER_SPEC {
                 continue;
@@ -823,146 +830,94 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SplitMxTls13Session<S> {
             .await
     }
 
-    /// Reads raw TLS 1.3 `AES-128-GCM` records untouched into RAM until the tiny
-    /// 2-block 2PC EOD detector sees `\r\n.\r\n` (zero per-block Yao GC on the body).
+    /// Reads raw TLS 1.3 `AES-128-GCM` records untouched into RAM until the in-GC
+    /// 2PC EOD detector sees `\r\n.\r\n` (verifying every record's GCM tag and
+    /// strictly sequential `client_app_seq` with zero body plaintext decryption).
     pub async fn read_sealed_records_to_eod(
         &mut self,
         max_bytes: usize,
     ) -> Result<SealedRecordsDataOutput, String> {
-        struct PendingTailMeta {
-            seq: u64,
-            nonce: [u8; 12],
-            ct_len: usize,
-            tail_ct: Vec<u8>,
-        }
-
         let start_seq = self.client_app_seq;
         let mut records: Vec<SealedTls13Record> = Vec::new();
         let mut total_bytes: usize = 0;
-        let mut prev_meta: Option<PendingTailMeta> = None;
-        let mut cur_meta: Option<PendingTailMeta> = None;
-        let mut last_checked_seq: Option<u64> = None;
 
         loop {
-            // Once at least one record has arrived, wait only briefly (25ms) for the
-            // next back-to-back record in a multi-record stream; when the sender pauses
-            // (waiting for SMTP `250 OK`), check ONLY the trailing 1-2 AES blocks for EOD!
-            let next_rec = if cur_meta.is_some() {
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(25),
-                    read_tls_record(&mut self.stream),
-                )
-                .await
-                {
-                    Ok(res) => Some(res?),
-                    Err(_) => None,
-                }
-            } else {
-                Some(read_tls_record(&mut self.stream).await?)
-            };
+            let (ctype, aad, body) = tokio::time::timeout(
+                SPLIT_MX_RECORD_READ_TIMEOUT,
+                read_tls_record(&mut self.stream),
+            )
+            .await
+            .map_err(|_| "TLS record read timed out during sealed-record DATA".to_string())??;
 
-            if let Some((ctype, aad, body)) = next_rec {
-                if ctype == TLS_CONTENT_CHANGE_CIPHER_SPEC {
-                    continue;
-                }
-                if ctype != TLS_CONTENT_APPLICATION_DATA || body.len() < 17 {
-                    return Err("unexpected TLS record during sealed-record DATA".to_string());
-                }
-                if records.len() >= MAX_SEALED_TLS13_RECORDS {
-                    return Err(SPLIT_MX_DATA_SIZE_EXCEEDED_ERR.to_string());
-                }
-                let ct_len = body.len() - 16;
-                total_bytes = total_bytes.saturating_add(ct_len);
-                if total_bytes > max_bytes {
-                    return Err(SPLIT_MX_DATA_SIZE_EXCEEDED_ERR.to_string());
-                }
-                let seq = self.client_app_seq;
-                let nonce = compute_record_nonce(&self.client_app_iv, seq);
-                self.client_app_seq = self
-                    .client_app_seq
-                    .checked_add(1)
-                    .ok_or_else(|| "client app seq overflow".to_string())?;
-
-                let last_blk = (ct_len - 1) / 16;
-                let first_blk = last_blk.saturating_sub(1);
-                let tail_ct = body[first_blk * 16..ct_len].to_vec();
-
-                records.push(SealedTls13Record {
-                    aad_b64: BASE64.encode(&aad),
-                    body_b64: BASE64.encode(&body),
-                });
-                prev_meta = cur_meta.take();
-                cur_meta = Some(PendingTailMeta {
-                    seq,
-                    nonce,
-                    ct_len,
-                    tail_ct,
-                });
+            if ctype == TLS_CONTENT_CHANGE_CIPHER_SPEC {
                 continue;
             }
-
-            // Sender paused: check the latest record (and previous record if latest is < 32B
-            // so `\r\n.\r\n` could straddle the record boundary).
-            let Some(cur) = cur_meta.take() else {
-                continue;
-            };
-            if let Some(prev) = prev_meta.take()
-                && cur.ct_len < 32
-                && last_checked_seq.is_none_or(|s| prev.seq > s)
-            {
-                let reset = last_checked_seq.is_some_and(|s| prev.seq != s + 1);
-                let is_eod = self
-                    .peer
-                    .check_sealed_record_eod(
-                        prev.seq,
-                        &prev.nonce,
-                        prev.ct_len,
-                        &prev.tail_ct,
-                        reset,
-                    )
-                    .await?;
-                last_checked_seq = Some(prev.seq);
-                if is_eod {
-                    return Ok(SealedRecordsDataOutput {
-                        start_seq,
-                        client_app_iv: self.client_app_iv,
-                        records,
-                    });
-                }
+            if ctype != TLS_CONTENT_APPLICATION_DATA || body.len() < 17 {
+                return Err("unexpected TLS record during sealed-record DATA".to_string());
             }
-
-            if last_checked_seq.is_none_or(|s| cur.seq > s) {
-                let reset = last_checked_seq.is_some_and(|s| cur.seq != s + 1);
-                let is_eod = self
-                    .peer
-                    .check_sealed_record_eod(cur.seq, &cur.nonce, cur.ct_len, &cur.tail_ct, reset)
-                    .await?;
-                last_checked_seq = Some(cur.seq);
-                if is_eod {
-                    return Ok(SealedRecordsDataOutput {
-                        start_seq,
-                        client_app_iv: self.client_app_iv,
-                        records,
-                    });
-                }
+            if records.len() >= MAX_SEALED_TLS13_RECORDS {
+                return Err(SPLIT_MX_DATA_SIZE_EXCEEDED_ERR.to_string());
             }
-            // Not EOD yet (transient network stall): wait for the next TLS record!
+            let ct_len = body.len() - 16;
+            total_bytes = total_bytes.saturating_add(ct_len);
+            if total_bytes > max_bytes {
+                return Err(SPLIT_MX_DATA_SIZE_EXCEEDED_ERR.to_string());
+            }
+            let seq = self.client_app_seq;
+            let nonce = compute_record_nonce(&self.client_app_iv, seq);
+            self.client_app_seq = self
+                .client_app_seq
+                .checked_add(1)
+                .ok_or_else(|| "client app seq overflow".to_string())?;
+
+            let (ct, tag_slice) = body.split_at(ct_len);
+            let tag: [u8; 16] = tag_slice.try_into().unwrap();
+            let is_eod = self
+                .peer
+                .check_sealed_record_eod(seq, &nonce, &aad, ct, &tag)
+                .await?;
+
+            records.push(SealedTls13Record {
+                aad_b64: BASE64.encode(&aad),
+                body_b64: BASE64.encode(&body),
+            });
+
+            if is_eod {
+                return Ok(SealedRecordsDataOutput {
+                    start_seq,
+                    client_app_iv: self.client_app_iv,
+                    records,
+                });
+            }
         }
     }
 
     /// Requests `mx-2` to open its `client_app_key` share (after `mx-2` independently
-    /// verifies that the envelope `RCPT TO` has no Hybrid PQ V4 mailbox key) and hands
-    /// back a local TLS 1.3 duplex bridge over the exact same client TCP stream.
+    /// verifies that the envelope `RCPT TO` has no Hybrid PQ V4 mailbox key and
+    /// verifies KT SMT non-membership when KT is enabled) and hands back a local
+    /// TLS 1.3 duplex bridge over the exact same client TCP stream.
     ///
     /// On refusal or error, returns `(self, err)` so the caller can still send a clean
     /// SMTP `451` reply over `server_app_key` before closing.
-    pub async fn into_plaintext_fallback(
+    pub async fn into_plaintext_fallback(self) -> Result<LocalTls13Bridge, (Self, String)>
+    where
+        S: Send + 'static,
+    {
+        self.into_plaintext_fallback_with_kt(None).await
+    }
+
+    pub async fn into_plaintext_fallback_with_kt(
         mut self,
+        kt_non_membership_proof: Option<&JsonValue>,
     ) -> Result<LocalTls13Bridge, (Self, String)>
     where
         S: Send + 'static,
     {
-        let full_key = match self.peer.open_plaintext_fallback().await {
+        let full_key = match self
+            .peer
+            .open_plaintext_fallback_with_kt(kt_non_membership_proof)
+            .await
+        {
             Ok(k) => k,
             Err(e) => return Err((self, e)),
         };

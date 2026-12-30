@@ -300,10 +300,106 @@ struct AuthenticatedKtStateFile {
     state_seq: u64,
     kt_state: Option<KtMonotonicState>,
     smt_state: Option<KtMonotonicState>,
+    #[serde(default)]
+    kt_history: BTreeMap<u64, [u8; 32]>,
+    #[serde(default)]
+    smt_history: BTreeMap<u64, [u8; 32]>,
     hmac_sha256_hex: String,
 }
 
-const KT_STATE_FILE_VERSION: u8 = 1;
+const KT_STATE_FILE_VERSION: u8 = 2;
+const MAX_KT_COMMITTED_HISTORY: usize = 64;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AuthenticatedKtWitnessStateFile {
+    version: u8,
+    state_seq: u64,
+    origins: BTreeMap<String, KtMonotonicState>,
+    hmac_sha256_hex: String,
+}
+
+const KT_WITNESS_STATE_FILE_VERSION: u8 = 1;
+
+fn compute_kt_witness_state_hmac_hex(
+    hmac_key: &[u8; 32],
+    version: u8,
+    state_seq: u64,
+    origins: &BTreeMap<String, KtMonotonicState>,
+) -> String {
+    let mut msg = Vec::with_capacity(128 + origins.len() * 80);
+    msg.extend_from_slice(b"elektrine-frost-kt-witness-state-v1\0");
+    msg.push(version);
+    msg.extend_from_slice(&state_seq.to_be_bytes());
+    msg.extend_from_slice(&(origins.len() as u64).to_be_bytes());
+    for (origin, st) in origins {
+        msg.extend_from_slice(&(origin.len() as u64).to_be_bytes());
+        msg.extend_from_slice(origin.as_bytes());
+        msg.extend_from_slice(&st.last_tree_size.to_be_bytes());
+        msg.extend_from_slice(&st.last_root_hash);
+    }
+    let mac = hmac_sha256_slices(hmac_key, &[&msg]);
+    HEXLOWER.encode(&mac)
+}
+
+fn derive_kt_witness_state_hmac_key_from_raw(raw: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut h = Sha256::new();
+    h.update(b"elektrine-frost-kt-witness-state-hmac-key-v1\0");
+    h.update(raw);
+    Zeroizing::new(h.finalize().into())
+}
+
+fn parse_kt_witness_state_hmac_key_env() -> Option<Zeroizing<[u8; 32]>> {
+    for var in [
+        "MONARCH_FROST_KT_WITNESS_STATE_HMAC_KEY",
+        "MONARCH_FROST_KT_STATE_HMAC_KEY",
+        "MONARCH_ADMIN_API_KEY",
+        "MONARCH_ORACLE_API_KEY",
+    ] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(derive_kt_witness_state_hmac_key_from_raw(trimmed.as_bytes()));
+            }
+        }
+    }
+    None
+}
+
+fn parse_kt_witness_primary_log_pubkey_env() -> Option<[u8; 32]> {
+    let raw = std::env::var("MONARCH_FROST_KT_LOG_PUBKEY_HEX").ok()?;
+    decode_32_hex(&raw).ok()
+}
+
+fn load_authenticated_kt_witness_states(
+    path: &PathBuf,
+    hmac_key: Option<&[u8; 32]>,
+) -> Result<(BTreeMap<String, KtMonotonicState>, u64), &'static str> {
+    if !path.exists() {
+        return Ok((BTreeMap::new(), 0));
+    }
+    let Some(key) = hmac_key else {
+        return Err("missing_kt_witness_state_hmac_key");
+    };
+    let bytes = fs::read(path).map_err(|_| "kt_witness_state_read_failed")?;
+    let parsed: AuthenticatedKtWitnessStateFile =
+        serde_json::from_slice(&bytes).map_err(|_| "kt_witness_state_parse_failed")?;
+    if parsed.version != KT_WITNESS_STATE_FILE_VERSION {
+        return Err("unsupported_kt_witness_state_version");
+    }
+    let expected_mac = compute_kt_witness_state_hmac_hex(
+        key,
+        parsed.version,
+        parsed.state_seq,
+        &parsed.origins,
+    );
+    let provided = parsed.hmac_sha256_hex.trim().to_ascii_lowercase();
+    if provided.len() != expected_mac.len()
+        || !bool::from(provided.as_bytes().ct_eq(expected_mac.as_bytes()))
+    {
+        return Err("kt_witness_state_hmac_invalid");
+    }
+    Ok((parsed.origins, parsed.state_seq))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct EdgeCpMonotonicState {
@@ -410,8 +506,10 @@ fn compute_kt_state_hmac_hex(
     state_seq: u64,
     kt_state: Option<KtMonotonicState>,
     smt_state: Option<KtMonotonicState>,
+    kt_history: &BTreeMap<u64, [u8; 32]>,
+    smt_history: &BTreeMap<u64, [u8; 32]>,
 ) -> String {
-    let mut msg = Vec::with_capacity(128);
+    let mut msg = Vec::with_capacity(128 + (kt_history.len() + smt_history.len()) * 40);
     msg.extend_from_slice(b"elektrine-frost-kt-state-v1\0");
     msg.push(version);
     msg.extend_from_slice(&state_seq.to_be_bytes());
@@ -430,6 +528,18 @@ fn compute_kt_state_hmac_hex(
             msg.extend_from_slice(&s.last_root_hash);
         }
         None => msg.push(0),
+    }
+    if version >= 2 {
+        msg.extend_from_slice(&(kt_history.len() as u64).to_be_bytes());
+        for (sz, root) in kt_history {
+            msg.extend_from_slice(&sz.to_be_bytes());
+            msg.extend_from_slice(root);
+        }
+        msg.extend_from_slice(&(smt_history.len() as u64).to_be_bytes());
+        for (sz, root) in smt_history {
+            msg.extend_from_slice(&sz.to_be_bytes());
+            msg.extend_from_slice(root);
+        }
     }
     let mac = hmac_sha256_slices(hmac_key, &[&msg]);
     HEXLOWER.encode(&mac)
@@ -536,7 +646,15 @@ pub struct MonarchFrostState {
     dkg_peer_identities: RwLock<BTreeMap<u16, [u8; 32]>>,
     kt_state: Mutex<Option<KtMonotonicState>>,
     smt_state: Mutex<Option<KtMonotonicState>>,
+    kt_history: Mutex<BTreeMap<u64, [u8; 32]>>,
+    smt_history: Mutex<BTreeMap<u64, [u8; 32]>>,
     kt_witness_state: Mutex<BTreeMap<String, KtMonotonicState>>,
+    kt_witness_state_seq: Mutex<u64>,
+    kt_witness_state_file: Option<PathBuf>,
+    kt_witness_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
+    kt_witness_state_corrupted: bool,
+    allow_volatile_kt_witness_state: bool,
+    kt_witness_primary_log_pubkey: RwLock<Option<[u8; 32]>>,
     kt_state_seq: Mutex<u64>,
     kt_state_file: Option<PathBuf>,
     kt_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
@@ -547,6 +665,7 @@ pub struct MonarchFrostState {
     edge_cp_state_file: Option<PathBuf>,
     edge_cp_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
     edge_cp_state_corrupted: bool,
+    allow_volatile_edge_cp_state: bool,
     allowed_oracle_keys: BTreeSet<String>,
     explicit_oracle_allowlist: bool,
     allowed_dnssec_domains: BTreeSet<String>,
@@ -583,8 +702,8 @@ fn parse_domain_csv_env(name: &str) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-fn parse_allow_volatile_kt_state_env() -> bool {
-    std::env::var("MONARCH_FROST_ALLOW_VOLATILE_KT_STATE")
+fn parse_bool_flag_env(name: &str) -> bool {
+    std::env::var(name)
         .ok()
         .is_some_and(|v| {
             matches!(
@@ -594,12 +713,32 @@ fn parse_allow_volatile_kt_state_env() -> bool {
         })
 }
 
+fn parse_allow_volatile_kt_state_env() -> bool {
+    parse_bool_flag_env("MONARCH_FROST_ALLOW_VOLATILE_KT_STATE")
+}
+
+fn parse_allow_volatile_kt_witness_state_env() -> bool {
+    parse_bool_flag_env("MONARCH_FROST_ALLOW_VOLATILE_KT_WITNESS_STATE")
+}
+
+fn parse_allow_volatile_edge_cp_state_env() -> bool {
+    parse_bool_flag_env("MONARCH_FROST_ALLOW_VOLATILE_EDGE_CP_STATE")
+}
+
+type LoadedKtStateTuple = (
+    Option<KtMonotonicState>,
+    Option<KtMonotonicState>,
+    BTreeMap<u64, [u8; 32]>,
+    BTreeMap<u64, [u8; 32]>,
+    u64,
+);
+
 fn load_authenticated_kt_states(
     path: &PathBuf,
     hmac_key: Option<&[u8; 32]>,
-) -> Result<(Option<KtMonotonicState>, Option<KtMonotonicState>, u64), &'static str> {
+) -> Result<LoadedKtStateTuple, &'static str> {
     if !path.exists() {
-        return Ok((None, None, 0));
+        return Ok((None, None, BTreeMap::new(), BTreeMap::new(), 0));
     }
     let Some(key) = hmac_key else {
         return Err("missing_kt_state_hmac_key");
@@ -607,7 +746,7 @@ fn load_authenticated_kt_states(
     let bytes = fs::read(path).map_err(|_| "kt_state_read_failed")?;
     let parsed: AuthenticatedKtStateFile =
         serde_json::from_slice(&bytes).map_err(|_| "kt_state_parse_failed")?;
-    if parsed.version != KT_STATE_FILE_VERSION {
+    if parsed.version != 1 && parsed.version != KT_STATE_FILE_VERSION {
         return Err("unsupported_kt_state_version");
     }
     let expected_mac = compute_kt_state_hmac_hex(
@@ -616,6 +755,8 @@ fn load_authenticated_kt_states(
         parsed.state_seq,
         parsed.kt_state,
         parsed.smt_state,
+        &parsed.kt_history,
+        &parsed.smt_history,
     );
     let provided = parsed.hmac_sha256_hex.trim().to_ascii_lowercase();
     if provided.len() != expected_mac.len()
@@ -623,7 +764,21 @@ fn load_authenticated_kt_states(
     {
         return Err("kt_state_hmac_invalid");
     }
-    Ok((parsed.kt_state, parsed.smt_state, parsed.state_seq))
+    let mut kt_hist = parsed.kt_history;
+    if let Some(st) = parsed.kt_state {
+        kt_hist.entry(st.last_tree_size).or_insert(st.last_root_hash);
+    }
+    let mut smt_hist = parsed.smt_history;
+    if let Some(st) = parsed.smt_state {
+        smt_hist.entry(st.last_tree_size).or_insert(st.last_root_hash);
+    }
+    Ok((
+        parsed.kt_state,
+        parsed.smt_state,
+        kt_hist,
+        smt_hist,
+        parsed.state_seq,
+    ))
 }
 
 fn is_control_only_frost_key(key_id: &str) -> bool {
@@ -648,12 +803,20 @@ impl MonarchFrostState {
             .map(PathBuf::from);
         let kt_state_hmac_key = parse_kt_state_hmac_key_env();
         let allow_volatile_kt_state = parse_allow_volatile_kt_state_env();
+        let kt_witness_state_file = std::env::var("MONARCH_FROST_KT_WITNESS_STATE_FILE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let kt_witness_state_hmac_key = parse_kt_witness_state_hmac_key_env();
+        let allow_volatile_kt_witness_state = parse_allow_volatile_kt_witness_state_env();
         let edge_cp_state_file = std::env::var("MONARCH_FROST_EDGE_CP_STATE_FILE")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         let edge_cp_state_hmac_key = parse_edge_cp_state_hmac_key_env();
+        let allow_volatile_edge_cp_state = parse_allow_volatile_edge_cp_state_env();
         let env_allowed = parse_allowed_oracle_keys_env();
         let (allowed_oracle_keys, explicit_oracle_allowlist) = match env_allowed {
             Some(set) => (set, true),
@@ -665,8 +828,13 @@ impl MonarchFrostState {
             kt_state_file,
             kt_state_hmac_key,
             allow_volatile_kt_state,
+            kt_witness_state_file,
+            kt_witness_state_hmac_key,
+            allow_volatile_kt_witness_state,
+            parse_kt_witness_primary_log_pubkey_env(),
             edge_cp_state_file,
             edge_cp_state_hmac_key,
+            allow_volatile_edge_cp_state,
             allowed_oracle_keys,
             explicit_oracle_allowlist,
             parse_domain_csv_env("MONARCH_FROST_DNSSEC_ALLOWED_DOMAINS"),
@@ -688,6 +856,38 @@ impl MonarchFrostState {
             false,
             None,
             None,
+            false,
+            None,
+            None,
+            None,
+            false,
+            BTreeSet::new(),
+            false,
+            BTreeSet::new(),
+            BTreeSet::new(),
+        )
+    }
+
+    pub fn new_with_kt_witness_state_persistence(
+        rps: f64,
+        burst: f64,
+        kt_witness_state_file: PathBuf,
+        hmac_key: Zeroizing<[u8; 32]>,
+        primary_log_pubkey: Option<[u8; 32]>,
+    ) -> Self {
+        Self::new_with_config(
+            rps,
+            burst,
+            None,
+            None,
+            false,
+            Some(kt_witness_state_file),
+            Some(hmac_key),
+            false,
+            primary_log_pubkey,
+            None,
+            None,
+            false,
             BTreeSet::new(),
             false,
             BTreeSet::new(),
@@ -707,8 +907,13 @@ impl MonarchFrostState {
             None,
             None,
             false,
+            None,
+            None,
+            false,
+            None,
             Some(edge_cp_state_file),
             Some(hmac_key),
+            false,
             BTreeSet::new(),
             false,
             BTreeSet::new(),
@@ -723,20 +928,37 @@ impl MonarchFrostState {
         kt_state_file: Option<PathBuf>,
         kt_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
         allow_volatile_kt_state: bool,
+        kt_witness_state_file: Option<PathBuf>,
+        kt_witness_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
+        allow_volatile_kt_witness_state: bool,
+        kt_witness_primary_log_pubkey: Option<[u8; 32]>,
         edge_cp_state_file: Option<PathBuf>,
         edge_cp_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
+        allow_volatile_edge_cp_state: bool,
         allowed_oracle_keys: BTreeSet<String>,
         explicit_oracle_allowlist: bool,
         allowed_dnssec_domains: BTreeSet<String>,
         locked_dnssec_domains: BTreeSet<String>,
     ) -> Self {
-        let (kt_loaded, smt_loaded, seq_loaded, corrupted) = match kt_state_file.as_ref() {
-            Some(path) => match load_authenticated_kt_states(path, kt_state_hmac_key.as_deref()) {
-                Ok((kt, smt, seq)) => (kt, smt, seq, false),
-                Err(_) => (None, None, 0, true),
-            },
-            None => (None, None, 0, false),
-        };
+        let (kt_loaded, smt_loaded, kt_hist_loaded, smt_hist_loaded, seq_loaded, corrupted) =
+            match kt_state_file.as_ref() {
+                Some(path) => match load_authenticated_kt_states(path, kt_state_hmac_key.as_deref()) {
+                    Ok((kt, smt, kh, sh, seq)) => (kt, smt, kh, sh, seq, false),
+                    Err(_) => (None, None, BTreeMap::new(), BTreeMap::new(), 0, true),
+                },
+                None => (None, None, BTreeMap::new(), BTreeMap::new(), 0, false),
+            };
+        let (kt_witness_loaded, kt_witness_seq_loaded, kt_witness_corrupted) =
+            match kt_witness_state_file.as_ref() {
+                Some(path) => match load_authenticated_kt_witness_states(
+                    path,
+                    kt_witness_state_hmac_key.as_deref(),
+                ) {
+                    Ok((origins, seq)) => (origins, seq, false),
+                    Err(_) => (BTreeMap::new(), 0, true),
+                },
+                None => (BTreeMap::new(), 0, false),
+            };
         let (edge_cp_loaded, edge_cp_seq_loaded, edge_cp_corrupted) = match edge_cp_state_file
             .as_ref()
         {
@@ -756,7 +978,15 @@ impl MonarchFrostState {
             dkg_peer_identities: RwLock::new(parse_dkg_peer_identities_env()),
             kt_state: Mutex::new(kt_loaded),
             smt_state: Mutex::new(smt_loaded),
-            kt_witness_state: Mutex::new(BTreeMap::new()),
+            kt_history: Mutex::new(kt_hist_loaded),
+            smt_history: Mutex::new(smt_hist_loaded),
+            kt_witness_state: Mutex::new(kt_witness_loaded),
+            kt_witness_state_seq: Mutex::new(kt_witness_seq_loaded),
+            kt_witness_state_file,
+            kt_witness_state_hmac_key,
+            kt_witness_state_corrupted: kt_witness_corrupted,
+            allow_volatile_kt_witness_state,
+            kt_witness_primary_log_pubkey: RwLock::new(kt_witness_primary_log_pubkey),
             kt_state_seq: Mutex::new(seq_loaded),
             kt_state_file,
             kt_state_hmac_key,
@@ -767,11 +997,18 @@ impl MonarchFrostState {
             edge_cp_state_file,
             edge_cp_state_hmac_key,
             edge_cp_state_corrupted: edge_cp_corrupted,
+            allow_volatile_edge_cp_state,
             allowed_oracle_keys,
             explicit_oracle_allowlist,
             allowed_dnssec_domains,
             locked_dnssec_domains,
             rate_limiter: BlindTokenBucket::new(rps, burst),
+        }
+    }
+
+    pub fn set_kt_witness_primary_log_pubkey(&self, pubkey: [u8; 32]) {
+        if let Ok(mut guard) = self.kt_witness_primary_log_pubkey.write() {
+            *guard = Some(pubkey);
         }
     }
 
@@ -877,6 +1114,8 @@ impl MonarchFrostState {
         &self,
         kt: Option<KtMonotonicState>,
         smt: Option<KtMonotonicState>,
+        kt_history: &BTreeMap<u64, [u8; 32]>,
+        smt_history: &BTreeMap<u64, [u8; 32]>,
     ) -> Result<(), &'static str> {
         let Some(ref path) = self.kt_state_file else {
             return if self.allow_volatile_kt_state {
@@ -890,12 +1129,22 @@ impl MonarchFrostState {
         };
         let mut seq_guard = self.kt_state_seq.lock().unwrap_or_else(|e| e.into_inner());
         let next_seq = seq_guard.saturating_add(1);
-        let mac_hex = compute_kt_state_hmac_hex(hmac_key, KT_STATE_FILE_VERSION, next_seq, kt, smt);
+        let mac_hex = compute_kt_state_hmac_hex(
+            hmac_key,
+            KT_STATE_FILE_VERSION,
+            next_seq,
+            kt,
+            smt,
+            kt_history,
+            smt_history,
+        );
         let payload = AuthenticatedKtStateFile {
             version: KT_STATE_FILE_VERSION,
             state_seq: next_seq,
             kt_state: kt,
             smt_state: smt,
+            kt_history: kt_history.clone(),
+            smt_history: smt_history.clone(),
             hmac_sha256_hex: mac_hex,
         };
         let bytes = serde_json::to_vec(&payload).map_err(|_| "failed to serialize kt_log state")?;
@@ -917,12 +1166,112 @@ impl MonarchFrostState {
         Ok(())
     }
 
+    fn ensure_kt_witness_persistence_ready(&self) -> Result<(), (u16, JsonValue)> {
+        if self.kt_witness_state_corrupted {
+            return Err((
+                500,
+                json!({
+                    "error": "kt_witness anti-rollback state file failed integrity/HMAC verification (fail-closed)",
+                }),
+            ));
+        }
+        if self.kt_witness_state_file.is_none() && !self.allow_volatile_kt_witness_state {
+            return Err((
+                503,
+                json!({
+                    "error": "kt_witness anti-rollback persistence (MONARCH_FROST_KT_WITNESS_STATE_FILE) is not configured",
+                }),
+            ));
+        }
+        if self.kt_witness_state_file.is_some() && self.kt_witness_state_hmac_key.is_none() {
+            return Err((
+                503,
+                json!({
+                    "error": "kt_witness anti-rollback HMAC key (MONARCH_FROST_KT_WITNESS_STATE_HMAC_KEY) is not configured",
+                }),
+            ));
+        }
+        Ok(())
+    }
+
+    fn persist_kt_witness_states(
+        &self,
+        origins: &BTreeMap<String, KtMonotonicState>,
+    ) -> Result<(), &'static str> {
+        let Some(ref path) = self.kt_witness_state_file else {
+            return if self.allow_volatile_kt_witness_state {
+                Ok(())
+            } else {
+                Err("kt_witness anti-rollback state file is not configured")
+            };
+        };
+        let Some(ref hmac_key) = self.kt_witness_state_hmac_key else {
+            return Err("kt_witness anti-rollback HMAC key is not configured");
+        };
+        let mut seq_guard = self
+            .kt_witness_state_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next_seq = seq_guard.saturating_add(1);
+        let mac_hex = compute_kt_witness_state_hmac_hex(
+            hmac_key,
+            KT_WITNESS_STATE_FILE_VERSION,
+            next_seq,
+            origins,
+        );
+        let payload = AuthenticatedKtWitnessStateFile {
+            version: KT_WITNESS_STATE_FILE_VERSION,
+            state_seq: next_seq,
+            origins: origins.clone(),
+            hmac_sha256_hex: mac_hex,
+        };
+        let bytes =
+            serde_json::to_vec(&payload).map_err(|_| "failed to serialize kt_witness state")?;
+        let tmp = path.with_extension("tmp");
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|_| "failed to open kt_witness anti-rollback temp file")?;
+        f.write_all(&bytes)
+            .map_err(|_| "failed to write kt_witness anti-rollback temp file")?;
+        f.sync_all()
+            .map_err(|_| "failed to sync kt_witness anti-rollback temp file")?;
+        drop(f);
+        fs::rename(&tmp, path).map_err(|_| "failed to atomically replace kt_witness state file")?;
+        *seq_guard = next_seq;
+        Ok(())
+    }
+
+    fn resolve_kt_witness_primary_log_pubkey(&self) -> Option<[u8; 32]> {
+        if let Ok(guard) = self.kt_witness_primary_log_pubkey.read()
+            && let Some(pk) = *guard
+        {
+            return Some(pk);
+        }
+        self.keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("kt_log")
+            .map(|ks| ks.group_public_key_bytes())
+    }
+
     fn ensure_edge_cp_persistence_ready(&self) -> Result<(), (u16, JsonValue)> {
         if self.edge_cp_state_corrupted {
             return Err((
                 500,
                 json!({
                     "error": "edge_cp anti-rollback state file failed integrity/HMAC verification (fail-closed)",
+                }),
+            ));
+        }
+        if self.edge_cp_state_file.is_none() && !self.allow_volatile_edge_cp_state {
+            return Err((
+                503,
+                json!({
+                    "error": "edge_cp anti-rollback persistence (MONARCH_FROST_EDGE_CP_STATE_FILE) is not configured",
                 }),
             ));
         }
@@ -942,7 +1291,11 @@ impl MonarchFrostState {
         sites: &BTreeMap<u64, EdgeCpMonotonicState>,
     ) -> Result<(), &'static str> {
         let Some(ref path) = self.edge_cp_state_file else {
-            return Ok(());
+            return if self.allow_volatile_edge_cp_state {
+                Ok(())
+            } else {
+                Err("edge_cp anti-rollback state file is not configured")
+            };
         };
         let Some(ref hmac_key) = self.edge_cp_state_hmac_key else {
             return Err("edge_cp anti-rollback HMAC key is not configured");
@@ -1101,6 +1454,26 @@ impl MonarchFrostState {
                 json!(self.edge_cp_state_corrupted),
             );
             map.insert("edge_cp_tracked_sites".to_string(), json!(edge_cp_sites));
+            let kt_witness_origins = self
+                .kt_witness_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            map.insert(
+                "kt_witness_persistence_configured".to_string(),
+                json!(
+                    self.kt_witness_state_file.is_some()
+                        && self.kt_witness_state_hmac_key.is_some()
+                ),
+            );
+            map.insert(
+                "kt_witness_state_corrupted".to_string(),
+                json!(self.kt_witness_state_corrupted),
+            );
+            map.insert(
+                "kt_witness_tracked_origins".to_string(),
+                json!(kt_witness_origins),
+            );
         }
     }
 
@@ -1954,6 +2327,10 @@ impl MonarchFrostState {
             commitments: Vec<CommitmentWire>,
             #[serde(default, alias = "config_bundle_b64")]
             edge_bundle_b64: Option<String>,
+            #[serde(default)]
+            primary_checkpoint_sig_b64: Option<String>,
+            #[serde(default)]
+            consistency_proof_b64: Option<Vec<String>>,
         }
         let parsed: Result<SignReq, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -2236,11 +2613,15 @@ impl MonarchFrostState {
             }
         }
 
-        // Enforce kt_witness C2SP cosignature/v1 format and per-origin monotonic
-        // anti-rollback / anti-equivocation before emitting a signature share.
+        // Enforce kt_witness C2SP cosignature/v1 format, HMAC-authenticated persistent
+        // anti-rollback/anti-equivocation state, primary log checkpoint signature
+        // verification, and RFC 6962 Merkle consistency proof verification before signing.
         if key_id == "kt_witness" {
-            let Some((origin, _timestamp_sec, tree_size, root_hash)) =
-                extract_c2sp_cosignature_v1_state(&message)
+            if let Err(err_resp) = self.ensure_kt_witness_persistence_ready() {
+                return err_resp;
+            }
+            let Some((origin, _timestamp_sec, tree_size, root_hash, checkpoint_body)) =
+                extract_c2sp_cosignature_v1_full(&message)
             else {
                 return (
                     400,
@@ -2249,10 +2630,56 @@ impl MonarchFrostState {
                     }),
                 );
             };
+            let Some(primary_log_pk) = self.resolve_kt_witness_primary_log_pubkey() else {
+                return (
+                    503,
+                    json!({
+                        "error": "kt_witness requires pinned primary log pubkey (MONARCH_FROST_KT_LOG_PUBKEY_HEX or loaded kt_log key)",
+                    }),
+                );
+            };
+            let Some(primary_sig_b64) = req
+                .primary_checkpoint_sig_b64
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return (
+                    400,
+                    json!({
+                        "error": "kt_witness signing policy requires primary_checkpoint_sig_b64",
+                    }),
+                );
+            };
+            let primary_sig_vec = match BASE64.decode(primary_sig_b64.as_bytes()) {
+                Ok(v) if v.len() == 64 => v,
+                _ => {
+                    return (
+                        400,
+                        json!({
+                            "error": "kt_witness primary_checkpoint_sig_b64 must decode to 64 bytes",
+                        }),
+                    );
+                }
+            };
+            let mut primary_sig = [0u8; 64];
+            primary_sig.copy_from_slice(&primary_sig_vec);
+            if verify_ed25519_strict_bytes(&primary_log_pk, checkpoint_body, &primary_sig).is_err() {
+                return (
+                    403,
+                    json!({
+                        "error": "kt_witness primary log checkpoint signature verification failed",
+                        "origin": origin,
+                        "tree_size": tree_size,
+                    }),
+                );
+            }
+
             let mut guard = self
                 .kt_witness_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let mut state_changed = true;
             if let Some(prev) = guard.get(&origin) {
                 if tree_size < prev.last_tree_size {
                     return (
@@ -2265,29 +2692,97 @@ impl MonarchFrostState {
                         }),
                     );
                 }
-                if tree_size == prev.last_tree_size && root_hash != prev.last_root_hash {
-                    return (
-                        409,
-                        json!({
-                            "error": "kt_witness anti-equivocation policy rejected conflicting root_hash for tree_size",
-                            "origin": origin,
-                            "tree_size": tree_size,
-                        }),
-                    );
+                if tree_size == prev.last_tree_size {
+                    if root_hash != prev.last_root_hash {
+                        return (
+                            409,
+                            json!({
+                                "error": "kt_witness anti-equivocation policy rejected conflicting root_hash for tree_size",
+                                "origin": origin,
+                                "tree_size": tree_size,
+                            }),
+                        );
+                    }
+                    state_changed = false;
+                } else if prev.last_tree_size > 0 {
+                    // Tree grew strictly: MUST verify RFC 6962 consistency proof from
+                    // (prev.last_tree_size, prev.last_root_hash) to (tree_size, root_hash).
+                    let Some(ref proof_b64_list) = req.consistency_proof_b64 else {
+                        return (
+                            409,
+                            json!({
+                                "error": "kt_witness requires RFC 6962 consistency_proof_b64 when advancing tree_size",
+                                "origin": origin,
+                                "high_water_tree_size": prev.last_tree_size,
+                                "observed_tree_size": tree_size,
+                            }),
+                        );
+                    };
+                    if proof_b64_list.is_empty() || proof_b64_list.len() > 64 {
+                        return (
+                            400,
+                            json!({
+                                "error": "kt_witness consistency_proof_b64 must contain 1..=64 hashes",
+                            }),
+                        );
+                    }
+                    let mut proof_hashes = Vec::with_capacity(proof_b64_list.len());
+                    for item in proof_b64_list {
+                        let Ok(raw) = BASE64.decode(item.trim().as_bytes()) else {
+                            return (
+                                400,
+                                json!({ "error": "invalid base64 hash in consistency_proof_b64" }),
+                            );
+                        };
+                        if raw.len() != 32 {
+                            return (
+                                400,
+                                json!({ "error": "each consistency_proof_b64 hash must be 32 bytes" }),
+                            );
+                        }
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(&raw);
+                        proof_hashes.push(arr);
+                    }
+                    if !verify_rfc6962_consistency_proof(
+                        prev.last_tree_size,
+                        tree_size,
+                        &prev.last_root_hash,
+                        &root_hash,
+                        &proof_hashes,
+                    ) {
+                        return (
+                            409,
+                            json!({
+                                "error": "kt_witness RFC 6962 consistency proof verification failed",
+                                "origin": origin,
+                                "high_water_tree_size": prev.last_tree_size,
+                                "observed_tree_size": tree_size,
+                            }),
+                        );
+                    }
                 }
             }
+
             let sig_share = match frost_sign_share(&key_share, entry.nonces, &commitments, &message)
             {
                 Ok(s) => s,
                 Err(e) => return (400, json!({ "error": e.to_string() })),
             };
-            guard.insert(
-                origin,
-                KtMonotonicState {
-                    last_tree_size: tree_size,
-                    last_root_hash: root_hash,
-                },
-            );
+            if state_changed {
+                let mut updated = guard.clone();
+                updated.insert(
+                    origin,
+                    KtMonotonicState {
+                        last_tree_size: tree_size,
+                        last_root_hash: root_hash,
+                    },
+                );
+                if let Err(msg) = self.persist_kt_witness_states(&updated) {
+                    return (500, json!({ "error": msg }));
+                }
+                *guard = updated;
+            }
             return (
                 200,
                 json!({
@@ -2305,24 +2800,45 @@ impl MonarchFrostState {
         // and SMT directory roots). Persistence MUST be configured and HMAC-authenticated
         // (fails closed on missing persistence or tampered state file). Unrecognized
         // kt_log payloads fail closed, and key-rotation endorsements require admin control.
+        // Already-committed historical (tree_size, exact_root_hash) pairs remain re-signable
+        // (preventing witness-lag 409 deadlocks) while never lowering the high-water mark
+        // and still rejecting any differing root or uncommitted lower tree size.
         if key_id == "kt_log" {
             if let Err(err_resp) = self.ensure_kt_persistence_ready() {
                 return err_resp;
             }
             if let Some((tree_size, root_hash)) = extract_kt_tree_state(&message) {
                 let mut guard = self.kt_state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut hist_guard = self.kt_history.lock().unwrap_or_else(|e| e.into_inner());
+                let mut is_historical_exact_match = false;
                 if let Some(prev) = *guard {
                     if tree_size < prev.last_tree_size {
-                        return (
-                            409,
-                            json!({
-                                "error": "kt_log anti-rollback policy rejected tree_size below high-water mark",
-                                "observed_tree_size": tree_size,
-                                "high_water_tree_size": prev.last_tree_size,
-                            }),
-                        );
-                    }
-                    if tree_size == prev.last_tree_size && root_hash != prev.last_root_hash {
+                        match hist_guard.get(&tree_size) {
+                            Some(committed_root) if *committed_root == root_hash => {
+                                is_historical_exact_match = true;
+                            }
+                            Some(_) => {
+                                return (
+                                    409,
+                                    json!({
+                                        "error": "kt_log anti-equivocation policy rejected conflicting root_hash for historical tree_size",
+                                        "observed_tree_size": tree_size,
+                                        "high_water_tree_size": prev.last_tree_size,
+                                    }),
+                                );
+                            }
+                            None => {
+                                return (
+                                    409,
+                                    json!({
+                                        "error": "kt_log anti-rollback policy rejected tree_size below high-water mark",
+                                        "observed_tree_size": tree_size,
+                                        "high_water_tree_size": prev.last_tree_size,
+                                    }),
+                                );
+                            }
+                        }
+                    } else if tree_size == prev.last_tree_size && root_hash != prev.last_root_hash {
                         return (
                             409,
                             json!({
@@ -2332,21 +2848,40 @@ impl MonarchFrostState {
                         );
                     }
                 }
-                let new_state = Some(KtMonotonicState {
-                    last_tree_size: tree_size,
-                    last_root_hash: root_hash,
-                });
                 let sig_share =
                     match frost_sign_share(&key_share, entry.nonces, &commitments, &message) {
                         Ok(s) => s,
                         Err(e) => return (400, json!({ "error": e.to_string() })),
                     };
-                if *guard != new_state {
-                    let smt_copy = *self.smt_state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(msg) = self.persist_kt_states(new_state, smt_copy) {
-                        return (500, json!({ "error": msg }));
+                if !is_historical_exact_match {
+                    let new_state = Some(KtMonotonicState {
+                        last_tree_size: tree_size,
+                        last_root_hash: root_hash,
+                    });
+                    if *guard != new_state {
+                        let mut updated_hist = hist_guard.clone();
+                        updated_hist.insert(tree_size, root_hash);
+                        while updated_hist.len() > MAX_KT_COMMITTED_HISTORY {
+                            let oldest_key = *updated_hist.keys().next().unwrap();
+                            updated_hist.remove(&oldest_key);
+                        }
+                        let smt_copy = *self.smt_state.lock().unwrap_or_else(|e| e.into_inner());
+                        let smt_hist_copy = self
+                            .smt_history
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Err(msg) = self.persist_kt_states(
+                            new_state,
+                            smt_copy,
+                            &updated_hist,
+                            &smt_hist_copy,
+                        ) {
+                            return (500, json!({ "error": msg }));
+                        }
+                        *guard = new_state;
+                        *hist_guard = updated_hist;
                     }
-                    *guard = new_state;
                 }
                 return (
                     200,
@@ -2360,18 +2895,36 @@ impl MonarchFrostState {
                 );
             } else if let Some((smt_size, smt_root)) = extract_kt_smt_state(&message) {
                 let mut guard = self.smt_state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut hist_guard = self.smt_history.lock().unwrap_or_else(|e| e.into_inner());
+                let mut is_historical_exact_match = false;
                 if let Some(prev) = *guard {
                     if smt_size < prev.last_tree_size {
-                        return (
-                            409,
-                            json!({
-                                "error": "kt_log SMT anti-rollback policy rejected tree_size below high-water mark",
-                                "observed_tree_size": smt_size,
-                                "high_water_tree_size": prev.last_tree_size,
-                            }),
-                        );
-                    }
-                    if smt_size == prev.last_tree_size && smt_root != prev.last_root_hash {
+                        match hist_guard.get(&smt_size) {
+                            Some(committed_root) if *committed_root == smt_root => {
+                                is_historical_exact_match = true;
+                            }
+                            Some(_) => {
+                                return (
+                                    409,
+                                    json!({
+                                        "error": "kt_log SMT anti-equivocation policy rejected conflicting smt_root for historical tree_size",
+                                        "observed_tree_size": smt_size,
+                                        "high_water_tree_size": prev.last_tree_size,
+                                    }),
+                                );
+                            }
+                            None => {
+                                return (
+                                    409,
+                                    json!({
+                                        "error": "kt_log SMT anti-rollback policy rejected tree_size below high-water mark",
+                                        "observed_tree_size": smt_size,
+                                        "high_water_tree_size": prev.last_tree_size,
+                                    }),
+                                );
+                            }
+                        }
+                    } else if smt_size == prev.last_tree_size && smt_root != prev.last_root_hash {
                         return (
                             409,
                             json!({
@@ -2381,21 +2934,40 @@ impl MonarchFrostState {
                         );
                     }
                 }
-                let new_smt = Some(KtMonotonicState {
-                    last_tree_size: smt_size,
-                    last_root_hash: smt_root,
-                });
                 let sig_share =
                     match frost_sign_share(&key_share, entry.nonces, &commitments, &message) {
                         Ok(s) => s,
                         Err(e) => return (400, json!({ "error": e.to_string() })),
                     };
-                if *guard != new_smt {
-                    let kt_copy = *self.kt_state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(msg) = self.persist_kt_states(kt_copy, new_smt) {
-                        return (500, json!({ "error": msg }));
+                if !is_historical_exact_match {
+                    let new_smt = Some(KtMonotonicState {
+                        last_tree_size: smt_size,
+                        last_root_hash: smt_root,
+                    });
+                    if *guard != new_smt {
+                        let mut updated_hist = hist_guard.clone();
+                        updated_hist.insert(smt_size, smt_root);
+                        while updated_hist.len() > MAX_KT_COMMITTED_HISTORY {
+                            let oldest_key = *updated_hist.keys().next().unwrap();
+                            updated_hist.remove(&oldest_key);
+                        }
+                        let kt_copy = *self.kt_state.lock().unwrap_or_else(|e| e.into_inner());
+                        let kt_hist_copy = self
+                            .kt_history
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Err(msg) = self.persist_kt_states(
+                            kt_copy,
+                            new_smt,
+                            &kt_hist_copy,
+                            &updated_hist,
+                        ) {
+                            return (500, json!({ "error": msg }));
+                        }
+                        *guard = new_smt;
+                        *hist_guard = updated_hist;
                     }
-                    *guard = new_smt;
                 }
                 return (
                     200,
@@ -3040,6 +3612,7 @@ pub fn frost_tls_context_digest_hex(key_id: &str, nonce_id: &[u8; 16], message: 
 
 /// Explicit allowlist of non-tree Key Transparency messages permitted under `kt_log`:
 /// - `elektrine-kt-vrf-key-v1` || 32B VRF pubkey (admin control peer ONLY)
+/// - `elektrine-kt-stark-vrf-key-v1` || 32B STARK-VRF pubkey (admin control peer ONLY)
 /// - `elektrine-kt-endorse-v1` || 32B next log pubkey (admin control peer ONLY)
 /// - `elektrine-kt-merkle-leaf-v1:` || 32B BLAKE3 leaf digest (or without colon)
 /// - `elektrine-boot-transparency-v1\0<count>\0<head_hash_hex>\0<unix_ts>`
@@ -3047,6 +3620,7 @@ pub fn frost_tls_context_digest_hex(key_id: &str, nonce_id: &[u8; 16], message: 
 /// Bare 32-byte messages without an explicit domain-separated prefix are REJECTED.
 pub fn is_allowed_non_tree_kt_message(message: &[u8], peer_is_control: bool) -> bool {
     const VRF_ENDORSE: &[u8] = b"elektrine-kt-vrf-key-v1";
+    const STARK_VRF_ENDORSE: &[u8] = b"elektrine-kt-stark-vrf-key-v1";
     const KEY_ENDORSE: &[u8] = b"elektrine-kt-endorse-v1";
     const LEAF_PREFIX_COLON: &[u8] = b"elektrine-kt-merkle-leaf-v1:";
     const LEAF_PREFIX: &[u8] = b"elektrine-kt-merkle-leaf-v1";
@@ -3054,6 +3628,8 @@ pub fn is_allowed_non_tree_kt_message(message: &[u8], peer_is_control: bool) -> 
 
     if peer_is_control
         && ((message.len() == VRF_ENDORSE.len() + 32 && message.starts_with(VRF_ENDORSE))
+            || (message.len() == STARK_VRF_ENDORSE.len() + 32
+                && message.starts_with(STARK_VRF_ENDORSE))
             || (message.len() == KEY_ENDORSE.len() + 32 && message.starts_with(KEY_ENDORSE)))
     {
         return true;
@@ -3087,10 +3663,12 @@ pub fn is_allowed_non_tree_kt_message(message: &[u8], peer_is_control: bool) -> 
     false
 }
 
-/// Parses `(origin, timestamp_sec, tree_size, root_hash)` from a standard C2SP
-/// `cosignature/v1` signed text payload:
+/// Parses `(origin, timestamp_sec, tree_size, root_hash, checkpoint_body_bytes)`
+/// from a standard C2SP `cosignature/v1` signed text payload:
 /// `"cosignature/v1\ntime <uint>\n<origin>\n<tree_size>\n<base64(32B root)>\n"`
-pub fn extract_c2sp_cosignature_v1_state(message: &[u8]) -> Option<(String, u64, u64, [u8; 32])> {
+pub fn extract_c2sp_cosignature_v1_full(
+    message: &[u8],
+) -> Option<(String, u64, u64, [u8; 32], &[u8])> {
     let text = std::str::from_utf8(message).ok()?;
     let rest = text.strip_prefix("cosignature/v1\ntime ")?;
     let nl = rest.find('\n')?;
@@ -3108,7 +3686,78 @@ pub fn extract_c2sp_cosignature_v1_state(message: &[u8]) -> Option<(String, u64,
     let body = &rest[nl + 1..];
     let (tree_size, root_hash) = parse_c2sp_checkpoint_body(body.as_bytes())?;
     let origin = body.split('\n').next()?.to_string();
-    Some((origin, timestamp_sec, tree_size, root_hash))
+    Some((origin, timestamp_sec, tree_size, root_hash, body.as_bytes()))
+}
+
+pub fn extract_c2sp_cosignature_v1_state(message: &[u8]) -> Option<(String, u64, u64, [u8; 32])> {
+    let (origin, ts, sz, root, _) = extract_c2sp_cosignature_v1_full(message)?;
+    Some((origin, ts, sz, root))
+}
+
+fn rfc6962_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update([0x01u8]);
+    h.update(left);
+    h.update(right);
+    h.finalize().into()
+}
+
+/// Verifies an RFC 6962 Section 2.1.4.2 Merkle consistency proof from
+/// `(old_size, old_root)` to `(new_size, new_root)` using SHA-256 `0x01 || left || right`.
+pub fn verify_rfc6962_consistency_proof(
+    old_size: u64,
+    new_size: u64,
+    old_root: &[u8; 32],
+    new_root: &[u8; 32],
+    proof: &[[u8; 32]],
+) -> bool {
+    if old_size == 0 {
+        return proof.is_empty();
+    }
+    if old_size > new_size {
+        return false;
+    }
+    if old_size == new_size {
+        return proof.is_empty() && old_root == new_root;
+    }
+    if proof.is_empty() || proof.len() > 64 {
+        return false;
+    }
+
+    let mut path = Vec::with_capacity(proof.len() + 1);
+    if (old_size & (old_size - 1)) == 0 {
+        path.push(*old_root);
+    }
+    path.extend_from_slice(proof);
+
+    let mut fn_val = old_size - 1;
+    let mut sn_val = new_size - 1;
+    while (fn_val & 1) == 1 {
+        fn_val >>= 1;
+        sn_val >>= 1;
+    }
+
+    let mut fr = path[0];
+    let mut sr = path[0];
+    for &c in &path[1..] {
+        if sn_val == 0 {
+            return false;
+        }
+        if (fn_val & 1) == 1 || fn_val == sn_val {
+            fr = rfc6962_node_hash(&c, &fr);
+            sr = rfc6962_node_hash(&c, &sr);
+            while (fn_val & 1) == 0 && fn_val != 0 {
+                fn_val >>= 1;
+                sn_val >>= 1;
+            }
+        } else {
+            sr = rfc6962_node_hash(&sr, &c);
+        }
+        fn_val >>= 1;
+        sn_val >>= 1;
+    }
+
+    sn_val == 0 && fr == *old_root && sr == *new_root
 }
 
 fn parse_c2sp_checkpoint_body(bytes: &[u8]) -> Option<(u64, [u8; 32])> {
@@ -3742,10 +4391,14 @@ mod tests {
         assert_eq!(rb_st, 409);
         assert!(rb_resp["error"].as_str().unwrap().contains("anti-rollback"));
 
-        // 6. Legitimate advance to tree_size=11, root_c -> ALLOWED, and 10 is now rejected as rollback!
+        // 6. Legitimate advance to tree_size=11, root_c -> ALLOWED.
+        //    Re-signing the ALREADY-COMMITTED historical (10, root_a) succeeds (fixes witness-lag
+        //    409 deadlock), while conflicting (10, root_b) and uncommitted (9, root_a) STILL fail 409!
         let cp_11_c = format!("elektrine.com/kt/v1\n11\n{}\n", BASE64.encode(&root_c));
         assert_eq!(sign_on_n1(cp_11_c.as_bytes()).0, 200);
-        assert_eq!(sign_on_n1(cp_10_a.as_bytes()).0, 409);
+        assert_eq!(sign_on_n1(cp_10_a.as_bytes()).0, 200);
+        assert_eq!(sign_on_n1(cp_10_b.as_bytes()).0, 409);
+        assert_eq!(sign_on_n1(cp_9.as_bytes()).0, 409);
 
         // 7. C2SP checkpoint with extension lines (4+ lines) MUST still be subject
         //    to anti-rollback and anti-equivocation checks (cannot bypass via extra lines).
@@ -3824,6 +4477,27 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(n1.handle_sign(&mut vrf_ctrl_b, true).0, 200);
+
+        // Control peer can also sign STARK-VRF key endorsement; non-control peer MUST be rejected!
+        let mut stark_vrf_endorse = b"elektrine-kt-stark-vrf-key-v1".to_vec();
+        stark_vrf_endorse.extend_from_slice(&[0x88u8; 32]);
+        assert_eq!(sign_on_n1(&stark_vrf_endorse).0, 400);
+        let mut c1_sv = serde_json::to_vec(&json!({"key_id": "kt_log"})).unwrap();
+        let (_, c1_s) = n1.handle_commit(&mut c1_sv, true);
+        let mut c2_sv = serde_json::to_vec(&json!({"key_id": "kt_log"})).unwrap();
+        let (_, c2_s) = n2.handle_commit(&mut c2_sv, true);
+        let wire_sv = json!([
+            {"node_id": c1_s["node_id"], "hiding_hex": c1_s["hiding_hex"], "binding_hex": c1_s["binding_hex"]},
+            {"node_id": c2_s["node_id"], "hiding_hex": c2_s["hiding_hex"], "binding_hex": c2_s["binding_hex"]}
+        ]);
+        let mut sv_ctrl_b = serde_json::to_vec(&json!({
+            "key_id": "kt_log",
+            "nonce_id": c1_s["nonce_id"],
+            "message_b64": BASE64.encode(&stark_vrf_endorse),
+            "commitments": wire_sv
+        }))
+        .unwrap();
+        assert_eq!(n1.handle_sign(&mut sv_ctrl_b, true).0, 200);
 
         let mut status = json!({});
         n1.populate_status_fields(&mut status);
@@ -4690,21 +5364,49 @@ mod tests {
     }
 
     #[test]
-    fn kt_witness_defaults_allowed_on_oracle_plane_with_c2sp_policy_and_anti_rollback() {
+    fn kt_witness_enforces_persistence_primary_sig_rfc6962_consistency_and_anti_rollback() {
         let cer = generate_frost_ceremony("kt_witness", 2, 3).unwrap();
-        let n1 = MonarchFrostState::default();
+        let state_path = temp_kt_state_path("kt-witness-policy");
+        let _ = fs::remove_file(&state_path);
+        let hmac_key = Zeroizing::new([0x6Cu8; 32]);
+
+        // Generate a primary KT log Ed25519 keypair to sign C2SP checkpoint bodies.
+        let primary_seed = [0x42u8; 32];
+        let primary_kp = Ed25519KeyPair::from_seed_unchecked(&primary_seed).unwrap();
+        let mut primary_pk = [0u8; 32];
+        primary_pk.copy_from_slice(primary_kp.public_key().as_ref());
+
+        // 0. Unconfigured persistence MUST fail closed with 503!
+        let unconfigured = MonarchFrostState::default();
+        unconfigured.set_kt_witness_primary_log_pubkey(primary_pk);
+        unconfigured.unseal_token(&cer.node_tokens[0].1, false).unwrap();
         let n2 = MonarchFrostState::default();
-        n1.unseal_token(&cer.node_tokens[0].1, false).unwrap();
         n2.unseal_token(&cer.node_tokens[1].1, false).unwrap();
 
-        let sign_witness = |msg: &[u8]| -> u16 {
+        let make_persisted = || {
+            let n = MonarchFrostState::new_with_kt_witness_state_persistence(
+                DEFAULT_BLIND_ORACLE_RPS,
+                DEFAULT_BLIND_ORACLE_BURST,
+                state_path.clone(),
+                hmac_key.clone(),
+                Some(primary_pk),
+            );
+            n.unseal_token(&cer.node_tokens[0].1, false).unwrap();
+            n
+        };
+
+        let sign_witness = |node: &MonarchFrostState,
+                            msg: &[u8],
+                            primary_sig_b64: Option<String>,
+                            proof_b64: Option<Vec<String>>|
+         -> u16 {
             let mut b1 = serde_json::to_vec(&json!({"key_id": "kt_witness"})).unwrap();
-            let (s1, c1) = n1.handle_commit(&mut b1, false);
+            let (s1, c1) = node.handle_commit(&mut b1, false);
             assert_eq!(s1, 200, "kt_witness commit must succeed on default oracle plane");
             let mut b2 = serde_json::to_vec(&json!({"key_id": "kt_witness"})).unwrap();
             let (s2, c2) = n2.handle_commit(&mut b2, false);
             assert_eq!(s2, 200);
-            let mut req = serde_json::to_vec(&json!({
+            let mut req_val = json!({
                 "key_id": "kt_witness",
                 "nonce_id": c1["nonce_id"],
                 "message_b64": BASE64.encode(msg),
@@ -4712,49 +5414,120 @@ mod tests {
                     {"node_id": c1["node_id"], "hiding_hex": c1["hiding_hex"], "binding_hex": c1["binding_hex"]},
                     {"node_id": c2["node_id"], "hiding_hex": c2["hiding_hex"], "binding_hex": c2["binding_hex"]}
                 ],
-            }))
-            .unwrap();
-            n1.handle_sign(&mut req, false).0
+            });
+            if let Some(sig) = primary_sig_b64 {
+                req_val["primary_checkpoint_sig_b64"] = json!(sig);
+            }
+            if let Some(proof) = proof_b64 {
+                req_val["consistency_proof_b64"] = json!(proof);
+            }
+            let mut req = serde_json::to_vec(&req_val).unwrap();
+            node.handle_sign(&mut req, false).0
         };
 
+        // Build real RFC 6962 leaves and roots for tree sizes 1, 2, 3, 4.
+        let leaf_hash = |i: u8| -> [u8; 32] {
+            let mut h = Sha256::new();
+            h.update([0x00u8]);
+            h.update([b'L', i]);
+            h.finalize().into()
+        };
+        let h0 = leaf_hash(0);
+        let h1 = leaf_hash(1);
+        let h2 = leaf_hash(2);
+        let h3 = leaf_hash(3);
+        let h01 = rfc6962_node_hash(&h0, &h1);
+        let h23 = rfc6962_node_hash(&h2, &h3);
+        let root_1 = h0;
+        let root_2 = h01;
+        let root_3 = rfc6962_node_hash(&h01, &h2);
+        let root_4 = rfc6962_node_hash(&h01, &h23);
+
+        let make_cp = |ts: u64, sz: u64, root: &[u8; 32]| -> (String, String) {
+            let body = format!("elektrine.com/kt/v1\n{sz}\n{}\n", BASE64.encode(root));
+            let sig = primary_kp.sign(body.as_bytes());
+            let cosig = format!("cosignature/v1\ntime {ts}\n{body}");
+            (cosig, BASE64.encode(sig.as_ref()))
+        };
+
+        let (cosig_1, sig_1) = make_cp(1_798_539_000, 1, &root_1);
+        assert_eq!(sign_witness(&unconfigured, cosig_1.as_bytes(), Some(sig_1.clone()), None), 503);
+
+        let n1 = make_persisted();
+
         // Arbitrary or bare checkpoint payloads without cosignature/v1 header are rejected (400).
-        assert_eq!(sign_witness(b"arbitrary-payload"), 400);
-        let bare_cp = format!("elektrine.com/kt/v1\n10\n{}\n", BASE64.encode(&[0x11u8; 32]));
-        assert_eq!(sign_witness(bare_cp.as_bytes()), 400);
+        assert_eq!(sign_witness(&n1, b"arbitrary-payload", Some(sig_1.clone()), None), 400);
+        let bare_cp = format!("elektrine.com/kt/v1\n1\n{}\n", BASE64.encode(&root_1));
+        assert_eq!(sign_witness(&n1, bare_cp.as_bytes(), Some(sig_1.clone()), None), 400);
 
-        // Valid C2SP cosignature/v1 payload succeeds (200).
-        let cosig_10 = format!(
-            "cosignature/v1\ntime 1798539000\nelektrine.com/kt/v1\n10\n{}\n",
-            BASE64.encode(&[0x11u8; 32])
+        // Missing or forged primary log signature MUST fail closed (400 / 403).
+        assert_eq!(sign_witness(&n1, cosig_1.as_bytes(), None, None), 400);
+        assert_eq!(
+            sign_witness(&n1, cosig_1.as_bytes(), Some(BASE64.encode(&[0xAAu8; 64])), None),
+            403
         );
-        assert_eq!(sign_witness(cosig_10.as_bytes()), 200);
 
-        // Re-signing identical (origin, tree_size=10, root) at a newer timestamp succeeds (200).
-        let cosig_10_same = format!(
-            "cosignature/v1\ntime 1798539060\nelektrine.com/kt/v1\n10\n{}\n",
-            BASE64.encode(&[0x11u8; 32])
-        );
-        assert_eq!(sign_witness(cosig_10_same.as_bytes()), 200);
+        // Initial valid C2SP cosignature/v1 at tree_size=1 succeeds (200).
+        assert_eq!(sign_witness(&n1, cosig_1.as_bytes(), Some(sig_1.clone()), None), 200);
 
-        // Equivocation (same tree_size=10, different root) is rejected (409).
-        let cosig_10_evil = format!(
-            "cosignature/v1\ntime 1798539090\nelektrine.com/kt/v1\n10\n{}\n",
-            BASE64.encode(&[0x22u8; 32])
-        );
-        assert_eq!(sign_witness(cosig_10_evil.as_bytes()), 409);
+        // Re-signing identical (origin, tree_size=1, root_1) at a newer timestamp succeeds (200).
+        let (cosig_1_same, sig_1_same) = make_cp(1_798_539_060, 1, &root_1);
+        assert_eq!(sign_witness(&n1, cosig_1_same.as_bytes(), Some(sig_1_same), None), 200);
 
-        // Rollback (tree_size=9 < 10) is rejected (409).
-        let cosig_9 = format!(
-            "cosignature/v1\ntime 1798539120\nelektrine.com/kt/v1\n9\n{}\n",
-            BASE64.encode(&[0x33u8; 32])
-        );
-        assert_eq!(sign_witness(cosig_9.as_bytes()), 409);
+        // Equivocation (same tree_size=1, different root) is rejected (409).
+        let (cosig_1_evil, sig_1_evil) = make_cp(1_798_539_090, 1, &[0x22u8; 32]);
+        assert_eq!(sign_witness(&n1, cosig_1_evil.as_bytes(), Some(sig_1_evil), None), 409);
 
-        // Advancing tree_size=11 succeeds (200).
-        let cosig_11 = format!(
-            "cosignature/v1\ntime 1798539180\nelektrine.com/kt/v1\n11\n{}\n",
-            BASE64.encode(&[0x44u8; 32])
+        // Advancing tree_size=1 -> 3 WITHOUT consistency proof or with FORGED proof MUST fail (409)!
+        let (cosig_3, sig_3) = make_cp(1_798_539_120, 3, &root_3);
+        assert_eq!(sign_witness(&n1, cosig_3.as_bytes(), Some(sig_3.clone()), None), 409);
+        assert_eq!(
+            sign_witness(
+                &n1,
+                cosig_3.as_bytes(),
+                Some(sig_3.clone()),
+                Some(vec![BASE64.encode(&[0xFFu8; 32])]),
+            ),
+            409
         );
-        assert_eq!(sign_witness(cosig_11.as_bytes()), 200);
+
+        // Advancing tree_size=1 -> 2 WITH valid RFC 6962 proof [h1] succeeds (200).
+        let (cosig_2, sig_2) = make_cp(1_798_539_130, 2, &root_2);
+        assert_eq!(
+            sign_witness(&n1, cosig_2.as_bytes(), Some(sig_2), Some(vec![BASE64.encode(&h1)])),
+            200
+        );
+
+        // Advancing tree_size=2 -> 3 WITH valid RFC 6962 proof [h2] succeeds (200).
+        assert_eq!(
+            sign_witness(&n1, cosig_3.as_bytes(), Some(sig_3), Some(vec![BASE64.encode(&h2)])),
+            200
+        );
+
+        // Simulated restart persists high-water mark: rollback to tree_size=2 rejected (409),
+        // advancing 3 -> 4 WITH valid RFC 6962 proof [h2, h3, h01] succeeds (200)!
+        let n1_restarted = make_persisted();
+        let (cosig_2_old, sig_2_old) = make_cp(1_798_539_140, 2, &root_2);
+        assert_eq!(sign_witness(&n1_restarted, cosig_2_old.as_bytes(), Some(sig_2_old), None), 409);
+        let (cosig_4, sig_4) = make_cp(1_798_539_180, 4, &root_4);
+        assert_eq!(
+            sign_witness(
+                &n1_restarted,
+                cosig_4.as_bytes(),
+                Some(sig_4.clone()),
+                Some(vec![BASE64.encode(&h2), BASE64.encode(&h3), BASE64.encode(&h01)]),
+            ),
+            200
+        );
+
+        // Tampering with persisted kt_witness state file MUST fail closed (500)!
+        let mut raw_val: JsonValue =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        raw_val["origins"]["elektrine.com/kt/v1"]["last_tree_size"] = json!(1);
+        fs::write(&state_path, serde_json::to_vec(&raw_val).unwrap()).unwrap();
+        let n1_tampered = make_persisted();
+        assert_eq!(sign_witness(&n1_tampered, cosig_4.as_bytes(), Some(sig_4), None), 500);
+
+        let _ = fs::remove_file(&state_path);
     }
 }

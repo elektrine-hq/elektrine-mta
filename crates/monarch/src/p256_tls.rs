@@ -13,19 +13,25 @@
 //!   `CertificateVerify` messages or PKCS#10 `CertificationRequestInfo` payloads
 //!   embedding this exact key's P-256 group public key.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER, HEXLOWER_PERMISSIVE};
 use elektrine_core::{
-    BaseOtSender, IKNP_KAPPA, IknpExtMatrix, IknpReceiver, IknpReceiverBatch, IknpSender,
-    P256Scalar, P256ShamirKeyShare, P256ThresholdNonce, PartyId, base_ot_receiver_respond,
-    derive_customer_tls_tweak, is_valid_tls13_server_cert_verify_preimage,
-    mta_p256_pack_choice_bits, normalize_and_validate_tweak_domain, ot_mta_p256_receiver,
-    ot_mta_p256_sender, p256_pss_combine_recovery_partials, p256_pss_generate_contribution,
-    p256_shamir_keygen_dealer, tweak_p256_pubkey_uncompressed, zeroize_with_fence,
+    BaseOtSender, DKLS_MTA_GADGET_BITS, DklsMtaChoiceEncoding, DklsMtaSenderProof, IKNP_KAPPA,
+    IknpExtMatrix, IknpReceiver, IknpReceiverBatch, IknpSender, P256Point, P256Scalar,
+    P256ShamirKeyShare, P256ThresholdNonce, PSS_SEALED_SCALAR_LEN, PSS_TRANSPORT_PK_LEN, PartyId,
+    PssTransportKeypair, base_ot_receiver_respond, derive_customer_tls_tweak,
+    dkls_mta_p256_prepare_choices, dkls_mta_p256_receiver, dkls_mta_p256_sender,
+    dkls_p256_presign_check_points, dkls_p256_signing_check_points_with_tweak,
+    is_valid_tls13_server_cert_verify_preimage, normalize_and_validate_tweak_domain,
+    p256_pss_combine_recovery_partials, p256_pss_generate_contribution,
+    p256_pss_verify_recovered_share, p256_shamir_keygen_dealer, pss_derive_pairwise_recovery_blind,
+    pss_open_scalar, pss_seal_scalar, tweak_p256_pubkey_uncompressed, zeroize_with_fence,
 };
+use elektrine_ra_peer::handshake::VerifiedPeerIdentity;
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
@@ -37,11 +43,14 @@ use crate::oracle::{BlindTokenBucket, DEFAULT_BLIND_ORACLE_BURST, DEFAULT_BLIND_
 pub const MAX_P256_KEYS: usize = 16;
 pub const MAX_PENDING_P256_SESSIONS: usize = 1_024;
 pub const MAX_PENDING_P256_PRESIGS: usize = 1_024;
+pub const MAX_PENDING_P256_PRESIGS_PER_PEER_KEY: usize = 128;
 pub const P256_SESSION_TTL: Duration = Duration::from_secs(15);
 pub const P256_PRESIG_TTL: Duration = Duration::from_secs(120);
 pub const MAX_P256_MESSAGE_BYTES: usize = 16 * 1024;
-const P256_MTA_TOTAL_OTS: usize = 512;
-const P256_PRESIG_MTA_TOTAL_OTS: usize = 768;
+const P256_MTA_TOTAL_OTS: usize = 2 * DKLS_MTA_GADGET_BITS;
+const P256_PRESIG_MTA_TOTAL_OTS: usize = 3 * DKLS_MTA_GADGET_BITS;
+const MAX_TRACKED_PEER_LIMITERS: usize = 256;
+const PEER_QUARANTINE_DURATION: Duration = Duration::from_secs(60);
 
 pub struct ParsedP256Token {
     pub key_id: String,
@@ -178,22 +187,34 @@ pub fn generate_p256_ceremony(
 struct PendingR1B {
     key_id: String,
     requester_node_id: Option<String>,
+    attested_peer_id: Option<String>,
     nonce: P256ThresholdNonce,
     base_ot: BaseOtSender,
     created_at: Instant,
 }
 
 struct PendingR2A {
+    key_id: String,
     r_be: [u8; 32],
     x_in: [P256Scalar; 2],
+    check_bases: [P256Point; 2],
+    session_ctx: [u8; 32],
     iknp_s: IknpSender,
+    requester_node_id: Option<String>,
+    attested_peer_id: Option<String>,
     created_at: Instant,
 }
 
 struct PendingR3B {
+    key_id: String,
     r_be: [u8; 32],
-    y_in: [P256Scalar; 2],
+    encoding: DklsMtaChoiceEncoding,
+    check_bases: [P256Point; 2],
+    expected_x_pts: [P256Point; 2],
+    session_ctx: [u8; 32],
     r_batch: IknpReceiverBatch,
+    requester_node_id: Option<String>,
+    attested_peer_id: Option<String>,
     created_at: Instant,
 }
 
@@ -201,17 +222,24 @@ struct PendingPresignR2A {
     key_id: String,
     r_be: [u8; 32],
     x_in: [P256Scalar; 3],
+    check_bases: [P256Point; 3],
+    session_ctx: [u8; 32],
     iknp_s: IknpSender,
     requester_node_id: Option<String>,
+    attested_peer_id: Option<String>,
     created_at: Instant,
 }
 
 struct PendingPresignR3B {
     key_id: String,
     r_be: [u8; 32],
-    y_in: [P256Scalar; 3],
+    encoding: DklsMtaChoiceEncoding,
+    check_bases: [P256Point; 3],
+    expected_x_pts: [P256Point; 3],
+    session_ctx: [u8; 32],
     r_batch: IknpReceiverBatch,
     requester_node_id: Option<String>,
+    attested_peer_id: Option<String>,
     created_at: Instant,
 }
 
@@ -221,6 +249,8 @@ struct StoredP256Presig {
     key_id: String,
     #[zeroize(skip)]
     requester_node_id: Option<String>,
+    #[zeroize(skip)]
+    attested_peer_id: Option<String>,
     r_be: [u8; 32],
     alpha: P256Scalar,
     beta: P256Scalar,
@@ -228,9 +258,137 @@ struct StoredP256Presig {
     created_at: Instant,
 }
 
+impl StoredP256Presig {
+    fn owner_bucket(&self) -> &str {
+        self.attested_peer_id
+            .as_deref()
+            .or(self.requester_node_id.as_deref())
+            .unwrap_or("unattributed")
+    }
+}
+
+fn load_or_generate_pss_identity_keypair() -> Ed25519KeyPair {
+    for env_name in [
+        "MONARCH_PSS_IDENTITY_SEED_HEX",
+        "MONARCH_FROST_DKG_IDENTITY_SEED_HEX",
+    ] {
+        if let Ok(raw) = std::env::var(env_name) {
+            let trimmed = raw.trim();
+            if let Ok(bytes) = HEXLOWER_PERMISSIVE.decode(trimmed.as_bytes())
+                && bytes.len() == 32
+                && let Ok(kp) = Ed25519KeyPair::from_seed_unchecked(&bytes)
+            {
+                return kp;
+            }
+        }
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *seed).expect("OS CSPRNG unavailable for P-256 PSS identity key");
+    Ed25519KeyPair::from_seed_unchecked(&*seed).expect("valid 32-byte Ed25519 seed")
+}
+
+fn parse_pss_peer_identities_env() -> BTreeMap<u16, [u8; 32]> {
+    let mut map = BTreeMap::new();
+    for env_name in [
+        "MONARCH_PSS_PEER_IDENTITIES",
+        "MONARCH_FROST_DKG_PEER_IDENTITIES",
+    ] {
+        if let Ok(raw) = std::env::var(env_name) {
+            for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((id_str, pk_hex)) = entry.split_once(':')
+                    && let Ok(nid) = id_str.trim().parse::<u16>()
+                    && nid > 0
+                    && let Ok(bytes) = HEXLOWER_PERMISSIVE.decode(pk_hex.trim().as_bytes())
+                    && bytes.len() == 32
+                {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    map.entry(nid).or_insert(arr);
+                }
+            }
+        }
+    }
+    map
+}
+
+pub fn canonical_p256_pss_transport_payload(transport_pubkey_hex: &str) -> String {
+    format!(
+        "elektrine-monarch-pss-transport-v1\nprotocol=p256\ntransport_pubkey={}\n",
+        transport_pubkey_hex.trim().to_ascii_lowercase()
+    )
+}
+
+fn canonical_attested_peer_id(peer: &VerifiedPeerIdentity) -> String {
+    format!(
+        "{}:{}:{}",
+        peer.role,
+        peer.chip_id_fp(),
+        HEXLOWER.encode(&peer.ed25519_pub[..8])
+    )
+}
+
+fn is_tls_p256_key_id(key_id: &str) -> bool {
+    key_id.starts_with("tls_") || key_id == "edge_tls_p256"
+}
+
+fn build_dkls_sign_session_ctx(
+    key_id: &str,
+    node_a: u16,
+    node_b: u16,
+    r_point_a: &[u8; 65],
+    r_point_b: &[u8; 65],
+    r_be: &[u8; 32],
+    msg_hash: &[u8; 32],
+    tweak: Option<P256Scalar>,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"elektrine-monarch-p256-dkls-sign-v1\0");
+    h.update(key_id.as_bytes());
+    h.update(b"\0");
+    h.update(node_a.to_be_bytes());
+    h.update(node_b.to_be_bytes());
+    h.update(r_point_a);
+    h.update(r_point_b);
+    h.update(r_be);
+    h.update(msg_hash);
+    match tweak {
+        Some(t) => {
+            h.update([1u8]);
+            h.update(t.to_be_bytes());
+        }
+        None => {
+            h.update([0u8]);
+        }
+    }
+    h.finalize().into()
+}
+
+fn build_dkls_presign_session_ctx(
+    key_id: &str,
+    node_a: u16,
+    node_b: u16,
+    r_point_a: &[u8; 65],
+    r_point_b: &[u8; 65],
+    r_be: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"elektrine-monarch-p256-dkls-presign-v1\0");
+    h.update(key_id.as_bytes());
+    h.update(b"\0");
+    h.update(node_a.to_be_bytes());
+    h.update(node_b.to_be_bytes());
+    h.update(r_point_a);
+    h.update(r_point_b);
+    h.update(r_be);
+    h.finalize().into()
+}
+
 pub struct MonarchP256State {
     keys: RwLock<HashMap<String, Arc<P256ShamirKeyShare>>>,
     key_epochs: RwLock<HashMap<String, u64>>,
+    pss_transport_kp: PssTransportKeypair,
+    pss_identity_kp: Ed25519KeyPair,
+    pss_peer_identities: RwLock<BTreeMap<u16, [u8; 32]>>,
     r1_b: Mutex<HashMap<[u8; 16], PendingR1B>>,
     r2_a: Mutex<HashMap<[u8; 16], PendingR2A>>,
     r3_b: Mutex<HashMap<[u8; 16], PendingR3B>>,
@@ -238,6 +396,11 @@ pub struct MonarchP256State {
     presign_r3_b: Mutex<HashMap<[u8; 16], PendingPresignR3B>>,
     presigs: Mutex<HashMap<[u8; 16], StoredP256Presig>>,
     rate_limiter: BlindTokenBucket,
+    per_peer_rate_limiters: Mutex<HashMap<String, BlindTokenBucket>>,
+    per_peer_rps: f64,
+    per_peer_burst: f64,
+    quarantined_peers: Mutex<HashMap<String, Instant>>,
+    attested_requester_bindings: Mutex<HashMap<String, String>>,
 }
 
 impl Default for MonarchP256State {
@@ -251,6 +414,10 @@ impl MonarchP256State {
         Self {
             keys: RwLock::new(HashMap::new()),
             key_epochs: RwLock::new(HashMap::new()),
+            pss_transport_kp: PssTransportKeypair::generate()
+                .expect("OS CSPRNG unavailable for P-256 PSS transport key"),
+            pss_identity_kp: load_or_generate_pss_identity_keypair(),
+            pss_peer_identities: RwLock::new(parse_pss_peer_identities_env()),
             r1_b: Mutex::new(HashMap::new()),
             r2_a: Mutex::new(HashMap::new()),
             r3_b: Mutex::new(HashMap::new()),
@@ -258,7 +425,267 @@ impl MonarchP256State {
             presign_r3_b: Mutex::new(HashMap::new()),
             presigs: Mutex::new(HashMap::new()),
             rate_limiter: BlindTokenBucket::new(rps, burst),
+            per_peer_rate_limiters: Mutex::new(HashMap::new()),
+            per_peer_rps: rps.max(1.0),
+            per_peer_burst: burst.max(1.0),
+            quarantined_peers: Mutex::new(HashMap::new()),
+            attested_requester_bindings: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn pss_transport_pubkey_hex(&self) -> String {
+        HEXLOWER.encode(&self.pss_transport_kp.public_key_bytes())
+    }
+
+    pub fn pss_identity_pubkey_hex(&self) -> String {
+        HEXLOWER.encode(self.pss_identity_kp.public_key().as_ref())
+    }
+
+    pub fn pss_transport_pubkey_sig_hex(&self) -> String {
+        let pk_hex = self.pss_transport_pubkey_hex();
+        let payload = canonical_p256_pss_transport_payload(&pk_hex);
+        HEXLOWER.encode(self.pss_identity_kp.sign(payload.as_bytes()).as_ref())
+    }
+
+    pub fn set_pss_peer_identities(&self, peers: BTreeMap<u16, [u8; 32]>) {
+        if let Ok(mut guard) = self.pss_peer_identities.write() {
+            *guard = peers;
+        }
+    }
+
+    /// Returns this Monarch node's X25519 PSS transport public key signed by its
+    /// node identity key (`GET /api/v1/p256/pss/transport-pubkey`).
+    pub fn handle_pss_transport_pubkey(&self) -> (u16, JsonValue) {
+        let transport_pubkey_hex = self.pss_transport_pubkey_hex();
+        let identity_pubkey_hex = self.pss_identity_pubkey_hex();
+        let transport_pubkey_sig_hex = self.pss_transport_pubkey_sig_hex();
+        (
+            200,
+            json!({
+                "ok": true,
+                "protocol": "p256",
+                "transport_pubkey_hex": transport_pubkey_hex,
+                "identity_pubkey_hex": identity_pubkey_hex,
+                "transport_pubkey_sig_hex": transport_pubkey_sig_hex,
+            }),
+        )
+    }
+
+    fn verify_peer_pss_transport_sig(
+        &self,
+        peer_node_id: u16,
+        pk_hex: &str,
+        sig_hex: Option<&str>,
+    ) -> Result<(), String> {
+        let pinned_pk = {
+            let guard = self
+                .pss_peer_identities
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return Ok(());
+            }
+            guard.get(&peer_node_id).copied()
+        };
+        let Some(identity_pk) = pinned_pk else {
+            return Err(format!(
+                "missing pinned PSS identity pubkey for peer node_id {peer_node_id}"
+            ));
+        };
+        let Some(sig_raw) = sig_hex.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(format!(
+                "missing transport_pubkey_sig_hex for peer node_id {peer_node_id}"
+            ));
+        };
+        let sig_bytes = HEXLOWER_PERMISSIVE
+            .decode(sig_raw.as_bytes())
+            .map_err(|_| "invalid transport_pubkey_sig_hex".to_string())?;
+        if sig_bytes.len() != 64 {
+            return Err("transport_pubkey_sig_hex must be 64 bytes".to_string());
+        }
+        let payload = canonical_p256_pss_transport_payload(pk_hex);
+        UnparsedPublicKey::new(&ED25519, &identity_pk)
+            .verify(payload.as_bytes(), &sig_bytes)
+            .map_err(|_| format!("invalid PSS transport pubkey signature for node {peer_node_id}"))
+    }
+
+    fn flush_in_flight_for_key(&self, key_id: &str) {
+        self.r1_b
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| v.key_id != key_id);
+        self.r2_a
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| v.key_id != key_id);
+        self.r3_b
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| v.key_id != key_id);
+        self.presign_r2_a
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| v.key_id != key_id);
+        self.presign_r3_b
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| v.key_id != key_id);
+        self.presigs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| v.key_id != key_id);
+    }
+
+    pub fn quarantine_peer(&self, peer_key: &str, duration: Duration) {
+        let mut q = self
+            .quarantined_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        q.retain(|_, until| *until > now);
+        if q.len() < MAX_TRACKED_PEER_LIMITERS {
+            q.insert(peer_key.to_string(), now + duration);
+        }
+    }
+
+    pub fn is_peer_quarantined(&self, peer_key: &str) -> bool {
+        let mut q = self
+            .quarantined_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        q.retain(|_, until| *until > now);
+        q.get(peer_key).is_some_and(|until| *until > now)
+    }
+
+    fn check_peer_access_and_rate_limit(
+        &self,
+        peer_is_control: bool,
+        attested_peer: Option<&VerifiedPeerIdentity>,
+        requester_node_id: Option<&str>,
+    ) -> Result<Option<String>, (u16, JsonValue)> {
+        let attested_id = attested_peer.map(canonical_attested_peer_id);
+        if !peer_is_control {
+            if let Some(ref pid) = attested_id {
+                if self.is_peer_quarantined(pid) {
+                    return Err((
+                        403,
+                        json!({ "error": "attested peer is quarantined due to protocol violation" }),
+                    ));
+                }
+                if let Some(req_id) = requester_node_id {
+                    let mut bindings = self
+                        .attested_requester_bindings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(bound) = bindings.get(pid) {
+                        if bound != req_id {
+                            return Err((
+                                403,
+                                json!({ "error": "requester_node_id does not match attested RA peer binding" }),
+                            ));
+                        }
+                    } else if bindings.len() < MAX_TRACKED_PEER_LIMITERS {
+                        bindings.insert(pid.clone(), req_id.to_string());
+                    }
+                }
+            } else if let Some(req_id) = requester_node_id
+                && self.is_peer_quarantined(req_id)
+            {
+                return Err((
+                    403,
+                    json!({ "error": "peer is quarantined due to protocol violation" }),
+                ));
+            }
+        }
+
+        if !self.rate_limiter.try_acquire(1) {
+            return Err((429, json!({ "error": "rate limit exceeded" })));
+        }
+
+        if !peer_is_control {
+            let bucket_key = attested_id
+                .as_deref()
+                .or(requester_node_id)
+                .unwrap_or("unattributed");
+            let mut map = self
+                .per_peer_rate_limiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !map.contains_key(bucket_key) && map.len() >= MAX_TRACKED_PEER_LIMITERS {
+                return Err((429, json!({ "error": "too many concurrent p256 peers" })));
+            }
+            let bucket = map
+                .entry(bucket_key.to_string())
+                .or_insert_with(|| BlindTokenBucket::new(self.per_peer_rps, self.per_peer_burst));
+            if !bucket.try_acquire(1) {
+                return Err((429, json!({ "error": "per-peer rate limit exceeded" })));
+            }
+        }
+
+        Ok(attested_id)
+    }
+
+    fn verify_session_owner(
+        peer_is_control: bool,
+        expected_attested: Option<&str>,
+        actual_attested: Option<&str>,
+        expected_requester: Option<&str>,
+        actual_requester: Option<&str>,
+        allow_omitted_requester: bool,
+    ) -> Result<(), (u16, JsonValue)> {
+        if peer_is_control {
+            return Ok(());
+        }
+        if (expected_attested.is_some() || actual_attested.is_some())
+            && expected_attested != actual_attested
+        {
+            return Err((
+                403,
+                json!({ "error": "attested RA peer identity does not match session owner" }),
+            ));
+        }
+        let requester_mismatch = if allow_omitted_requester {
+            actual_requester.is_some()
+                && expected_requester.is_some()
+                && expected_requester != actual_requester
+        } else {
+            (expected_requester.is_some() || actual_requester.is_some())
+                && expected_requester != actual_requester
+        };
+        if requester_mismatch {
+            return Err((
+                403,
+                json!({ "error": "requester_node_id does not match session owner" }),
+            ));
+        }
+        Ok(())
+    }
+
+    fn insert_presig_bounded(
+        &self,
+        presig_id: [u8; 16],
+        entry: StoredP256Presig,
+    ) -> Result<(), (u16, JsonValue)> {
+        let now = Instant::now();
+        let mut map = self.presigs.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| now.duration_since(v.created_at) < P256_PRESIG_TTL);
+        let owner = entry.owner_bucket().to_string();
+        let per_owner_key_count = map
+            .values()
+            .filter(|v| v.key_id == entry.key_id && v.owner_bucket() == owner)
+            .count();
+        if per_owner_key_count >= MAX_PENDING_P256_PRESIGS_PER_PEER_KEY {
+            return Err((
+                429,
+                json!({ "error": "per-peer p256 presignature pool quota exceeded" }),
+            ));
+        }
+        if map.len() >= MAX_PENDING_P256_PRESIGS {
+            return Err((503, json!({ "error": "p256 presignature table full" })));
+        }
+        map.insert(presig_id, entry);
+        Ok(())
     }
 
     pub fn unseal_token(&self, token: &str) -> Result<(String, u16, u16, u16, String), String> {
@@ -468,7 +895,12 @@ impl MonarchP256State {
 
     /// Step 1 (`POST /api/v1/p256/sign/r1`, executed on Party B):
     /// generates ephemeral signing nonce `k_B` + Base-OT sender state.
-    pub fn handle_sign_r1(&self, body: &mut Vec<u8>, _peer_is_control: bool) -> (u16, JsonValue) {
+    pub fn handle_sign_r1(
+        &self,
+        body: &mut Vec<u8>,
+        peer_is_control: bool,
+        attested_peer: Option<&VerifiedPeerIdentity>,
+    ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             key_id: String,
@@ -486,11 +918,16 @@ impl MonarchP256State {
                 );
             }
         };
-        if !self.rate_limiter.try_acquire(1) {
-            return (429, json!({ "error": "rate limit exceeded" }));
-        }
-        let key_id = req.key_id.trim();
         let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
+        let attested_peer_id = match self.check_peer_access_and_rate_limit(
+            peer_is_control,
+            attested_peer,
+            verified_requester.as_deref(),
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        let key_id = req.key_id.trim();
         let key = {
             let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
             guard.get(key_id).cloned()
@@ -523,6 +960,7 @@ impl MonarchP256State {
             PendingR1B {
                 key_id: key_id.to_string(),
                 requester_node_id: verified_requester,
+                attested_peer_id,
                 nonce,
                 base_ot,
                 created_at: now,
@@ -543,8 +981,14 @@ impl MonarchP256State {
     /// Step 2 (`POST /api/v1/p256/sign/r2`, executed on Party A):
     /// generates Party A's nonce `k_A`, validates preimage policy,
     /// computes `x_in`, runs Base-OT receiver response -> `IknpSender`, stores
-    /// `(r_be, x_in, iknp_s)` for Step 4, and returns `(r_point_b64, base_ot_reply_b64)`.
-    pub fn handle_sign_r2(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
+    /// `(r_be, x_in, check_bases, session_ctx, iknp_s)` for Step 4, and returns
+    /// `(r_point_b64, base_ot_reply_b64)`.
+    pub fn handle_sign_r2(
+        &self,
+        body: &mut Vec<u8>,
+        peer_is_control: bool,
+        attested_peer: Option<&VerifiedPeerIdentity>,
+    ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             key_id: String,
@@ -572,9 +1016,15 @@ impl MonarchP256State {
                 );
             }
         };
-        if !self.rate_limiter.try_acquire(1) {
-            return (429, json!({ "error": "rate limit exceeded" }));
-        }
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
+        let attested_peer_id = match self.check_peer_access_and_rate_limit(
+            peer_is_control,
+            attested_peer,
+            verified_requester.as_deref(),
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
         let key_id = req.key_id.trim();
         let tweak_spec =
             match parse_optional_tweak_spec(req.tweak_domain.as_deref(), req.tweak_epoch) {
@@ -589,7 +1039,6 @@ impl MonarchP256State {
             Ok(p) => p,
             Err(e) => return (400, json!({ "error": e })),
         };
-        let _verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
         let key = {
             let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
             guard.get(key_id).cloned()
@@ -598,14 +1047,22 @@ impl MonarchP256State {
             return (503, json!({ "error": "p256 key is sealed or unknown" }));
         };
         let (tweak_scalar, effective_pubkey) = match tweak_spec {
-            Some(ts) => match tweak_p256_pubkey_uncompressed(key.group_pubkey(), &ts.scalar) {
-                Ok(pk) => (Some(ts.scalar), pk),
-                Err(e) => return (500, json!({ "error": e.to_string() })),
-            },
+            Some(ts) => {
+                if !is_tls_p256_key_id(key_id) {
+                    return (
+                        400,
+                        json!({ "error": "customer TLS tweaks are only permitted on TLS keys" }),
+                    );
+                }
+                match tweak_p256_pubkey_uncompressed(key.group_pubkey(), &ts.scalar) {
+                    Ok(pk) => (Some(ts.scalar), pk),
+                    Err(e) => return (500, json!({ "error": e.to_string() })),
+                }
+            }
             None => (None, *key.group_pubkey()),
         };
         if let Err((status, e)) = self.validate_signing_preimage(
-            &key_id,
+            key_id,
             &message,
             req.purpose.as_deref(),
             &effective_pubkey,
@@ -627,6 +1084,10 @@ impl MonarchP256State {
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
         let r_point_a = nonce_a.pub_point;
+        let r1_pt = match P256Point::from_uncompressed_bytes(&r_point_a) {
+            Ok(p) => p,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
         let msg_hash: [u8; 32] = Sha256::digest(&message).into();
         let (r_be, x_in) =
             match nonce_a.prepare_mta_inputs_with_tweak(&add_key, &peer_r, &msg_hash, tweak_scalar)
@@ -634,6 +1095,16 @@ impl MonarchP256State {
                 Ok(v) => v,
                 Err(e) => return (500, json!({ "error": e.to_string() })),
             };
+        let session_ctx = build_dkls_sign_session_ctx(
+            key_id,
+            key.node_id,
+            req.peer_node_id,
+            &r_point_a,
+            &peer_r,
+            &r_be,
+            &msg_hash,
+            tweak_scalar,
+        );
 
         let mut delta = Zeroizing::new([0u8; 16]);
         if getrandom::fill(&mut *delta).is_err() {
@@ -663,9 +1134,14 @@ impl MonarchP256State {
         map.insert(
             session_id,
             PendingR2A {
+                key_id: key_id.to_string(),
                 r_be,
                 x_in,
+                check_bases: [r1_pt, r1_pt],
+                session_ctx,
                 iknp_s,
+                requester_node_id: verified_requester,
+                attested_peer_id,
                 created_at: now,
             },
         );
@@ -682,10 +1158,16 @@ impl MonarchP256State {
     }
 
     /// Step 3 (`POST /api/v1/p256/sign/r3`, executed on Party B):
-    /// atomically consumes Step-1 state, enforces preimage policy,
-    /// finishes Base-OT + IKNP receiver extension on `y_in`, stores `(r_be, y_in, r_batch)`
-    /// for Step 5, and returns `iknp_matrix_b64`.
-    pub fn handle_sign_r3(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
+    /// atomically consumes Step-1 state, enforces preimage policy, binds DKLS18/19
+    /// EC check points to the policy-validated `(msg_hash, tweak)`, runs Base-OT +
+    /// gadget-blinded IKNP receiver extension on `y_in`, stores Step-5 state, and
+    /// returns `iknp_matrix_b64`.
+    pub fn handle_sign_r3(
+        &self,
+        body: &mut Vec<u8>,
+        peer_is_control: bool,
+        attested_peer: Option<&VerifiedPeerIdentity>,
+    ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             session_id: String,
@@ -714,9 +1196,15 @@ impl MonarchP256State {
                 );
             }
         };
-        if !self.rate_limiter.try_acquire(1) {
-            return (429, json!({ "error": "rate limit exceeded" }));
-        }
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
+        let attested_peer_id = match self.check_peer_access_and_rate_limit(
+            peer_is_control,
+            attested_peer,
+            verified_requester.as_deref(),
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
         let tweak_spec =
             match parse_optional_tweak_spec(req.tweak_domain.as_deref(), req.tweak_epoch) {
                 Ok(t) => t,
@@ -731,7 +1219,6 @@ impl MonarchP256State {
             Err(e) => return (400, json!({ "error": e })),
         };
         let key_id = req.key_id.trim();
-        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
         let pending = {
             let mut map = self.r1_b.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&session_id)
@@ -748,14 +1235,15 @@ impl MonarchP256State {
                 json!({ "error": "expired or mismatched p256 r1 session" }),
             );
         }
-        if !peer_is_control
-            && pending.requester_node_id.is_some()
-            && pending.requester_node_id != verified_requester
-        {
-            return (
-                403,
-                json!({ "error": "p256 r3 requester_node_id does not match r1 session owner" }),
-            );
+        if let Err(resp) = Self::verify_session_owner(
+            peer_is_control,
+            pending.attested_peer_id.as_deref(),
+            attested_peer_id.as_deref(),
+            pending.requester_node_id.as_deref(),
+            verified_requester.as_deref(),
+            false,
+        ) {
+            return resp;
         }
         let key = {
             let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
@@ -765,14 +1253,22 @@ impl MonarchP256State {
             return (503, json!({ "error": "p256 key is sealed or unknown" }));
         };
         let (tweak_scalar, effective_pubkey) = match tweak_spec {
-            Some(ts) => match tweak_p256_pubkey_uncompressed(key.group_pubkey(), &ts.scalar) {
-                Ok(pk) => (Some(ts.scalar), pk),
-                Err(e) => return (500, json!({ "error": e.to_string() })),
-            },
+            Some(ts) => {
+                if !is_tls_p256_key_id(key_id) {
+                    return (
+                        400,
+                        json!({ "error": "customer TLS tweaks are only permitted on TLS keys" }),
+                    );
+                }
+                match tweak_p256_pubkey_uncompressed(key.group_pubkey(), &ts.scalar) {
+                    Ok(pk) => (Some(ts.scalar), pk),
+                    Err(e) => return (500, json!({ "error": e.to_string() })),
+                }
+            }
             None => (None, *key.group_pubkey()),
         };
         if let Err((status, e)) = self.validate_signing_preimage(
-            &key_id,
+            key_id,
             &message,
             req.purpose.as_deref(),
             &effective_pubkey,
@@ -797,6 +1293,7 @@ impl MonarchP256State {
             Ok(k) => k,
             Err(e) => return (400, json!({ "error": e.to_string() })),
         };
+        let own_r_point = pending.nonce.pub_point;
         let msg_hash: [u8; 32] = Sha256::digest(&message).into();
         let (r_be, y_in) = match pending.nonce.prepare_mta_inputs_with_tweak(
             &add_key,
@@ -807,13 +1304,36 @@ impl MonarchP256State {
             Ok(v) => v,
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
+        let session_ctx = build_dkls_sign_session_ctx(
+            key_id,
+            req.peer_node_id,
+            key.node_id,
+            &peer_r,
+            &own_r_point,
+            &r_be,
+            &msg_hash,
+            tweak_scalar,
+        );
+        let (check_bases, expected_x_pts) = match dkls_p256_signing_check_points_with_tweak(
+            &peer_r,
+            add_key.peer_pubkey(),
+            &r_be,
+            &msg_hash,
+            tweak_scalar,
+        ) {
+            Ok(v) => v,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
+        };
         let base_s_keys = match pending.base_ot.finish(&r_pts) {
             Ok(k) => k,
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
         let mut iknp_r = IknpReceiver::from_base_sender(base_s_keys);
-        let choices = mta_p256_pack_choice_bits(&y_in);
-        let (mat, r_batch) = match iknp_r.extend(&choices, P256_MTA_TOTAL_OTS) {
+        let encoding = match dkls_mta_p256_prepare_choices(&y_in, &session_ctx) {
+            Ok(enc) => enc,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        let (mat, r_batch) = match iknp_r.extend(&encoding.choice_bits, P256_MTA_TOTAL_OTS) {
             Ok(v) => v,
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
@@ -831,9 +1351,15 @@ impl MonarchP256State {
         map.insert(
             next_session_id,
             PendingR3B {
+                key_id: pending.key_id,
                 r_be,
-                y_in,
+                encoding,
+                check_bases,
+                expected_x_pts,
+                session_ctx,
                 r_batch,
+                requester_node_id: verified_requester.or(pending.requester_node_id),
+                attested_peer_id: attested_peer_id.or(pending.attested_peer_id),
                 created_at: now,
             },
         );
@@ -853,12 +1379,20 @@ impl MonarchP256State {
 
     /// Step 4 (`POST /api/v1/p256/sign/r4`, executed on Party A):
     /// atomically consumes Step-2 state, processes `iknp_matrix_b64`, runs
-    /// `ot_mta_p256_sender`, and returns `(r_hex, s_share_hex, mta_cts_b64)`.
-    pub fn handle_sign_r4(&self, body: &mut Vec<u8>, _peer_is_control: bool) -> (u16, JsonValue) {
+    /// maliciously-secure DKLS18/19 `dkls_mta_p256_sender`, and returns
+    /// `(r_hex, s_share_hex, dkls_proof_b64)`.
+    pub fn handle_sign_r4(
+        &self,
+        body: &mut Vec<u8>,
+        peer_is_control: bool,
+        attested_peer: Option<&VerifiedPeerIdentity>,
+    ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             session_id: String,
             iknp_matrix_b64: String,
+            #[serde(default)]
+            requester_node_id: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -871,14 +1405,20 @@ impl MonarchP256State {
                 );
             }
         };
-        if !self.rate_limiter.try_acquire(1) {
-            return (429, json!({ "error": "rate limit exceeded" }));
-        }
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
+        let attested_peer_id = match self.check_peer_access_and_rate_limit(
+            peer_is_control,
+            attested_peer,
+            verified_requester.as_deref(),
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
         let session_id = match decode_hex_16(&req.session_id) {
             Ok(id) => id,
             Err(e) => return (400, json!({ "error": e })),
         };
-        let mat_raw = match decode_b64_bounded(&req.iknp_matrix_b64, 32 * 1024) {
+        let mat_raw = match decode_b64_bounded(&req.iknp_matrix_b64, 64 * 1024) {
             Ok(b) if b.len() >= 12 => b,
             _ => return (400, json!({ "error": "invalid IKNP matrix" })),
         };
@@ -896,6 +1436,16 @@ impl MonarchP256State {
                 );
             }
         };
+        if let Err(resp) = Self::verify_session_owner(
+            peer_is_control,
+            pending.attested_peer_id.as_deref(),
+            attested_peer_id.as_deref(),
+            pending.requester_node_id.as_deref(),
+            verified_requester.as_deref(),
+            true,
+        ) {
+            return resp;
+        }
         let batch_id = u64::from_le_bytes(mat_raw[0..8].try_into().unwrap());
         let num_ots = u32::from_le_bytes(mat_raw[8..12].try_into().unwrap()) as usize;
         if num_ots != P256_MTA_TOTAL_OTS {
@@ -908,36 +1458,49 @@ impl MonarchP256State {
         };
         let s_batch = match pending.iknp_s.process_matrix(&mat) {
             Ok(b) => b,
-            Err(e) => return (500, json!({ "error": e.to_string() })),
+            Err(e) => return (400, json!({ "error": e.to_string() })),
         };
-        let (alpha, cts) = match ot_mta_p256_sender(&pending.x_in, &s_batch) {
+        let (alpha, proof) = match dkls_mta_p256_sender(
+            &pending.x_in,
+            &pending.check_bases,
+            &pending.session_ctx,
+            &s_batch,
+        ) {
             Ok(v) => v,
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
+        let proof_bytes = match proof.to_bytes() {
+            Ok(b) => b,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
         let s1 = alpha[0].add(alpha[1]);
-        let mut cts_flat = Vec::with_capacity(cts.len() * 32);
-        for c in &cts {
-            cts_flat.extend_from_slice(c);
-        }
         (
             200,
             json!({
                 "ok": true,
                 "r_hex": HEXLOWER.encode(&pending.r_be),
                 "s_share_hex": HEXLOWER.encode(&s1.to_be_bytes()),
-                "mta_cts_b64": BASE64.encode(&cts_flat),
+                "dkls_proof_b64": BASE64.encode(&proof_bytes),
             }),
         )
     }
 
     /// Step 5 (`POST /api/v1/p256/sign/r5`, executed on Party B):
-    /// atomically consumes Step-3 state, runs `ot_mta_p256_receiver`, and returns
-    /// `(r_hex, s_share_hex)`.
-    pub fn handle_sign_r5(&self, body: &mut Vec<u8>, _peer_is_control: bool) -> (u16, JsonValue) {
+    /// atomically consumes Step-3 state, verifies the DKLS18/19 EC input consistency
+    /// and per-OT algebraic consistency proofs via `dkls_mta_p256_receiver`, and
+    /// returns `(r_hex, s_share_hex)`.
+    pub fn handle_sign_r5(
+        &self,
+        body: &mut Vec<u8>,
+        peer_is_control: bool,
+        attested_peer: Option<&VerifiedPeerIdentity>,
+    ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             session_id: String,
-            mta_cts_b64: String,
+            dkls_proof_b64: String,
+            #[serde(default)]
+            requester_node_id: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -950,16 +1513,27 @@ impl MonarchP256State {
                 );
             }
         };
-        if !self.rate_limiter.try_acquire(1) {
-            return (429, json!({ "error": "rate limit exceeded" }));
-        }
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
+        let attested_peer_id = match self.check_peer_access_and_rate_limit(
+            peer_is_control,
+            attested_peer,
+            verified_requester.as_deref(),
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
         let session_id = match decode_hex_16(&req.session_id) {
             Ok(id) => id,
             Err(e) => return (400, json!({ "error": e })),
         };
-        let cts_raw = match decode_b64_bounded(&req.mta_cts_b64, P256_MTA_TOTAL_OTS * 32 + 4) {
-            Ok(b) if b.len() == P256_MTA_TOTAL_OTS * 32 => b,
-            _ => return (400, json!({ "error": "invalid mta_cts_b64 length" })),
+        let expected_len = DklsMtaSenderProof::encoded_len(2);
+        let proof_raw = match decode_b64_bounded(&req.dkls_proof_b64, expected_len + 16) {
+            Ok(b) if b.len() == expected_len => b,
+            _ => return (400, json!({ "error": "invalid dkls_proof_b64 length" })),
+        };
+        let proof = match DklsMtaSenderProof::from_bytes(&proof_raw, 2) {
+            Ok(p) => p,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
         };
         let pending = match self
             .r3_b
@@ -975,15 +1549,35 @@ impl MonarchP256State {
                 );
             }
         };
-        let mut cts = Vec::with_capacity(P256_MTA_TOTAL_OTS);
-        for chunk in cts_raw.chunks_exact(32) {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(chunk);
-            cts.push(arr);
+        if let Err(resp) = Self::verify_session_owner(
+            peer_is_control,
+            pending.attested_peer_id.as_deref(),
+            attested_peer_id.as_deref(),
+            pending.requester_node_id.as_deref(),
+            verified_requester.as_deref(),
+            true,
+        ) {
+            return resp;
         }
-        let beta = match ot_mta_p256_receiver(&pending.y_in, &cts, &pending.r_batch) {
+        let beta = match dkls_mta_p256_receiver(
+            &pending.encoding,
+            &pending.expected_x_pts,
+            &pending.check_bases,
+            &pending.session_ctx,
+            &proof,
+            &pending.r_batch,
+        ) {
             Ok(v) => v,
-            Err(e) => return (500, json!({ "error": e.to_string() })),
+            Err(e) => {
+                if !peer_is_control
+                    && let Some(pid) = attested_peer_id
+                        .as_deref()
+                        .or(pending.attested_peer_id.as_deref())
+                {
+                    self.quarantine_peer(pid, PEER_QUARANTINE_DURATION);
+                }
+                return (400, json!({ "error": e.to_string() }));
+            }
         };
         let s2 = beta[0].add(beta[1]);
         (
@@ -997,12 +1591,17 @@ impl MonarchP256State {
     }
 
     // ------------------------------------------------------------------------
-    // Offline-Online P-256 Presignatures (1-RTT Online Signing!)
+    // Offline-Online P-256 Presignatures (1-RTT Online Signing with DKLS18/19!)
     // ------------------------------------------------------------------------
 
     /// Offline presign Step 2 (`POST /api/v1/p256/presign/r2`, Party A):
-    /// message-independent nonce + Base-OT reply using 3-scalar MtA inputs.
-    pub fn handle_presign_r2(&self, body: &mut Vec<u8>, _peer_is_control: bool) -> (u16, JsonValue) {
+    /// message-independent nonce + Base-OT reply using 3-scalar DKLS18/19 MtA inputs.
+    pub fn handle_presign_r2(
+        &self,
+        body: &mut Vec<u8>,
+        peer_is_control: bool,
+        attested_peer: Option<&VerifiedPeerIdentity>,
+    ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             key_id: String,
@@ -1023,15 +1622,20 @@ impl MonarchP256State {
                 );
             }
         };
-        if !self.rate_limiter.try_acquire(1) {
-            return (429, json!({ "error": "rate limit exceeded" }));
-        }
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
+        let attested_peer_id = match self.check_peer_access_and_rate_limit(
+            peer_is_control,
+            attested_peer,
+            verified_requester.as_deref(),
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
         let key_id = req.key_id.trim().to_string();
         let peer_r: [u8; 65] = match decode_b64_fixed(&req.peer_r_point_b64) {
             Ok(p) => p,
             Err(e) => return (400, json!({ "error": e })),
         };
-        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
         let key = {
             let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
             guard.get(&key_id).cloned()
@@ -1052,15 +1656,27 @@ impl MonarchP256State {
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
         let r_point_a = nonce.pub_point;
+        let r1_pt = match P256Point::from_uncompressed_bytes(&r_point_a) {
+            Ok(p) => p,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
         let (r_be, x_in) = match nonce.prepare_presign_mta_inputs(&add_key, &peer_r) {
             Ok(v) => v,
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
-        let mut delta = [0u8; 16];
-        if getrandom::fill(&mut delta).is_err() {
+        let session_ctx = build_dkls_presign_session_ctx(
+            &key_id,
+            key.node_id,
+            req.peer_node_id,
+            &r_point_a,
+            &peer_r,
+            &r_be,
+        );
+        let mut delta = Zeroizing::new([0u8; 16]);
+        if getrandom::fill(&mut *delta).is_err() {
             return (500, json!({ "error": "entropy unavailable" }));
         }
-        let (base_r_keys, r_pts) = match base_ot_receiver_respond(&s_pub, delta) {
+        let (base_r_keys, r_pts) = match base_ot_receiver_respond(&s_pub, *delta) {
             Ok(v) => v,
             Err(e) => return (400, json!({ "error": e.to_string() })),
         };
@@ -1085,8 +1701,11 @@ impl MonarchP256State {
                 key_id,
                 r_be,
                 x_in,
+                check_bases: [r1_pt, r1_pt, r1_pt],
+                session_ctx,
                 iknp_s,
                 requester_node_id: verified_requester,
+                attested_peer_id,
                 created_at: now,
             },
         );
@@ -1103,7 +1722,12 @@ impl MonarchP256State {
     }
 
     /// Offline presign Step 3 (`POST /api/v1/p256/presign/r3`, Party B).
-    pub fn handle_presign_r3(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
+    pub fn handle_presign_r3(
+        &self,
+        body: &mut Vec<u8>,
+        peer_is_control: bool,
+        attested_peer: Option<&VerifiedPeerIdentity>,
+    ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             session_id: String,
@@ -1125,15 +1749,20 @@ impl MonarchP256State {
                 );
             }
         };
-        if !self.rate_limiter.try_acquire(1) {
-            return (429, json!({ "error": "rate limit exceeded" }));
-        }
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
+        let attested_peer_id = match self.check_peer_access_and_rate_limit(
+            peer_is_control,
+            attested_peer,
+            verified_requester.as_deref(),
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
         let session_id = match decode_hex_16(&req.session_id) {
             Ok(id) => id,
             Err(e) => return (400, json!({ "error": e })),
         };
         let key_id = req.key_id.trim();
-        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
         let pending = {
             let mut map = self.r1_b.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&session_id)
@@ -1150,14 +1779,15 @@ impl MonarchP256State {
                 json!({ "error": "expired or mismatched p256 r1 session" }),
             );
         }
-        if !peer_is_control
-            && pending.requester_node_id.is_some()
-            && pending.requester_node_id != verified_requester
-        {
-            return (
-                403,
-                json!({ "error": "p256 presign r3 requester_node_id does not match r1 session owner" }),
-            );
+        if let Err(resp) = Self::verify_session_owner(
+            peer_is_control,
+            pending.attested_peer_id.as_deref(),
+            attested_peer_id.as_deref(),
+            pending.requester_node_id.as_deref(),
+            verified_requester.as_deref(),
+            false,
+        ) {
+            return resp;
         }
         let key = {
             let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
@@ -1182,17 +1812,34 @@ impl MonarchP256State {
             Ok(k) => k,
             Err(e) => return (400, json!({ "error": e.to_string() })),
         };
+        let own_r_point = pending.nonce.pub_point;
         let (r_be, y_in) = match pending.nonce.prepare_presign_mta_inputs(&add_key, &peer_r) {
             Ok(v) => v,
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
+        let session_ctx = build_dkls_presign_session_ctx(
+            key_id,
+            req.peer_node_id,
+            key.node_id,
+            &peer_r,
+            &own_r_point,
+            &r_be,
+        );
+        let (check_bases, expected_x_pts) =
+            match dkls_p256_presign_check_points(&peer_r, add_key.peer_pubkey()) {
+                Ok(v) => v,
+                Err(e) => return (400, json!({ "error": e.to_string() })),
+            };
         let base_s_keys = match pending.base_ot.finish(&r_pts) {
             Ok(k) => k,
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
         let mut iknp_r = IknpReceiver::from_base_sender(base_s_keys);
-        let choices = mta_p256_pack_choice_bits(&y_in);
-        let (mat, r_batch) = match iknp_r.extend(&choices, P256_PRESIG_MTA_TOTAL_OTS) {
+        let encoding = match dkls_mta_p256_prepare_choices(&y_in, &session_ctx) {
+            Ok(enc) => enc,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        let (mat, r_batch) = match iknp_r.extend(&encoding.choice_bits, P256_PRESIG_MTA_TOTAL_OTS) {
             Ok(v) => v,
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
@@ -1211,9 +1858,13 @@ impl MonarchP256State {
             PendingPresignR3B {
                 key_id: pending.key_id,
                 r_be,
-                y_in,
+                encoding,
+                check_bases,
+                expected_x_pts,
+                session_ctx,
                 r_batch,
                 requester_node_id: verified_requester.or(pending.requester_node_id),
+                attested_peer_id: attested_peer_id.or(pending.attested_peer_id),
                 created_at: now,
             },
         );
@@ -1232,12 +1883,20 @@ impl MonarchP256State {
     }
 
     /// Offline presign Step 4 (`POST /api/v1/p256/presign/r4`, Party A):
-    /// stores `(r_be, alpha_a, beta_a)` in RAM and returns `(presig_id, r_hex, mta_cts_b64)`.
-    pub fn handle_presign_r4(&self, body: &mut Vec<u8>, _peer_is_control: bool) -> (u16, JsonValue) {
+    /// runs DKLS18/19 checked MtA sender, stores `(r_be, alpha_a, beta_a)` in RAM,
+    /// and returns `(presig_id, r_hex, dkls_proof_b64)`.
+    pub fn handle_presign_r4(
+        &self,
+        body: &mut Vec<u8>,
+        peer_is_control: bool,
+        attested_peer: Option<&VerifiedPeerIdentity>,
+    ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             session_id: String,
             iknp_matrix_b64: String,
+            #[serde(default)]
+            requester_node_id: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -1250,14 +1909,20 @@ impl MonarchP256State {
                 );
             }
         };
-        if !self.rate_limiter.try_acquire(1) {
-            return (429, json!({ "error": "rate limit exceeded" }));
-        }
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
+        let attested_peer_id = match self.check_peer_access_and_rate_limit(
+            peer_is_control,
+            attested_peer,
+            verified_requester.as_deref(),
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
         let session_id = match decode_hex_16(&req.session_id) {
             Ok(id) => id,
             Err(e) => return (400, json!({ "error": e })),
         };
-        let mat_raw = match decode_b64_bounded(&req.iknp_matrix_b64, 48 * 1024) {
+        let mat_raw = match decode_b64_bounded(&req.iknp_matrix_b64, 64 * 1024) {
             Ok(b) if b.len() >= 12 => b,
             _ => return (400, json!({ "error": "invalid IKNP matrix" })),
         };
@@ -1275,6 +1940,16 @@ impl MonarchP256State {
                 );
             }
         };
+        if let Err(resp) = Self::verify_session_owner(
+            peer_is_control,
+            pending.attested_peer_id.as_deref(),
+            attested_peer_id.as_deref(),
+            pending.requester_node_id.as_deref(),
+            verified_requester.as_deref(),
+            true,
+        ) {
+            return resp;
+        }
         let batch_id = u64::from_le_bytes(mat_raw[0..8].try_into().unwrap());
         let num_ots = u32::from_le_bytes(mat_raw[8..12].try_into().unwrap()) as usize;
         if num_ots != P256_PRESIG_MTA_TOTAL_OTS {
@@ -1290,10 +1965,19 @@ impl MonarchP256State {
         };
         let s_batch = match pending.iknp_s.process_matrix(&mat) {
             Ok(b) => b,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
+        };
+        let (a_shares, proof) = match dkls_mta_p256_sender(
+            &pending.x_in,
+            &pending.check_bases,
+            &pending.session_ctx,
+            &s_batch,
+        ) {
+            Ok(v) => v,
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
-        let (a_shares, cts) = match ot_mta_p256_sender(&pending.x_in, &s_batch) {
-            Ok(v) => v,
+        let proof_bytes = match proof.to_bytes() {
+            Ok(b) => b,
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
         let alpha_a = a_shares[0];
@@ -1302,28 +1986,17 @@ impl MonarchP256State {
         if getrandom::fill(&mut presig_id).is_err() {
             return (500, json!({ "error": "entropy unavailable" }));
         }
-        let now = Instant::now();
-        {
-            let mut map = self.presigs.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, v| now.duration_since(v.created_at) < P256_PRESIG_TTL);
-            if map.len() >= MAX_PENDING_P256_PRESIGS {
-                return (503, json!({ "error": "p256 presignature table full" }));
-            }
-            map.insert(
-                presig_id,
-                StoredP256Presig {
-                    key_id: pending.key_id,
-                    requester_node_id: pending.requester_node_id,
-                    r_be: pending.r_be,
-                    alpha: alpha_a,
-                    beta: beta_a,
-                    created_at: now,
-                },
-            );
-        }
-        let mut cts_flat = Vec::with_capacity(cts.len() * 32);
-        for c in &cts {
-            cts_flat.extend_from_slice(c);
+        let entry = StoredP256Presig {
+            key_id: pending.key_id,
+            requester_node_id: pending.requester_node_id,
+            attested_peer_id: pending.attested_peer_id.or(attested_peer_id),
+            r_be: pending.r_be,
+            alpha: alpha_a,
+            beta: beta_a,
+            created_at: Instant::now(),
+        };
+        if let Err(resp) = self.insert_presig_bounded(presig_id, entry) {
+            return resp;
         }
         (
             200,
@@ -1331,18 +2004,27 @@ impl MonarchP256State {
                 "ok": true,
                 "presig_id": HEXLOWER.encode(&presig_id),
                 "r_hex": HEXLOWER.encode(&pending.r_be),
-                "mta_cts_b64": BASE64.encode(&cts_flat),
+                "dkls_proof_b64": BASE64.encode(&proof_bytes),
             }),
         )
     }
 
     /// Offline presign Step 5 (`POST /api/v1/p256/presign/r5`, Party B):
-    /// stores `(r_be, alpha_b, beta_b)` in RAM and returns `(presig_id, r_hex)`.
-    pub fn handle_presign_r5(&self, body: &mut Vec<u8>, _peer_is_control: bool) -> (u16, JsonValue) {
+    /// verifies DKLS18/19 EC input consistency + per-OT algebraic proof via
+    /// `dkls_mta_p256_receiver`, stores `(r_be, alpha_b, beta_b)` in RAM, and
+    /// returns `(presig_id, r_hex)`.
+    pub fn handle_presign_r5(
+        &self,
+        body: &mut Vec<u8>,
+        peer_is_control: bool,
+        attested_peer: Option<&VerifiedPeerIdentity>,
+    ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             session_id: String,
-            mta_cts_b64: String,
+            dkls_proof_b64: String,
+            #[serde(default)]
+            requester_node_id: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body);
@@ -1355,22 +2037,32 @@ impl MonarchP256State {
                 );
             }
         };
-        if !self.rate_limiter.try_acquire(1) {
-            return (429, json!({ "error": "rate limit exceeded" }));
-        }
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
+        let attested_peer_id = match self.check_peer_access_and_rate_limit(
+            peer_is_control,
+            attested_peer,
+            verified_requester.as_deref(),
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
         let session_id = match decode_hex_16(&req.session_id) {
             Ok(id) => id,
             Err(e) => return (400, json!({ "error": e })),
         };
-        let cts_raw = match decode_b64_bounded(&req.mta_cts_b64, P256_PRESIG_MTA_TOTAL_OTS * 32 + 4)
-        {
-            Ok(b) if b.len() == P256_PRESIG_MTA_TOTAL_OTS * 32 => b,
+        let expected_len = DklsMtaSenderProof::encoded_len(3);
+        let proof_raw = match decode_b64_bounded(&req.dkls_proof_b64, expected_len + 16) {
+            Ok(b) if b.len() == expected_len => b,
             _ => {
                 return (
                     400,
-                    json!({ "error": "invalid presign mta_cts_b64 length" }),
+                    json!({ "error": "invalid presign dkls_proof_b64 length" }),
                 );
             }
+        };
+        let proof = match DklsMtaSenderProof::from_bytes(&proof_raw, 3) {
+            Ok(p) => p,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
         };
         let pending = match self
             .presign_r3_b
@@ -1386,15 +2078,35 @@ impl MonarchP256State {
                 );
             }
         };
-        let mut cts = Vec::with_capacity(P256_PRESIG_MTA_TOTAL_OTS);
-        for chunk in cts_raw.chunks_exact(32) {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(chunk);
-            cts.push(arr);
+        if let Err(resp) = Self::verify_session_owner(
+            peer_is_control,
+            pending.attested_peer_id.as_deref(),
+            attested_peer_id.as_deref(),
+            pending.requester_node_id.as_deref(),
+            verified_requester.as_deref(),
+            true,
+        ) {
+            return resp;
         }
-        let b_shares = match ot_mta_p256_receiver(&pending.y_in, &cts, &pending.r_batch) {
+        let b_shares = match dkls_mta_p256_receiver(
+            &pending.encoding,
+            &pending.expected_x_pts,
+            &pending.check_bases,
+            &pending.session_ctx,
+            &proof,
+            &pending.r_batch,
+        ) {
             Ok(v) => v,
-            Err(e) => return (500, json!({ "error": e.to_string() })),
+            Err(e) => {
+                if !peer_is_control
+                    && let Some(pid) = attested_peer_id
+                        .as_deref()
+                        .or(pending.attested_peer_id.as_deref())
+                {
+                    self.quarantine_peer(pid, PEER_QUARANTINE_DURATION);
+                }
+                return (400, json!({ "error": e.to_string() }));
+            }
         };
         let alpha_b = b_shares[0];
         let beta_b = b_shares[1].add(b_shares[2]);
@@ -1402,24 +2114,17 @@ impl MonarchP256State {
         if getrandom::fill(&mut presig_id).is_err() {
             return (500, json!({ "error": "entropy unavailable" }));
         }
-        let now = Instant::now();
-        {
-            let mut map = self.presigs.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, v| now.duration_since(v.created_at) < P256_PRESIG_TTL);
-            if map.len() >= MAX_PENDING_P256_PRESIGS {
-                return (503, json!({ "error": "p256 presignature table full" }));
-            }
-            map.insert(
-                presig_id,
-                StoredP256Presig {
-                    key_id: pending.key_id,
-                    requester_node_id: pending.requester_node_id,
-                    r_be: pending.r_be,
-                    alpha: alpha_b,
-                    beta: beta_b,
-                    created_at: now,
-                },
-            );
+        let entry = StoredP256Presig {
+            key_id: pending.key_id,
+            requester_node_id: pending.requester_node_id,
+            attested_peer_id: pending.attested_peer_id.or(attested_peer_id),
+            r_be: pending.r_be,
+            alpha: alpha_b,
+            beta: beta_b,
+            created_at: Instant::now(),
+        };
+        if let Err(resp) = self.insert_presig_bounded(presig_id, entry) {
+            return resp;
         }
         (
             200,
@@ -1438,6 +2143,7 @@ impl MonarchP256State {
         &self,
         body: &mut Vec<u8>,
         peer_is_control: bool,
+        attested_peer: Option<&VerifiedPeerIdentity>,
     ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
@@ -1464,9 +2170,15 @@ impl MonarchP256State {
                 );
             }
         };
-        if !self.rate_limiter.try_acquire(1) {
-            return (429, json!({ "error": "rate limit exceeded" }));
-        }
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
+        let attested_peer_id = match self.check_peer_access_and_rate_limit(
+            peer_is_control,
+            attested_peer,
+            verified_requester.as_deref(),
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
         let tweak_spec =
             match parse_optional_tweak_spec(req.tweak_domain.as_deref(), req.tweak_epoch) {
                 Ok(t) => t,
@@ -1481,7 +2193,6 @@ impl MonarchP256State {
             Ok(m) => m,
             Err(e) => return (400, json!({ "error": e })),
         };
-        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
         let key = {
             let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
             guard.get(key_id).cloned()
@@ -1490,14 +2201,22 @@ impl MonarchP256State {
             return (503, json!({ "error": "p256 key is sealed or unknown" }));
         };
         let (tweak_scalar, effective_pubkey) = match tweak_spec {
-            Some(ts) => match tweak_p256_pubkey_uncompressed(key.group_pubkey(), &ts.scalar) {
-                Ok(pk) => (Some(ts.scalar), pk),
-                Err(e) => return (500, json!({ "error": e.to_string() })),
-            },
+            Some(ts) => {
+                if !is_tls_p256_key_id(key_id) {
+                    return (
+                        400,
+                        json!({ "error": "customer TLS tweaks are only permitted on TLS keys" }),
+                    );
+                }
+                match tweak_p256_pubkey_uncompressed(key.group_pubkey(), &ts.scalar) {
+                    Ok(pk) => (Some(ts.scalar), pk),
+                    Err(e) => return (500, json!({ "error": e.to_string() })),
+                }
+            }
             None => (None, *key.group_pubkey()),
         };
         if let Err((status, e)) = self.validate_signing_preimage(
-            &key_id,
+            key_id,
             &message,
             req.purpose.as_deref(),
             &effective_pubkey,
@@ -1518,14 +2237,15 @@ impl MonarchP256State {
                 json!({ "error": "expired or mismatched p256 presig_id" }),
             );
         }
-        if !peer_is_control
-            && presig.requester_node_id.is_some()
-            && presig.requester_node_id != verified_requester
-        {
-            return (
-                403,
-                json!({ "error": "p256 presign/sign requester_node_id does not match presig owner" }),
-            );
+        if let Err(resp) = Self::verify_session_owner(
+            peer_is_control,
+            presig.attested_peer_id.as_deref(),
+            attested_peer_id.as_deref(),
+            presig.requester_node_id.as_deref(),
+            verified_requester.as_deref(),
+            false,
+        ) {
+            return resp;
         }
         let msg_hash: [u8; 32] = Sha256::digest(&message).into();
         let z = P256Scalar::from_be_bytes_mod_n(&msg_hash);
@@ -1548,7 +2268,12 @@ impl MonarchP256State {
     /// Computes a Lagrange-weighted partial P-256 ECDH point for Blind Control Plane
     /// origin unsealing. Strictly limited to dedicated sealing key IDs (`origin_seal*`
     /// or `blind_seal*`) so TLS signing keys can never be used as ECDH oracles.
-    pub fn handle_ecdh_share(&self, body: &mut Vec<u8>) -> (u16, JsonValue) {
+    pub fn handle_ecdh_share(
+        &self,
+        body: &mut Vec<u8>,
+        peer_is_control: bool,
+        attested_peer: Option<&VerifiedPeerIdentity>,
+    ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             key_id: String,
@@ -1556,6 +2281,8 @@ impl MonarchP256State {
             epk_hex: String,
             #[serde(default)]
             host: Option<String>,
+            #[serde(default)]
+            requester_node_id: Option<String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body.as_mut_slice());
@@ -1564,6 +2291,14 @@ impl MonarchP256State {
             Ok(r) => r,
             Err(_) => return (400, json!({ "error": "invalid p256 ecdh-share JSON body" })),
         };
+        let verified_requester = normalize_requester_node_id(req.requester_node_id.as_deref());
+        if let Err(resp) = self.check_peer_access_and_rate_limit(
+            peer_is_control,
+            attested_peer,
+            verified_requester.as_deref(),
+        ) {
+            return resp;
+        }
         let key_id = req.key_id.trim();
         if !valid_frost_key_id(key_id)
             || !(key_id.starts_with("origin_seal") || key_id.starts_with("blind_seal"))
@@ -1577,9 +2312,6 @@ impl MonarchP256State {
             && normalize_and_validate_tweak_domain(h).is_err()
         {
             return (400, json!({ "error": "invalid host in p256 ecdh-share" }));
-        }
-        if !self.rate_limiter.try_acquire(1) {
-            return (429, json!({ "error": "monarch p256 rate limit exceeded" }));
         }
         let epk_vec = match HEXLOWER_PERMISSIVE.decode(req.epk_hex.trim().as_bytes()) {
             Ok(v) if v.len() == 65 => v,
@@ -1617,11 +2349,16 @@ impl MonarchP256State {
         }
     }
 
-    /// Generates this node's Feldman VSS zero-constant PSS contribution for `key_id`.
+    /// Generates this node's Feldman VSS zero-constant PSS contribution for `key_id`
+    /// and encrypts every recipient's delta `g_m(j)` end-to-end with X25519 +
+    /// HKDF-SHA256 + XChaCha20-Poly1305 using `peer_transport_pubkeys`.
     pub fn handle_pss_propose(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
         #[derive(Deserialize)]
         struct Req {
             key_id: String,
+            peer_transport_pubkeys: HashMap<String, String>,
+            #[serde(default)]
+            peer_transport_pubkey_sigs: HashMap<String, String>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body.as_mut_slice());
@@ -1631,7 +2368,12 @@ impl MonarchP256State {
         }
         let req = match parsed {
             Ok(r) => r,
-            Err(_) => return (400, json!({ "error": "invalid p256 pss/propose JSON body" })),
+            Err(_) => {
+                return (
+                    400,
+                    json!({ "error": "invalid p256 pss/propose JSON body (requires key_id and peer_transport_pubkeys)" }),
+                );
+            }
         };
         let key_id = req.key_id.trim();
         let key = {
@@ -1648,13 +2390,54 @@ impl MonarchP256State {
             .get(key_id)
             .copied()
             .unwrap_or(1);
+        let target_epoch = epoch.saturating_add(1);
+
+        let mut peer_pks: BTreeMap<u16, [u8; PSS_TRANSPORT_PK_LEN]> = BTreeMap::new();
+        for recv_id in 1..=key.max_signers {
+            let id_key = recv_id.to_string();
+            let Some(pk_hex) = req.peer_transport_pubkeys.get(&id_key) else {
+                return (
+                    400,
+                    json!({ "error": format!("missing peer_transport_pubkeys entry for node {recv_id}") }),
+                );
+            };
+            if let Err(e) = self.verify_peer_pss_transport_sig(
+                recv_id,
+                pk_hex,
+                req.peer_transport_pubkey_sigs.get(&id_key).map(String::as_str),
+            ) {
+                return (403, json!({ "error": e }));
+            }
+            let pk_bytes = match decode_hex_32(pk_hex) {
+                Ok(b) => b,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            peer_pks.insert(recv_id, pk_bytes);
+        }
+
         match p256_pss_generate_contribution(key.node_id, key.max_signers) {
             Ok(contrib) => {
-                let mut deltas_map = serde_json::Map::new();
+                let mut sealed_deltas = serde_json::Map::new();
                 for (recv_id, delta) in &contrib.deltas {
-                    deltas_map.insert(
+                    let Some(recv_pk) = peer_pks.get(recv_id) else {
+                        return (500, json!({ "error": "missing recipient transport key" }));
+                    };
+                    let sealed = match pss_seal_scalar(
+                        &self.pss_transport_kp,
+                        recv_pk,
+                        "p256_pss",
+                        key_id,
+                        target_epoch,
+                        key.node_id,
+                        *recv_id,
+                        delta,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => return (400, json!({ "error": e.to_string() })),
+                    };
+                    sealed_deltas.insert(
                         recv_id.to_string(),
-                        JsonValue::String(HEXLOWER.encode(&**delta)),
+                        JsonValue::String(BASE64.encode(&sealed)),
                     );
                 }
                 (
@@ -1663,10 +2446,13 @@ impl MonarchP256State {
                         "ok": true,
                         "key_id": key_id,
                         "sender_node_id": contrib.sender_node_id,
+                        "sender_transport_pubkey_hex": self.pss_transport_pubkey_hex(),
+                        "sender_identity_pubkey_hex": self.pss_identity_pubkey_hex(),
+                        "sender_transport_pubkey_sig_hex": self.pss_transport_pubkey_sig_hex(),
                         "current_epoch": epoch,
-                        "target_epoch": epoch.saturating_add(1),
+                        "target_epoch": target_epoch,
                         "commitment_hex": HEXLOWER.encode(&contrib.commitment),
-                        "deltas": deltas_map,
+                        "sealed_deltas": sealed_deltas,
                     }),
                 )
             }
@@ -1674,19 +2460,24 @@ impl MonarchP256State {
         }
     }
 
-    /// Applies verified Feldman VSS zero-polynomial deltas to rotate this node's
-    /// Shamir share in RAM, increments `pss_epoch`, and flushes all stale presigs.
+    /// Decrypts end-to-end sealed Feldman VSS zero-polynomial deltas, rotates this
+    /// node's Shamir share in RAM, increments `pss_epoch`, and atomically flushes
+    /// ALL in-flight P-256 signing and presignature state for `key_id`.
     pub fn handle_pss_apply(&self, body: &mut Vec<u8>, peer_is_control: bool) -> (u16, JsonValue) {
         #[derive(Deserialize)]
-        struct DeltaItem {
-            delta_hex: String,
+        struct SealedDeltaItem {
+            sender_node_id: u16,
+            sender_transport_pubkey_hex: String,
+            #[serde(default)]
+            sender_transport_pubkey_sig_hex: Option<String>,
+            sealed_delta_b64: String,
             commitment_hex: String,
         }
         #[derive(Deserialize)]
         struct Req {
             key_id: String,
             expected_epoch: u64,
-            contributions: Vec<DeltaItem>,
+            contributions: Vec<SealedDeltaItem>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body.as_mut_slice());
@@ -1702,22 +2493,6 @@ impl MonarchP256State {
         if req.contributions.is_empty() || req.contributions.len() > 16 {
             return (400, json!({ "error": "contributions must contain 1..=16 entries" }));
         }
-        let mut decoded = Vec::with_capacity(req.contributions.len());
-        for item in &req.contributions {
-            let d_vec = match HEXLOWER_PERMISSIVE.decode(item.delta_hex.trim().as_bytes()) {
-                Ok(v) if v.len() == 32 => v,
-                _ => return (400, json!({ "error": "delta_hex must be 32 bytes" })),
-            };
-            let c_vec = match HEXLOWER_PERMISSIVE.decode(item.commitment_hex.trim().as_bytes()) {
-                Ok(v) if v.len() == 65 => v,
-                _ => return (400, json!({ "error": "commitment_hex must be 65 bytes" })),
-            };
-            let mut d_arr = [0u8; 32];
-            d_arr.copy_from_slice(&d_vec);
-            let mut c_arr = [0u8; 65];
-            c_arr.copy_from_slice(&c_vec);
-            decoded.push((d_arr, c_arr));
-        }
 
         let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
         let mut epochs = self.key_epochs.write().unwrap_or_else(|e| e.into_inner());
@@ -1731,41 +2506,90 @@ impl MonarchP256State {
                 json!({ "error": "pss epoch mismatch", "current_epoch": cur_epoch }),
             );
         }
+        let target_epoch = cur_epoch.saturating_add(1);
+
+        let mut seen_senders = BTreeSet::new();
+        let mut decoded = Vec::with_capacity(req.contributions.len());
+        for item in &req.contributions {
+            if item.sender_node_id < 1
+                || item.sender_node_id > cur_key.max_signers
+                || !seen_senders.insert(item.sender_node_id)
+            {
+                return (
+                    400,
+                    json!({ "error": "invalid or duplicate sender_node_id in p256 pss/apply" }),
+                );
+            }
+            if let Err(e) = self.verify_peer_pss_transport_sig(
+                item.sender_node_id,
+                &item.sender_transport_pubkey_hex,
+                item.sender_transport_pubkey_sig_hex.as_deref(),
+            ) {
+                return (403, json!({ "error": e }));
+            }
+            let sender_pk = match decode_hex_32(&item.sender_transport_pubkey_hex) {
+                Ok(pk) => pk,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            let sealed_raw = match decode_b64_bounded(&item.sealed_delta_b64, PSS_SEALED_SCALAR_LEN + 8) {
+                Ok(v) if v.len() == PSS_SEALED_SCALAR_LEN => v,
+                _ => return (400, json!({ "error": "invalid sealed_delta_b64 length" })),
+            };
+            let delta = match pss_open_scalar(
+                &self.pss_transport_kp,
+                &sender_pk,
+                "p256_pss",
+                key_id,
+                target_epoch,
+                item.sender_node_id,
+                cur_key.node_id,
+                &sealed_raw,
+            ) {
+                Ok(d) => d,
+                Err(_) => {
+                    return (
+                        400,
+                        json!({ "error": "failed to decrypt sealed PSS delta (AAD/tag mismatch)" }),
+                    );
+                }
+            };
+            let c_vec = match HEXLOWER_PERMISSIVE.decode(item.commitment_hex.trim().as_bytes()) {
+                Ok(v) if v.len() == 65 => v,
+                _ => return (400, json!({ "error": "commitment_hex must be 65 bytes" })),
+            };
+            let mut c_arr = [0u8; 65];
+            c_arr.copy_from_slice(&c_vec);
+            decoded.push((*delta, c_arr));
+        }
+
         let rotated = match cur_key.apply_pss_deltas(&decoded) {
             Ok(k) => k,
             Err(e) => return (400, json!({ "error": e.to_string() })),
         };
-        let new_epoch = cur_epoch.saturating_add(1);
         let group_pk_hex = HEXLOWER.encode(rotated.group_pubkey());
         let node_id = rotated.node_id;
         keys.insert(key_id.to_string(), Arc::new(rotated));
-        epochs.insert(key_id.to_string(), new_epoch);
+        epochs.insert(key_id.to_string(), target_epoch);
         drop(epochs);
         drop(keys);
 
-        // Flush any pre-PSS presignatures and in-flight sessions for this key_id.
-        if let Ok(mut map) = self.presigs.lock() {
-            map.retain(|_, p| p.key_id != key_id);
-        }
-        if let Ok(mut map) = self.presign_r2_a.lock() {
-            map.retain(|_, p| p.key_id != key_id);
-        }
-        if let Ok(mut map) = self.presign_r3_b.lock() {
-            map.retain(|_, p| p.key_id != key_id);
-        }
+        // Atomically flush ALL in-flight P-256 signing & presignature state for this key_id.
+        self.flush_in_flight_for_key(key_id);
         (
             200,
             json!({
                 "ok": true,
                 "key_id": key_id,
                 "node_id": node_id,
-                "pss_epoch": new_epoch,
+                "pss_epoch": target_epoch,
                 "group_pubkey_hex": group_pk_hex,
             }),
         )
     }
 
-    /// Computes a blinded Lagrange recovery partial for a freshly rebooted peer node.
+    /// Computes a pairwise-blinded Lagrange recovery partial for a freshly rebooted
+    /// peer node and seals it directly to `target_transport_pubkey_hex` so the
+    /// coordinator NEVER sees either the blinding scalar or the recovery partial.
     pub fn handle_pss_recover_partial(
         &self,
         body: &mut Vec<u8>,
@@ -1775,9 +2599,14 @@ impl MonarchP256State {
         struct Req {
             key_id: String,
             other_live_id: u16,
+            other_live_transport_pubkey_hex: String,
+            #[serde(default)]
+            other_live_transport_pubkey_sig_hex: Option<String>,
             target_node_id: u16,
-            blind_hex: String,
-            add_blind: bool,
+            target_transport_pubkey_hex: String,
+            #[serde(default)]
+            target_transport_pubkey_sig_hex: Option<String>,
+            recovery_id: String,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body.as_mut_slice());
@@ -1794,16 +2623,36 @@ impl MonarchP256State {
                 return (
                     400,
                     json!({ "error": "invalid p256 pss/recover-partial JSON body" }),
-                )
+                );
             }
         };
         let key_id = req.key_id.trim();
-        let blind_vec = match HEXLOWER_PERMISSIVE.decode(req.blind_hex.trim().as_bytes()) {
-            Ok(v) if v.len() == 32 => v,
-            _ => return (400, json!({ "error": "blind_hex must be 32 bytes" })),
+        let recovery_id = req.recovery_id.trim();
+        if recovery_id.is_empty() || recovery_id.len() > 128 {
+            return (400, json!({ "error": "invalid recovery_id" }));
+        }
+        if let Err(e) = self.verify_peer_pss_transport_sig(
+            req.other_live_id,
+            &req.other_live_transport_pubkey_hex,
+            req.other_live_transport_pubkey_sig_hex.as_deref(),
+        ) {
+            return (403, json!({ "error": e }));
+        }
+        if let Err(e) = self.verify_peer_pss_transport_sig(
+            req.target_node_id,
+            &req.target_transport_pubkey_hex,
+            req.target_transport_pubkey_sig_hex.as_deref(),
+        ) {
+            return (403, json!({ "error": e }));
+        }
+        let other_pk = match decode_hex_32(&req.other_live_transport_pubkey_hex) {
+            Ok(pk) => pk,
+            Err(e) => return (400, json!({ "error": e })),
         };
-        let mut blind_arr = Zeroizing::new([0u8; 32]);
-        blind_arr.copy_from_slice(&blind_vec);
+        let target_pk = match decode_hex_32(&req.target_transport_pubkey_hex) {
+            Ok(pk) => pk,
+            Err(e) => return (400, json!({ "error": e })),
+        };
         let key = {
             let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
             keys.get(key_id).cloned()
@@ -1818,37 +2667,85 @@ impl MonarchP256State {
             .get(key_id)
             .copied()
             .unwrap_or(1);
-        match key.pss_recovery_partial(
+
+        let (blind_arr, add_blind) = match pss_derive_pairwise_recovery_blind(
+            &self.pss_transport_kp,
+            &other_pk,
+            key_id,
+            epoch,
+            req.target_node_id,
+            key.node_id,
+            req.other_live_id,
+            recovery_id,
+        ) {
+            Ok(v) => v,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
+        };
+        let partial = match key.pss_recovery_partial(
             req.other_live_id,
             req.target_node_id,
             &blind_arr,
-            req.add_blind,
+            add_blind,
         ) {
-            Ok(partial) => (
-                200,
-                json!({
-                    "ok": true,
-                    "key_id": key_id,
-                    "sender_node_id": key.node_id,
-                    "target_node_id": req.target_node_id,
-                    "threshold": key.threshold,
-                    "max_signers": key.max_signers,
-                    "pss_epoch": epoch,
-                    "group_pubkey_hex": HEXLOWER.encode(key.group_pubkey()),
-                    "partial_hex": HEXLOWER.encode(&*partial),
-                }),
-            ),
-            Err(e) => (400, json!({ "error": e.to_string() })),
-        }
+            Ok(p) => p,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
+        };
+        let sealed_partial = match pss_seal_scalar(
+            &self.pss_transport_kp,
+            &target_pk,
+            "p256_pss_recover",
+            key_id,
+            epoch,
+            key.node_id,
+            req.target_node_id,
+            &partial,
+        ) {
+            Ok(s) => s,
+            Err(e) => return (400, json!({ "error": e.to_string() })),
+        };
+        let verifying_share = match key.verifying_share_bytes() {
+            Ok(vs) => vs,
+            Err(e) => return (500, json!({ "error": e.to_string() })),
+        };
+        (
+            200,
+            json!({
+                "ok": true,
+                "key_id": key_id,
+                "sender_node_id": key.node_id,
+                "sender_transport_pubkey_hex": self.pss_transport_pubkey_hex(),
+                "sender_identity_pubkey_hex": self.pss_identity_pubkey_hex(),
+                "sender_transport_pubkey_sig_hex": self.pss_transport_pubkey_sig_hex(),
+                "target_node_id": req.target_node_id,
+                "threshold": key.threshold,
+                "max_signers": key.max_signers,
+                "pss_epoch": epoch,
+                "recovery_id": recovery_id,
+                "group_pubkey_hex": HEXLOWER.encode(key.group_pubkey()),
+                "verifying_share_hex": HEXLOWER.encode(&verifying_share),
+                "sealed_partial_b64": BASE64.encode(&sealed_partial),
+            }),
+        )
     }
 
-    /// Combines two blinded recovery partials from live peers and installs the
-    /// current-epoch share directly into RAM (zero static disk shares required).
+    /// Decrypts two end-to-end sealed recovery partials with this node's private
+    /// X25519 key, verifies Feldman/Lagrange consistency of `s_new * G` against
+    /// both live helpers' verifying shares and `group_pubkey`, installs the share
+    /// into RAM, and atomically flushes ALL in-flight P-256 state for `key_id`.
     pub fn handle_pss_recover_install(
         &self,
         body: &mut Vec<u8>,
         peer_is_control: bool,
     ) -> (u16, JsonValue) {
+        #[derive(Deserialize)]
+        struct SealedPartialItem {
+            sender_node_id: u16,
+            sender_transport_pubkey_hex: String,
+            #[serde(default)]
+            sender_transport_pubkey_sig_hex: Option<String>,
+            verifying_share_hex: String,
+            sealed_partial_b64: String,
+        }
         #[derive(Deserialize)]
         struct Req {
             key_id: String,
@@ -1857,8 +2754,7 @@ impl MonarchP256State {
             max_signers: u16,
             pss_epoch: u64,
             group_pubkey_hex: String,
-            partial_a_hex: String,
-            partial_b_hex: String,
+            partials: Vec<SealedPartialItem>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(body);
         zeroize_with_fence(body.as_mut_slice());
@@ -1875,57 +2771,111 @@ impl MonarchP256State {
                 return (
                     400,
                     json!({ "error": "invalid p256 pss/recover-install JSON body" }),
-                )
+                );
             }
         };
         let key_id = req.key_id.trim();
         if !valid_frost_key_id(key_id) {
             return (400, json!({ "error": "invalid p256 key_id" }));
         }
+        if req.partials.len() != 2 {
+            return (
+                400,
+                json!({ "error": "p256 pss/recover-install requires exactly 2 sealed partials" }),
+            );
+        }
         let pk_vec = match HEXLOWER_PERMISSIVE.decode(req.group_pubkey_hex.trim().as_bytes()) {
             Ok(v) if v.len() == 65 => v,
             _ => return (400, json!({ "error": "group_pubkey_hex must be 65 bytes" })),
         };
-        let pa_vec = match HEXLOWER_PERMISSIVE.decode(req.partial_a_hex.trim().as_bytes()) {
-            Ok(v) if v.len() == 32 => v,
-            _ => return (400, json!({ "error": "partial_a_hex must be 32 bytes" })),
-        };
-        let pb_vec = match HEXLOWER_PERMISSIVE.decode(req.partial_b_hex.trim().as_bytes()) {
-            Ok(v) if v.len() == 32 => v,
-            _ => return (400, json!({ "error": "partial_b_hex must be 32 bytes" })),
-        };
         let mut pk_arr = [0u8; 65];
         pk_arr.copy_from_slice(&pk_vec);
-        let mut pa_arr = Zeroizing::new([0u8; 32]);
-        pa_arr.copy_from_slice(&pa_vec);
-        let mut pb_arr = Zeroizing::new([0u8; 32]);
-        pb_arr.copy_from_slice(&pb_vec);
+        let install_epoch = req.pss_epoch.max(1);
+
+        let mut opened_partials: Vec<(u16, Zeroizing<[u8; 32]>, [u8; 65])> = Vec::with_capacity(2);
+        for item in &req.partials {
+            if let Err(e) = self.verify_peer_pss_transport_sig(
+                item.sender_node_id,
+                &item.sender_transport_pubkey_hex,
+                item.sender_transport_pubkey_sig_hex.as_deref(),
+            ) {
+                return (403, json!({ "error": e }));
+            }
+            let sender_pk = match decode_hex_32(&item.sender_transport_pubkey_hex) {
+                Ok(pk) => pk,
+                Err(e) => return (400, json!({ "error": e })),
+            };
+            let sealed_raw = match decode_b64_bounded(&item.sealed_partial_b64, PSS_SEALED_SCALAR_LEN + 8) {
+                Ok(v) if v.len() == PSS_SEALED_SCALAR_LEN => v,
+                _ => return (400, json!({ "error": "invalid sealed_partial_b64 length" })),
+            };
+            let partial = match pss_open_scalar(
+                &self.pss_transport_kp,
+                &sender_pk,
+                "p256_pss_recover",
+                key_id,
+                install_epoch,
+                item.sender_node_id,
+                req.node_id,
+                &sealed_raw,
+            ) {
+                Ok(p) => p,
+                Err(_) => {
+                    return (
+                        400,
+                        json!({ "error": "failed to decrypt sealed PSS recovery partial" }),
+                    );
+                }
+            };
+            let vs_vec = match HEXLOWER_PERMISSIVE.decode(item.verifying_share_hex.trim().as_bytes()) {
+                Ok(v) if v.len() == 65 => v,
+                _ => return (400, json!({ "error": "verifying_share_hex must be 65 bytes" })),
+            };
+            let mut vs_arr = [0u8; 65];
+            vs_arr.copy_from_slice(&vs_vec);
+            opened_partials.push((item.sender_node_id, partial, vs_arr));
+        }
 
         let recovered = match p256_pss_combine_recovery_partials(
             req.node_id,
             req.threshold,
             req.max_signers,
             &pk_arr,
-            &pa_arr,
-            &pb_arr,
+            &opened_partials[0].1,
+            &opened_partials[1].1,
         ) {
             Ok(s) => s,
             Err(e) => return (400, json!({ "error": e.to_string() })),
         };
+        if let Err(e) = p256_pss_verify_recovered_share(
+            &recovered,
+            opened_partials[0].0,
+            &opened_partials[0].2,
+            opened_partials[1].0,
+            &opened_partials[1].2,
+        ) {
+            return (400, json!({ "error": e.to_string() }));
+        }
+
         let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
         if !keys.contains_key(key_id) && keys.len() >= MAX_P256_KEYS {
             return (400, json!({ "error": "maximum P-256 key slots reached" }));
         }
         keys.insert(key_id.to_string(), Arc::new(recovered));
         let mut epochs = self.key_epochs.write().unwrap_or_else(|e| e.into_inner());
-        epochs.insert(key_id.to_string(), req.pss_epoch.max(1));
+        epochs.insert(key_id.to_string(), install_epoch);
+        drop(epochs);
+        drop(keys);
+
+        // Atomically flush ALL in-flight P-256 signing & presignature state for this key_id.
+        self.flush_in_flight_for_key(key_id);
         (
             200,
             json!({
                 "ok": true,
                 "key_id": key_id,
                 "node_id": req.node_id,
-                "pss_epoch": req.pss_epoch.max(1),
+                "pss_epoch": install_epoch,
                 "group_pubkey_hex": HEXLOWER.encode(&pk_arr),
             }),
         )
@@ -1981,13 +2931,42 @@ impl MonarchP256State {
                 let allowed_tls_spkis: Vec<Vec<u8>> = {
                     let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
                     keys.iter()
-                        .filter(|(k, _)| k.starts_with("tls_"))
+                        .filter(|(k, _)| is_tls_p256_key_id(k))
                         .map(|(_, share)| build_p256_spki_der(share.group_pubkey()))
                         .collect()
                 };
                 validate_acme_jws_preimage(message, &allowed_tls_spkis)
             }
-            _ => validate_p256_preimage(message, purpose, effective_pubkey, peer_is_control),
+            Some("tls13_cert_verify") => {
+                if !is_tls_p256_key_id(key_id) {
+                    return Err((
+                        403,
+                        "p256 tls13_cert_verify signing requires a dedicated tls_* or edge_tls_p256 key_id"
+                            .to_string(),
+                    ));
+                }
+                validate_p256_preimage(message, Some("tls13_cert_verify"), effective_pubkey, peer_is_control)
+            }
+            Some("csr") => {
+                if !is_tls_p256_key_id(key_id) {
+                    return Err((
+                        403,
+                        "p256 csr signing requires a dedicated tls_* or edge_tls_p256 key_id"
+                            .to_string(),
+                    ));
+                }
+                validate_p256_preimage(message, Some("csr"), effective_pubkey, peer_is_control)
+            }
+            None => {
+                if !is_tls_p256_key_id(key_id) {
+                    return Err((
+                        400,
+                        "explicit purpose is required for non-TLS p256 keys".to_string(),
+                    ));
+                }
+                validate_p256_preimage(message, Some("tls13_cert_verify"), effective_pubkey, peer_is_control)
+            }
+            Some(_) => Err((400, "unsupported p256 signing purpose".to_string())),
         }
     }
 }
@@ -1995,9 +2974,8 @@ impl MonarchP256State {
 /// Validates an RFC 8555 ACME JWS signing input (`<b64url_protected>.<b64url_payload>`):
 /// - Protected header must parse as JSON with `"alg": "ES256"` and `"url"` starting with `"https://"`.
 /// - When the payload is a finalize order containing `"csr"`, validates that the embedded
-///   PKCS#10 CSR has valid DER structure and, if a platform `tls_*` key is loaded on Monarch
-///   and the payload sets `"monarch_policy": "platform_only"` (or matches an allowed SPKI),
-///   enforces SPKI alignment so a compromised origin cannot mint rogue certs for platform keys.
+///   PKCS#10 CSR has valid DER structure and fails closed unless `allowed_tls_spkis` is
+///   non-empty and contains the CSR's exact SubjectPublicKeyInfo.
 fn validate_acme_jws_preimage(
     message: &[u8],
     allowed_tls_spkis: &[Vec<u8>],
@@ -2038,10 +3016,9 @@ fn validate_acme_jws_preimage(
             let csr_spki = extract_spki_from_pkcs10_csr(&csr_der).ok_or_else(|| {
                 (400, "malformed PKCS#10 CSR in acme_jws finalize payload".to_string())
             })?;
-            // If Monarch holds loaded `tls_*` keys, require CSR SPKI to match either
-            // one of the loaded Monarch threshold TLS SPKIs or an explicit tweaked
-            // customer key verified via `tweak_domain` + `tweak_epoch` in the header/payload.
-            if !allowed_tls_spkis.is_empty() && !allowed_tls_spkis.iter().any(|s| s == csr_spki) {
+            // Fail closed whenever no Monarch threshold TLS keys are loaded or the CSR
+            // SPKI does not match an authorized Monarch threshold TLS SPKI.
+            if allowed_tls_spkis.is_empty() || !allowed_tls_spkis.iter().any(|s| s == csr_spki) {
                 return Err((
                     403,
                     "acme_jws finalize CSR SPKI is not authorized by Monarch threshold TLS keys"
@@ -2322,6 +3299,14 @@ fn decode_hex_16(raw: &str) -> Result<[u8; 16], String> {
         .map_err(|_| "session_id must be 16 bytes (32 hex chars)".to_string())
 }
 
+fn decode_hex_32(raw: &str) -> Result<[u8; 32], String> {
+    let v = HEXLOWER_PERMISSIVE
+        .decode(raw.trim().as_bytes())
+        .map_err(|_| "invalid 32-byte hex field".to_string())?;
+    v.try_into()
+        .map_err(|_| "expected 32-byte hex field (64 hex chars)".to_string())
+}
+
 fn decode_b64_fixed<const N: usize>(raw: &str) -> Result<[u8; N], String> {
     let v = BASE64
         .decode(raw.trim().as_bytes())
@@ -2372,7 +3357,7 @@ mod tests {
 
         // Reject arbitrary non-TLS13 message
         let mut r1_bad = serde_json::to_vec(&json!({"key_id": "tls_p256"})).unwrap();
-        let (s, r1_j) = nodes[1].handle_sign_r1(&mut r1_bad, false);
+        let (s, r1_j) = nodes[1].handle_sign_r1(&mut r1_bad, false, None);
         assert_eq!(s, 200);
         let mut r2_bad = serde_json::to_vec(&json!({
             "key_id": "tls_p256",
@@ -2382,7 +3367,7 @@ mod tests {
             "message_b64": BASE64.encode(b"arbitrary-not-tls13"),
         }))
         .unwrap();
-        let (s, _) = nodes[0].handle_sign_r2(&mut r2_bad, false);
+        let (s, _) = nodes[0].handle_sign_r2(&mut r2_bad, false, None);
         assert_eq!(s, 400);
 
         // Non-control caller MUST be rejected when requesting CSR signing
@@ -2395,13 +3380,13 @@ mod tests {
             "purpose": "csr",
         }))
         .unwrap();
-        let (s, _) = nodes[0].handle_sign_r2(&mut r2_csr, false);
+        let (s, _) = nodes[0].handle_sign_r2(&mut r2_csr, false, None);
         assert_eq!(s, 403);
 
         // Succeed across every 2-of-3 quorum pair: (0,1), (0,2), (1,2)
         for &(a, b) in &[(0usize, 1usize), (0, 2), (1, 2)] {
             let mut b1 = serde_json::to_vec(&json!({"key_id": "tls_p256"})).unwrap();
-            let (s, r1) = nodes[b].handle_sign_r1(&mut b1, false);
+            let (s, r1) = nodes[b].handle_sign_r1(&mut b1, false, None);
             assert_eq!(s, 200);
 
             let mut b2 = serde_json::to_vec(&json!({
@@ -2410,9 +3395,10 @@ mod tests {
                 "peer_r_point_b64": r1["r_point_b64"],
                 "base_ot_sender_b64": r1["base_ot_sender_b64"],
                 "message_b64": BASE64.encode(&preimage),
+                "purpose": "tls13_cert_verify",
             }))
             .unwrap();
-            let (s, r2) = nodes[a].handle_sign_r2(&mut b2, false);
+            let (s, r2) = nodes[a].handle_sign_r2(&mut b2, false, None);
             assert_eq!(s, 200);
 
             let mut b3 = serde_json::to_vec(&json!({
@@ -2422,9 +3408,10 @@ mod tests {
                 "peer_r_point_b64": r2["r_point_b64"],
                 "base_ot_reply_b64": r2["base_ot_reply_b64"],
                 "message_b64": BASE64.encode(&preimage),
+                "purpose": "tls13_cert_verify",
             }))
             .unwrap();
-            let (s, r3) = nodes[b].handle_sign_r3(&mut b3, false);
+            let (s, r3) = nodes[b].handle_sign_r3(&mut b3, false, None);
             assert_eq!(s, 200);
 
             let mut b4 = serde_json::to_vec(&json!({
@@ -2432,15 +3419,15 @@ mod tests {
                 "iknp_matrix_b64": r3["iknp_matrix_b64"],
             }))
             .unwrap();
-            let (s, r4) = nodes[a].handle_sign_r4(&mut b4, false);
+            let (s, r4) = nodes[a].handle_sign_r4(&mut b4, false, None);
             assert_eq!(s, 200);
 
             let mut b5 = serde_json::to_vec(&json!({
                 "session_id": r3["session_id"],
-                "mta_cts_b64": r4["mta_cts_b64"],
+                "dkls_proof_b64": r4["dkls_proof_b64"],
             }))
             .unwrap();
-            let (s, r5) = nodes[b].handle_sign_r5(&mut b5, false);
+            let (s, r5) = nodes[b].handle_sign_r5(&mut b5, false, None);
             assert_eq!(s, 200);
 
             assert_eq!(r4["r_hex"], r5["r_hex"]);
@@ -2482,7 +3469,7 @@ mod tests {
 
         // Offline phase: r1 -> presign/r2 -> presign/r3 -> presign/r4 -> presign/r5 (NO message!)
         let mut b1 = serde_json::to_vec(&json!({ "key_id": "tls_p256_presig" })).unwrap();
-        let (s1, r1) = n2.handle_sign_r1(&mut b1, true);
+        let (s1, r1) = n2.handle_sign_r1(&mut b1, true, None);
         assert_eq!(s1, 200);
         let mut b2 = serde_json::to_vec(&json!({
             "key_id": "tls_p256_presig",
@@ -2491,7 +3478,7 @@ mod tests {
             "base_ot_sender_b64": r1["base_ot_sender_b64"],
         }))
         .unwrap();
-        let (s2, r2) = n1.handle_presign_r2(&mut b2, true);
+        let (s2, r2) = n1.handle_presign_r2(&mut b2, true, None);
         assert_eq!(s2, 200);
         let mut b3 = serde_json::to_vec(&json!({
             "session_id": r1["session_id"],
@@ -2501,21 +3488,21 @@ mod tests {
             "base_ot_reply_b64": r2["base_ot_reply_b64"],
         }))
         .unwrap();
-        let (s3, r3) = n2.handle_presign_r3(&mut b3, true);
+        let (s3, r3) = n2.handle_presign_r3(&mut b3, true, None);
         assert_eq!(s3, 200);
         let mut b4 = serde_json::to_vec(&json!({
             "session_id": r2["session_id"],
             "iknp_matrix_b64": r3["iknp_matrix_b64"],
         }))
         .unwrap();
-        let (s4, r4) = n1.handle_presign_r4(&mut b4, true);
+        let (s4, r4) = n1.handle_presign_r4(&mut b4, true, None);
         assert_eq!(s4, 200);
         let mut b5 = serde_json::to_vec(&json!({
             "session_id": r3["session_id"],
-            "mta_cts_b64": r4["mta_cts_b64"],
+            "dkls_proof_b64": r4["dkls_proof_b64"],
         }))
         .unwrap();
-        let (s5, r5) = n2.handle_presign_r5(&mut b5, true);
+        let (s5, r5) = n2.handle_presign_r5(&mut b5, true, None);
         assert_eq!(s5, 200);
         assert_eq!(r4["r_hex"], r5["r_hex"]);
 
@@ -2532,7 +3519,7 @@ mod tests {
             "purpose": "tls13_cert_verify",
         }))
         .unwrap();
-        let (ssa, rsa) = n1.handle_presign_sign(&mut sa_body, true);
+        let (ssa, rsa) = n1.handle_presign_sign(&mut sa_body, true, None);
         assert_eq!(ssa, 200);
 
         let mut sb_body = serde_json::to_vec(&json!({
@@ -2542,7 +3529,7 @@ mod tests {
             "purpose": "tls13_cert_verify",
         }))
         .unwrap();
-        let (ssb, rsb) = n2.handle_presign_sign(&mut sb_body, true);
+        let (ssb, rsb) = n2.handle_presign_sign(&mut sb_body, true, None);
         assert_eq!(ssb, 200);
 
         let r_be: [u8; 32] = HEXLOWER_PERMISSIVE
@@ -2578,7 +3565,7 @@ mod tests {
             "purpose": "tls13_cert_verify",
         }))
         .unwrap();
-        let (s_rep, _) = n1.handle_presign_sign(&mut replay, true);
+        let (s_rep, _) = n1.handle_presign_sign(&mut replay, true, None);
         assert_eq!(s_rep, 400);
     }
 
@@ -2723,7 +3710,7 @@ mod tests {
         );
 
         let mut b1 = serde_json::to_vec(&json!({ "key_id": "tls_p256" })).unwrap();
-        let (s1, r1) = node_b.handle_sign_r1(&mut b1, true);
+        let (s1, r1) = node_b.handle_sign_r1(&mut b1, true, None);
         assert_eq!(s1, 200);
 
         // Untweaked CSR call must reject tweaked SPKI
@@ -2736,7 +3723,7 @@ mod tests {
             "purpose": "csr",
         }))
         .unwrap();
-        assert_eq!(node_a.handle_sign_r2(&mut bad_untweaked, true).0, 400);
+        assert_eq!(node_a.handle_sign_r2(&mut bad_untweaked, true, None).0, 400);
 
         // Partial tweak (domain without epoch) must return 400
         let mut partial_tweak = serde_json::to_vec(&json!({
@@ -2749,7 +3736,7 @@ mod tests {
             "tweak_domain": "shop.example.com",
         }))
         .unwrap();
-        assert_eq!(node_a.handle_sign_r2(&mut partial_tweak, true).0, 400);
+        assert_eq!(node_a.handle_sign_r2(&mut partial_tweak, true, None).0, 400);
 
         // Valid tweaked CSR signing succeeds across r2 -> r3 -> r4 -> r5
         let mut b2 = serde_json::to_vec(&json!({
@@ -2763,7 +3750,7 @@ mod tests {
             "tweak_epoch": 1,
         }))
         .unwrap();
-        let (s2, r2) = node_a.handle_sign_r2(&mut b2, true);
+        let (s2, r2) = node_a.handle_sign_r2(&mut b2, true, None);
         assert_eq!(s2, 200);
 
         let mut b3 = serde_json::to_vec(&json!({
@@ -2778,7 +3765,7 @@ mod tests {
             "tweak_epoch": 1,
         }))
         .unwrap();
-        let (s3, r3) = node_b.handle_sign_r3(&mut b3, true);
+        let (s3, r3) = node_b.handle_sign_r3(&mut b3, true, None);
         assert_eq!(s3, 200);
 
         let mut b4 = serde_json::to_vec(&json!({
@@ -2786,15 +3773,15 @@ mod tests {
             "iknp_matrix_b64": r3["iknp_matrix_b64"],
         }))
         .unwrap();
-        let (s4, r4) = node_a.handle_sign_r4(&mut b4, true);
+        let (s4, r4) = node_a.handle_sign_r4(&mut b4, true, None);
         assert_eq!(s4, 200);
 
         let mut b5 = serde_json::to_vec(&json!({
             "session_id": r3["session_id"],
-            "mta_cts_b64": r4["mta_cts_b64"],
+            "dkls_proof_b64": r4["dkls_proof_b64"],
         }))
         .unwrap();
-        let (s5, r5) = node_b.handle_sign_r5(&mut b5, true);
+        let (s5, r5) = node_b.handle_sign_r5(&mut b5, true, None);
         assert_eq!(s5, 200);
 
         let r_be: [u8; 32] = HEXLOWER_PERMISSIVE
@@ -2836,7 +3823,7 @@ mod tests {
 
         // 3. Domain-agnostic warm presignature reused for blog.example.org epoch 3 TLS 1.3!
         let mut p1 = serde_json::to_vec(&json!({ "key_id": "tls_p256" })).unwrap();
-        let (sp1, pr1) = node_b.handle_sign_r1(&mut p1, true);
+        let (sp1, pr1) = node_b.handle_sign_r1(&mut p1, true, None);
         assert_eq!(sp1, 200);
         let mut p2 = serde_json::to_vec(&json!({
             "key_id": "tls_p256",
@@ -2845,7 +3832,7 @@ mod tests {
             "base_ot_sender_b64": pr1["base_ot_sender_b64"],
         }))
         .unwrap();
-        let (sp2, pr2) = node_a.handle_presign_r2(&mut p2, true);
+        let (sp2, pr2) = node_a.handle_presign_r2(&mut p2, true, None);
         assert_eq!(sp2, 200);
         let mut p3 = serde_json::to_vec(&json!({
             "session_id": pr1["session_id"],
@@ -2855,21 +3842,21 @@ mod tests {
             "base_ot_reply_b64": pr2["base_ot_reply_b64"],
         }))
         .unwrap();
-        let (sp3, pr3) = node_b.handle_presign_r3(&mut p3, true);
+        let (sp3, pr3) = node_b.handle_presign_r3(&mut p3, true, None);
         assert_eq!(sp3, 200);
         let mut p4 = serde_json::to_vec(&json!({
             "session_id": pr2["session_id"],
             "iknp_matrix_b64": pr3["iknp_matrix_b64"],
         }))
         .unwrap();
-        let (sp4, pr4) = node_a.handle_presign_r4(&mut p4, true);
+        let (sp4, pr4) = node_a.handle_presign_r4(&mut p4, true, None);
         assert_eq!(sp4, 200);
         let mut p5 = serde_json::to_vec(&json!({
             "session_id": pr3["session_id"],
-            "mta_cts_b64": pr4["mta_cts_b64"],
+            "dkls_proof_b64": pr4["dkls_proof_b64"],
         }))
         .unwrap();
-        let (sp5, pr5) = node_b.handle_presign_r5(&mut p5, true);
+        let (sp5, pr5) = node_b.handle_presign_r5(&mut p5, true, None);
         assert_eq!(sp5, 200);
 
         let th: [u8; 32] = Sha256::digest(b"blog-tls13-transcript").into();
@@ -2884,7 +3871,7 @@ mod tests {
             "tweak_epoch": 3,
         }))
         .unwrap();
-        let (ssa, rsa) = node_a.handle_presign_sign(&mut psa_body, true);
+        let (ssa, rsa) = node_a.handle_presign_sign(&mut psa_body, true, None);
         assert_eq!(ssa, 200);
         let mut psb_body = serde_json::to_vec(&json!({
             "presig_id": pr5["presig_id"],
@@ -2895,7 +3882,7 @@ mod tests {
             "tweak_epoch": 3,
         }))
         .unwrap();
-        let (ssb, rsb) = node_b.handle_presign_sign(&mut psb_body, true);
+        let (ssb, rsb) = node_b.handle_presign_sign(&mut psb_body, true, None);
         assert_eq!(ssb, 200);
 
         let blog_tweak = derive_customer_tls_tweak("blog.example.org", 3);
@@ -2934,5 +3921,226 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn dkls19_rejects_mismatched_message_and_tampered_proof_and_enforces_purpose_and_encrypted_pss() {
+        // 1. Cross-key-purpose confusion & fail-closed acme_jws SPKI check (H-9)
+        let dnssec = generate_p256_ceremony("dnssec_zsk", 2, 3).unwrap();
+        let acme = generate_p256_ceremony("acme_acct", 2, 3).unwrap();
+        let tls = generate_p256_ceremony("tls_p256", 2, 3).unwrap();
+
+        let nodes: Vec<MonarchP256State> = (0..3).map(|_| MonarchP256State::default()).collect();
+        for i in 0..3 {
+            nodes[i].unseal_token(&dnssec.node_tokens[i].1).unwrap();
+            nodes[i].unseal_token(&acme.node_tokens[i].1).unwrap();
+        }
+        let th: [u8; 32] = Sha256::digest(b"cross-purpose-test").into();
+        let tls_preimage = build_tls13_server_cert_verify_preimage(&th).unwrap();
+        let mut r1_dns = serde_json::to_vec(&json!({"key_id": "dnssec_zsk"})).unwrap();
+        let (s, r1j) = nodes[1].handle_sign_r1(&mut r1_dns, false, None);
+        assert_eq!(s, 200);
+
+        // Using tls13_cert_verify or omitting purpose on dnssec_* MUST be rejected.
+        for purpose_field in [json!("tls13_cert_verify"), json!(null)] {
+            let mut r2_bad = serde_json::to_vec(&json!({
+                "key_id": "dnssec_zsk",
+                "peer_node_id": r1j["node_id"],
+                "peer_r_point_b64": r1j["r_point_b64"],
+                "base_ot_sender_b64": r1j["base_ot_sender_b64"],
+                "message_b64": BASE64.encode(&tls_preimage),
+                "purpose": purpose_field,
+            }))
+            .unwrap();
+            let (st, _) = nodes[0].handle_sign_r2(&mut r2_bad, false, None);
+            assert!(st == 400 || st == 403);
+        }
+
+        // acme_jws finalize with CSR MUST fail closed when no TLS keys are loaded!
+        let tls_pk: [u8; 65] = HEXLOWER_PERMISSIVE
+            .decode(tls.group_pubkey_hex.as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let tls_spki = build_p256_spki_der(&tls_pk);
+        let der_seq = |body: &[u8]| -> Vec<u8> {
+            let mut out = vec![0x30];
+            if body.len() < 0x80 {
+                out.push(body.len() as u8);
+            } else {
+                out.push(0x81);
+                out.push(body.len() as u8);
+            }
+            out.extend_from_slice(body);
+            out
+        };
+        let cri = der_seq(
+            &[
+                vec![0x02, 0x01, 0x00],
+                vec![0x30, 0x00],
+                tls_spki.clone(),
+                vec![0xA0, 0x00],
+            ]
+            .concat(),
+        );
+        let csr_der = der_seq(&cri);
+        let prot_b64 = BASE64URL_NOPAD
+            .encode(br#"{"alg":"ES256","url":"https://acme.example/finalize"}"#);
+        let pay_b64 = BASE64URL_NOPAD.encode(
+            &serde_json::to_vec(&json!({ "csr": BASE64URL_NOPAD.encode(&csr_der) })).unwrap(),
+        );
+        let jws_input = format!("{prot_b64}.{pay_b64}");
+        assert!(validate_acme_jws_preimage(jws_input.as_bytes(), &[]).is_err());
+        assert!(validate_acme_jws_preimage(jws_input.as_bytes(), &[tls_spki]).is_ok());
+
+        // 2. DKLS18/19 rejects compromised Party A signing different message hash (C-5)
+        for i in 0..3 {
+            nodes[i].unseal_token(&tls.node_tokens[i].1).unwrap();
+        }
+        let th2: [u8; 32] = Sha256::digest(b"evil-other-transcript").into();
+        let evil_preimage = build_tls13_server_cert_verify_preimage(&th2).unwrap();
+        let mut b1 = serde_json::to_vec(&json!({"key_id": "tls_p256"})).unwrap();
+        let (_, r1) = nodes[1].handle_sign_r1(&mut b1, false, None);
+        let mut b2 = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "peer_node_id": r1["node_id"],
+            "peer_r_point_b64": r1["r_point_b64"],
+            "base_ot_sender_b64": r1["base_ot_sender_b64"],
+            "message_b64": BASE64.encode(&evil_preimage),
+            "purpose": "tls13_cert_verify",
+        }))
+        .unwrap();
+        let (s2, r2) = nodes[0].handle_sign_r2(&mut b2, false, None);
+        assert_eq!(s2, 200);
+        let mut b3 = serde_json::to_vec(&json!({
+            "session_id": r1["session_id"],
+            "key_id": "tls_p256",
+            "peer_node_id": r2["node_id"],
+            "peer_r_point_b64": r2["r_point_b64"],
+            "base_ot_reply_b64": r2["base_ot_reply_b64"],
+            "message_b64": BASE64.encode(&tls_preimage),
+            "purpose": "tls13_cert_verify",
+        }))
+        .unwrap();
+        let (s3, r3) = nodes[1].handle_sign_r3(&mut b3, false, None);
+        assert_eq!(s3, 200);
+        let mut b4 = serde_json::to_vec(&json!({
+            "session_id": r2["session_id"],
+            "iknp_matrix_b64": r3["iknp_matrix_b64"],
+        }))
+        .unwrap();
+        let (s4, r4) = nodes[0].handle_sign_r4(&mut b4, false, None);
+        assert_eq!(s4, 200);
+        let mut b5 = serde_json::to_vec(&json!({
+            "session_id": r3["session_id"],
+            "dkls_proof_b64": r4["dkls_proof_b64"],
+        }))
+        .unwrap();
+        let (s5, _) = nodes[1].handle_sign_r5(&mut b5, false, None);
+        assert_eq!(s5, 400);
+
+        // 3. End-to-end encrypted PSS refresh + encrypted pairwise-blinded recovery (C-6)
+        let mut peer_pks = serde_json::Map::new();
+        for i in 0..3usize {
+            let (st, tp) = nodes[i].handle_pss_transport_pubkey();
+            assert_eq!(st, 200);
+            peer_pks.insert((i + 1).to_string(), tp["transport_pubkey_hex"].clone());
+        }
+        let mut proposals = Vec::new();
+        for node in &nodes {
+            let mut body = serde_json::to_vec(&json!({
+                "key_id": "tls_p256",
+                "peer_transport_pubkeys": peer_pks,
+            }))
+            .unwrap();
+            let (st, prop) = node.handle_pss_propose(&mut body, true);
+            assert_eq!(st, 200);
+            assert!(prop.get("deltas").is_none());
+            assert!(prop.get("sealed_deltas").is_some());
+            proposals.push(prop);
+        }
+        for (idx, node) in nodes.iter().enumerate() {
+            let node_id_str = (idx + 1).to_string();
+            let contribs: Vec<JsonValue> = proposals
+                .iter()
+                .map(|p| {
+                    json!({
+                        "sender_node_id": p["sender_node_id"],
+                        "sender_transport_pubkey_hex": p["sender_transport_pubkey_hex"],
+                        "sealed_delta_b64": p["sealed_deltas"][&node_id_str],
+                        "commitment_hex": p["commitment_hex"],
+                    })
+                })
+                .collect();
+            let mut apply_body = serde_json::to_vec(&json!({
+                "key_id": "tls_p256",
+                "expected_epoch": 1,
+                "contributions": contribs,
+            }))
+            .unwrap();
+            let (st, applied) = node.handle_pss_apply(&mut apply_body, true);
+            assert_eq!(st, 200);
+            assert_eq!(applied["pss_epoch"], 2);
+        }
+
+        // Wipe node 3 and recover via encrypted pairwise-blinded partials from nodes 1 & 2.
+        nodes[2].seal_all();
+        let pk1 = nodes[0].pss_transport_pubkey_hex();
+        let pk2 = nodes[1].pss_transport_pubkey_hex();
+        let pk3 = nodes[2].pss_transport_pubkey_hex();
+
+        let mut rp1_body = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "other_live_id": 2,
+            "other_live_transport_pubkey_hex": pk2,
+            "target_node_id": 3,
+            "target_transport_pubkey_hex": pk3,
+            "recovery_id": "rec-test-1",
+        }))
+        .unwrap();
+        let (st1, rp1) = nodes[0].handle_pss_recover_partial(&mut rp1_body, true);
+        assert_eq!(st1, 200);
+        assert!(rp1.get("partial_hex").is_none());
+        assert!(rp1.get("sealed_partial_b64").is_some());
+
+        let mut rp2_body = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "other_live_id": 1,
+            "other_live_transport_pubkey_hex": pk1,
+            "target_node_id": 3,
+            "target_transport_pubkey_hex": pk3,
+            "recovery_id": "rec-test-1",
+        }))
+        .unwrap();
+        let (st2, rp2) = nodes[1].handle_pss_recover_partial(&mut rp2_body, true);
+        assert_eq!(st2, 200);
+        assert!(rp2.get("partial_hex").is_none());
+
+        let mut inst_body = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "node_id": 3,
+            "threshold": 2,
+            "max_signers": 3,
+            "pss_epoch": 2,
+            "group_pubkey_hex": rp1["group_pubkey_hex"],
+            "partials": [
+                {
+                    "sender_node_id": rp1["sender_node_id"],
+                    "sender_transport_pubkey_hex": rp1["sender_transport_pubkey_hex"],
+                    "verifying_share_hex": rp1["verifying_share_hex"],
+                    "sealed_partial_b64": rp1["sealed_partial_b64"],
+                },
+                {
+                    "sender_node_id": rp2["sender_node_id"],
+                    "sender_transport_pubkey_hex": rp2["sender_transport_pubkey_hex"],
+                    "verifying_share_hex": rp2["verifying_share_hex"],
+                    "sealed_partial_b64": rp2["sealed_partial_b64"],
+                }
+            ]
+        }))
+        .unwrap();
+        let (sti, installed) = nodes[2].handle_pss_recover_install(&mut inst_body, true);
+        assert_eq!(sti, 200);
+        assert_eq!(installed["pss_epoch"], 2);
     }
 }

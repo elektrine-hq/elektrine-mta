@@ -29,7 +29,7 @@ use elektrine_core::{
 };
 use elektrine_ra_peer::{
     LocalRaIdentity, RaPeerMode, RaServerHello, RaVerifyPolicy, compute_ra_http_mac_hex,
-    parse_allowed_measurements_env, parse_ra_mode_env,
+    handshake::load_allowed_measurements_env_or_file, parse_ra_mode_env,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
@@ -55,7 +55,7 @@ const THRESHOLD_TLS_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const THRESHOLD_TLS_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const MONARCH_NODE_COOLDOWN_BASE: Duration = Duration::from_secs(30);
 const MONARCH_NODE_COOLDOWN_MAX: Duration = Duration::from_secs(300);
-const MAX_MONARCH_RESP_BYTES: usize = 256 * 1024;
+const MAX_MONARCH_RESP_BYTES: usize = 512 * 1024;
 const PRESIG_POOL_TARGET: usize = 64;
 const PRESIG_POOL_LOW_WATERMARK: usize = 48;
 const PRESIG_REFILL_WORKERS: usize = 4;
@@ -101,8 +101,15 @@ impl EdgeMonarchRaConfig {
 
     pub fn from_env() -> Self {
         let mode = parse_ra_mode_env("EDGE_MONARCH_RA_MODE", RaPeerMode::Auto);
-        let allowed_measurements =
-            parse_allowed_measurements_env("EDGE_MONARCH_RA_ALLOWED_MEASUREMENTS");
+        let allowed_measurements = load_allowed_measurements_env_or_file(
+            "EDGE_MONARCH_RA_ALLOWED_MEASUREMENTS",
+            &["mx", "monarch"],
+        );
+        if mode == RaPeerMode::Required && allowed_measurements.is_empty() {
+            eprintln!(
+                "WARN: EDGE_MONARCH_RA_MODE=required has zero pinned Monarch measurements; RA handshakes will fail closed"
+            );
+        }
         let policy = RaVerifyPolicy::for_roles(&["monarch"], allowed_measurements);
         let (identity, last_err) = if mode == RaPeerMode::Off {
             (None, None)
@@ -392,6 +399,16 @@ impl MonarchConnPool {
             return Ok(Some(cached.clone()));
         }
 
+        if self.ra_cfg.mode == RaPeerMode::Required
+            && self.ra_cfg.policy.verify_opts.allowed_measurements.is_empty()
+            && !self.ra_cfg.policy.verify_opts.allow_unpinned_measurements
+        {
+            return Err(
+                "EDGE_MONARCH_RA_MODE=required has no pinned Monarch SEV-SNP measurements (fail-closed)"
+                    .to_string(),
+            );
+        }
+
         let Some(id) = self.ra_cfg.get_or_init_identity() else {
             if self.ra_cfg.mode == RaPeerMode::Required {
                 let detail = self
@@ -646,6 +663,7 @@ impl MonarchKeepAliveConn {
             api_key.as_bytes(),
             &[canonical.as_bytes()],
         ));
+        let key_fp = HEXLOWER.encode(&Sha256::digest(api_key.trim().as_bytes())[..8]);
         let ra_headers = if let Some((sid, ra_key)) = ra_auth {
             let ra_mac = compute_ra_http_mac_hex(ra_key, sid, method, path, &ts, &nonce, body);
             format!(
@@ -658,14 +676,14 @@ impl MonarchKeepAliveConn {
         let req_head = if method == "GET" {
             format!(
                 "GET {path} HTTP/1.1\r\nHost: {}\r\n\
-                 X-API-Key: {api_key}\r\nX-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+                 X-Elektrine-Key-Id: sha256={key_fp}\r\nX-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
                  X-Elektrine-Signature: sha256={sig}\r\n{ra_headers}Connection: {conn_hdr}\r\n\r\n",
                 self.host_port
             )
         } else {
             format!(
                 "{method} {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
-                 X-API-Key: {api_key}\r\nX-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
+                 X-Elektrine-Key-Id: sha256={key_fp}\r\nX-Elektrine-Timestamp: {ts}\r\nX-Elektrine-Nonce: {nonce}\r\n\
                  X-Elektrine-Signature: sha256={sig}\r\n{ra_headers}Content-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
                 self.host_port,
                 body.len()
@@ -709,7 +727,7 @@ impl MonarchKeepAliveConn {
                     }
                     Ok(n) => {
                         if raw.len() + n > MAX_MONARCH_RESP_BYTES {
-                            break Err("Monarch response exceeded 256 KiB limit".to_string());
+                            break Err("Monarch response exceeded 512 KiB limit".to_string());
                         }
                         raw.extend_from_slice(&chunk[..n]);
                         if header_end.is_none()
@@ -1364,20 +1382,20 @@ fn p256_generate_presig_pair(
         .ok_or("r4 missing presig_id")?
         .to_string();
     let r_hex_a = r4.get("r_hex").and_then(|v| v.as_str()).ok_or("r4 missing r_hex")?;
-    let mta_cts = r4
-        .get("mta_cts_b64")
+    let dkls_proof = r4
+        .get("dkls_proof_b64")
         .and_then(|v| v.as_str())
-        .ok_or("r4 missing mta_cts_b64")?;
+        .ok_or("r4 missing dkls_proof_b64")?;
 
     let mut r5_json = json!({
         "session_id": sess_b3,
-        "mta_cts_b64": mta_cts,
+        "dkls_proof_b64": dkls_proof,
     });
     attach_requester_auth(
         cfg,
         &mut r5_json,
         "p256_presign_r5",
-        &p256_sess_ctx_hex(sess_b3, mta_cts),
+        &p256_sess_ctx_hex(sess_b3, dkls_proof),
     );
     let r5_body = serde_json::to_vec(&r5_json).map_err(|e| e.to_string())?;
     let (s5, r5) = post_pooled(url_b, "/api/v1/p256/presign/r5", &r5_body)?;
@@ -1699,17 +1717,17 @@ fn p256_sign_pair(
     }
     let r_hex_a = r4.get("r_hex").and_then(|v| v.as_str()).ok_or((false, "r4 missing r_hex".into()))?;
     let s1_hex = r4.get("s_share_hex").and_then(|v| v.as_str()).ok_or((false, "r4 missing s_share_hex".into()))?;
-    let mta_cts = r4.get("mta_cts_b64").and_then(|v| v.as_str()).ok_or((false, "r4 missing mta_cts_b64".into()))?;
+    let dkls_proof = r4.get("dkls_proof_b64").and_then(|v| v.as_str()).ok_or((false, "r4 missing dkls_proof_b64".into()))?;
 
     let mut r5_json = json!({
         "session_id": sess_b3,
-        "mta_cts_b64": mta_cts,
+        "dkls_proof_b64": dkls_proof,
     });
     attach_requester_auth(
         cfg,
         &mut r5_json,
         "p256_r5",
-        &p256_sess_ctx_hex(sess_b3, mta_cts),
+        &p256_sess_ctx_hex(sess_b3, dkls_proof),
     );
     let r5_body = serde_json::to_vec(&r5_json).map_err(|e| (false, e.to_string()))?;
     let (s5, r5) = post_pooled(url_b, api_key_b, "/api/v1/p256/sign/r5", &r5_body)?;
@@ -2120,23 +2138,47 @@ mod tests {
         presign_sign_count: Arc<std::sync::atomic::AtomicUsize>,
     ) -> String {
         use elektrine_core::{
-            BaseOtSender, IKNP_KAPPA, IknpExtMatrix, IknpReceiver, IknpReceiverBatch, IknpSender,
+            BaseOtSender, DKLS_MTA_GADGET_BITS, DklsMtaChoiceEncoding, DklsMtaSenderProof,
+            IKNP_KAPPA, IknpExtMatrix, IknpReceiver, IknpReceiverBatch, IknpSender, P256Point,
             P256ThresholdNonce, PartyId, base_ot_receiver_respond, derive_customer_tls_tweak,
-            mta_p256_pack_choice_bits, normalize_and_validate_tweak_domain, ot_mta_p256_receiver,
-            ot_mta_p256_sender,
+            dkls_mta_p256_prepare_choices, dkls_mta_p256_receiver, dkls_mta_p256_sender,
+            dkls_p256_presign_check_points, dkls_p256_signing_check_points_with_tweak,
+            normalize_and_validate_tweak_domain,
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let mut r1_b: BTreeMap<String, (P256ThresholdNonce, BaseOtSender)> = BTreeMap::new();
-            let mut r2_a: BTreeMap<String, ([u8; 32], [P256Scalar; 2], IknpSender)> =
-                BTreeMap::new();
-            let mut r3_b: BTreeMap<String, ([u8; 32], [P256Scalar; 2], IknpReceiverBatch)> =
-                BTreeMap::new();
-            let mut pr2_a: BTreeMap<String, ([u8; 32], [P256Scalar; 3], IknpSender)> =
-                BTreeMap::new();
-            let mut pr3_b: BTreeMap<String, ([u8; 32], [P256Scalar; 3], IknpReceiverBatch)> =
-                BTreeMap::new();
+            let mut r2_a: BTreeMap<
+                String,
+                ([u8; 32], [P256Scalar; 2], [P256Point; 2], [u8; 32], IknpSender),
+            > = BTreeMap::new();
+            let mut r3_b: BTreeMap<
+                String,
+                (
+                    [u8; 32],
+                    DklsMtaChoiceEncoding,
+                    [P256Point; 2],
+                    [P256Point; 2],
+                    [u8; 32],
+                    IknpReceiverBatch,
+                ),
+            > = BTreeMap::new();
+            let mut pr2_a: BTreeMap<
+                String,
+                ([u8; 32], [P256Scalar; 3], [P256Point; 3], [u8; 32], IknpSender),
+            > = BTreeMap::new();
+            let mut pr3_b: BTreeMap<
+                String,
+                (
+                    [u8; 32],
+                    DklsMtaChoiceEncoding,
+                    [P256Point; 3],
+                    [P256Point; 3],
+                    [u8; 32],
+                    IknpReceiverBatch,
+                ),
+            > = BTreeMap::new();
             let mut presigs: BTreeMap<String, ([u8; 32], P256Scalar, P256Scalar)> =
                 BTreeMap::new();
             let mut seq: u64 = 1;
@@ -2145,6 +2187,49 @@ mod tests {
                 let epoch = req.get("tweak_epoch").and_then(|v| v.as_u64())?;
                 let norm = normalize_and_validate_tweak_domain(dom).ok()?;
                 Some(derive_customer_tls_tweak(&norm, epoch))
+            };
+            let mock_sign_ctx = |key_id: &str,
+                                 na: u16,
+                                 nb: u16,
+                                 ra: &[u8; 65],
+                                 rb: &[u8; 65],
+                                 r_be: &[u8; 32],
+                                 mh: &[u8; 32],
+                                 tw: Option<P256Scalar>|
+             -> [u8; 32] {
+                let mut h = Sha256::new();
+                h.update(b"mock-dkls-sign\0");
+                h.update(key_id.as_bytes());
+                h.update(na.to_be_bytes());
+                h.update(nb.to_be_bytes());
+                h.update(ra);
+                h.update(rb);
+                h.update(r_be);
+                h.update(mh);
+                if let Some(t) = tw {
+                    h.update([1u8]);
+                    h.update(t.to_be_bytes());
+                } else {
+                    h.update([0u8]);
+                }
+                h.finalize().into()
+            };
+            let mock_presign_ctx = |key_id: &str,
+                                    na: u16,
+                                    nb: u16,
+                                    ra: &[u8; 65],
+                                    rb: &[u8; 65],
+                                    r_be: &[u8; 32]|
+             -> [u8; 32] {
+                let mut h = Sha256::new();
+                h.update(b"mock-dkls-presign\0");
+                h.update(key_id.as_bytes());
+                h.update(na.to_be_bytes());
+                h.update(nb.to_be_bytes());
+                h.update(ra);
+                h.update(rb);
+                h.update(r_be);
+                h.finalize().into()
             };
             while let Ok((mut stream, _)) = listener.accept() {
                 if offline.load(Ordering::Relaxed) {
@@ -2209,6 +2294,7 @@ mod tests {
                     )
                 } else if path == "/api/v1/p256/sign/r2" {
                     sign_count.fetch_add(1, Ordering::Relaxed);
+                    let key_id = req["key_id"].as_str().unwrap_or("tls_p256");
                     let peer_id = req["peer_node_id"].as_u64().unwrap() as u16;
                     let peer_r: [u8; 65] = BASE64
                         .decode(req["peer_r_point_b64"].as_str().unwrap().as_bytes())
@@ -2226,11 +2312,13 @@ mod tests {
                     let add = share.to_additive_2of2(PartyId::A, peer_id).unwrap();
                     let nonce = P256ThresholdNonce::generate().unwrap();
                     let r_pt = nonce.pub_point;
+                    let r1_point = P256Point::from_uncompressed_bytes(&r_pt).unwrap();
                     let msg_hash: [u8; 32] = Sha256::digest(&msg).into();
                     let tweak = parse_tweak(&req);
                     let (r_be, x_in) = nonce
                         .prepare_mta_inputs_with_tweak(&add, &peer_r, &msg_hash, tweak)
                         .unwrap();
+                    let ctx = mock_sign_ctx(key_id, share.node_id, peer_id, &r_pt, &peer_r, &r_be, &msg_hash, tweak);
                     let mut delta = [0u8; 16];
                     getrandom::fill(&mut delta).unwrap();
                     let (base_r_keys, r_pts) = base_ot_receiver_respond(&s_bytes, delta).unwrap();
@@ -2241,7 +2329,7 @@ mod tests {
                     }
                     let sid = format!("{:032x}", seq);
                     seq += 1;
-                    r2_a.insert(sid.clone(), (r_be, x_in, iknp_s));
+                    r2_a.insert(sid.clone(), (r_be, x_in, [r1_point, r1_point], ctx, iknp_s));
                     (
                         200u16,
                         json!({
@@ -2253,8 +2341,10 @@ mod tests {
                         }),
                     )
                 } else if path == "/api/v1/p256/sign/r3" {
+                    let key_id = req["key_id"].as_str().unwrap_or("tls_p256");
                     let sid_in = req["session_id"].as_str().unwrap();
                     let (nonce, base_ot) = r1_b.remove(sid_in).unwrap();
+                    let own_r = nonce.pub_point;
                     let peer_id = req["peer_node_id"].as_u64().unwrap() as u16;
                     let peer_r: [u8; 65] = BASE64
                         .decode(req["peer_r_point_b64"].as_str().unwrap().as_bytes())
@@ -2277,17 +2367,28 @@ mod tests {
                     let (r_be, y_in) = nonce
                         .prepare_mta_inputs_with_tweak(&add, &peer_r, &msg_hash, tweak)
                         .unwrap();
+                    let ctx = mock_sign_ctx(key_id, peer_id, share.node_id, &peer_r, &own_r, &r_be, &msg_hash, tweak);
+                    let (bases, expected) = dkls_p256_signing_check_points_with_tweak(
+                        &peer_r,
+                        add.peer_pubkey(),
+                        &r_be,
+                        &msg_hash,
+                        tweak,
+                    )
+                    .unwrap();
                     let base_s_keys = base_ot.finish(&r_pts).unwrap();
                     let mut iknp_r = IknpReceiver::from_base_sender(base_s_keys);
-                    let choices = mta_p256_pack_choice_bits(&y_in);
-                    let (mat, r_batch) = iknp_r.extend(&choices, 512).unwrap();
+                    let enc = dkls_mta_p256_prepare_choices(&y_in, &ctx).unwrap();
+                    let (mat, r_batch) = iknp_r
+                        .extend(&enc.choice_bits, 2 * DKLS_MTA_GADGET_BITS)
+                        .unwrap();
                     let mut mat_bytes = Vec::with_capacity(12 + mat.u_columns.len());
                     mat_bytes.extend_from_slice(&mat.batch_id.to_le_bytes());
                     mat_bytes.extend_from_slice(&(mat.num_ots as u32).to_le_bytes());
                     mat_bytes.extend_from_slice(&mat.u_columns);
                     let sid = format!("{:032x}", seq);
                     seq += 1;
-                    r3_b.insert(sid.clone(), (r_be, y_in, r_batch));
+                    r3_b.insert(sid.clone(), (r_be, enc, bases, expected, ctx, r_batch));
                     (
                         200u16,
                         json!({
@@ -2298,7 +2399,7 @@ mod tests {
                     )
                 } else if path == "/api/v1/p256/sign/r4" {
                     let sid_in = req["session_id"].as_str().unwrap();
-                    let (r_be, x_in, mut iknp_s) = r2_a.remove(sid_in).unwrap();
+                    let (r_be, x_in, bases, ctx, mut iknp_s) = r2_a.remove(sid_in).unwrap();
                     let mat_raw = BASE64
                         .decode(req["iknp_matrix_b64"].as_str().unwrap().as_bytes())
                         .unwrap();
@@ -2308,32 +2409,28 @@ mod tests {
                         u_columns: mat_raw[12..].to_vec(),
                     };
                     let s_batch = iknp_s.process_matrix(&mat).unwrap();
-                    let (alpha, cts) = ot_mta_p256_sender(&x_in, &s_batch).unwrap();
+                    let (alpha, proof) = dkls_mta_p256_sender(&x_in, &bases, &ctx, &s_batch).unwrap();
+                    let proof_bytes = proof.to_bytes().unwrap();
                     let s1 = alpha[0].add(alpha[1]);
-                    let mut cts_flat = Vec::with_capacity(cts.len() * 32);
-                    for c in &cts {
-                        cts_flat.extend_from_slice(c);
-                    }
                     (
                         200u16,
                         json!({
                             "ok": true,
                             "r_hex": HEXLOWER.encode(&r_be),
                             "s_share_hex": HEXLOWER.encode(&s1.to_be_bytes()),
-                            "mta_cts_b64": BASE64.encode(&cts_flat),
+                            "dkls_proof_b64": BASE64.encode(&proof_bytes),
                         }),
                     )
                 } else if path == "/api/v1/p256/sign/r5" {
                     let sid_in = req["session_id"].as_str().unwrap();
-                    let (r_be, y_in, r_batch) = r3_b.remove(sid_in).unwrap();
-                    let cts_raw = BASE64
-                        .decode(req["mta_cts_b64"].as_str().unwrap().as_bytes())
+                    let (r_be, enc, bases, expected, ctx, r_batch) = r3_b.remove(sid_in).unwrap();
+                    let proof_raw = BASE64
+                        .decode(req["dkls_proof_b64"].as_str().unwrap().as_bytes())
                         .unwrap();
-                    let cts: Vec<[u8; 32]> = cts_raw
-                        .chunks_exact(32)
-                        .map(|c| c.try_into().unwrap())
-                        .collect();
-                    let beta = ot_mta_p256_receiver(&y_in, &cts, &r_batch).unwrap();
+                    let proof = DklsMtaSenderProof::from_bytes(&proof_raw, 2).unwrap();
+                    let beta =
+                        dkls_mta_p256_receiver(&enc, &expected, &bases, &ctx, &proof, &r_batch)
+                            .unwrap();
                     let s2 = beta[0].add(beta[1]);
                     (
                         200u16,
@@ -2344,6 +2441,7 @@ mod tests {
                         }),
                     )
                 } else if path == "/api/v1/p256/presign/r2" {
+                    let key_id = req["key_id"].as_str().unwrap_or("tls_p256");
                     let peer_id = req["peer_node_id"].as_u64().unwrap() as u16;
                     let peer_r: [u8; 65] = BASE64
                         .decode(req["peer_r_point_b64"].as_str().unwrap().as_bytes())
@@ -2358,7 +2456,9 @@ mod tests {
                     let add = share.to_additive_2of2(PartyId::A, peer_id).unwrap();
                     let nonce = P256ThresholdNonce::generate().unwrap();
                     let r_pt = nonce.pub_point;
+                    let r1_point = P256Point::from_uncompressed_bytes(&r_pt).unwrap();
                     let (r_be, x_in) = nonce.prepare_presign_mta_inputs(&add, &peer_r).unwrap();
+                    let ctx = mock_presign_ctx(key_id, share.node_id, peer_id, &r_pt, &peer_r, &r_be);
                     let mut delta = [0u8; 16];
                     getrandom::fill(&mut delta).unwrap();
                     let (base_r_keys, r_pts) = base_ot_receiver_respond(&s_bytes, delta).unwrap();
@@ -2369,7 +2469,10 @@ mod tests {
                     }
                     let sid = format!("{:032x}", seq);
                     seq += 1;
-                    pr2_a.insert(sid.clone(), (r_be, x_in, iknp_s));
+                    pr2_a.insert(
+                        sid.clone(),
+                        (r_be, x_in, [r1_point, r1_point, r1_point], ctx, iknp_s),
+                    );
                     (
                         200u16,
                         json!({
@@ -2381,8 +2484,10 @@ mod tests {
                         }),
                     )
                 } else if path == "/api/v1/p256/presign/r3" {
+                    let key_id = req["key_id"].as_str().unwrap_or("tls_p256");
                     let sid_in = req["session_id"].as_str().unwrap();
                     let (nonce, base_ot) = r1_b.remove(sid_in).unwrap();
+                    let own_r = nonce.pub_point;
                     let peer_id = req["peer_node_id"].as_u64().unwrap() as u16;
                     let peer_r: [u8; 65] = BASE64
                         .decode(req["peer_r_point_b64"].as_str().unwrap().as_bytes())
@@ -2398,17 +2503,22 @@ mod tests {
                     }
                     let add = share.to_additive_2of2(PartyId::B, peer_id).unwrap();
                     let (r_be, y_in) = nonce.prepare_presign_mta_inputs(&add, &peer_r).unwrap();
+                    let ctx = mock_presign_ctx(key_id, peer_id, share.node_id, &peer_r, &own_r, &r_be);
+                    let (bases, expected) =
+                        dkls_p256_presign_check_points(&peer_r, add.peer_pubkey()).unwrap();
                     let base_s_keys = base_ot.finish(&r_pts).unwrap();
                     let mut iknp_r = IknpReceiver::from_base_sender(base_s_keys);
-                    let choices = mta_p256_pack_choice_bits(&y_in);
-                    let (mat, r_batch) = iknp_r.extend(&choices, 768).unwrap();
+                    let enc = dkls_mta_p256_prepare_choices(&y_in, &ctx).unwrap();
+                    let (mat, r_batch) = iknp_r
+                        .extend(&enc.choice_bits, 3 * DKLS_MTA_GADGET_BITS)
+                        .unwrap();
                     let mut mat_bytes = Vec::with_capacity(12 + mat.u_columns.len());
                     mat_bytes.extend_from_slice(&mat.batch_id.to_le_bytes());
                     mat_bytes.extend_from_slice(&(mat.num_ots as u32).to_le_bytes());
                     mat_bytes.extend_from_slice(&mat.u_columns);
                     let sid = format!("{:032x}", seq);
                     seq += 1;
-                    pr3_b.insert(sid.clone(), (r_be, y_in, r_batch));
+                    pr3_b.insert(sid.clone(), (r_be, enc, bases, expected, ctx, r_batch));
                     (
                         200u16,
                         json!({
@@ -2419,7 +2529,7 @@ mod tests {
                     )
                 } else if path == "/api/v1/p256/presign/r4" {
                     let sid_in = req["session_id"].as_str().unwrap();
-                    let (r_be, x_in, mut iknp_s) = pr2_a.remove(sid_in).unwrap();
+                    let (r_be, x_in, bases, ctx, mut iknp_s) = pr2_a.remove(sid_in).unwrap();
                     let mat_raw = BASE64
                         .decode(req["iknp_matrix_b64"].as_str().unwrap().as_bytes())
                         .unwrap();
@@ -2429,33 +2539,33 @@ mod tests {
                         u_columns: mat_raw[12..].to_vec(),
                     };
                     let s_batch = iknp_s.process_matrix(&mat).unwrap();
-                    let (a_shares, cts) = ot_mta_p256_sender(&x_in, &s_batch).unwrap();
+                    let (a_shares, proof) =
+                        dkls_mta_p256_sender(&x_in, &bases, &ctx, &s_batch).unwrap();
+                    let proof_bytes = proof.to_bytes().unwrap();
                     let alpha_a = a_shares[0];
                     let beta_a = a_shares[1].add(a_shares[2]);
                     let pid = format!("{:032x}", seq);
                     seq += 1;
                     presigs.insert(pid.clone(), (r_be, alpha_a, beta_a));
-                    let mut cts_flat = Vec::with_capacity(cts.len() * 32);
-                    for c in &cts {
-                        cts_flat.extend_from_slice(c);
-                    }
                     (
                         200u16,
                         json!({
                             "ok": true,
                             "presig_id": pid,
                             "r_hex": HEXLOWER.encode(&r_be),
-                            "mta_cts_b64": BASE64.encode(&cts_flat),
+                            "dkls_proof_b64": BASE64.encode(&proof_bytes),
                         }),
                     )
                 } else if path == "/api/v1/p256/presign/r5" {
                     let sid_in = req["session_id"].as_str().unwrap();
-                    let (r_be, y_in, r_batch) = pr3_b.remove(sid_in).unwrap();
-                    let cts_raw = BASE64
-                        .decode(req["mta_cts_b64"].as_str().unwrap().as_bytes())
+                    let (r_be, enc, bases, expected, ctx, r_batch) = pr3_b.remove(sid_in).unwrap();
+                    let proof_raw = BASE64
+                        .decode(req["dkls_proof_b64"].as_str().unwrap().as_bytes())
                         .unwrap();
-                    let cts: Vec<[u8; 32]> = cts_raw.as_chunks::<32>().0.to_vec();
-                    let b_shares = ot_mta_p256_receiver(&y_in, &cts, &r_batch).unwrap();
+                    let proof = DklsMtaSenderProof::from_bytes(&proof_raw, 3).unwrap();
+                    let b_shares =
+                        dkls_mta_p256_receiver(&enc, &expected, &bases, &ctx, &proof, &r_batch)
+                            .unwrap();
                     let alpha_b = b_shares[0];
                     let beta_b = b_shares[1].add(b_shares[2]);
                     let pid = format!("{:032x}", seq);

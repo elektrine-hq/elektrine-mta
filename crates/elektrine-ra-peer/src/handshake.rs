@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use elektrine_core::hmac_sha256_slices;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
@@ -23,7 +23,11 @@ use crate::sev_snp::{
 };
 
 const MAX_VERIFIED_BUNDLE_CACHE: usize = 64;
+const VERIFIED_BUNDLE_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_RA_HTTP_SESSIONS: usize = 256;
+const MAX_RA_SESSIONS_PER_PEER: usize = 4;
+const MAX_CLIENT_NONCE_REPLAY_ENTRIES: usize = 4_096;
+const CLIENT_NONCE_REPLAY_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_RA_HTTP_SESSION_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +87,79 @@ pub fn parse_allowed_measurements_env(var_name: &str) -> Vec<[u8; 48]> {
     out
 }
 
+/// Parses active (non-retired) SEV-SNP launch measurements from `uki_measurements.json` bytes,
+/// optionally filtered to entries whose `profile` matches `allowed_profiles`.
+pub fn parse_uki_measurements_json(raw: &[u8], allowed_profiles: &[&str]) -> Vec<[u8; 48]> {
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(entries) = doc.get("measurements").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        if !allowed_profiles.is_empty() {
+            let Some(profile) = entry.get("profile").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let norm = profile.trim();
+            if !allowed_profiles
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(norm))
+            {
+                continue;
+            }
+        }
+        let Some(hex_str) = entry.get("measurement").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let trimmed = hex_str.trim();
+        if trimmed.len() == 96
+            && let Ok(bytes) = HEXLOWER_PERMISSIVE.decode(trimmed.as_bytes())
+            && bytes.len() == 48
+        {
+            let mut arr = [0u8; 48];
+            arr.copy_from_slice(&bytes);
+            if !out.contains(&arr) {
+                out.push(arr);
+            }
+        }
+    }
+    out
+}
+
+/// Loads pinned SEV-SNP measurements from `var_name`, falling back to `uki_measurements.json`
+/// (`SEV_SNP_UKI_MEASUREMENTS_PATH`, `/etc/elektrine/uki_measurements.json`, or
+/// `/etc/elektrine/security/uki_measurements.json`) filtered by `allowed_profiles`.
+pub fn load_allowed_measurements_env_or_file(
+    var_name: &str,
+    allowed_profiles: &[&str],
+) -> Vec<[u8; 48]> {
+    let from_env = parse_allowed_measurements_env(var_name);
+    if !from_env.is_empty() {
+        return from_env;
+    }
+    let mut candidate_paths: Vec<String> = Vec::with_capacity(3);
+    if let Ok(p) = std::env::var("SEV_SNP_UKI_MEASUREMENTS_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            candidate_paths.push(trimmed.to_string());
+        }
+    }
+    candidate_paths.push("/etc/elektrine/uki_measurements.json".to_string());
+    candidate_paths.push("/etc/elektrine/security/uki_measurements.json".to_string());
+
+    for path in candidate_paths {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let parsed = parse_uki_measurements_json(&bytes, allowed_profiles);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    Vec::new()
+}
+
 #[derive(Debug, Clone)]
 pub struct RaVerifyPolicy {
     pub allowed_roles: Vec<String>,
@@ -132,10 +209,11 @@ pub struct LocalRaIdentity {
     bundle: Arc<SevSnpAttestationBundle>,
     bundle_hash: [u8; 32],
     verified_peer_cache: Arc<Mutex<VerifiedBundleCache>>,
+    seen_client_nonces: Arc<Mutex<ClientNonceReplayCache>>,
 }
 
 struct VerifiedBundleCache {
-    entries: HashMap<[u8; 32], VerifiedReportSummary>,
+    entries: HashMap<[u8; 32], (VerifiedReportSummary, Instant)>,
     order: VecDeque<[u8; 32]>,
 }
 
@@ -147,11 +225,21 @@ impl VerifiedBundleCache {
         }
     }
 
-    fn get(&self, key: &[u8; 32]) -> Option<VerifiedReportSummary> {
-        self.entries.get(key).cloned()
+    fn get(&mut self, key: &[u8; 32]) -> Option<VerifiedReportSummary> {
+        let now = Instant::now();
+        if let Some((summary, expires_at)) = self.entries.get(key) {
+            if *expires_at > now {
+                return Some(summary.clone());
+            }
+            self.entries.remove(key);
+        }
+        None
     }
 
     fn insert(&mut self, key: [u8; 32], val: VerifiedReportSummary) {
+        let now = Instant::now();
+        self.entries.retain(|_, (_, exp)| *exp > now);
+        self.order.retain(|k| self.entries.contains_key(k));
         if self.entries.contains_key(&key) {
             return;
         }
@@ -160,8 +248,59 @@ impl VerifiedBundleCache {
         {
             self.entries.remove(&old);
         }
-        self.entries.insert(key, val);
+        self.entries
+            .insert(key, (val, now + VERIFIED_BUNDLE_CACHE_TTL));
         self.order.push_back(key);
+    }
+}
+
+struct ClientNonceReplayCache {
+    seen: HashMap<[u8; 32], Instant>,
+    order: VecDeque<([u8; 32], Instant)>,
+}
+
+impl ClientNonceReplayCache {
+    fn new() -> Self {
+        Self {
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some((nonce, exp)) = self.order.front() {
+            if *exp <= now {
+                let n = *nonce;
+                let e = *exp;
+                self.order.pop_front();
+                if self.seen.get(&n).copied() == Some(e) {
+                    self.seen.remove(&n);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn contains(&mut self, nonce: &[u8; 32]) -> bool {
+        let now = Instant::now();
+        self.prune(now);
+        self.seen.get(nonce).is_some_and(|exp| *exp > now)
+    }
+
+    fn check_and_insert(&mut self, nonce: [u8; 32]) -> Result<(), &'static str> {
+        let now = Instant::now();
+        self.prune(now);
+        if self.seen.contains_key(&nonce) {
+            return Err("replayed RA client_nonce");
+        }
+        if self.seen.len() >= MAX_CLIENT_NONCE_REPLAY_ENTRIES {
+            return Err("RA client_nonce replay cache saturated");
+        }
+        let exp = now + CLIENT_NONCE_REPLAY_TTL;
+        self.seen.insert(nonce, exp);
+        self.order.push_back((nonce, exp));
+        Ok(())
     }
 }
 
@@ -193,6 +332,7 @@ impl LocalRaIdentity {
             bundle: Arc::new(bundle),
             bundle_hash,
             verified_peer_cache: Arc::new(Mutex::new(VerifiedBundleCache::new())),
+            seen_client_nonces: Arc::new(Mutex::new(ClientNonceReplayCache::new())),
         }
     }
 
@@ -235,12 +375,17 @@ impl LocalRaIdentity {
         } else {
             [0u8]
         });
+        cache_key_hasher.update(if policy.verify_opts.allow_unpinned_measurements {
+            [1u8]
+        } else {
+            [0u8]
+        });
         for m in &policy.verify_opts.allowed_measurements {
             cache_key_hasher.update(m);
         }
         let cache_key: [u8; 32] = cache_key_hasher.finalize().into();
 
-        if let Ok(guard) = self.verified_peer_cache.lock()
+        if let Ok(mut guard) = self.verified_peer_cache.lock()
             && let Some(summary) = guard.get(&cache_key)
         {
             return Ok(VerifiedPeerIdentity {
@@ -325,6 +470,11 @@ impl LocalRaIdentity {
             return Err(format!("unsupported RA client hello version {}", hello.version));
         }
         let client_nonce: [u8; 32] = decode_b64_fixed(&hello.client_nonce_b64, "client_nonce")?;
+        if let Ok(mut guard) = self.seen_client_nonces.lock()
+            && guard.contains(&client_nonce)
+        {
+            return Err("replayed RA client_nonce".to_string());
+        }
         let client_eph_pub: [u8; 32] =
             decode_b64_fixed(&hello.client_eph_x25519_b64, "client_eph_x25519")?;
         let client_ed25519_pub: [u8; 32] =
@@ -348,6 +498,12 @@ impl LocalRaIdentity {
             &hello.bundle,
             policy,
         )?;
+
+        if let Ok(mut guard) = self.seen_client_nonces.lock() {
+            guard
+                .check_and_insert(client_nonce)
+                .map_err(str::to_string)?;
+        }
 
         let mut server_nonce = [0u8; 32];
         getrandom::fill(&mut server_nonce).map_err(|e| format!("CSPRNG failed: {e}"))?;
@@ -585,6 +741,7 @@ pub struct RaSessionStore {
 struct RaSessionStoreInner {
     sessions: HashMap<String, StoredRaSession>,
     order: VecDeque<String>,
+    per_peer: HashMap<[u8; 64], VecDeque<String>>,
 }
 
 #[derive(Clone)]
@@ -601,28 +758,59 @@ impl RaSessionStore {
             inner: Mutex::new(RaSessionStoreInner {
                 sessions: HashMap::new(),
                 order: VecDeque::new(),
+                per_peer: HashMap::new(),
             }),
         }
     }
 
     pub fn insert(&self, keys: &RaSessionKeys) -> String {
         let id = keys.session_id_hex();
+        let peer_chip = keys.peer.chip_id;
         let entry = StoredRaSession {
             session_mac_key: keys.session_mac_key.clone(),
             peer: keys.peer.clone(),
             expires_at: Instant::now() + self.ttl,
         };
         if let Ok(mut guard) = self.inner.lock() {
-            Self::prune_locked(&mut guard);
+            let inner = &mut *guard;
+            Self::prune_locked(inner);
+
+            // Enforce per-peer session cap first so one attested peer can never evict
+            // another peer's active sessions.
+            if let Some(peer_q) = inner.per_peer.get_mut(&peer_chip) {
+                while peer_q.len() >= MAX_RA_SESSIONS_PER_PEER {
+                    if let Some(old_id) = peer_q.pop_front() {
+                        inner.sessions.remove(&old_id);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let sessions = &inner.sessions;
+            inner.order.retain(|sid| sessions.contains_key(sid));
+
             while guard.sessions.len() >= MAX_RA_HTTP_SESSIONS {
                 if let Some(old) = guard.order.pop_front() {
-                    guard.sessions.remove(&old);
+                    if let Some(removed) = guard.sessions.remove(&old)
+                        && let Some(pq) = guard.per_peer.get_mut(&removed.peer.chip_id)
+                    {
+                        pq.retain(|sid| sid != &old);
+                        if pq.is_empty() {
+                            guard.per_peer.remove(&removed.peer.chip_id);
+                        }
+                    }
                 } else {
                     break;
                 }
             }
+
             guard.sessions.insert(id.clone(), entry);
             guard.order.push_back(id.clone());
+            guard
+                .per_peer
+                .entry(peer_chip)
+                .or_default()
+                .push_back(id.clone());
         }
         id
     }
@@ -634,7 +822,14 @@ impl RaSessionStore {
             if entry.expires_at > now {
                 return Some(entry.clone());
             }
+            let chip = entry.peer.chip_id;
             guard.sessions.remove(session_id);
+            if let Some(pq) = guard.per_peer.get_mut(&chip) {
+                pq.retain(|sid| sid != session_id);
+                if pq.is_empty() {
+                    guard.per_peer.remove(&chip);
+                }
+            }
         }
         None
     }
@@ -651,6 +846,10 @@ impl RaSessionStore {
         let now = Instant::now();
         inner.sessions.retain(|_, v| v.expires_at > now);
         inner.order.retain(|id| inner.sessions.contains_key(id));
+        inner.per_peer.retain(|_, q| {
+            q.retain(|id| inner.sessions.contains_key(id));
+            !q.is_empty()
+        });
     }
 }
 
@@ -829,7 +1028,7 @@ fn verify_ed25519_sig(pub_bytes: &[u8; 32], msg: &[u8], sig_bytes: &[u8; 64]) ->
     let vk =
         VerifyingKey::from_bytes(pub_bytes).map_err(|_| "invalid Ed25519 pubkey".to_string())?;
     let sig = Signature::from_bytes(sig_bytes);
-    vk.verify(msg, &sig)
+    vk.verify_strict(msg, &sig)
         .map_err(|_| "Ed25519 signature verification failed".to_string())
 }
 
@@ -943,8 +1142,38 @@ pub mod test_fixtures {
         der_seq(&[der_oid(oid), der_tlv(0x04, &val)])
     }
 
-    fn build_signed_cert(
+    fn der_name_cn(cn: &str) -> Vec<u8> {
+        // SEQUENCE { SET { SEQUENCE { OID(2.5.4.3), UTF8String(cn) } } }
+        let attr = der_seq(&[der_oid(&[0x55, 0x04, 0x03]), der_tlv(0x0c, cn.as_bytes())]);
+        der_seq(&[der_tlv(0x31, &attr)])
+    }
+
+    fn der_validity_utc(not_before: &str, not_after: &str) -> Vec<u8> {
+        der_seq(&[
+            der_tlv(0x17, not_before.as_bytes()),
+            der_tlv(0x17, not_after.as_bytes()),
+        ])
+    }
+
+    fn basic_constraints_ext(is_ca: bool) -> Vec<u8> {
+        let bc_val = if is_ca {
+            der_seq(&[der_tlv(0x01, &[0xff])])
+        } else {
+            der_seq(&[])
+        };
+        der_seq(&[
+            der_oid(&[0x55, 0x1d, 0x13]),
+            der_tlv(0x01, &[0xff]), // critical = TRUE
+            der_tlv(0x04, &bc_val),
+        ])
+    }
+
+    fn build_signed_cert_with_meta(
         issuer_key: &RsaKeyPair,
+        issuer_cn: &str,
+        subject_cn: &str,
+        not_before_utc: &str,
+        not_after_utc: &str,
         spki: Vec<u8>,
         extensions: Option<Vec<Vec<u8>>>,
     ) -> Vec<u8> {
@@ -952,9 +1181,9 @@ pub mod test_fixtures {
             der_tlv(0xa0, &der_int_u8(2)), // v3
             der_int_u8(1),                 // serial
             rsa_pss_alg_id(),              // sig alg
-            der_seq(&[]),                  // issuer
-            der_seq(&[]),                  // validity
-            der_seq(&[]),                  // subject
+            der_name_cn(issuer_cn),        // issuer
+            der_validity_utc(not_before_utc, not_after_utc), // validity
+            der_name_cn(subject_cn),       // subject
             spki,
         ];
         if let Some(exts) = extensions {
@@ -968,6 +1197,7 @@ pub mod test_fixtures {
     }
 
     pub struct SyntheticAmdCa {
+        pub ark_ring: RsaKeyPair,
         pub ask_ring: RsaKeyPair,
         pub ark_der: Vec<u8>,
         pub ask_der: Vec<u8>,
@@ -981,15 +1211,54 @@ pub mod test_fixtures {
             let ask_key = PrivateKey::new(&mut rng, 2048).unwrap();
             let ark_ring = RsaKeyPair::from_der(ark_key.to_pkcs1_der().unwrap().as_bytes()).unwrap();
             let ask_ring = RsaKeyPair::from_der(ask_key.to_pkcs1_der().unwrap().as_bytes()).unwrap();
-            let ark_der = build_signed_cert(&ark_ring, rsa_spki(&ark_key), None);
-            let ask_der = build_signed_cert(&ark_ring, rsa_spki(&ask_key), None);
+            let ark_der = build_signed_cert_with_meta(
+                &ark_ring,
+                "Synthetic-AMD-ARK",
+                "Synthetic-AMD-ARK",
+                "200101000000Z",
+                "491231235959Z",
+                rsa_spki(&ark_key),
+                Some(vec![basic_constraints_ext(true)]),
+            );
+            let ask_der = build_signed_cert_with_meta(
+                &ark_ring,
+                "Synthetic-AMD-ARK",
+                "Synthetic-AMD-ASK",
+                "200101000000Z",
+                "491231235959Z",
+                rsa_spki(&ask_key),
+                Some(vec![basic_constraints_ext(true)]),
+            );
             let ark_fp = HEXLOWER.encode(&Sha256::digest(&ark_der));
             Self {
+                ark_ring,
                 ask_ring,
                 ark_der,
                 ask_der,
                 ark_fp,
             }
+        }
+
+        #[cfg(test)]
+        pub fn build_custom_cert(
+            issuer_key: &RsaKeyPair,
+            issuer_cn: &str,
+            subject_cn: &str,
+            not_before_utc: &str,
+            not_after_utc: &str,
+            is_ca: bool,
+        ) -> Vec<u8> {
+            let mut rng = UnwrapErr(GetRandomRng);
+            let subj_key = PrivateKey::new(&mut rng, 2048).unwrap();
+            build_signed_cert_with_meta(
+                issuer_key,
+                issuer_cn,
+                subject_cn,
+                not_before_utc,
+                not_after_utc,
+                rsa_spki(&subj_key),
+                Some(vec![basic_constraints_ext(is_ca)]),
+            )
         }
 
         pub fn verify_policy(&self, roles: &[&str], allowed_meas: Vec<[u8; 48]>) -> RaVerifyPolicy {
@@ -1022,6 +1291,7 @@ pub mod test_fixtures {
                     .unwrap();
 
             let exts = vec![
+                basic_constraints_ext(false),
                 amd_ext(
                     &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x9c, 0x78, 0x01, 0x03, 0x01],
                     der_int_u8(4),
@@ -1043,8 +1313,12 @@ pub mod test_fixtures {
                     chip_id.to_vec(),
                 ),
             ];
-            let vcek_der = build_signed_cert(
+            let vcek_der = build_signed_cert_with_meta(
                 &self.ask_ring,
+                "Synthetic-AMD-ASK",
+                "Synthetic-AMD-VCEK",
+                "200101000000Z",
+                "491231235959Z",
                 p384_spki(vcek_kp.public_key().as_ref()),
                 Some(exts),
             );
@@ -1209,5 +1483,115 @@ mod tests {
                 .respond_server_handshake("edge-monarch-v1", &ch_tamper, &pol, None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn fail_closed_on_empty_measurements_replay_nonce_session_partition_and_x509_constraints() {
+        let ca = SyntheticAmdCa::generate();
+        let meas_good = [0x55u8; 48];
+        let server = ca.issue_peer("monarch", meas_good, [0xE1u8; 64], false, 29);
+        let client_a = ca.issue_peer("edge", meas_good, [0xE2u8; 64], false, 29);
+        let client_b = ca.issue_peer("edge", meas_good, [0xE3u8; 64], false, 29);
+
+        // 1. Empty allowed_measurements MUST fail closed unless allow_unpinned_measurements == true.
+        let empty_pol = ca.verify_policy(&["edge"], vec![]);
+        let (_, ch_empty) = client_a.begin_client_handshake("edge-monarch-v1").unwrap();
+        let err = server
+            .respond_server_handshake("edge-monarch-v1", &ch_empty, &empty_pol, None)
+            .err()
+            .unwrap();
+        assert!(err.contains("empty"), "unexpected err: {err}");
+
+        let mut opt_in_pol = empty_pol.clone();
+        opt_in_pol.verify_opts.allow_unpinned_measurements = true;
+        assert!(
+            server
+                .respond_server_handshake("edge-monarch-v1", &ch_empty, &opt_in_pol, None)
+                .is_ok()
+        );
+
+        // 2. Replaying the exact same RaClientHello client_nonce MUST fail closed!
+        let replay_err = server
+            .respond_server_handshake("edge-monarch-v1", &ch_empty, &opt_in_pol, None)
+            .err()
+            .unwrap();
+        assert!(replay_err.contains("replayed"), "unexpected err: {replay_err}");
+
+        // 3. Per-peer RaSessionStore partitioning: flooding from client_a caps at 4 and
+        //    never evicts client_b's session.
+        let store = RaSessionStore::new(Duration::from_secs(60));
+        let pol = ca.verify_policy(&["edge"], vec![meas_good]);
+        let (_, ch_b) = client_b.begin_client_handshake("edge-monarch-v1").unwrap();
+        let (_, keys_b) = server
+            .respond_server_handshake("edge-monarch-v1", &ch_b, &pol, None)
+            .unwrap();
+        let sid_b = store.insert(&keys_b);
+
+        for _ in 0..10 {
+            let (_, ch_a) = client_a.begin_client_handshake("edge-monarch-v1").unwrap();
+            let (_, keys_a) = server
+                .respond_server_handshake("edge-monarch-v1", &ch_a, &pol, None)
+                .unwrap();
+            store.insert(&keys_a);
+        }
+        assert!(store.get(&sid_b).is_some(), "peer B session must survive peer A flood");
+        assert_eq!(store.active_count(), MAX_RA_SESSIONS_PER_PEER + 1);
+
+        // 4. X.509 constraints: expired cert, wrong issuer DN, and non-CA issuer MUST fail.
+        let ark = crate::x509::parse_x509_der(&ca.ark_der).unwrap();
+        let expired_der = SyntheticAmdCa::build_custom_cert(
+            &ca.ark_ring,
+            "Synthetic-AMD-ARK",
+            "Expired-ASK",
+            "200101000000Z",
+            "210101000000Z",
+            true,
+        );
+        let expired = crate::x509::parse_x509_der(&expired_der).unwrap();
+        assert!(crate::x509::verify_cert_signed_by(&expired, &ark).is_err());
+
+        let wrong_dn_der = SyntheticAmdCa::build_custom_cert(
+            &ca.ark_ring,
+            "Wrong-Issuer-DN",
+            "Child-ASK",
+            "200101000000Z",
+            "491231235959Z",
+            true,
+        );
+        let wrong_dn = crate::x509::parse_x509_der(&wrong_dn_der).unwrap();
+        assert!(crate::x509::verify_cert_signed_by(&wrong_dn, &ark).is_err());
+
+        let non_ca_der = SyntheticAmdCa::build_custom_cert(
+            &ca.ark_ring,
+            "Synthetic-AMD-ARK",
+            "Leaf-Not-CA",
+            "200101000000Z",
+            "491231235959Z",
+            false,
+        );
+        let non_ca = crate::x509::parse_x509_der(&non_ca_der).unwrap();
+        assert!(!non_ca.is_ca);
+        assert!(crate::x509::verify_cert_signed_by(&wrong_dn, &non_ca).is_err());
+
+        // 5. uki_measurements.json parser loads active measurements by profile and ignores retired.
+        let sample_json = format!(
+            r#"{{
+                "version": 1,
+                "measurements": [
+                    {{"measurement": "{}", "profile": "edge"}},
+                    {{"measurement": "{}", "profile": "mx"}}
+                ],
+                "retired_measurements": [
+                    {{"measurement": "{}", "profile": "edge"}}
+                ]
+            }}"#,
+            "aa".repeat(48),
+            "bb".repeat(48),
+            "cc".repeat(48),
+        );
+        let edge_only = parse_uki_measurements_json(sample_json.as_bytes(), &["edge"]);
+        assert_eq!(edge_only, vec![[0xaau8; 48]]);
+        let mx_only = parse_uki_measurements_json(sample_json.as_bytes(), &["mx"]);
+        assert_eq!(mx_only, vec![[0xbbu8; 48]]);
     }
 }

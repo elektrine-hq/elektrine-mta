@@ -10,9 +10,13 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use blake3::Hasher as Blake3Hasher;
+use chacha20poly1305::aead::{Aead as XChaChaAead, Payload as XChaChaPayload};
+use chacha20poly1305::{KeyInit as XChaChaKeyInit, XChaCha20Poly1305};
 use core::sync::atomic::{Ordering, compiler_fence};
 use crypto_bigint::{Choice, CtEq, CtGt, CtSelect, NonZero, U256};
+use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
@@ -587,6 +591,118 @@ pub struct DklsMtaSenderProof {
     pub u_checks: Vec<[u8; 32]>,
 }
 
+const DKLS_PROOF_WIRE_VERSION: u8 = 1;
+
+impl DklsMtaSenderProof {
+    /// Canonical fixed-size binary wire length for `count` parallel DKLS18/19 MtAs.
+    pub const fn encoded_len(count: usize) -> usize {
+        2 + count * (65 + 32 + DKLS_MTA_GADGET_BITS * 96)
+    }
+
+    /// Serializes this DKLS18/19 sender proof into a compact canonical binary blob.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CoreError> {
+        let count = self.x_tilde.len();
+        let total_ots = count * DKLS_MTA_GADGET_BITS;
+        if count == 0
+            || count > 16
+            || self.x_hat_commit_pts.len() != count
+            || self.cts.len() != total_ots
+            || self.cts_hat.len() != total_ots
+            || self.u_checks.len() != total_ots
+        {
+            return Err(CoreError::FrostError(
+                "malformed DKLS MtA sender proof dimensions",
+            ));
+        }
+        let mut out = Vec::with_capacity(Self::encoded_len(count));
+        out.push(DKLS_PROOF_WIRE_VERSION);
+        out.push(count as u8);
+        for pt in &self.x_hat_commit_pts {
+            out.extend_from_slice(pt);
+        }
+        for xt in &self.x_tilde {
+            out.extend_from_slice(xt);
+        }
+        for ct in &self.cts {
+            out.extend_from_slice(ct);
+        }
+        for cth in &self.cts_hat {
+            out.extend_from_slice(cth);
+        }
+        for u in &self.u_checks {
+            out.extend_from_slice(u);
+        }
+        Ok(out)
+    }
+
+    /// Deserializes and strictly length-checks a canonical DKLS18/19 sender proof blob.
+    pub fn from_bytes(bytes: &[u8], expected_count: usize) -> Result<Self, CoreError> {
+        if expected_count == 0
+            || expected_count > 16
+            || bytes.len() != Self::encoded_len(expected_count)
+        {
+            return Err(CoreError::FrostError(
+                "invalid DKLS MtA sender proof length",
+            ));
+        }
+        if bytes[0] != DKLS_PROOF_WIRE_VERSION || usize::from(bytes[1]) != expected_count {
+            return Err(CoreError::FrostError(
+                "invalid DKLS MtA sender proof header",
+            ));
+        }
+        let total_ots = expected_count * DKLS_MTA_GADGET_BITS;
+        let mut off = 2usize;
+
+        let mut x_hat_commit_pts = Vec::with_capacity(expected_count);
+        for _ in 0..expected_count {
+            let mut pt = [0u8; 65];
+            pt.copy_from_slice(&bytes[off..off + 65]);
+            off += 65;
+            x_hat_commit_pts.push(pt);
+        }
+
+        let mut x_tilde = Vec::with_capacity(expected_count);
+        for _ in 0..expected_count {
+            let mut xt = [0u8; 32];
+            xt.copy_from_slice(&bytes[off..off + 32]);
+            off += 32;
+            x_tilde.push(xt);
+        }
+
+        let mut cts = Vec::with_capacity(total_ots);
+        for _ in 0..total_ots {
+            let mut ct = [0u8; 32];
+            ct.copy_from_slice(&bytes[off..off + 32]);
+            off += 32;
+            cts.push(ct);
+        }
+
+        let mut cts_hat = Vec::with_capacity(total_ots);
+        for _ in 0..total_ots {
+            let mut cth = [0u8; 32];
+            cth.copy_from_slice(&bytes[off..off + 32]);
+            off += 32;
+            cts_hat.push(cth);
+        }
+
+        let mut u_checks = Vec::with_capacity(total_ots);
+        for _ in 0..total_ots {
+            let mut u = [0u8; 32];
+            u.copy_from_slice(&bytes[off..off + 32]);
+            off += 32;
+            u_checks.push(u);
+        }
+
+        Ok(Self {
+            cts,
+            cts_hat,
+            x_hat_commit_pts,
+            x_tilde,
+            u_checks,
+        })
+    }
+}
+
 fn dkls_gadget_weights(
     session_context: &[u8],
     elem_idx: usize,
@@ -869,23 +985,65 @@ pub fn dkls_mta_p256_receiver(
 }
 
 /// Computes the exact DKLS18/19 EC verification bases and expected sender points
-/// for 2-of-2 P-256 signing where Party A inputs `x_0 = k_1^-1 * (h + r * d_1)`
+/// for 2-of-2 P-256 signing where Party A inputs `x_0 = k_1^-1 * (h + r * (d_1 + t))`
 /// and `x_1 = k_1^-1` with public nonce `R_1 = k_1 * G` and key share `Q_1 = d_1 * G`:
-/// - `x_0 * R_1 == h * G + r * Q_1`
+/// - `x_0 * R_1 == h * G + r * (Q_1 + t * G)`
 /// - `x_1 * R_1 == G`
+pub fn dkls_p256_signing_check_points_with_tweak(
+    r1_uncompressed: &[u8; 65],
+    q1_uncompressed: &[u8; 65],
+    r_be: &[u8; 32],
+    msg_hash: &[u8; 32],
+    tweak: Option<P256Scalar>,
+) -> Result<([P256Point; 2], [P256Point; 2]), CoreError> {
+    let r1 = P256Point::from_uncompressed_bytes(r1_uncompressed)?;
+    let q1 = P256Point::from_uncompressed_bytes(q1_uncompressed)?;
+    let q1_eff = match tweak {
+        Some(t) => {
+            let pt = q1.add(P256Point::mul_generator(t));
+            if pt.is_identity() {
+                return Err(CoreError::FrostError(
+                    "degenerate tweaked peer public share in DKLS check",
+                ));
+            }
+            pt
+        }
+        None => q1,
+    };
+    let r = P256Scalar::from_be_bytes_nonzero(r_be)?;
+    let h = P256Scalar::from_be_bytes_mod_n(msg_hash);
+    let expected_x0_pt = P256Point::mul_generator(h).add(q1_eff.scalar_mul(r));
+    let expected_x1_pt = P256Point::GENERATOR;
+    Ok(([r1, r1], [expected_x0_pt, expected_x1_pt]))
+}
+
+/// Computes the exact DKLS18/19 EC verification bases and expected sender points
+/// for untweaked 2-of-2 P-256 signing.
 pub fn dkls_p256_signing_check_points(
     r1_uncompressed: &[u8; 65],
     q1_uncompressed: &[u8; 65],
     r_be: &[u8; 32],
     msg_hash: &[u8; 32],
 ) -> Result<([P256Point; 2], [P256Point; 2]), CoreError> {
+    dkls_p256_signing_check_points_with_tweak(r1_uncompressed, q1_uncompressed, r_be, msg_hash, None)
+}
+
+/// Computes the exact DKLS18/19 EC verification bases and expected sender points
+/// for 1-RTT P-256 presignature generation where Party A inputs
+/// `[k_1^-1, k_1^-1 * d_1, k_1^-1]` with `R_1 = k_1 * G` and `Q_1 = d_1 * G`:
+/// - `x_0 * R_1 == G`
+/// - `x_1 * R_1 == Q_1`
+/// - `x_2 * R_1 == G`
+pub fn dkls_p256_presign_check_points(
+    r1_uncompressed: &[u8; 65],
+    q1_uncompressed: &[u8; 65],
+) -> Result<([P256Point; 3], [P256Point; 3]), CoreError> {
     let r1 = P256Point::from_uncompressed_bytes(r1_uncompressed)?;
     let q1 = P256Point::from_uncompressed_bytes(q1_uncompressed)?;
-    let r = P256Scalar::from_be_bytes_nonzero(r_be)?;
-    let h = P256Scalar::from_be_bytes_mod_n(msg_hash);
-    let expected_x0_pt = P256Point::mul_generator(h).add(q1.scalar_mul(r));
-    let expected_x1_pt = P256Point::GENERATOR;
-    Ok(([r1, r1], [expected_x0_pt, expected_x1_pt]))
+    Ok((
+        [r1, r1, r1],
+        [P256Point::GENERATOR, q1, P256Point::GENERATOR],
+    ))
 }
 
 // ----------------------------------------------------------------------------
@@ -1687,6 +1845,323 @@ pub fn p256_pss_combine_recovery_partials(
     res
 }
 
+/// Verifies that a recovered 2-of-N P-256 Shamir share `s_target = f(target_node_id)`
+/// is cryptographically consistent with BOTH live helpers' verifying shares
+/// `Y_a = s_a * G`, `Y_b = s_b * G` AND the pinned `group_pubkey = f(0) * G`:
+/// 1. `L_{a->0} * Y_a + L_{b->0} * Y_b == group_pubkey`
+/// 2. `L_{a->target} * Y_a + L_{b->target} * Y_b == s_target * G`
+pub fn p256_pss_verify_recovered_share(
+    recovered: &P256ShamirKeyShare,
+    helper_a_id: u16,
+    helper_a_verifying_share: &[u8; 65],
+    helper_b_id: u16,
+    helper_b_verifying_share: &[u8; 65],
+) -> Result<(), CoreError> {
+    let target_id = recovered.node_id;
+    let max_signers = recovered.max_signers;
+    if helper_a_id < 1
+        || helper_a_id > max_signers
+        || helper_b_id < 1
+        || helper_b_id > max_signers
+        || helper_a_id == helper_b_id
+        || helper_a_id == target_id
+        || helper_b_id == target_id
+    {
+        return Err(CoreError::FrostError(
+            "invalid helper IDs in P-256 PSS recovery verification",
+        ));
+    }
+
+    let ya = P256Point::from_uncompressed_bytes(helper_a_verifying_share)?;
+    let yb = P256Point::from_uncompressed_bytes(helper_b_verifying_share)?;
+
+    // Check 1: Lagrange interpolation at x = 0 must equal group_pubkey.
+    let la0 = P256ShamirKeyShare::lagrange_coeff_for_pair(helper_a_id, helper_b_id)?;
+    let lb0 = P256ShamirKeyShare::lagrange_coeff_for_pair(helper_b_id, helper_a_id)?;
+    let interp_group = ya
+        .scalar_mul(la0)
+        .add(yb.scalar_mul(lb0))
+        .to_uncompressed_bytes()?;
+    if !bool::from(interp_group.ct_eq(recovered.group_pubkey())) {
+        return Err(CoreError::FrostError(
+            "P-256 PSS recovery helpers inconsistent with group_pubkey",
+        ));
+    }
+
+    // Check 2: Lagrange interpolation at x = target_id must equal recovered verifying share.
+    let xa = P256Scalar::from_u64(u64::from(helper_a_id));
+    let xb = P256Scalar::from_u64(u64::from(helper_b_id));
+    let xt = P256Scalar::from_u64(u64::from(target_id));
+    let lat = xt.sub(xb).mul(xa.sub(xb).invert());
+    let lbt = xt.sub(xa).mul(xb.sub(xa).invert());
+    let expected_target_pt = ya
+        .scalar_mul(lat)
+        .add(yb.scalar_mul(lbt))
+        .to_uncompressed_bytes()?;
+    let actual_target_pt = recovered.verifying_share_bytes()?;
+    if !bool::from(expected_target_pt.ct_eq(&actual_target_pt)) {
+        return Err(CoreError::FrostError(
+            "P-256 PSS recovered share failed Feldman consistency check",
+        ));
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------------
+// End-to-End Encrypted PSS Transport (X25519 + HKDF-SHA256 + XChaCha20-Poly1305)
+// ----------------------------------------------------------------------------
+
+/// Length of an X25519 PSS transport public key (32 bytes).
+pub const PSS_TRANSPORT_PK_LEN: usize = 32;
+
+/// Length of a sealed 32-byte PSS scalar (`24-byte nonce || 32-byte ct || 16-byte tag`).
+pub const PSS_SEALED_SCALAR_LEN: usize = 24 + 32 + 16;
+
+/// Node-scoped X25519 transport keypair used to encrypt PSS refresh deltas and
+/// recovery partials end-to-end between Monarch nodes so the coordinator never
+/// sees plaintext deltas or recovery partials.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct PssTransportKeypair {
+    secret: [u8; 32],
+    #[zeroize(skip)]
+    public: [u8; PSS_TRANSPORT_PK_LEN],
+}
+
+impl PssTransportKeypair {
+    pub fn generate() -> Result<Self, CoreError> {
+        let mut raw = Zeroizing::new([0u8; 32]);
+        fill_random(&mut *raw)?;
+        let sk = X25519Secret::from(*raw);
+        let pk = X25519PublicKey::from(&sk).to_bytes();
+        zeroize_with_fence(&mut *raw);
+        Ok(Self {
+            secret: sk.to_bytes(),
+            public: pk,
+        })
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; PSS_TRANSPORT_PK_LEN] {
+        self.public
+    }
+
+    fn diffie_hellman_nonzero(
+        &self,
+        peer_pk: &[u8; PSS_TRANSPORT_PK_LEN],
+    ) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+        let sk = X25519Secret::from(self.secret);
+        let shared = Zeroizing::new(
+            sk.diffie_hellman(&X25519PublicKey::from(*peer_pk))
+                .to_bytes(),
+        );
+        if bool::from((&*shared).ct_eq(&[0u8; 32])) {
+            return Err(CoreError::FrostError(
+                "low-order X25519 peer public key in PSS transport",
+            ));
+        }
+        Ok(shared)
+    }
+}
+
+fn derive_pss_transport_aead_key_and_aad(
+    shared_secret: &[u8; 32],
+    domain: &str,
+    key_id: &str,
+    epoch: u64,
+    from_node_id: u16,
+    to_node_id: u16,
+    sender_pk: &[u8; 32],
+    recipient_pk: &[u8; 32],
+) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), CoreError> {
+    let mut info = Vec::with_capacity(112 + domain.len() + key_id.len());
+    info.extend_from_slice(b"elektrine-pss-transport-key-v1\0");
+    info.extend_from_slice(domain.as_bytes());
+    info.push(0);
+    info.extend_from_slice(key_id.as_bytes());
+    info.push(0);
+    info.extend_from_slice(&epoch.to_be_bytes());
+    info.extend_from_slice(&from_node_id.to_be_bytes());
+    info.extend_from_slice(&to_node_id.to_be_bytes());
+    info.extend_from_slice(sender_pk);
+    info.extend_from_slice(recipient_pk);
+
+    let hk = Hkdf::<Sha256>::new(Some(b"elektrine-pss-transport-v1"), shared_secret);
+    let mut aead_key = Zeroizing::new([0u8; 32]);
+    hk.expand(&info, &mut *aead_key)
+        .map_err(|_| CoreError::FrostError("PSS transport HKDF expand failed"))?;
+
+    let mut aad = Vec::with_capacity(112 + domain.len() + key_id.len());
+    aad.extend_from_slice(b"elektrine-pss-transport-aad-v1\0");
+    aad.extend_from_slice(domain.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(key_id.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad.extend_from_slice(&from_node_id.to_be_bytes());
+    aad.extend_from_slice(&to_node_id.to_be_bytes());
+    aad.extend_from_slice(sender_pk);
+    aad.extend_from_slice(recipient_pk);
+
+    Ok((aead_key, aad))
+}
+
+/// Seals a 32-byte PSS scalar (refresh delta or recovery partial) end-to-end using
+/// X25519 + HKDF-SHA256 + XChaCha20-Poly1305 with domain-separated AAD binding
+/// `(domain, key_id, epoch, from_node_id, to_node_id, sender_pk, recipient_pk)`.
+pub fn pss_seal_scalar(
+    sender_kp: &PssTransportKeypair,
+    recipient_pk: &[u8; PSS_TRANSPORT_PK_LEN],
+    domain: &str,
+    key_id: &str,
+    epoch: u64,
+    from_node_id: u16,
+    to_node_id: u16,
+    scalar_bytes: &[u8; 32],
+) -> Result<[u8; PSS_SEALED_SCALAR_LEN], CoreError> {
+    let shared = sender_kp.diffie_hellman_nonzero(recipient_pk)?;
+    let (aead_key, aad) = derive_pss_transport_aead_key_and_aad(
+        &shared,
+        domain,
+        key_id,
+        epoch,
+        from_node_id,
+        to_node_id,
+        &sender_kp.public,
+        recipient_pk,
+    )?;
+
+    let mut nonce = [0u8; 24];
+    fill_random(&mut nonce)?;
+    let cipher = XChaCha20Poly1305::new((&*aead_key).into());
+    let ct = cipher
+        .encrypt(
+            (&nonce).into(),
+            XChaChaPayload {
+                msg: scalar_bytes,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CoreError::AeadSealFailed)?;
+    if ct.len() != 48 {
+        return Err(CoreError::AeadSealFailed);
+    }
+    let mut out = [0u8; PSS_SEALED_SCALAR_LEN];
+    out[..24].copy_from_slice(&nonce);
+    out[24..].copy_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypts a 32-byte PSS scalar sealed with `pss_seal_scalar`.
+pub fn pss_open_scalar(
+    recipient_kp: &PssTransportKeypair,
+    sender_pk: &[u8; PSS_TRANSPORT_PK_LEN],
+    domain: &str,
+    key_id: &str,
+    epoch: u64,
+    from_node_id: u16,
+    to_node_id: u16,
+    sealed: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+    if sealed.len() != PSS_SEALED_SCALAR_LEN {
+        return Err(CoreError::AeadOpenFailed);
+    }
+    let shared = recipient_kp.diffie_hellman_nonzero(sender_pk)?;
+    let (aead_key, aad) = derive_pss_transport_aead_key_and_aad(
+        &shared,
+        domain,
+        key_id,
+        epoch,
+        from_node_id,
+        to_node_id,
+        sender_pk,
+        &recipient_kp.public,
+    )?;
+
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&sealed[..24]);
+    let cipher = XChaCha20Poly1305::new((&*aead_key).into());
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(
+                (&nonce).into(),
+                XChaChaPayload {
+                    msg: &sealed[24..],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CoreError::AeadOpenFailed)?,
+    );
+    if plain.len() != 32 {
+        return Err(CoreError::AeadOpenFailed);
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&plain);
+    Ok(out)
+}
+
+/// Derives a symmetric pairwise recovery blinding scalar between two live Monarch
+/// helpers via X25519 ECDH + HKDF-SHA256 so the coordinator never chooses or sees
+/// the blinding scalar. Returns `(blind_be, add_blind)` where the lower `node_id`
+/// adds `+blind` and the higher `node_id` subtracts `-blind` so the blind cancels
+/// exactly upon summing the decrypted partials at `target_node_id`.
+pub fn pss_derive_pairwise_recovery_blind(
+    own_kp: &PssTransportKeypair,
+    other_helper_pk: &[u8; PSS_TRANSPORT_PK_LEN],
+    key_id: &str,
+    epoch: u64,
+    target_node_id: u16,
+    own_node_id: u16,
+    other_node_id: u16,
+    recovery_id: &str,
+) -> Result<(Zeroizing<[u8; 32]>, bool), CoreError> {
+    if own_node_id == 0
+        || other_node_id == 0
+        || target_node_id == 0
+        || own_node_id == other_node_id
+        || own_node_id == target_node_id
+        || other_node_id == target_node_id
+        || recovery_id.is_empty()
+        || recovery_id.len() > 128
+    {
+        return Err(CoreError::FrostError(
+            "invalid parameters for pairwise PSS recovery blind",
+        ));
+    }
+
+    let shared = own_kp.diffie_hellman_nonzero(other_helper_pk)?;
+    let add_blind = own_node_id < other_node_id;
+    let (min_id, min_pk, max_id, max_pk) = if add_blind {
+        (own_node_id, &own_kp.public, other_node_id, other_helper_pk)
+    } else {
+        (other_node_id, other_helper_pk, own_node_id, &own_kp.public)
+    };
+
+    let mut info = Vec::with_capacity(128 + key_id.len() + recovery_id.len());
+    info.extend_from_slice(b"elektrine-pss-recover-blind-v1\0");
+    info.extend_from_slice(key_id.as_bytes());
+    info.push(0);
+    info.extend_from_slice(&epoch.to_be_bytes());
+    info.extend_from_slice(&target_node_id.to_be_bytes());
+    info.extend_from_slice(&min_id.to_be_bytes());
+    info.extend_from_slice(&max_id.to_be_bytes());
+    info.extend_from_slice(min_pk);
+    info.extend_from_slice(max_pk);
+    info.extend_from_slice(recovery_id.as_bytes());
+
+    let hk = Hkdf::<Sha256>::new(Some(b"elektrine-pss-recover-v1"), &*shared);
+    let mut wide = Zeroizing::new([0u8; 64]);
+    hk.expand(&info, &mut *wide)
+        .map_err(|_| CoreError::FrostError("PSS recovery blind HKDF expand failed"))?;
+    let lo = U256::from_le_slice(&wide[..32]);
+    let hi = U256::from_le_slice(&wide[32..]);
+    let v = U256::rem_wide((lo, hi), &NonZero::new(P256_N).unwrap());
+    let scalar = if v.ct_eq(&U256::ZERO).to_bool() {
+        P256Scalar::ONE
+    } else {
+        P256Scalar(v)
+    };
+    Ok((Zeroizing::new(scalar.to_be_bytes()), add_blind))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2187,5 +2662,167 @@ mod tests {
             &*recovered_3.signing_share_bytes(),
             &*new_shares[2].signing_share_bytes()
         );
+        let y1 = new_shares[0].verifying_share_bytes().unwrap();
+        let y2 = new_shares[1].verifying_share_bytes().unwrap();
+        p256_pss_verify_recovered_share(&recovered_3, 1, &y1, 2, &y2).unwrap();
+    }
+
+    #[test]
+    fn dkls19_tweaked_signing_and_presign_proof_roundtrip_and_encrypted_pss_recovery() {
+        let shares = p256_shamir_keygen_dealer(2, 3).unwrap();
+        let group_pk = *shares[0].group_pubkey();
+        let key_a = shares[0].to_additive_2of2(PartyId::A, 2).unwrap();
+        let key_b = shares[1].to_additive_2of2(PartyId::B, 1).unwrap();
+        let tweak = derive_customer_tls_tweak("dkls.example", 1);
+        let pk_tweaked = tweak_p256_pubkey_uncompressed(&group_pk, &tweak).unwrap();
+        let msg_hash: [u8; 32] = Sha256::digest(b"dkls19 tweaked signing").into();
+
+        // 1. Tweaked online DKLS19 signing + wire proof encode/decode.
+        let na = P256ThresholdNonce::generate().unwrap();
+        let nb = P256ThresholdNonce::generate().unwrap();
+        let r1 = na.pub_point;
+        let r2 = nb.pub_point;
+        let (ra, x_in) = na
+            .prepare_mta_inputs_with_tweak(&key_a, &r2, &msg_hash, Some(tweak))
+            .unwrap();
+        let (rb, y_in) = nb
+            .prepare_mta_inputs_with_tweak(&key_b, &r1, &msg_hash, Some(tweak))
+            .unwrap();
+        assert_eq!(ra, rb);
+        let ctx = b"dkls19-tweaked-ctx";
+        let (check_bases, expected_x_pts) = dkls_p256_signing_check_points_with_tweak(
+            &r1,
+            key_b.peer_pubkey(),
+            &rb,
+            &msg_hash,
+            Some(tweak),
+        )
+        .unwrap();
+        let (mut iknp_s, mut iknp_r) = setup_iknp();
+        let enc = dkls_mta_p256_prepare_choices(&y_in, ctx).unwrap();
+        let (mat, r_batch) = iknp_r
+            .extend(&enc.choice_bits, 2 * DKLS_MTA_GADGET_BITS)
+            .unwrap();
+        let s_batch = iknp_s.process_matrix(&mat).unwrap();
+        let (alpha, proof) = dkls_mta_p256_sender(&x_in, &check_bases, ctx, &s_batch).unwrap();
+        let proof_bytes = proof.to_bytes().unwrap();
+        let decoded = DklsMtaSenderProof::from_bytes(&proof_bytes, 2).unwrap();
+        let beta = dkls_mta_p256_receiver(
+            &enc,
+            &expected_x_pts,
+            &check_bases,
+            ctx,
+            &decoded,
+            &r_batch,
+        )
+        .unwrap();
+        let der = finalize_p256_threshold_signature(
+            &pk_tweaked,
+            &msg_hash,
+            &ra,
+            alpha[0].add(alpha[1]),
+            beta[0].add(beta[1]),
+        )
+        .unwrap();
+        assert_eq!(der[0], 0x30);
+
+        // Wrong msg_hash on Party B check points must fail closed.
+        let wrong_hash: [u8; 32] = Sha256::digest(b"evil forged msg").into();
+        let (cb_wrong, exp_wrong) = dkls_p256_signing_check_points_with_tweak(
+            &r1,
+            key_b.peer_pubkey(),
+            &rb,
+            &wrong_hash,
+            Some(tweak),
+        )
+        .unwrap();
+        assert!(
+            dkls_mta_p256_receiver(&enc, &exp_wrong, &cb_wrong, ctx, &decoded, &r_batch).is_err()
+        );
+
+        // 2. DKLS19 presignature (3 scalars, 1536 OTs) + wire proof roundtrip.
+        let pna = P256ThresholdNonce::generate().unwrap();
+        let pnb = P256ThresholdNonce::generate().unwrap();
+        let pr1 = pna.pub_point;
+        let pr2 = pnb.pub_point;
+        let (pra, px_in) = pna.prepare_presign_mta_inputs(&key_a, &pr2).unwrap();
+        let (prb, py_in) = pnb.prepare_presign_mta_inputs(&key_b, &pr1).unwrap();
+        assert_eq!(pra, prb);
+        let pctx = b"dkls19-presign-ctx";
+        let (p_bases, p_expected) =
+            dkls_p256_presign_check_points(&pr1, key_b.peer_pubkey()).unwrap();
+        let (mut p_iknp_s, mut p_iknp_r) = setup_iknp();
+        let p_enc = dkls_mta_p256_prepare_choices(&py_in, pctx).unwrap();
+        let (p_mat, p_rbatch) = p_iknp_r
+            .extend(&p_enc.choice_bits, 3 * DKLS_MTA_GADGET_BITS)
+            .unwrap();
+        let p_sbatch = p_iknp_s.process_matrix(&p_mat).unwrap();
+        let (pa, p_proof) = dkls_mta_p256_sender(&px_in, &p_bases, pctx, &p_sbatch).unwrap();
+        let p_bytes = p_proof.to_bytes().unwrap();
+        let p_decoded = DklsMtaSenderProof::from_bytes(&p_bytes, 3).unwrap();
+        let pb = dkls_mta_p256_receiver(
+            &p_enc,
+            &p_expected,
+            &p_bases,
+            pctx,
+            &p_decoded,
+            &p_rbatch,
+        )
+        .unwrap();
+        let r_sc = P256Scalar::from_be_bytes_mod_n(&pra);
+        let z = P256Scalar::from_be_bytes_mod_n(&msg_hash);
+        let ps1 = pa[0].mul(z).add(r_sc.mul(pa[1].add(pa[2])));
+        let ps2 = pb[0].mul(z).add(r_sc.mul(pb[1].add(pb[2])));
+        let p_der = finalize_p256_threshold_signature(&group_pk, &msg_hash, &pra, ps1, ps2).unwrap();
+        assert_eq!(p_der[0], 0x30);
+
+        // 3. End-to-end encrypted PSS transport & pairwise-blinded recovery.
+        let kp1 = PssTransportKeypair::generate().unwrap();
+        let kp2 = PssTransportKeypair::generate().unwrap();
+        let kp3 = PssTransportKeypair::generate().unwrap();
+        let (b1, add1) = pss_derive_pairwise_recovery_blind(
+            &kp1,
+            &kp2.public_key_bytes(),
+            "tls_p256",
+            1,
+            3,
+            1,
+            2,
+            "rec-1",
+        )
+        .unwrap();
+        let (b2, add2) = pss_derive_pairwise_recovery_blind(
+            &kp2,
+            &kp1.public_key_bytes(),
+            "tls_p256",
+            1,
+            3,
+            2,
+            1,
+            "rec-1",
+        )
+        .unwrap();
+        assert_eq!(&*b1, &*b2);
+        assert!(add1 && !add2);
+
+        let p1 = shares[0].pss_recovery_partial(2, 3, &b1, add1).unwrap();
+        let p2 = shares[1].pss_recovery_partial(1, 3, &b2, add2).unwrap();
+        let s1 = pss_seal_scalar(&kp1, &kp3.public_key_bytes(), "p256_recover", "tls_p256", 1, 1, 3, &p1).unwrap();
+        let s2 = pss_seal_scalar(&kp2, &kp3.public_key_bytes(), "p256_recover", "tls_p256", 1, 2, 3, &p2).unwrap();
+        // Wrong AAD epoch or wrong recipient must fail closed.
+        assert!(pss_open_scalar(&kp3, &kp1.public_key_bytes(), "p256_recover", "tls_p256", 2, 1, 3, &s1).is_err());
+        assert!(pss_open_scalar(&kp2, &kp1.public_key_bytes(), "p256_recover", "tls_p256", 1, 1, 3, &s1).is_err());
+        let o1 = pss_open_scalar(&kp3, &kp1.public_key_bytes(), "p256_recover", "tls_p256", 1, 1, 3, &s1).unwrap();
+        let o2 = pss_open_scalar(&kp3, &kp2.public_key_bytes(), "p256_recover", "tls_p256", 1, 2, 3, &s2).unwrap();
+        let rec3 = p256_pss_combine_recovery_partials(3, 2, 3, &group_pk, &o1, &o2).unwrap();
+        p256_pss_verify_recovered_share(
+            &rec3,
+            1,
+            &shares[0].verifying_share_bytes().unwrap(),
+            2,
+            &shares[1].verifying_share_bytes().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(&*rec3.signing_share_bytes(), &*shares[2].signing_share_bytes());
     }
 }

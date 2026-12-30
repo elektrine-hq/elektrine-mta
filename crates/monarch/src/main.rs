@@ -126,9 +126,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let http_listen = first_non_empty_env(&["MONARCH_LISTEN", "ELEKTRINE_HTTP_API_LISTEN"])
         .unwrap_or_else(|| "127.0.0.1:18081".into());
 
-    let api_key =
-        first_non_empty_env(&["MONARCH_ORACLE_API_KEY", "MTA_HTTP_API_KEY", "MTA_API_KEY"])
-            .ok_or("MONARCH_ORACLE_API_KEY must be set (run `sudo ./monarch init` first)")?;
+    let api_key = first_non_empty_env(&["MONARCH_ORACLE_API_KEY"])
+        .ok_or("MONARCH_ORACLE_API_KEY must be set (run `sudo ./monarch init` first)")?;
 
     let monarch_cfg = MonarchBlindOracleConfig::from_env()?;
     let srv = MonarchServer::new(Zeroizing::new(api_key), monarch_cfg);

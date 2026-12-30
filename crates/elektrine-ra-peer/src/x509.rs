@@ -1,6 +1,8 @@
 //! Minimal, zero-unsafe ASN.1 DER X.509 parser and signature verifier for AMD SEV-SNP
 //! `ARK -> ASK -> VCEK` certificate chains.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use data_encoding::BASE64;
 use ring::signature::{self, UnparsedPublicKey};
 
@@ -10,6 +12,7 @@ const OID_RSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0
 const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const OID_SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 
 /// AMD VCEK custom X.509 v3 extension OIDs (`1.3.6.1.4.1.3704.1.*`).
 /// Prefix `1.3.6.1.4.1.3704.1` = `2b 06 01 04 01 9c 78 01`.
@@ -51,6 +54,11 @@ pub struct ParsedX509<'a> {
     pub tbs_der: &'a [u8],
     pub sig_alg: CertSigAlg,
     pub sig_bytes: &'a [u8],
+    pub issuer_der: &'a [u8],
+    pub subject_der: &'a [u8],
+    pub not_before_unix: i64,
+    pub not_after_unix: i64,
+    pub is_ca: bool,
     pub pub_key: CertPubKey<'a>,
     pub amd_ext: AmdVcekExtensions,
 }
@@ -196,8 +204,123 @@ fn parse_amd_spl_value(extn_value: &[u8]) -> Result<u8, String> {
     }
 }
 
-fn parse_extensions(exts_seq_val: &[u8]) -> Result<AmdVcekExtensions, String> {
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = (m as i64 + if m > 2 { -3 } else { 9 }) as u64;
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_ascii_digits(slice: &[u8]) -> Result<i64, String> {
+    let mut acc: i64 = 0;
+    for &b in slice {
+        if !b.is_ascii_digit() {
+            return Err("non-digit byte in X.509 ASN.1 Time".to_string());
+        }
+        acc = acc * 10 + i64::from(b - b'0');
+    }
+    Ok(acc)
+}
+
+fn parse_der_time(tag: u8, val: &[u8]) -> Result<i64, String> {
+    let (year, rest) = match tag {
+        // UTCTime: YYMMDDHHMMSSZ (RFC 5280 Section 4.1.2.5.1)
+        0x17 => {
+            if val.len() != 13 || val[12] != b'Z' {
+                return Err("malformed X.509 UTCTime (expected YYMMDDHHMMSSZ)".to_string());
+            }
+            let yy = parse_ascii_digits(&val[0..2])?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &val[2..12])
+        }
+        // GeneralizedTime: YYYYMMDDHHMMSSZ (RFC 5280 Section 4.1.2.5.2)
+        0x18 => {
+            if val.len() != 15 || val[14] != b'Z' {
+                return Err("malformed X.509 GeneralizedTime (expected YYYYMMDDHHMMSSZ)".to_string());
+            }
+            let year = parse_ascii_digits(&val[0..4])?;
+            (year, &val[4..14])
+        }
+        _ => {
+            return Err(format!(
+                "unexpected ASN.1 tag 0x{tag:02x} for X.509 Validity Time"
+            ));
+        }
+    };
+
+    let month = parse_ascii_digits(&rest[0..2])? as u32;
+    let day = parse_ascii_digits(&rest[2..4])? as u32;
+    let hour = parse_ascii_digits(&rest[4..6])?;
+    let minute = parse_ascii_digits(&rest[6..8])?;
+    let second = parse_ascii_digits(&rest[8..10])?;
+
+    if !(1..=12).contains(&month) {
+        return Err(format!("invalid X.509 Time month {month}"));
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return Err(format!("invalid X.509 Time day {day} for {year}-{month:02}"));
+    }
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return Err("invalid X.509 Time clock component".to_string());
+    }
+
+    let days = days_from_civil(year, month, day);
+    Ok(days * 86_400 + hour * 3600 + minute * 60 + second.min(59))
+}
+
+fn parse_validity(validity_val: &[u8]) -> Result<(i64, i64), String> {
+    let mut vr = DerReader::new(validity_val);
+    let (nb_tag, _, nb_val) = vr.read_tlv()?;
+    let (na_tag, _, na_val) = vr.read_tlv()?;
+    if !vr.is_empty() {
+        return Err("trailing bytes in X.509 Validity SEQUENCE".to_string());
+    }
+    let not_before = parse_der_time(nb_tag, nb_val)?;
+    let not_after = parse_der_time(na_tag, na_val)?;
+    if not_before > not_after {
+        return Err("X.509 certificate Validity has notBefore > notAfter".to_string());
+    }
+    Ok((not_before, not_after))
+}
+
+fn parse_basic_constraints(extn_value: &[u8]) -> Result<bool, String> {
+    let mut r = DerReader::new(extn_value);
+    let (_, bc_val) = r.read_expected(0x30)?;
+    if !r.is_empty() {
+        return Err("trailing bytes in X.509 BasicConstraints".to_string());
+    }
+    let mut inner = DerReader::new(bc_val);
+    if inner.peek_tag() == Some(0x01) {
+        let (_, bool_val) = inner.read_expected(0x01)?;
+        if bool_val.len() != 1 {
+            return Err("invalid BOOLEAN length in X.509 BasicConstraints".to_string());
+        }
+        Ok(bool_val[0] != 0)
+    } else {
+        Ok(false)
+    }
+}
+
+fn parse_extensions(exts_seq_val: &[u8]) -> Result<(AmdVcekExtensions, bool), String> {
     let mut out = AmdVcekExtensions::default();
+    let mut is_ca = false;
+    let mut saw_basic_constraints = false;
     let mut r = DerReader::new(exts_seq_val);
     while !r.is_empty() {
         let (_, ext_val) = r.read_expected(0x30)?;
@@ -209,7 +332,13 @@ fn parse_extensions(exts_seq_val: &[u8]) -> Result<AmdVcekExtensions, String> {
         }
         let (_, val_octets) = er.read_expected(0x04)?;
 
-        if oid == OID_AMD_PRODUCT_NAME {
+        if oid == OID_BASIC_CONSTRAINTS {
+            if saw_basic_constraints {
+                return Err("duplicate BasicConstraints extension in X.509 certificate".to_string());
+            }
+            saw_basic_constraints = true;
+            is_ca = parse_basic_constraints(val_octets)?;
+        } else if oid == OID_AMD_PRODUCT_NAME {
             let mut pr = DerReader::new(val_octets);
             if let Ok((tag, _, inner)) = pr.read_tlv()
                 && matches!(tag, 0x16 | 0x0c | 0x13)
@@ -242,10 +371,11 @@ fn parse_extensions(exts_seq_val: &[u8]) -> Result<AmdVcekExtensions, String> {
             out.hw_id = Some(raw.to_vec());
         }
     }
-    Ok(out)
+    Ok((out, is_ca))
 }
 
-/// Parses a DER-encoded X.509 certificate into its TBS slice, signature, SPKI, and AMD extensions.
+/// Parses a DER-encoded X.509 certificate into its TBS slice, signature, DNs,
+/// validity timestamps, BasicConstraints cA flag, SPKI, and AMD extensions.
 pub fn parse_x509_der(der: &[u8]) -> Result<ParsedX509<'_>, String> {
     let mut top = DerReader::new(der);
     let (_, cert_val) = top.read_expected(0x30)?;
@@ -277,20 +407,37 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedX509<'_>, String> {
         let _ = tr.read_tlv()?;
     }
     let _ = tr.read_expected(0x02)?; // serialNumber
-    let _ = tr.read_expected(0x30)?; // signature
-    let _ = tr.read_expected(0x30)?; // issuer
-    let _ = tr.read_expected(0x30)?; // validity
-    let _ = tr.read_expected(0x30)?; // subject
+    let (_, tbs_sig_alg_val) = tr.read_expected(0x30)?; // signature
+    let tbs_sig_alg = parse_sig_alg(tbs_sig_alg_val)?;
+    if tbs_sig_alg != sig_alg {
+        return Err(
+            "X.509 TBSCertificate signature algorithm mismatches outer signatureAlgorithm"
+                .to_string(),
+        );
+    }
+    let (issuer_der, issuer_val) = tr.read_expected(0x30)?; // issuer
+    if issuer_val.is_empty() {
+        return Err("X.509 certificate has empty issuer DN".to_string());
+    }
+    let (_, validity_val) = tr.read_expected(0x30)?; // validity
+    let (not_before_unix, not_after_unix) = parse_validity(validity_val)?;
+    let (subject_der, subject_val) = tr.read_expected(0x30)?; // subject
+    if subject_val.is_empty() {
+        return Err("X.509 certificate has empty subject DN".to_string());
+    }
     let (_, spki_val) = tr.read_expected(0x30)?; // subjectPublicKeyInfo
     let pub_key = parse_spki(spki_val)?;
 
     let mut amd_ext = AmdVcekExtensions::default();
+    let mut is_ca = false;
     while !tr.is_empty() {
         let (tag, _, val) = tr.read_tlv()?;
         if tag == 0xa3 {
             let mut er = DerReader::new(val);
             let (_, exts_seq_val) = er.read_expected(0x30)?;
-            amd_ext = parse_extensions(exts_seq_val)?;
+            let (parsed_ext, parsed_ca) = parse_extensions(exts_seq_val)?;
+            amd_ext = parsed_ext;
+            is_ca = parsed_ca;
         }
     }
 
@@ -298,13 +445,47 @@ pub fn parse_x509_der(der: &[u8]) -> Result<ParsedX509<'_>, String> {
         tbs_der,
         sig_alg,
         sig_bytes,
+        issuer_der,
+        subject_der,
+        not_before_unix,
+        not_after_unix,
+        is_ca,
         pub_key,
         amd_ext,
     })
 }
 
-/// Verifies `child`'s X.509 signature using `issuer`'s RSA public key.
+/// Validates that `now_unix` falls within `[cert.not_before_unix, cert.not_after_unix]`.
+pub fn verify_cert_validity(cert: &ParsedX509<'_>, now_unix: i64) -> Result<(), String> {
+    if now_unix < cert.not_before_unix {
+        return Err("X.509 certificate is not yet valid (notBefore in future)".to_string());
+    }
+    if now_unix > cert.not_after_unix {
+        return Err("X.509 certificate has expired (past notAfter)".to_string());
+    }
+    Ok(())
+}
+
+pub fn current_unix_timestamp() -> Result<i64, String> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .map_err(|_| "system clock before UNIX_EPOCH".to_string())
+}
+
+/// Verifies `child`'s X.509 validity window, BasicConstraints (`issuer.is_ca`),
+/// Distinguished Name chaining (`child.issuer == issuer.subject`), and RSA signature.
 pub fn verify_cert_signed_by(child: &ParsedX509<'_>, issuer: &ParsedX509<'_>) -> Result<(), String> {
+    if !issuer.is_ca {
+        return Err("issuer X.509 certificate lacks BasicConstraints cA=TRUE".to_string());
+    }
+    if child.issuer_der != issuer.subject_der {
+        return Err("X.509 certificate issuer DN does not match issuer subject DN".to_string());
+    }
+    let now = current_unix_timestamp()?;
+    verify_cert_validity(issuer, now)?;
+    verify_cert_validity(child, now)?;
+
     let CertPubKey::RsaPkcs1(rsa_pub_der) = issuer.pub_key else {
         return Err("issuer certificate does not contain an RSA public key".to_string());
     };

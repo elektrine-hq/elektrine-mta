@@ -172,6 +172,14 @@ impl PhoenixOutboundServer {
         let parsed_val: JsonValue = serde_json::from_slice(&body_bytes)
             .map_err(|e| SendHttpError::Status(400, format!("invalid send JSON payload: {e}")))?;
 
+        let max_recipients_binding = match parse_outer_max_recipients(&parsed_val) {
+            Ok(bound) => bound,
+            Err(err) => {
+                zeroize_with_fence(&mut *body_bytes);
+                return Err(err);
+            }
+        };
+
         if let Some(env_val) = parsed_val.get("sealed_envelope").filter(|v| !v.is_null()) {
             let content_sha256 = crate::attestation::canonical_sealed_envelope_digest_hex(env_val);
             if let Some(ref digest_hex) = content_sha256 {
@@ -256,6 +264,7 @@ impl PhoenixOutboundServer {
                     expected_sender_sha256_binding.as_deref(),
                     expected_sender_salt_binding.as_deref(),
                     expected_domain_binding.as_deref(),
+                    max_recipients_binding,
                 )
                 .await
                 .map_err(|(code, msg)| SendHttpError::Status(code, msg));
@@ -274,6 +283,7 @@ impl PhoenixOutboundServer {
             None,
             None,
             None,
+            max_recipients_binding,
         )
         .await
         .map_err(|(code, msg)| SendHttpError::Status(code, msg))
@@ -311,6 +321,7 @@ impl PhoenixOutboundServer {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -326,6 +337,7 @@ impl PhoenixOutboundServer {
         expected_sender_sha256: Option<&str>,
         expected_sender_salt: Option<&str>,
         expected_domain: Option<&str>,
+        max_recipients: Option<usize>,
     ) -> Result<SendDispatchOutcome, (u16, String)> {
         let mut req: SendApiRequest = serde_json::from_slice(&body_bytes)
             .map_err(|e| (400, format!("invalid send JSON payload: {e}")))?;
@@ -366,12 +378,16 @@ impl PhoenixOutboundServer {
         if all_recipients.is_empty() {
             return Err((400, "at least one recipient is required".into()));
         }
-        // HIGH-5: Cap recipients per send request to prevent fan-out amplification
-        // and RAM exhaustion.
-        if all_recipients.len() > MAX_RECIPIENTS_PER_REQUEST {
+        // HIGH-5 / C-1: Cap recipients per send request (respecting optional
+        // authenticated outer tier `max_recipients` bound) to prevent fan-out
+        // amplification and RAM exhaustion.
+        let effective_max_recipients = max_recipients
+            .map(|cap| cap.min(MAX_RECIPIENTS_PER_REQUEST))
+            .unwrap_or(MAX_RECIPIENTS_PER_REQUEST);
+        if all_recipients.len() > effective_max_recipients {
             return Err((
                 400,
-                format!("too many recipients (max {MAX_RECIPIENTS_PER_REQUEST})"),
+                format!("too many recipients (max {effective_max_recipients})"),
             ));
         }
 
@@ -400,20 +416,10 @@ impl PhoenixOutboundServer {
             }
         }
         if let Some(exp_hash_hex) = expected_sender_sha256 {
-            use sha2::{Digest, Sha256};
             use subtle::ConstantTimeEq;
 
             let salt = expected_sender_salt.unwrap_or("");
-            let compute_sender_hash = |addr: &str| -> String {
-                let canonical = addr.trim().to_ascii_lowercase();
-                let mut h = Sha256::new();
-                h.update(b"elektrine-outbound-sender-v1|");
-                h.update(salt.as_bytes());
-                h.update(b"|");
-                h.update(canonical.as_bytes());
-                data_encoding::HEXLOWER.encode(&h.finalize())
-            };
-            let actual_env_hash = compute_sender_hash(&envelope_from);
+            let actual_env_hash = compute_sender_binding_hash(&envelope_from, salt);
             if !bool::from(actual_env_hash.as_bytes().ct_eq(exp_hash_hex.as_bytes())) {
                 return Err((
                     403,
@@ -424,7 +430,7 @@ impl PhoenixOutboundServer {
             if let Some(hdr_from) = req.from.as_deref().map(extract_angle_or_bare_email)
                 && !hdr_from.is_empty()
             {
-                let actual_hdr_hash = compute_sender_hash(&hdr_from);
+                let actual_hdr_hash = compute_sender_binding_hash(&hdr_from, salt);
                 if !bool::from(actual_hdr_hash.as_bytes().ct_eq(exp_hash_hex.as_bytes())) {
                     return Err((
                         403,
@@ -464,7 +470,53 @@ impl PhoenixOutboundServer {
                     .map_err(|_| (400, "invalid raw_base64 payload".into()))?,
             );
             let mut normalized = normalize_crlf_in_ram(&decoded);
-            validate_raw_mime_single_from_alignment(&normalized, &sign_domain)?;
+            let raw_from_email =
+                validate_raw_mime_single_from_alignment(&normalized, &sign_domain)?;
+            if envelope_from.is_empty() || !raw_from_email.eq_ignore_ascii_case(&envelope_from) {
+                zeroize_with_fence(&mut *normalized);
+                return Err((
+                    403,
+                    "raw_base64 From address does not match envelope sender".into(),
+                ));
+            }
+            if let Some(hdr_from) = req.from.as_deref().map(extract_angle_or_bare_email)
+                && !hdr_from.is_empty()
+                && !raw_from_email.eq_ignore_ascii_case(&hdr_from)
+            {
+                zeroize_with_fence(&mut *normalized);
+                return Err((
+                    403,
+                    "raw_base64 From address does not match inner req.from".into(),
+                ));
+            }
+            if let Some(exp_sender) = expected_sender
+                && !raw_from_email.eq_ignore_ascii_case(exp_sender)
+            {
+                zeroize_with_fence(&mut *normalized);
+                return Err((
+                    403,
+                    "raw_base64 From address does not match authenticated outer expected_sender"
+                        .into(),
+                ));
+            }
+            if let Some(exp_hash_hex) = expected_sender_sha256 {
+                use subtle::ConstantTimeEq;
+
+                let salt = expected_sender_salt.unwrap_or("");
+                let actual_raw_from_hash = compute_sender_binding_hash(&raw_from_email, salt);
+                if !bool::from(
+                    actual_raw_from_hash
+                        .as_bytes()
+                        .ct_eq(exp_hash_hex.as_bytes()),
+                ) {
+                    zeroize_with_fence(&mut *normalized);
+                    return Err((
+                        403,
+                        "raw_base64 From address hash does not match authenticated expected_sender_sha256"
+                            .into(),
+                    ));
+                }
+            }
             let mut sanitized = strip_privacy_leaking_client_headers_in_ram(&normalized);
             zeroize_with_fence(&mut *normalized);
             // Strip any untrusted pre-existing DKIM-Signature headers for `sign_domain`
@@ -855,9 +907,42 @@ fn split_rfc5322_address_list(input: &str) -> Vec<&str> {
     parts
 }
 
-fn extract_raw_from_headers(crlf_mime: &[u8]) -> Vec<String> {
+fn parse_outer_max_recipients(parsed_val: &JsonValue) -> Result<Option<usize>, SendHttpError> {
+    match parsed_val.get("max_recipients") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                SendHttpError::Status(400, "invalid outer max_recipients bound".into())
+            })?;
+            if n == 0 {
+                return Err(SendHttpError::Status(
+                    400,
+                    "outer max_recipients bound must be >= 1".into(),
+                ));
+            }
+            let clamped = usize::try_from(n)
+                .unwrap_or(MAX_RECIPIENTS_PER_REQUEST)
+                .min(MAX_RECIPIENTS_PER_REQUEST);
+            Ok(Some(clamped))
+        }
+    }
+}
+
+fn compute_sender_binding_hash(addr: &str, salt: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let canonical = addr.trim().to_ascii_lowercase();
+    let mut h = Sha256::new();
+    h.update(b"elektrine-outbound-sender-v1|");
+    h.update(salt.as_bytes());
+    h.update(b"|");
+    h.update(canonical.as_bytes());
+    data_encoding::HEXLOWER.encode(&h.finalize())
+}
+
+fn extract_raw_from_and_sender_headers(crlf_mime: &[u8]) -> (Vec<String>, Vec<String>) {
     if crlf_mime.starts_with(b"\r\n") {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let header_block = match crlf_mime.windows(4).position(|w| w == b"\r\n\r\n") {
         Some(pos) => &crlf_mime[..pos + 2],
@@ -865,6 +950,7 @@ fn extract_raw_from_headers(crlf_mime: &[u8]) -> Vec<String> {
     };
 
     let mut from_values = Vec::new();
+    let mut sender_values = Vec::new();
     let mut idx = 0usize;
     while idx < header_block.len() {
         let mut hdr_end = match header_block[idx..].windows(2).position(|w| w == b"\r\n") {
@@ -887,20 +973,23 @@ fn extract_raw_from_headers(crlf_mime: &[u8]) -> Vec<String> {
             .replace("\r\n ", " ")
             .trim_end_matches(['\r', '\n'])
             .to_string();
-        if let Some((name, val)) = unfolded.split_once(':')
-            && name.trim().eq_ignore_ascii_case("from")
-        {
-            from_values.push(val.trim().to_string());
+        if let Some((name, val)) = unfolded.split_once(':') {
+            let trimmed_name = name.trim();
+            if trimmed_name.eq_ignore_ascii_case("from") {
+                from_values.push(val.trim().to_string());
+            } else if trimmed_name.eq_ignore_ascii_case("sender") {
+                sender_values.push(val.trim().to_string());
+            }
         }
         idx = hdr_end;
     }
-    from_values
+    (from_values, sender_values)
 }
 
 pub(crate) fn validate_raw_mime_single_from_alignment(
     crlf_mime: &[u8],
     expected_sign_domain: &str,
-) -> Result<(), (u16, String)> {
+) -> Result<String, (u16, String)> {
     let expected_dom = expected_sign_domain
         .trim()
         .trim_end_matches('.')
@@ -908,7 +997,7 @@ pub(crate) fn validate_raw_mime_single_from_alignment(
     if expected_dom.is_empty() {
         return Err((400, "missing expected signing domain".into()));
     }
-    let from_headers = extract_raw_from_headers(crlf_mime);
+    let (from_headers, sender_headers) = extract_raw_from_and_sender_headers(crlf_mime);
     if from_headers.is_empty() {
         return Err((
             400,
@@ -954,5 +1043,88 @@ pub(crate) fn validate_raw_mime_single_from_alignment(
             ),
         ));
     }
-    Ok(())
+    let canonical_from = from_email.trim().to_ascii_lowercase();
+    if canonical_from.is_empty() || canonical_from.starts_with('@') {
+        return Err((
+            400,
+            "raw_base64 From header has invalid sender address".into(),
+        ));
+    }
+
+    if sender_headers.len() > 1 {
+        return Err((
+            400,
+            "raw_base64 message contains multiple top-level Sender headers".into(),
+        ));
+    }
+    if let Some(sender_hdr) = sender_headers.first() {
+        let sender_addrs = split_rfc5322_address_list(sender_hdr);
+        if sender_addrs.len() != 1 || sender_addrs[0].is_empty() {
+            return Err((
+                400,
+                "raw_base64 Sender header must contain exactly one sender address".into(),
+            ));
+        }
+        let single_sender = sender_addrs[0];
+        if single_sender.matches('<').count() > 1 || single_sender.matches('>').count() > 1 {
+            return Err((
+                400,
+                "raw_base64 Sender header contains malformed or multiple angle addresses".into(),
+            ));
+        }
+        let sender_email = extract_angle_or_bare_email(single_sender);
+        if sender_email.is_empty() || !sender_email.eq_ignore_ascii_case(&canonical_from) {
+            return Err((
+                403,
+                "raw_base64 Sender header does not match authenticated From sender".into(),
+            ));
+        }
+    }
+
+    Ok(canonical_from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c1_validate_raw_mime_extracts_canonical_from_and_checks_sender_header() {
+        let ok_mime = b"From: Alice <Alice@Elektrine.com>\r\nTo: bob@example.net\r\nSubject: Hi\r\n\r\nHello";
+        let canonical = validate_raw_mime_single_from_alignment(ok_mime, "elektrine.com")
+            .expect("valid single From should pass");
+        assert_eq!(canonical, "alice@elektrine.com");
+
+        let ok_matching_sender = b"From: alice@elektrine.com\r\nSender: Alice <ALICE@elektrine.com>\r\nTo: bob@example.net\r\n\r\nHi";
+        assert_eq!(
+            validate_raw_mime_single_from_alignment(ok_matching_sender, "elektrine.com").unwrap(),
+            "alice@elektrine.com"
+        );
+
+        let mismatched_sender = b"From: alice@elektrine.com\r\nSender: admin@elektrine.com\r\nTo: bob@example.net\r\n\r\nHi";
+        let (code, msg) = validate_raw_mime_single_from_alignment(mismatched_sender, "elektrine.com")
+            .expect_err("mismatched Sender header must be rejected");
+        assert_eq!(code, 403);
+        assert!(msg.contains("Sender header"));
+
+        let multi_sender = b"From: alice@elektrine.com\r\nSender: alice@elektrine.com\r\nSender: alice@elektrine.com\r\n\r\nHi";
+        let (code2, _) = validate_raw_mime_single_from_alignment(multi_sender, "elektrine.com")
+            .expect_err("duplicate Sender headers must be rejected");
+        assert_eq!(code2, 400);
+    }
+
+    #[test]
+    fn c1_parse_outer_max_recipients_validates_and_clamps() {
+        assert_eq!(parse_outer_max_recipients(&serde_json::json!({})).unwrap(), None);
+        assert_eq!(
+            parse_outer_max_recipients(&serde_json::json!({"max_recipients": 15})).unwrap(),
+            Some(15)
+        );
+        assert_eq!(
+            parse_outer_max_recipients(&serde_json::json!({"max_recipients": 999_999})).unwrap(),
+            Some(MAX_RECIPIENTS_PER_REQUEST)
+        );
+        assert!(parse_outer_max_recipients(&serde_json::json!({"max_recipients": 0})).is_err());
+        assert!(parse_outer_max_recipients(&serde_json::json!({"max_recipients": -5})).is_err());
+    }
 }

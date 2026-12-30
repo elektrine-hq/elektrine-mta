@@ -137,11 +137,22 @@ impl ConnProto {
     }
 }
 
+/// Ephemeral in-RAM peer metadata stored for the lifetime of an active
+/// SNI/QUIC-router -> local Caddy loopback socket so L7 HTTP proxy logic
+/// evaluates real external client geo/ACL/suspicious classification and
+/// `pow_blind_l4` admission without ever logging raw client IPs.
+#[derive(Debug, Clone)]
+pub struct ConnPeerInfo {
+    pub source_token: String,
+    pub peer_intel: Option<crate::edge_intel::PeerClassification>,
+}
+
 /// Maps local SNI/QUIC-router -> Caddy loopback `(ConnProto, ephemeral_port)` to opaque
-/// `EdgeSourceHasher` tokens (never raw IPs) for the lifetime of each socket.
+/// `EdgeSourceHasher` tokens and ephemeral in-RAM `PeerClassification` for the lifetime
+/// of each socket.
 #[derive(Debug, Default)]
 pub struct ConnSourceMap {
-    entries: Mutex<HashMap<(ConnProto, u16), (u64, String)>>,
+    entries: Mutex<HashMap<(ConnProto, u16), (u64, ConnPeerInfo)>>,
     next_gen: AtomicU64,
 }
 
@@ -156,9 +167,42 @@ impl ConnSourceMap {
         local_port: u16,
         token: String,
     ) -> ConnSourceGuard {
+        self.register_proto_with_info(
+            proto,
+            local_port,
+            ConnPeerInfo {
+                source_token: token,
+                peer_intel: None,
+            },
+        )
+    }
+
+    pub fn register_proto_with_intel(
+        self: &Arc<Self>,
+        proto: ConnProto,
+        local_port: u16,
+        token: String,
+        peer_intel: crate::edge_intel::PeerClassification,
+    ) -> ConnSourceGuard {
+        self.register_proto_with_info(
+            proto,
+            local_port,
+            ConnPeerInfo {
+                source_token: token,
+                peer_intel: Some(peer_intel),
+            },
+        )
+    }
+
+    fn register_proto_with_info(
+        self: &Arc<Self>,
+        proto: ConnProto,
+        local_port: u16,
+        info: ConnPeerInfo,
+    ) -> ConnSourceGuard {
         let gen_id = self.next_gen.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut map) = self.entries.lock() {
-            map.insert((proto, local_port), (gen_id, token));
+            map.insert((proto, local_port), (gen_id, info));
         }
         ConnSourceGuard {
             map: Arc::clone(self),
@@ -168,19 +212,28 @@ impl ConnSourceMap {
         }
     }
 
-    pub fn lookup_proto(&self, proto: ConnProto, local_port: u16) -> Option<String> {
+    pub fn lookup_info_proto(&self, proto: ConnProto, local_port: u16) -> Option<ConnPeerInfo> {
         self.entries
             .lock()
             .ok()?
             .get(&(proto, local_port))
-            .map(|(_, tok)| tok.clone())
+            .map(|(_, info)| info.clone())
     }
 
-    pub fn lookup(&self, local_port: u16) -> Option<String> {
+    pub fn lookup_info(&self, local_port: u16) -> Option<ConnPeerInfo> {
         let map = self.entries.lock().ok()?;
         map.get(&(ConnProto::Tcp, local_port))
             .or_else(|| map.get(&(ConnProto::Udp, local_port)))
-            .map(|(_, tok)| tok.clone())
+            .map(|(_, info)| info.clone())
+    }
+
+    pub fn lookup_proto(&self, proto: ConnProto, local_port: u16) -> Option<String> {
+        self.lookup_info_proto(proto, local_port)
+            .map(|info| info.source_token)
+    }
+
+    pub fn lookup(&self, local_port: u16) -> Option<String> {
+        self.lookup_info(local_port).map(|info| info.source_token)
     }
 }
 

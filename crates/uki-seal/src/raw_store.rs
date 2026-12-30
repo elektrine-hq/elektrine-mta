@@ -41,8 +41,9 @@ pub const KT_WITNESS_SLOT_OFFSET: u64 = SECRETS_SLOT_OFFSET + 2 * SLOT_HALF_BYTE
 pub const CADDY_CACHE_SLOT_OFFSET: u64 = KT_WITNESS_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 17 MiB .. 25 MiB
 pub const NODE_APPS_STATE_SLOT_OFFSET: u64 = CADDY_CACHE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 25 MiB .. 33 MiB
 pub const MTA_STATE_SLOT_OFFSET: u64 = NODE_APPS_STATE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 33 MiB .. 41 MiB
-pub const MIN_DEVICE_BYTES: u64 = MTA_STATE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 41 MiB
-pub const LARGE_MIN_DEVICE_BYTES: u64 = SECRETS_SLOT_OFFSET + 10 * LARGE_SLOT_HALF_BYTES; // 161 MiB
+pub const MONARCH_STATE_SLOT_OFFSET: u64 = MTA_STATE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 41 MiB .. 49 MiB
+pub const MIN_DEVICE_BYTES: u64 = MONARCH_STATE_SLOT_OFFSET + 2 * SLOT_HALF_BYTES; // 49 MiB
+pub const LARGE_MIN_DEVICE_BYTES: u64 = SECRETS_SLOT_OFFSET + 12 * LARGE_SLOT_HALF_BYTES; // 193 MiB
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RawNodeMeta {
@@ -66,6 +67,7 @@ fn slot_offsets_for_stride(domain: VaultDomain, stride: u64) -> (u64, u64) {
         VaultDomain::CaddyCache => 2,
         VaultDomain::NodeAppsState => 3,
         VaultDomain::MtaState => 4,
+        VaultDomain::MonarchState => 5,
     };
     let base = SECRETS_SLOT_OFFSET + idx * 2 * stride;
     (base, base + stride)
@@ -161,6 +163,7 @@ pub fn init_raw_store(device: &Path, force: bool) -> Result<(), String> {
         VaultDomain::CaddyCache,
         VaultDomain::NodeAppsState,
         VaultDomain::MtaState,
+        VaultDomain::MonarchState,
     ] {
         let (off_a, off_b) = slot_offsets_for_stride(domain, stride);
         header_offsets.push(off_a);
@@ -886,6 +889,27 @@ mod tests {
         assert_eq!(
             fs::read(mta_out.join("var/lib/elektrine/dkim/example.com.default.key")).unwrap(),
             b"dkim-key"
+        );
+
+        // MonarchState domain round-trips anti-rollback state in its own isolated A/B slot.
+        let monarch_src = root.join("monarch_src");
+        fs::create_dir_all(monarch_src.join("var/lib/elektrine-monarch")).unwrap();
+        fs::write(
+            monarch_src.join("var/lib/elektrine-monarch/kt-state.json"),
+            b"{\"tree_size\":42}",
+        )
+        .unwrap();
+        let (monarch_cnt, monarch_seq) =
+            seal_directory_to_raw_store(&monarch_src, &img, &hw, VaultDomain::MonarchState)
+                .unwrap();
+        assert_eq!((monarch_cnt, monarch_seq), (1, 1));
+        let monarch_out = root.join("monarch_out");
+        let (unsealed_monarch_cnt, unsealed_monarch_seq) =
+            unseal_from_raw_store(&img, &monarch_out, &hw, VaultDomain::MonarchState).unwrap();
+        assert_eq!((unsealed_monarch_cnt, unsealed_monarch_seq), (1, 1));
+        assert_eq!(
+            fs::read(monarch_out.join("var/lib/elektrine-monarch/kt-state.json")).unwrap(),
+            b"{\"tree_size\":42}"
         );
         assert_eq!(app_seq, 1);
         let app_out = root.join("app_out");

@@ -9,10 +9,28 @@ use super::*;
 /// `message/ohttp-res` bytes verbatim with CORS headers.
 pub(super) async fn handle_ohttp_relay_connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
+    peer_ip: IpAddr,
     state: &EdgeProxyState,
     head: &ParsedHttpHead,
     leftover: Vec<u8>,
 ) -> Result<(), ()> {
+    // H-25: Enforce per-source_token rate limit on `/ohttp/relay` so attackers
+    // cannot use the blind relay as an unthrottled proxy/amplification channel.
+    let (source_token, _) = resolve_source_token(peer_ip, &head.headers, state);
+    let now = AtomineEdgeGate::unix_now();
+    if !state.rate_limiter.check_and_increment(
+        RL_RULE_OHTTP_RELAY,
+        "_edge/ohttp/relay",
+        &source_token,
+        now,
+        60,
+        state.ohttp_rate_limit_per_min,
+    ) {
+        let err = b"Too Many Requests\n";
+        state.metrics.record_response(429, err.len());
+        return write_ohttp_cors_response(stream, 429, "text/plain", err, "POST, OPTIONS").await;
+    }
+
     let valid_ct = first_header(&head.headers, "content-type")
         .and_then(|ct| ct.split(';').next())
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("message/ohttp-req"));
@@ -364,11 +382,23 @@ pub(super) async fn handle_ohttp_request(
     } else if let Ok(Some((origin, rules_snapshot))) =
         lookup_origin_and_rules(&state.origins, &inner.authority)
     {
-        if origin.mode == "blind_l4" {
+        if matches!(origin.mode.as_str(), "blind_l4" | "pow_blind_l4") {
+            state.metrics.record_host_response(&origin.host, 421, 20);
             BhttpResponse {
                 status: 421,
                 headers: vec![("content-type".to_string(), "text/plain".to_string())],
                 body: b"Misdirected Request\n".to_vec(),
+            }
+        } else if origin.billing_paused && !origin.is_platform() {
+            let body = b"503 Bandwidth Limit Reached\n".to_vec();
+            state.metrics.record_host_response(&origin.host, 503, body.len());
+            BhttpResponse {
+                status: 503,
+                headers: vec![
+                    ("content-type".to_string(), "text/plain".to_string()),
+                    ("cache-control".to_string(), "no-store".to_string()),
+                ],
+                body,
             }
         } else {
             let (blocked_resp, consumed_edge_auth) = evaluate_ohttp_origin_policy_and_gate(
@@ -425,7 +455,16 @@ pub(super) async fn handle_ohttp_request(
                 )
                 .await
                 {
-                    Ok(res) => res,
+                    Ok(res) => {
+                        if !origin.is_platform() {
+                            let metered = (inner.body.len() as u64)
+                                .saturating_add(res.body.len() as u64);
+                            state
+                                .metrics
+                                .record_host_forwarded_bytes(&origin.host, metered);
+                        }
+                        res
+                    }
                     Err(_) => BhttpResponse {
                         status: 502,
                         headers: vec![],
@@ -446,7 +485,16 @@ pub(super) async fn handle_ohttp_request(
                 )
                 .await
                 {
-                    Ok(res) => res,
+                    Ok(res) => {
+                        if !origin.is_platform() {
+                            let metered = (inner.body.len() as u64)
+                                .saturating_add(res.body.len() as u64);
+                            state
+                                .metrics
+                                .record_host_forwarded_bytes(&origin.host, metered);
+                        }
+                        res
+                    }
                     Err(_) => BhttpResponse {
                         status: 502,
                         headers: vec![],
@@ -557,61 +605,77 @@ async fn evaluate_ohttp_origin_policy_and_gate(
         headers: &inner.headers,
         body: (!inner.body.is_empty()).then_some(inner.body.as_slice()),
         peer_intel: None,
+        is_platform_origin: origin.is_platform(),
     };
 
-    let (rule_blocked, force_gate, bypass_gate) = if !rules_snapshot.is_empty() {
-        match evaluate_rules_with_context(
-            rules_snapshot,
-            &state.rate_limiter,
-            &inner.authority,
-            &inner.method,
-            &inner.path,
-            source_token,
-            now,
-            Some(&waf_ctx),
-        ) {
-            RuleOutcome::Redirect { status, location } => (
-                Some(BhttpResponse {
-                    status,
-                    headers: vec![
-                        ("location".to_string(), location),
-                        ("cache-control".to_string(), "no-store".to_string()),
-                    ],
-                    body: Vec::new(),
-                }),
-                false,
-                false,
-            ),
-            RuleOutcome::Deny { status, message, .. } => (
-                Some(BhttpResponse {
-                    status,
-                    headers: vec![("content-type".to_string(), "text/plain".to_string())],
-                    body: message.as_bytes().to_vec(),
-                }),
-                false,
-                false,
-            ),
-            RuleOutcome::RateLimited { retry_after_secs } => (
-                Some(BhttpResponse {
-                    status: 429,
-                    headers: vec![
-                        ("content-type".to_string(), "text/plain".to_string()),
-                        ("retry-after".to_string(), retry_after_secs.to_string()),
-                    ],
-                    body: b"Too Many Requests\n".to_vec(),
-                }),
-                false,
-                false,
-            ),
-            RuleOutcome::Allow {
-                force_atomine_gate,
-                bypass_atomine_gate,
-                ..
-            } => (None, force_atomine_gate, bypass_atomine_gate),
-        }
-    } else {
-        (None, false, false)
-    };
+    let (rule_blocked, force_gate, bypass_gate, rule_difficulty, rule_gate_mode) =
+        if !rules_snapshot.is_empty() {
+            match evaluate_rules_with_context(
+                rules_snapshot,
+                &state.rate_limiter,
+                &inner.authority,
+                &inner.method,
+                &inner.path,
+                source_token,
+                now,
+                Some(&waf_ctx),
+            ) {
+                RuleOutcome::Redirect { status, location } => (
+                    Some(BhttpResponse {
+                        status,
+                        headers: vec![
+                            ("location".to_string(), location),
+                            ("cache-control".to_string(), "no-store".to_string()),
+                        ],
+                        body: Vec::new(),
+                    }),
+                    false,
+                    false,
+                    None,
+                    None,
+                ),
+                RuleOutcome::Deny { status, message, .. } => (
+                    Some(BhttpResponse {
+                        status,
+                        headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                        body: message.as_bytes().to_vec(),
+                    }),
+                    false,
+                    false,
+                    None,
+                    None,
+                ),
+                RuleOutcome::RateLimited { retry_after_secs } => (
+                    Some(BhttpResponse {
+                        status: 429,
+                        headers: vec![
+                            ("content-type".to_string(), "text/plain".to_string()),
+                            ("retry-after".to_string(), retry_after_secs.to_string()),
+                        ],
+                        body: b"Too Many Requests\n".to_vec(),
+                    }),
+                    false,
+                    false,
+                    None,
+                    None,
+                ),
+                RuleOutcome::Allow {
+                    force_atomine_gate,
+                    bypass_atomine_gate,
+                    atomine_difficulty,
+                    atomine_mode,
+                    ..
+                } => (
+                    None,
+                    force_atomine_gate,
+                    bypass_atomine_gate,
+                    atomine_difficulty,
+                    atomine_mode,
+                ),
+            }
+        } else {
+            (None, false, false, None, None)
+        };
 
     if rule_blocked.is_some() {
         return (rule_blocked, false);
@@ -630,14 +694,35 @@ async fn evaluate_ohttp_origin_policy_and_gate(
         )
     {
         let ua = first_header(&inner.headers, "user-agent").unwrap_or("");
+        let client_bind = if source_token.is_empty() {
+            String::new()
+        } else {
+            format!("src:{source_token}")
+        };
+        let normalized_rule_diff = rule_difficulty.map(|d| {
+            if state.atomine_gate.algorithm == crate::atomine::PowAlgorithm::Argon2id && d > 14 {
+                (8 + d.saturating_sub(16) / 2).clamp(1, 12)
+            } else {
+                d
+            }
+        });
+        let required_difficulty = normalized_rule_diff
+            .map(|d| {
+                d.max(state.atomine_gate.difficulty)
+                    .clamp(1, state.atomine_gate.algorithm.max_difficulty())
+            })
+            .unwrap_or(state.atomine_gate.difficulty);
         match evaluate_atomine_gate(
             state,
             &inner.authority,
             &inner.method,
             &inner.path,
             ua,
+            &client_bind,
             &inner.headers,
             now,
+            rule_gate_mode,
+            required_difficulty,
         )
         .await
         {

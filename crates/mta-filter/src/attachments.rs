@@ -34,7 +34,7 @@ pub struct AttachmentFinding {
 pub fn scan_attachments(raw_msg: &[u8]) -> Vec<AttachmentFinding> {
     let mut findings = Vec::new();
     let mut part_count = 0usize;
-    walk_mime_entity(raw_msg, 0, &mut part_count, &mut findings);
+    walk_mime_entity(raw_msg, 0, false, &mut part_count, &mut findings);
     findings
 }
 
@@ -64,10 +64,30 @@ pub fn bad_archive_extension_score(ext: &str) -> Option<f64> {
 fn walk_mime_entity(
     entity: &[u8],
     depth: usize,
+    parent_is_encrypted: bool,
     part_count: &mut usize,
     findings: &mut Vec<AttachmentFinding>,
 ) {
-    if depth > MAX_MIME_DEPTH || *part_count >= MAX_MIME_PARTS {
+    if depth > MAX_MIME_DEPTH {
+        if !findings.iter().any(|f| f.symbol == "MIME_DEPTH_LIMIT_EXCEEDED") {
+            findings.push(AttachmentFinding {
+                symbol: "MIME_DEPTH_LIMIT_EXCEEDED",
+                score: 15.0,
+                detail: format!("MIME nesting depth exceeded limit ({MAX_MIME_DEPTH})"),
+                hard_reject: true,
+            });
+        }
+        return;
+    }
+    if *part_count >= MAX_MIME_PARTS {
+        if !findings.iter().any(|f| f.symbol == "MIME_PART_LIMIT_EXCEEDED") {
+            findings.push(AttachmentFinding {
+                symbol: "MIME_PART_LIMIT_EXCEEDED",
+                score: 15.0,
+                detail: format!("MIME part count exceeded limit ({MAX_MIME_PARTS})"),
+                hard_reject: true,
+            });
+        }
         return;
     }
     *part_count += 1;
@@ -103,53 +123,42 @@ fn walk_mime_entity(
     if media_type.starts_with("multipart/") {
         if let Some(boundary) = extract_mime_param(content_type, "boundary") {
             let delimiter = format!("--{boundary}");
-            let delim_bytes = delimiter.as_bytes();
-            let mut pos = 0usize;
-            while let Some(rel) = find_subslice(&body_bytes[pos..], delim_bytes) {
-                let start = pos + rel + delim_bytes.len();
-                if start >= body_bytes.len() {
-                    break;
+            let end_delimiter = format!("--{boundary}--");
+            let child_encrypted = media_type == "multipart/encrypted";
+            for part in split_multipart_parts_anchored(
+                body_bytes,
+                delimiter.as_bytes(),
+                end_delimiter.as_bytes(),
+            ) {
+                if !part.is_empty() {
+                    walk_mime_entity(part, depth + 1, child_encrypted, part_count, findings);
                 }
-                // Closing boundary `--boundary--`
-                if body_bytes[start..].starts_with(b"--") {
-                    break;
-                }
-                let part_start = skip_line_ending(body_bytes, start);
-                let next_pos = find_subslice(&body_bytes[part_start..], delim_bytes)
-                    .map(|r| part_start + r)
-                    .unwrap_or(body_bytes.len());
-                let mut part_end = next_pos;
-                if part_end >= 2 && &body_bytes[part_end - 2..part_end] == b"\r\n" {
-                    part_end -= 2;
-                } else if part_end >= 1 && body_bytes[part_end - 1] == b'\n' {
-                    part_end -= 1;
-                }
-                if part_start < part_end {
-                    walk_mime_entity(&body_bytes[part_start..part_end], depth + 1, part_count, findings);
-                }
-                pos = next_pos;
             }
         }
         return;
     }
 
+    let filename = extract_filename(content_disp, content_type);
+    if let Some(ref fname) = filename {
+        inspect_filename(fname, findings);
+    }
+
     // Recurse into embedded message/rfc822 parts.
     if media_type == "message/rfc822" {
-        walk_mime_entity(body_bytes, depth + 1, part_count, findings);
+        walk_mime_entity(body_bytes, depth + 1, parent_is_encrypted, part_count, findings);
         return;
     }
 
-    let filename = extract_filename(content_disp, content_type);
-    let is_attachment = filename.is_some()
+    // Match mta-inbound extraction semantics: inside `multipart/encrypted`, every
+    // leaf part (including `text/plain` and `text/html`) is extracted as an
+    // attachment rather than rendered as body text.
+    let is_attachment = parent_is_encrypted
+        || filename.is_some()
         || content_disp
             .trim()
             .to_ascii_lowercase()
             .starts_with("attachment")
         || (!media_type.is_empty() && media_type != "text/plain" && media_type != "text/html");
-
-    if let Some(ref fname) = filename {
-        inspect_filename(fname, findings);
-    }
 
     // Decode bounded body for content/magic-byte/archive/HTML-smuggling checks.
     let should_decode = is_attachment || media_type == "text/html";
@@ -885,13 +894,93 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 pub(crate) fn split_headers_body(raw: &[u8]) -> (&[u8], &[u8]) {
-    if let Some(pos) = find_subslice(raw, b"\r\n\r\n") {
-        (&raw[..pos], &raw[pos + 4..])
-    } else if let Some(pos) = find_subslice(raw, b"\n\n") {
-        (&raw[..pos], &raw[pos + 2..])
-    } else {
-        (raw, &[])
+    let crlf = find_subslice(raw, b"\r\n\r\n");
+    let lf = find_subslice(raw, b"\n\n");
+    match (crlf, lf) {
+        (Some(c), Some(l)) if c <= l => (&raw[..c], &raw[c + 4..]),
+        (Some(_), Some(l)) => (&raw[..l], &raw[l + 2..]),
+        (Some(c), None) => (&raw[..c], &raw[c + 4..]),
+        (None, Some(l)) => (&raw[..l], &raw[l + 2..]),
+        (None, None) => (raw, &[]),
     }
+}
+
+/// Splits a multipart body strictly at line-anchored `--boundary` / `--boundary--`
+/// delimiters (matching `mta-inbound`'s `split_multipart_parts`), so mid-line
+/// occurrences of `--boundary--` can never halt scanning prematurely.
+fn split_multipart_parts_anchored<'a>(
+    body: &'a [u8],
+    delim: &[u8],
+    end_delim: &[u8],
+) -> Vec<&'a [u8]> {
+    let mut parts = Vec::new();
+    let mut cursor = 0usize;
+    let mut current_start: Option<usize> = None;
+
+    while cursor < body.len() {
+        let line_end = body[cursor..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|p| cursor + p + 1)
+            .unwrap_or(body.len());
+        let line = &body[cursor..line_end];
+        let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        let trimmed = trimmed.trim_ascii_end();
+
+        if trimmed == end_delim || trimmed.starts_with(end_delim) {
+            if let Some(start) = current_start {
+                let end = cursor
+                    .checked_sub(2)
+                    .filter(|&e| body.get(e..cursor) == Some(b"\r\n"))
+                    .or_else(|| {
+                        cursor
+                            .checked_sub(1)
+                            .filter(|&e| body.get(e..cursor) == Some(b"\n"))
+                    })
+                    .unwrap_or(cursor);
+                if end >= start {
+                    parts.push(&body[start..end]);
+                }
+            }
+            current_start = None;
+            break;
+        } else if trimmed == delim {
+            if let Some(start) = current_start {
+                let end = cursor
+                    .checked_sub(2)
+                    .filter(|&e| body.get(e..cursor) == Some(b"\r\n"))
+                    .or_else(|| {
+                        cursor
+                            .checked_sub(1)
+                            .filter(|&e| body.get(e..cursor) == Some(b"\n"))
+                    })
+                    .unwrap_or(cursor);
+                if end >= start {
+                    parts.push(&body[start..end]);
+                }
+            }
+            current_start = Some(line_end);
+        }
+        cursor = line_end;
+    }
+
+    // Conservatively inspect any unclosed trailing part as well.
+    if let Some(start) = current_start
+        && start < body.len()
+    {
+        let mut end = body.len();
+        if end >= 2 && &body[end - 2..end] == b"\r\n" {
+            end -= 2;
+        } else if end >= 1 && body[end - 1] == b'\n' {
+            end -= 1;
+        }
+        if end > start {
+            parts.push(&body[start..end]);
+        }
+    }
+
+    parts
 }
 
 pub(crate) fn parse_unfolded_headers(headers_bytes: &[u8]) -> Vec<(String, String)> {
@@ -1291,16 +1380,6 @@ fn has_any_ext(name: &str, exts: &[&str]) -> bool {
         .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
-fn skip_line_ending(bytes: &[u8], pos: usize) -> usize {
-    if bytes[pos..].starts_with(b"\r\n") {
-        pos + 2
-    } else if bytes[pos..].starts_with(b"\n") {
-        pos + 1
-    } else {
-        pos
-    }
-}
-
 pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
@@ -1566,6 +1645,96 @@ mod tests {
                 .iter()
                 .any(|f| f.symbol == "MIME_ARCHIVE_BAD_EXT" && f.hard_reject),
             "expected tail Central Directory scan to catch trailing .exe beyond 2 MiB, got {findings:?}"
+        );
+    }
+
+    #[test]
+    fn h34_fixes_boundary_anchoring_lf_split_limits_and_multipart_encrypted_text() {
+        let mut pe = vec![0u8; 128];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+        pe[64..68].copy_from_slice(b"PE\0\0");
+
+        // 1. Mid-line `--bnd--` inside part 1 MUST NOT halt scanning before part 2.
+        let msg_midline = format!(
+            "From: a@example.com\r\nTo: b@elektrine.com\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"bnd\"\r\n\r\n\
+             --bnd\r\nContent-Type: text/plain\r\n\r\nharmless decoy --bnd-- mid-line text\r\n\
+             --bnd\r\nContent-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"payload.exe\"\r\n\r\nhello\r\n\
+             --bnd--\r\n"
+        );
+        let f_mid = scan_attachments(msg_midline.as_bytes());
+        assert!(
+            f_mid
+                .iter()
+                .any(|f| f.symbol == "MIME_BAD_EXTENSION" && f.hard_reject),
+            "mid-line closing boundary must not hide subsequent attachment: {f_mid:?}"
+        );
+
+        // 2. Earliest header/body separator (`\n\n` before later `\r\n\r\n`) matches mta-inbound.
+        let msg_lflf = format!(
+            "From: a@example.com\nTo: b@elektrine.com\nContent-Type: multipart/mixed; boundary=\"b1\"\n\n\
+             --b1\nContent-Type: text/plain\n\nDecoy Content-Type: text/plain\r\n\r\n\
+             --b1\nContent-Type: application/pdf\nContent-Disposition: attachment; filename=\"doc.pdf\"\n\
+             Content-Transfer-Encoding: base64\n\n{}\n--b1--\n",
+            BASE64.encode(&pe)
+        );
+        let f_lf = scan_attachments(msg_lflf.as_bytes());
+        assert!(
+            f_lf.iter()
+                .any(|f| f.symbol == "MIME_MAGIC_PE_EXECUTABLE" && f.hard_reject),
+            "LF-LF before CRLF-CRLF must split at LF-LF and scan attachments: {f_lf:?}"
+        );
+
+        // 3. `multipart/encrypted` `text/plain` part (extracted as attachment by mta-inbound) is scanned.
+        let msg_enc = format!(
+            "From: a@example.com\r\nTo: b@elektrine.com\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"enc\"\r\n\r\n\
+             --enc\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+             --enc--\r\n",
+            BASE64.encode(&pe)
+        );
+        let f_enc = scan_attachments(msg_enc.as_bytes());
+        assert!(
+            f_enc
+                .iter()
+                .any(|f| f.symbol == "MIME_MAGIC_PE_EXECUTABLE" && f.hard_reject),
+            "multipart/encrypted text/plain part must be scanned for magic bytes: {f_enc:?}"
+        );
+
+        // 4. Exceeding MAX_MIME_PARTS triggers hard_reject instead of silent skip.
+        let mut padded = String::from(
+            "From: a@example.com\r\nTo: b@elektrine.com\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"pad\"\r\n\r\n",
+        );
+        for _ in 0..(MAX_MIME_PARTS + 5) {
+            padded.push_str("--pad\r\nContent-Type: text/plain\r\n\r\nx\r\n");
+        }
+        padded.push_str("--pad--\r\n");
+        let f_pad = scan_attachments(padded.as_bytes());
+        assert!(
+            f_pad
+                .iter()
+                .any(|f| f.symbol == "MIME_PART_LIMIT_EXCEEDED" && f.hard_reject),
+            "exceeding MAX_MIME_PARTS must hard_reject: {f_pad:?}"
+        );
+
+        // 5. Exceeding MAX_MIME_DEPTH triggers hard_reject instead of silent skip.
+        let mut nested = String::from("Content-Type: text/plain\r\n\r\nleaf");
+        for lvl in (0..=(MAX_MIME_DEPTH + 1)).rev() {
+            nested = format!(
+                "Content-Type: multipart/mixed; boundary=\"d{lvl}\"\r\n\r\n\
+                 --d{lvl}\r\n{nested}\r\n--d{lvl}--\r\n"
+            );
+        }
+        let f_depth = scan_attachments(nested.as_bytes());
+        assert!(
+            f_depth
+                .iter()
+                .any(|f| f.symbol == "MIME_DEPTH_LIMIT_EXCEEDED" && f.hard_reject),
+            "exceeding MAX_MIME_DEPTH must hard_reject: {f_depth:?}"
         );
     }
 }

@@ -510,6 +510,16 @@ async fn run_split_mx_smtp_session(
         let crlf_pos = pending_buf.windows(2).position(|w| w == b"\r\n").unwrap();
         let line_bytes: Zeroizing<Vec<u8>> =
             Zeroizing::new(pending_buf.drain(..crlf_pos + 2).collect());
+        if has_bare_cr_in_cmd_line(&line_bytes)
+            || line_bytes[..line_bytes.len().saturating_sub(2)].contains(&b'\n')
+        {
+            zeroize_with_fence(&mut *pending_buf);
+            let _ = tls
+                .write_server_app(b"500 5.5.1 Bare CR not allowed in SMTP command\r\n")
+                .await;
+            tls.close().await;
+            return Ok(());
+        }
         let cmd = Zeroizing::new(String::from_utf8_lossy(&line_bytes).trim().to_string());
         let upper = smtp_command_prefix(&cmd);
         state.command_count = state.command_count.saturating_add(1);
@@ -587,6 +597,14 @@ async fn run_split_mx_smtp_session(
             }
             let rcpt = parse_smtp_path(&cmd[8..]);
             if rcpt.is_empty() || !rcpt.contains('@') || has_ascii_control_bytes(&rcpt) {
+                state.failed_rcpt_attempts = state.failed_rcpt_attempts.saturating_add(1);
+                if state.failed_rcpt_attempts >= MAX_SMTP_FAILED_RCPTS {
+                    let _ = tls
+                        .write_server_app(b"421 4.7.0 Too many failed recipient attempts\r\n")
+                        .await;
+                    tls.close().await;
+                    return Ok(());
+                }
                 tls.write_server_app(b"501 5.1.3 Invalid RCPT TO syntax\r\n")
                     .await
                     .map_err(map_err)?;
@@ -601,6 +619,14 @@ async fn run_split_mx_smtp_session(
             }
             // Blind 2PC DATA seals to one recipient's PQ public key per transaction.
             if !state.recipients.is_empty() {
+                state.failed_rcpt_attempts = state.failed_rcpt_attempts.saturating_add(1);
+                if state.failed_rcpt_attempts >= MAX_SMTP_FAILED_RCPTS {
+                    let _ = tls
+                        .write_server_app(b"421 4.7.0 Too many failed recipient attempts\r\n")
+                        .await;
+                    tls.close().await;
+                    return Ok(());
+                }
                 tls.write_server_app(
                     b"452 4.5.3 Split-MX requires one recipient per DATA transaction\r\n",
                 )
@@ -621,11 +647,27 @@ async fn run_split_mx_smtp_session(
                         .map_err(map_err)?;
                 }
                 Ok(_) => {
+                    state.failed_rcpt_attempts = state.failed_rcpt_attempts.saturating_add(1);
+                    if state.failed_rcpt_attempts >= MAX_SMTP_FAILED_RCPTS {
+                        let _ = tls
+                            .write_server_app(b"421 4.7.0 Too many failed recipient attempts\r\n")
+                            .await;
+                        tls.close().await;
+                        return Ok(());
+                    }
                     tls.write_server_app(b"550 5.1.1 User Unknown\r\n")
                         .await
                         .map_err(map_err)?;
                 }
                 Err(_) => {
+                    state.failed_rcpt_attempts = state.failed_rcpt_attempts.saturating_add(1);
+                    if state.failed_rcpt_attempts >= MAX_SMTP_FAILED_RCPTS {
+                        let _ = tls
+                            .write_server_app(b"421 4.7.0 Too many failed recipient attempts\r\n")
+                            .await;
+                        tls.close().await;
+                        return Ok(());
+                    }
                     tls.write_server_app(b"451 4.3.0 Temporary lookup failure\r\n")
                         .await
                         .map_err(map_err)?;
@@ -633,10 +675,12 @@ async fn run_split_mx_smtp_session(
             }
         } else if upper == "DATA" {
             if state.mail_from.is_none() || state.recipients.len() != 1 {
-                tls.write_server_app(b"503 5.5.1 Need MAIL FROM and RCPT TO before DATA\r\n")
-                    .await
-                    .map_err(map_err)?;
-                continue;
+                // mx-2 latches envelope_closed=true on seeing DATA, so close cleanly.
+                let _ = tls
+                    .write_server_app(b"503 5.5.1 Need MAIL FROM and RCPT TO before DATA\r\n")
+                    .await;
+                tls.close().await;
+                return Ok(());
             }
             let rcpt = state.recipients[0].clone();
             let norm_rcpt = rcpt.to_ascii_lowercase();
@@ -664,6 +708,57 @@ async fn run_split_mx_smtp_session(
                     tls.close().await;
                     return Ok(());
                 }
+                // When KT verification is configured, obtain/verify a KT SMT non-membership
+                // proof before requesting plaintext fallback from mx-2.
+                let smt_proof_owned: Option<JsonValue> = if cfg.kt_verify_pubkey.is_some() {
+                    let Some(ver_ref) = ver else {
+                        let _ = tls
+                            .write_server_app(
+                                b"451 4.3.0 Edge encryption required for recipient\r\n",
+                            )
+                            .await;
+                        tls.close().await;
+                        return Ok(());
+                    };
+                    let candidate = if let Some(p) = ver_ref.kt_non_membership_proof.as_ref() {
+                        p.clone()
+                    } else {
+                        match cfg.fetch_kt_directory_proof(&rcpt).await {
+                            Ok(p) => p,
+                            Err(_) => {
+                                let _ = tls
+                                    .write_server_app(
+                                        b"451 4.3.0 Edge encryption required for recipient\r\n",
+                                    )
+                                    .await;
+                                tls.close().await;
+                                return Ok(());
+                            }
+                        }
+                    };
+                    if cfg
+                        .verify_plaintext_fallback_kt_non_membership(
+                            &rcpt,
+                            ver_ref,
+                            Some(&candidate),
+                            None,
+                            true,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        let _ = tls
+                            .write_server_app(
+                                b"451 4.3.0 Edge encryption required for recipient\r\n",
+                            )
+                            .await;
+                        tls.close().await;
+                        return Ok(());
+                    }
+                    Some(candidate)
+                } else {
+                    ver.and_then(|v| v.kt_non_membership_proof.clone())
+                };
                 // Non-encrypted or legacy non-PQ-V4 recipient: ask mx-2 to verify
                 // independently that RCPT TO has no Hybrid PQ V4 key and release
                 // its client_app_key share so we can ingest DATA directly on this
@@ -679,7 +774,10 @@ async fn run_split_mx_smtp_session(
                     tls.close().await;
                     return Ok(());
                 };
-                let bridge = match tls.into_plaintext_fallback().await {
+                let bridge = match tls
+                    .into_plaintext_fallback_with_kt(smt_proof_owned.as_ref())
+                    .await
+                {
                     Ok(bridge) => bridge,
                     Err((mut tls, _err)) => {
                         let _ = tls
@@ -789,11 +887,13 @@ async fn run_split_mx_smtp_session(
             if envelope_verdict.reject {
                 drop(_data_permit);
                 state.reset_envelope();
-                declared_msg_size = None;
                 let _ = tls
                     .write_server_app(b"554 5.7.1 Message rejected as spam\r\n")
                     .await;
-                continue;
+                // mx-2 has already latched envelope_closed=true upon seeing DATA;
+                // close cleanly instead of continuing into a closed envelope phase.
+                tls.close().await;
+                return Ok(());
             }
 
             let sealed_record_max_bytes = cfg

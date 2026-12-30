@@ -114,6 +114,7 @@ struct ZoneData {
     soa: Option<Record>,
     by_owner: HashMap<LowerName, Vec<Record>>,
     ent_names: HashSet<LowerName>,
+    delegations: HashSet<LowerName>,
     nsec_records: Vec<Record>,
 }
 
@@ -179,6 +180,15 @@ impl ZoneTable {
                 }
             }
             data.ent_names = ent_names;
+            let mut delegations = HashSet::new();
+            for (owner, rrs) in &data.by_owner {
+                if owner != &apex_lower
+                    && rrs.iter().any(|r| r.record_type() == RecordType::NS)
+                {
+                    delegations.insert(owner.clone());
+                }
+            }
+            data.delegations = delegations;
             data.nsec_records
                 .sort_by(|a, b| canonical_dns_cmp(&a.name, &b.name));
 
@@ -281,9 +291,78 @@ impl ZoneTable {
             return response;
         }
 
+        // L-15: Emit AA=0 NS referrals for delegated subzones (RFC 1034 / RFC 4035).
+        // Parent remains authoritative ONLY for DS queries directly at the delegation cut.
+        if let Some(cut_owner) = find_delegation(&qname, &zone_apex, &zone)
+            && !(cut_owner == qname && qtype == RecordType::DS)
+        {
+            response.metadata.authoritative = false;
+            response.metadata.response_code = ResponseCode::NoError;
+
+            if let Some(cut_rrs) = zone.by_owner.get(&cut_owner) {
+                let mut ns_targets: Vec<LowerName> = Vec::new();
+                let mut has_ds = false;
+                for rr in cut_rrs {
+                    match rr.record_type() {
+                        RecordType::NS => {
+                            if let RData::NS(ns) = &rr.data {
+                                ns_targets.push(LowerName::from(ns.0.clone()));
+                            }
+                            response.authorities.push(rr.clone());
+                        }
+                        RecordType::DS if want_dnssec => {
+                            has_ds = true;
+                            response.authorities.push(rr.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                if want_dnssec {
+                    if has_ds {
+                        add_covering_rrsigs(
+                            &mut response,
+                            &zone,
+                            &cut_owner,
+                            RecordType::DS,
+                            true,
+                            None,
+                        );
+                    } else {
+                        for rr in cut_rrs
+                            .iter()
+                            .filter(|r| r.record_type() == RecordType::NSEC)
+                        {
+                            response.authorities.push(rr.clone());
+                            add_covering_rrsigs(
+                                &mut response,
+                                &zone,
+                                &cut_owner,
+                                RecordType::NSEC,
+                                true,
+                                None,
+                            );
+                        }
+                    }
+                }
+                let mut emitted_glue = HashSet::new();
+                for target in ns_targets {
+                    if emitted_glue.insert(target.clone())
+                        && let Some(glue_rrs) = zone.by_owner.get(&target)
+                    {
+                        for g in glue_rrs {
+                            if matches!(g.record_type(), RecordType::A | RecordType::AAAA) {
+                                response.additionals.push(g.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            return response;
+        }
+
         let exact_rrs = zone.by_owner.get(&qname);
         let wildcard_rrs = if exact_rrs.is_none() {
-            find_wildcard(&qname, &zone)
+            find_wildcard(&qname, &zone_apex, &zone)
         } else {
             None
         };
@@ -456,16 +535,62 @@ impl ZoneTable {
     }
 }
 
-fn find_wildcard<'a>(qname: &LowerName, zone: &'a ZoneData) -> Option<&'a Vec<Record>> {
-    let mut parent = Name::from(qname.clone());
-    while !parent.is_root() {
-        parent = parent.base_name();
-        if let Ok(wild) = Name::from_ascii(format!("*.{parent}")) {
-            let key = LowerName::from(wild);
-            if let Some(rrs) = zone.by_owner.get(&key) {
-                return Some(rrs);
-            }
+/// Finds the highest (closest to `zone_apex`) non-apex delegation cut at or
+/// above `qname`.
+fn find_delegation(
+    qname: &LowerName,
+    zone_apex: &LowerName,
+    zone: &ZoneData,
+) -> Option<LowerName> {
+    if zone.delegations.is_empty() || qname == zone_apex {
+        return None;
+    }
+    let apex_name = Name::from(zone_apex.clone());
+    let mut cur = Name::from(qname.clone());
+    let mut highest_cut = None;
+    while cur != apex_name && !cur.is_root() {
+        let lower = LowerName::from(cur.clone());
+        if zone.delegations.contains(&lower) {
+            highest_cut = Some(lower);
         }
+        cur = cur.base_name();
+    }
+    highest_cut
+}
+
+/// RFC 4592 wildcard matching strictly bounded to `zone_apex`:
+/// never synthesizes over an existing owner or Empty Non-Terminal (ENT),
+/// and stops immediately at the closest encloser so an intermediate owner
+/// or ENT prevents falling through to a higher-level wildcard.
+fn find_wildcard<'a>(
+    qname: &LowerName,
+    zone_apex: &LowerName,
+    zone: &'a ZoneData,
+) -> Option<&'a Vec<Record>> {
+    if qname == zone_apex
+        || zone.by_owner.contains_key(qname)
+        || zone.ent_names.contains(qname)
+    {
+        return None;
+    }
+
+    let apex_name = Name::from(zone_apex.clone());
+    let mut cur = Name::from(qname.clone());
+    while cur != apex_name && !cur.is_root() {
+        let parent = cur.base_name();
+        let parent_lower = LowerName::from(parent.clone());
+        let parent_exists = parent_lower == *zone_apex
+            || zone.by_owner.contains_key(&parent_lower)
+            || zone.ent_names.contains(&parent_lower);
+
+        if parent_exists {
+            if let Ok(wild) = Name::from_ascii(format!("*.{parent}")) {
+                let key = LowerName::from(wild);
+                return zone.by_owner.get(&key);
+            }
+            return None;
+        }
+        cur = parent;
     }
     None
 }
@@ -1849,5 +1974,112 @@ mod tests {
             .expect("idle connection must close at total deadline")
             .unwrap();
         assert_eq!(n1, 0);
+    }
+
+    #[test]
+    fn l15_wildcard_respects_ent_and_existing_owners_and_delegations_emit_aa0_referrals() {
+        use hickory_resolver::proto::rr::rdata::{NS, TXT};
+
+        let apex = Name::from_ascii("example.test.").unwrap();
+        let mut axfr = Message::response(1, OpCode::Query);
+        let soa = Record::from_rdata(
+            apex.clone(),
+            300,
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns1.example.test.").unwrap(),
+                Name::from_ascii("hostmaster.example.test.").unwrap(),
+                10,
+                3600,
+                600,
+                86400,
+                300,
+            )),
+        );
+        axfr.add_answer(soa.clone());
+        // Zone apex wildcard.
+        axfr.add_answer(Record::from_rdata(
+            Name::from_ascii("*.example.test.").unwrap(),
+            300,
+            RData::A(A(Ipv4Addr::new(198, 51, 100, 99))),
+        ));
+        // Deep leaf creating ENT `mid.example.test.`.
+        axfr.add_answer(Record::from_rdata(
+            Name::from_ascii("leaf.mid.example.test.").unwrap(),
+            300,
+            RData::A(A(Ipv4Addr::new(198, 51, 100, 10))),
+        ));
+        // Existing owner `owned.example.test.`.
+        axfr.add_answer(Record::from_rdata(
+            Name::from_ascii("owned.example.test.").unwrap(),
+            300,
+            RData::TXT(TXT::new(vec!["hello".to_string()])),
+        ));
+        // Delegated subzone `sub.example.test.` with in-bailiwick glue.
+        axfr.add_answer(Record::from_rdata(
+            Name::from_ascii("sub.example.test.").unwrap(),
+            300,
+            RData::NS(NS(Name::from_ascii("ns1.sub.example.test.").unwrap())),
+        ));
+        axfr.add_answer(Record::from_rdata(
+            Name::from_ascii("ns1.sub.example.test.").unwrap(),
+            300,
+            RData::A(A(Ipv4Addr::new(203, 0, 113, 53))),
+        ));
+        axfr.add_answer(soa);
+
+        let snap = SnapshotPayload {
+            version: "dns-mirror-snapshot-v1".to_string(),
+            etag: "etag-l15".to_string(),
+            exp: "2027-01-01T00:00:00Z".to_string(),
+            zones: vec![SnapshotZone {
+                domain: "example.test".to_string(),
+                axfr_messages_b64: vec![BASE64.encode(&axfr.to_bytes().unwrap())],
+            }],
+        };
+        let table = ZoneTable::from_snapshot(&snap).unwrap();
+
+        // 1. Ordinary unmatched label synthesizes `*.example.test.`.
+        let mut q_wild = Message::new(1, MessageType::Query, OpCode::Query);
+        q_wild.add_query(Query::query(Name::from_ascii("fresh.example.test.").unwrap(), RecordType::A));
+        let r_wild = table.answer_query(&q_wild);
+        assert_eq!(r_wild.metadata.response_code, ResponseCode::NoError);
+        assert!(r_wild.metadata.authoritative);
+        assert_eq!(r_wild.answers.len(), 1);
+
+        // 2. ENT `mid.example.test.` must NOT synthesize `*.example.test.` (NOERROR / NODATA).
+        let mut q_ent = Message::new(2, MessageType::Query, OpCode::Query);
+        q_ent.add_query(Query::query(Name::from_ascii("mid.example.test.").unwrap(), RecordType::A));
+        let r_ent = table.answer_query(&q_ent);
+        assert_eq!(r_ent.metadata.response_code, ResponseCode::NoError);
+        assert!(r_ent.answers.is_empty());
+
+        // 3. Name beneath ENT `other.mid.example.test.` must stop at ENT closest encloser -> NXDOMAIN.
+        let mut q_under_ent = Message::new(3, MessageType::Query, OpCode::Query);
+        q_under_ent.add_query(Query::query(Name::from_ascii("other.mid.example.test.").unwrap(), RecordType::A));
+        let r_under_ent = table.answer_query(&q_under_ent);
+        assert_eq!(r_under_ent.metadata.response_code, ResponseCode::NXDomain);
+        assert!(r_under_ent.answers.is_empty());
+
+        // 4. Name beneath existing owner `child.owned.example.test.` must NOT fall through to `*.example.test.`.
+        let mut q_under_owned = Message::new(4, MessageType::Query, OpCode::Query);
+        q_under_owned.add_query(Query::query(Name::from_ascii("child.owned.example.test.").unwrap(), RecordType::A));
+        let r_under_owned = table.answer_query(&q_under_owned);
+        assert_eq!(r_under_owned.metadata.response_code, ResponseCode::NXDomain);
+
+        // 5. Query under delegated subzone emits AA=0 referral with NS in authority and glue in additional.
+        let mut q_del = Message::new(5, MessageType::Query, OpCode::Query);
+        q_del.add_query(Query::query(Name::from_ascii("www.sub.example.test.").unwrap(), RecordType::A));
+        let r_del = table.answer_query(&q_del);
+        assert_eq!(r_del.metadata.response_code, ResponseCode::NoError);
+        assert!(!r_del.metadata.authoritative, "delegation referral must set AA=0");
+        assert!(r_del.answers.is_empty());
+        assert!(r_del.authorities.iter().any(|r| r.record_type() == RecordType::NS));
+        assert!(r_del.additionals.iter().any(|r| r.record_type() == RecordType::A));
+
+        // 6. DS query directly at delegation cut remains authoritative (AA=1).
+        let mut q_ds = Message::new(6, MessageType::Query, OpCode::Query);
+        q_ds.add_query(Query::query(Name::from_ascii("sub.example.test.").unwrap(), RecordType::DS));
+        let r_ds = table.answer_query(&q_ds);
+        assert!(r_ds.metadata.authoritative, "DS at zone cut must be authoritative");
     }
 }

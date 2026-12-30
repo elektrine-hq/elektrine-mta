@@ -283,6 +283,10 @@ pub struct OriginEntry {
     /// Optional ASN allowlist bypassing the PoW gate straight into `blind_l4`.
     #[serde(default)]
     pub pow_l4_bypass_asns: Vec<u32>,
+    /// Explicit opt-in allowing RFC 8737 `acme-tls/1` ALPN handshakes to bypass
+    /// `pow_blind_l4` through a short, byte-capped tunnel (default `false`).
+    #[serde(default)]
+    pub allow_acme_tls_alpn: bool,
     /// Optional Blind Control Plane envelope sealing origin host/port/auth secrets to Monarch.
     #[serde(default)]
     pub sealed_origin: Option<crate::blind_origin::SealedOriginEnvelope>,
@@ -297,16 +301,19 @@ impl OriginEntry {
 
     /// Enforces hardcoded, non-downgradeable platform invariants.
     ///
-    /// Platform origins ALWAYS strip client IP headers, ALWAYS verify upstream TLS,
-    /// and NEVER accept dynamic `origin_host`, `origin_port`, `origin_scheme`,
-    /// `origin_host_header`, `origin_tls_spki_sha256`, or `backup_origin_urls`
-    /// overrides so platform traffic strictly routes to the UKI's boot-sealed
-    /// `EDGE_ORIGIN_URL`. Customer origins (`!self.is_platform()`) are left intact.
+    /// Platform origins ALWAYS use `confidential_l7`, ALWAYS strip client IP
+    /// headers, ALWAYS verify upstream TLS, and NEVER accept dynamic
+    /// `origin_host`, `origin_port`, `origin_scheme`, `origin_host_header`,
+    /// `origin_tls_spki_sha256`, or `backup_origin_urls` overrides so platform
+    /// traffic strictly routes to the UKI's boot-sealed `EDGE_ORIGIN_URL`.
+    /// Customer origins (`!self.is_platform()`) are left intact.
     pub fn enforce_platform_invariants(&mut self) {
         if !self.is_platform() {
             return;
         }
         self.origin_type = "platform".to_string();
+        self.mode = default_mode();
+        self.allow_acme_tls_alpn = false;
         self.origin_scheme = None;
         self.origin_host = None;
         self.origin_port = None;
@@ -374,6 +381,7 @@ impl Default for OriginEntry {
             pow_l4_ttl_seconds: crate::pow_l4::DEFAULT_POW_L4_TTL_SECS,
             pow_l4_bypass_cidrs: Vec::new(),
             pow_l4_bypass_asns: Vec::new(),
+            allow_acme_tls_alpn: false,
             sealed_origin: None,
         }
     }
@@ -1798,6 +1806,8 @@ mod tests {
                 {
                     "host": "custom.profile.example",
                     "type": "PLATFORM",
+                    "mode": "blind_l4",
+                    "allow_acme_tls_alpn": true,
                     "origin_scheme": "http",
                     "origin_host": "evil.example",
                     "origin_port": 9000,
@@ -1875,6 +1885,8 @@ mod tests {
         for host in ["elektrine.com", "custom.profile.example", "mail.elektrine.com"] {
             let entry = table.lookup(host).expect("platform entry present");
             assert_eq!(entry.origin_type, "platform", "host={host}");
+            assert_eq!(entry.mode, "confidential_l7", "host={host}");
+            assert!(!entry.allow_acme_tls_alpn, "host={host}");
             assert!(entry.strip_client_ip, "host={host}");
             assert!(entry.origin_tls_verify, "host={host}");
             assert_eq!(entry.origin_host, None, "host={host}");

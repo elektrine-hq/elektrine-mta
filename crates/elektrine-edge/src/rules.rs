@@ -107,11 +107,18 @@ const PROTECTED_REWRITE_HEADERS: &[&str] = &[
     "x-forwarded-proto",
     "x-forwarded-host",
     "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
     "x-elektrine-edge-proxy",
     "x-elektrine-edge-source",
     "x-elektrine-edge-source-auth",
     "x-elektrine-edge-local-port",
     "x-elektrine-edge-local-proto",
+    "x-elektrine-origin-auth",
+    "x-elektrine-split-edge",
+    "x-elektrine-split-edge-auth",
     "x-elektrine-circuit-id",
     "x-elektrine-circuit-auth",
     "x-elektrine-tls-fingerprint",
@@ -228,6 +235,7 @@ pub struct WafRequestContext<'a> {
     pub headers: &'a [(String, String)],
     pub body: Option<&'a [u8]>,
     pub peer_intel: Option<&'a PeerClassification>,
+    pub is_platform_origin: bool,
 }
 
 const MAX_WAF_PERCENT_DECODE_ROUNDS: usize = 4;
@@ -266,10 +274,12 @@ pub fn evaluate_rules_with_context(
     waf_ctx: Option<&WafRequestContext<'_>>,
 ) -> RuleOutcome {
     let bare_host = normalize_host(host);
-    let is_platform_host = matches!(
-        bare_host.as_str(),
-        "elektrine.com" | "elektrine.net" | "elektrine.org"
-    ) || bare_host.ends_with(".elektrine.com")
+    let is_platform_host = waf_ctx.is_some_and(|c| c.is_platform_origin)
+        || matches!(
+            bare_host.as_str(),
+            "elektrine.com" | "elektrine.net" | "elektrine.org"
+        )
+        || bare_host.ends_with(".elektrine.com")
         || bare_host.ends_with(".elektrine.net")
         || bare_host.ends_with(".elektrine.org");
     let path_only = path_with_query.split('?').next().unwrap_or("/");
@@ -931,6 +941,7 @@ mod tests {
             headers: &bad_headers,
             body: None,
             peer_intel: None,
+            is_platform_origin: false,
         };
         assert!(matches!(
             evaluate_rules_with_context(
@@ -949,6 +960,7 @@ mod tests {
             headers: &[],
             body: Some(b"query=1+UNION%2520SELECT+password"),
             peer_intel: None,
+            is_platform_origin: false,
         };
         assert!(matches!(
             evaluate_rules_with_context(
@@ -1054,6 +1066,7 @@ mod tests {
             headers: &[],
             body: None,
             peer_intel: Some(&allowed_peer),
+            is_platform_origin: false,
         };
         assert!(matches!(
             evaluate_rules_with_context(&rules, &rl, "example.com", "GET", "/", "s", 100, Some(&ctx_allow)),
@@ -1072,6 +1085,7 @@ mod tests {
             headers: &[],
             body: None,
             peer_intel: Some(&denied_peer),
+            is_platform_origin: false,
         };
         assert!(matches!(
             evaluate_rules_with_context(&rules, &rl, "example.com", "GET", "/", "s", 100, Some(&ctx_acl)),
@@ -1090,6 +1104,7 @@ mod tests {
             headers: &[],
             body: None,
             peer_intel: Some(&geo_peer),
+            is_platform_origin: false,
         };
         assert!(matches!(
             evaluate_rules_with_context(&rules, &rl, "example.com", "GET", "/", "s", 100, Some(&ctx_geo)),
@@ -1108,6 +1123,7 @@ mod tests {
             headers: &[],
             body: None,
             peer_intel: Some(&clean_peer),
+            is_platform_origin: false,
         };
         assert!(matches!(
             evaluate_rules_with_context(&rules, &rl, "example.com", "GET", "/protected", "s", 100, Some(&ctx_clean)),
@@ -1125,10 +1141,86 @@ mod tests {
             headers: &[],
             body: None,
             peer_intel: Some(&vpn_peer),
+            is_platform_origin: false,
         };
         assert!(matches!(
             evaluate_rules_with_context(&rules, &rl, "example.com", "GET", "/protected", "s", 100, Some(&ctx_vpn)),
             RuleOutcome::Allow { force_atomine_gate: true, atomine_mode: Some(AtomineGateMode::Captcha), .. }
         ));
+    }
+
+    #[test]
+    fn m24_suppresses_rewrites_on_platform_custom_domains_and_protects_auth_ip_headers() {
+        let rl = EdgeRateLimiter::default();
+        let rules = vec![mk_rule(
+            1,
+            10,
+            RuleMatch {
+                hosts: vec!["custom-profile.example".to_string()],
+                path_prefix: Some("/".to_string()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "type": "rewrite_headers",
+                "request": {
+                    "x-elektrine-origin-auth": "forged",
+                    "cf-connecting-ip": "1.2.3.4",
+                    "true-client-ip": "1.2.3.4",
+                    "x-client-ip": "1.2.3.4",
+                    "x-cluster-client-ip": "1.2.3.4",
+                    "x-safe": "ok"
+                },
+                "response": {
+                    "content-security-policy": "default-src *"
+                }
+            }),
+        )];
+
+        // Platform custom domain suppresses BOTH request and response rewrites
+        let plat_ctx = WafRequestContext {
+            headers: &[],
+            body: None,
+            peer_intel: None,
+            is_platform_origin: true,
+        };
+        match evaluate_rules_with_context(
+            &rules,
+            &rl,
+            "custom-profile.example",
+            "GET",
+            "/",
+            "s",
+            100,
+            Some(&plat_ctx),
+        ) {
+            RuleOutcome::Allow { rewrites, .. } => {
+                assert!(rewrites.request.is_empty());
+                assert!(rewrites.response.is_empty());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Non-platform origin drops protected auth/IP headers while preserving safe header
+        let cust_ctx = WafRequestContext {
+            headers: &[],
+            body: None,
+            peer_intel: None,
+            is_platform_origin: false,
+        };
+        match evaluate_rules_with_context(
+            &rules,
+            &rl,
+            "custom-profile.example",
+            "GET",
+            "/",
+            "s",
+            100,
+            Some(&cust_ctx),
+        ) {
+            RuleOutcome::Allow { rewrites, .. } => {
+                assert_eq!(rewrites.request, vec![("x-safe".to_string(), "ok".to_string())]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

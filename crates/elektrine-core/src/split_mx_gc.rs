@@ -1117,24 +1117,27 @@ pub struct GcPayload {
 
 /// Circuit 1: `DeriveHandshakeSecrets` (A2B mod 2^255-19 + HKDF-Extract + 3x Derive-Secret).
 /// - Evaluator inputs (`256` bits): `u_a` (32B LE)
-/// - Garbler inputs (`512` bits): `u_b` (32B LE) || `derived_1_mask_b` (32B)
-/// - Evaluator outputs (`768` bits): `client_hs_secret` (32B) || `server_hs_secret` (32B) || `derived_1_a` (32B)
+/// - Garbler inputs:
+///   - `mask_all == false`: `512` bits (`u_b` 32B LE || `derived_1_mask_b` 32B)
+///   - `mask_all == true`: `1024` bits (`u_b` 32B LE || `c_hs_mask` 32B || `s_hs_mask` 32B || `derived_1_mask` 32B)
+/// - Evaluator outputs (`768` bits): `c_hs` (32B) || `s_hs` (32B) || `derived_1_a` (32B) (XORed with masks)
 /// - Gate count: ~227,727 AND gates (~7.3 MB), 1 RTT.
-fn build_handshake_circuit<B: GcBackend>(
+fn build_handshake_circuit_inner<B: GcBackend>(
     b: &mut B,
     eval_in: &[Wire],
     garb_in: &[Wire],
     public_d0: &[u8; 32],
     th_sh: &[u8; 32],
+    mask_all: bool,
 ) -> Result<Vec<Wire>, CoreError> {
-    if eval_in.len() != 256 || garb_in.len() != 512 {
+    let expected_garb = if mask_all { 1024 } else { 512 };
+    if eval_in.len() != 256 || garb_in.len() != expected_garb {
         return Err(CoreError::FrostError(
             "GC handshake input wire count mismatch",
         ));
     }
     let u_a: [Wire; 256] = eval_in[..256].try_into().unwrap();
     let u_b: [Wire; 256] = garb_in[..256].try_into().unwrap();
-    let d1_mask_b = slice_to_bytes::<32>(&garb_in[256..512]);
 
     // 1. z = (u_a + u_b) mod (2^255 - 19)
     let z_bits = gc_a2b_mod_p25519(b, &u_a, &u_b)?;
@@ -1162,9 +1165,21 @@ fn build_handshake_circuit<B: GcBackend>(
         &build_tls13_hkdf_expand_payload(b"derived", &empty_hash, 32),
     );
 
-    let c_hs = gc_hmac_with_states(b, &hs_ipad, &hs_opad, &p_c_hs)?;
-    let s_hs = gc_hmac_with_states(b, &hs_ipad, &hs_opad, &p_s_hs)?;
+    let mut c_hs = gc_hmac_with_states(b, &hs_ipad, &hs_opad, &p_c_hs)?;
+    let mut s_hs = gc_hmac_with_states(b, &hs_ipad, &hs_opad, &p_s_hs)?;
     let d1 = gc_hmac_with_states(b, &hs_ipad, &hs_opad, &p_der)?;
+
+    let d1_mask_b = if mask_all {
+        let c_mask = slice_to_bytes::<32>(&garb_in[256..512]);
+        let s_mask = slice_to_bytes::<32>(&garb_in[512..768]);
+        for i in 0..32 {
+            c_hs[i] = xor_byte(b, &c_hs[i], &c_mask[i]);
+            s_hs[i] = xor_byte(b, &s_hs[i], &s_mask[i]);
+        }
+        slice_to_bytes::<32>(&garb_in[768..1024])
+    } else {
+        slice_to_bytes::<32>(&garb_in[256..512])
+    };
 
     // Mask derived_1 with Garbler's private derived_1_mask_b so neither host learns derived_1!
     let mut d1_a = [[[0u8; 16]; 8]; 32];
@@ -1179,7 +1194,93 @@ fn build_handshake_circuit<B: GcBackend>(
     Ok(out)
 }
 
+fn build_handshake_circuit<B: GcBackend>(
+    b: &mut B,
+    eval_in: &[Wire],
+    garb_in: &[Wire],
+    public_d0: &[u8; 32],
+    th_sh: &[u8; 32],
+) -> Result<Vec<Wire>, CoreError> {
+    build_handshake_circuit_inner(b, eval_in, garb_in, public_d0, th_sh, false)
+}
+
 pub const GC_HANDSHAKE_EVAL_BITS: usize = 256;
+
+/// Dual-execution variant of `gc_handshake_garble` that masks ALL outputs
+/// (`c_hs`, `s_hs`, `derived_1`) with fresh random masks so the swapped-role
+/// evaluator (`mx-2`) learns zero bits of handshake traffic secrets while still
+/// enabling a committed equality check against Exec 1.
+pub fn gc_handshake_garble_masked(
+    u_self: Fe25519,
+    public_d0: &[u8; 32],
+    th_sh: &[u8; 32],
+    ot_batch: &IknpSenderBatch,
+) -> Result<(GcPayload, [u8; 32], [u8; 32], [u8; 32]), CoreError> {
+    let mut c_mask = [0u8; 32];
+    let mut s_mask = [0u8; 32];
+    let mut d1_mask = [0u8; 32];
+    fill_random(&mut c_mask)?;
+    fill_random(&mut s_mask)?;
+    fill_random(&mut d1_mask)?;
+
+    let mut g = HalfGatesGarbler::new(230_000)?;
+    let eval_zeros = g.alloc_input_zeros(256)?;
+    let garb_zeros = g.alloc_input_zeros(1024)?;
+
+    let mut garb_bits = Zeroizing::new([0u8; 128]);
+    garb_bits[0..32].copy_from_slice(&u_self.to_le_bytes());
+    garb_bits[32..64].copy_from_slice(&c_mask);
+    garb_bits[64..96].copy_from_slice(&s_mask);
+    garb_bits[96..128].copy_from_slice(&d1_mask);
+
+    let out_wires =
+        build_handshake_circuit_inner(&mut g, &eval_zeros, &garb_zeros, public_d0, th_sh, true)?;
+    let garbler_labels = g.encode_garbler_bits(&garb_zeros, &*garb_bits)?;
+    let ot_masked_eval_labels = g.mask_eval_inputs_with_ot(&eval_zeros, ot_batch)?;
+    let output_decoding = HalfGatesGarbler::encode_output_decoding(&out_wires);
+    let garbled_table = g.take_table();
+
+    Ok((
+        GcPayload {
+            garbler_labels,
+            ot_masked_eval_labels,
+            garbled_table,
+            output_decoding,
+        },
+        c_mask,
+        s_mask,
+        d1_mask,
+    ))
+}
+
+pub fn gc_handshake_eval_masked(
+    u_self: Fe25519,
+    public_d0: &[u8; 32],
+    th_sh: &[u8; 32],
+    payload: &GcPayload,
+    ot_batch: &IknpReceiverBatch,
+) -> Result<([u8; 32], [u8; 32], [u8; 32]), CoreError> {
+    let u_bytes = Zeroizing::new(u_self.to_le_bytes());
+    let eval_in = HalfGatesEvaluator::unmask_eval_inputs_with_ot(
+        &payload.ot_masked_eval_labels,
+        &*u_bytes,
+        256,
+        ot_batch,
+    )?;
+    let garb_in = HalfGatesEvaluator::parse_garbler_labels(&payload.garbler_labels, 1024)?;
+    let mut ev = HalfGatesEvaluator::new(&payload.garbled_table)?;
+    let out_wires =
+        build_handshake_circuit_inner(&mut ev, &eval_in, &garb_in, public_d0, th_sh, true)?;
+    ev.verify_consumed()?;
+    let decoded = HalfGatesEvaluator::decode_outputs(&out_wires, &payload.output_decoding)?;
+    let mut c_hs = [0u8; 32];
+    let mut s_hs = [0u8; 32];
+    let mut d1 = [0u8; 32];
+    c_hs.copy_from_slice(&decoded[0..32]);
+    s_hs.copy_from_slice(&decoded[32..64]);
+    d1.copy_from_slice(&decoded[64..96]);
+    Ok((c_hs, s_hs, d1))
+}
 
 pub fn gc_handshake_garble(
     u_b: Fe25519,
@@ -1245,24 +1346,39 @@ pub fn gc_handshake_eval(
 
 /// Circuit 2: `DeriveAppSecrets` (master_secret + s_ap + c_ap + client_app_key + iv + AES-128 Key Schedule).
 /// - Evaluator inputs (`256` bits): `derived_1_a` (32B)
-/// - Garbler inputs (`1760` bits): `derived_1_b` (32B) || `iv_mask_b` (12B) || `rk_mask_b` (176B)
+/// - Garbler inputs:
+///   - `mask_s_ap == false`: `1760` bits (`derived_1_b` 32B || `iv_mask_b` 12B || `rk_mask_b` 176B)
+///   - `mask_s_ap == true`: `2016` bits (`derived_1_b` 32B || `s_ap_mask` 32B || `iv_mask` 12B || `rk_mask` 176B)
 /// - Evaluator outputs (`1760` bits): `server_app_secret` (32B) || `iv_share_a` (12B) || `rk_a` (176B)
 /// - Gate count: ~364,416 AND gates (~11.6 MB), 1 RTT.
-fn build_app_secrets_circuit<B: GcBackend>(
+fn build_app_secrets_circuit_inner<B: GcBackend>(
     b: &mut B,
     eval_in: &[Wire],
     garb_in: &[Wire],
     th_sf: &[u8; 32],
+    mask_s_ap: bool,
 ) -> Result<Vec<Wire>, CoreError> {
-    if eval_in.len() != 256 || garb_in.len() != 1760 {
+    let expected_garb = if mask_s_ap { 2016 } else { 1760 };
+    if eval_in.len() != 256 || garb_in.len() != expected_garb {
         return Err(CoreError::FrostError(
             "GC app_secrets input wire count mismatch",
         ));
     }
     let d1_a = slice_to_bytes::<32>(&eval_in[0..256]);
     let d1_b = slice_to_bytes::<32>(&garb_in[0..256]);
-    let iv_mask_b = slice_to_bytes::<12>(&garb_in[256..352]);
-    let rk_mask_b = slice_to_bytes::<176>(&garb_in[352..1760]);
+    let (s_ap_mask, iv_mask_b, rk_mask_b) = if mask_s_ap {
+        (
+            Some(slice_to_bytes::<32>(&garb_in[256..512])),
+            slice_to_bytes::<12>(&garb_in[512..608]),
+            slice_to_bytes::<176>(&garb_in[608..2016]),
+        )
+    } else {
+        (
+            None,
+            slice_to_bytes::<12>(&garb_in[256..352]),
+            slice_to_bytes::<176>(&garb_in[352..1760]),
+        )
+    };
 
     // 1. Reconstruct d1 = d1_a ^ d1_b (0 AND gates)
     let mut d1 = [[[0u8; 16]; 8]; 32];
@@ -1285,8 +1401,14 @@ fn build_app_secrets_circuit<B: GcBackend>(
         b,
         &build_tls13_hkdf_expand_payload(b"c ap traffic", th_sf, 32),
     );
-    let s_ap = gc_hmac_with_states(b, &ms_ipad, &ms_opad, &p_s_ap)?;
+    let mut s_ap = gc_hmac_with_states(b, &ms_ipad, &ms_opad, &p_s_ap)?;
     let c_ap = gc_hmac_with_states(b, &ms_ipad, &ms_opad, &p_c_ap)?;
+
+    if let Some(ref sm) = s_ap_mask {
+        for i in 0..32 {
+            s_ap[i] = xor_byte(b, &s_ap[i], &sm[i]);
+        }
+    }
 
     // 4. client_app_key (16B), client_app_iv (12B) (2 + 4 = 6 compressions)
     let (cap_ipad, cap_opad) = gc_hmac_key_states(b, &c_ap)?;
@@ -1319,7 +1441,95 @@ fn build_app_secrets_circuit<B: GcBackend>(
     Ok(out)
 }
 
+fn build_app_secrets_circuit<B: GcBackend>(
+    b: &mut B,
+    eval_in: &[Wire],
+    garb_in: &[Wire],
+    th_sf: &[u8; 32],
+) -> Result<Vec<Wire>, CoreError> {
+    build_app_secrets_circuit_inner(b, eval_in, garb_in, th_sf, false)
+}
+
 pub const GC_APP_SECRETS_EVAL_BITS: usize = 256;
+
+/// Dual-execution variant of `gc_app_secrets_garble` that also masks
+/// `server_app_secret` so swapped-role evaluator (`mx-2`) learns zero bits of
+/// `s_ap`, `client_app_iv`, or `rk` before the committed equality check passes.
+pub fn gc_app_secrets_garble_masked(
+    derived_1_self: &[u8; 32],
+    th_sf: &[u8; 32],
+    ot_batch: &IknpSenderBatch,
+) -> Result<(GcPayload, [u8; 32], [u8; 12], [[u8; 16]; 11]), CoreError> {
+    let mut s_ap_mask = [0u8; 32];
+    fill_random(&mut s_ap_mask)?;
+    let mut iv_mask = [0u8; 12];
+    fill_random(&mut iv_mask)?;
+    let mut rk_mask_flat = Zeroizing::new([0u8; 176]);
+    fill_random(&mut *rk_mask_flat)?;
+
+    let mut g = HalfGatesGarbler::new(366_000)?;
+    let eval_zeros = g.alloc_input_zeros(256)?;
+    let garb_zeros = g.alloc_input_zeros(2016)?;
+
+    let mut garb_bits = Zeroizing::new(vec![0u8; 252]);
+    garb_bits[0..32].copy_from_slice(derived_1_self);
+    garb_bits[32..64].copy_from_slice(&s_ap_mask);
+    garb_bits[64..76].copy_from_slice(&iv_mask);
+    garb_bits[76..252].copy_from_slice(&*rk_mask_flat);
+
+    let out_wires =
+        build_app_secrets_circuit_inner(&mut g, &eval_zeros, &garb_zeros, th_sf, true)?;
+    let garbler_labels = g.encode_garbler_bits(&garb_zeros, &garb_bits)?;
+    let ot_masked_eval_labels = g.mask_eval_inputs_with_ot(&eval_zeros, ot_batch)?;
+    let output_decoding = HalfGatesGarbler::encode_output_decoding(&out_wires);
+    let garbled_table = g.take_table();
+
+    let mut rk_mask = [[0u8; 16]; 11];
+    for r in 0..11 {
+        rk_mask[r].copy_from_slice(&rk_mask_flat[r * 16..(r + 1) * 16]);
+    }
+
+    Ok((
+        GcPayload {
+            garbler_labels,
+            ot_masked_eval_labels,
+            garbled_table,
+            output_decoding,
+        },
+        s_ap_mask,
+        iv_mask,
+        rk_mask,
+    ))
+}
+
+pub fn gc_app_secrets_eval_masked(
+    derived_1_self: &[u8; 32],
+    th_sf: &[u8; 32],
+    payload: &GcPayload,
+    ot_batch: &IknpReceiverBatch,
+) -> Result<([u8; 32], [u8; 12], [[u8; 16]; 11]), CoreError> {
+    let eval_in = HalfGatesEvaluator::unmask_eval_inputs_with_ot(
+        &payload.ot_masked_eval_labels,
+        derived_1_self,
+        256,
+        ot_batch,
+    )?;
+    let garb_in = HalfGatesEvaluator::parse_garbler_labels(&payload.garbler_labels, 2016)?;
+    let mut ev = HalfGatesEvaluator::new(&payload.garbled_table)?;
+    let out_wires = build_app_secrets_circuit_inner(&mut ev, &eval_in, &garb_in, th_sf, true)?;
+    ev.verify_consumed()?;
+    let decoded = HalfGatesEvaluator::decode_outputs(&out_wires, &payload.output_decoding)?;
+
+    let mut s_ap = [0u8; 32];
+    let mut iv = [0u8; 12];
+    let mut rk = [[0u8; 16]; 11];
+    s_ap.copy_from_slice(&decoded[0..32]);
+    iv.copy_from_slice(&decoded[32..44]);
+    for r in 0..11 {
+        rk[r].copy_from_slice(&decoded[44 + r * 16..44 + (r + 1) * 16]);
+    }
+    Ok((s_ap, iv, rk))
+}
 
 pub fn gc_app_secrets_garble(
     derived_1_b: &[u8; 32],
@@ -1593,6 +1803,427 @@ pub fn gc_eod_eval(
     Ok(decoded[0] & 1)
 }
 
+// ----------------------------------------------------------------------------
+// Dual-Execution Committed Equality Helpers (Malicious Garbler Defense)
+// ----------------------------------------------------------------------------
+
+/// Computes the domain-separated equality tag over `diff = out1_self ^ out2_self`
+/// for Dual-Execution with Committed Equality Check.
+pub fn dual_exec_eq_tag(session_id: &[u8; 32], context: &[u8], diff: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"elektrine-split-mx-dual-exec-eq-v1\0");
+    h.update(session_id);
+    h.update(&(context.len() as u32).to_be_bytes());
+    h.update(context);
+    h.update(&(diff.len() as u64).to_be_bytes());
+    h.update(diff);
+    h.finalize().into()
+}
+
+/// Computes the hiding SHA-256 commitment to `tag` under `nonce` for one party.
+pub fn dual_exec_eq_commit(
+    session_id: &[u8; 32],
+    context: &[u8],
+    party_label: &[u8],
+    nonce: &[u8; 16],
+    tag: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"elektrine-split-mx-dual-exec-commit-v1\0");
+    h.update(session_id);
+    h.update(&(context.len() as u32).to_be_bytes());
+    h.update(context);
+    h.update(party_label);
+    h.update(nonce);
+    h.update(tag);
+    h.finalize().into()
+}
+
+/// Evaluates an AES-128-GCM GHASH tag share locally from precomputed secret-shared
+/// powers `h_powers[k-1] = H^k` (`1 <= k <= blocks.len()`), matching
+/// `GmwGhashTag::finalize_tag_share` bit-for-bit.
+pub fn ghash_eval_from_powers(
+    blocks: &[[u8; 16]],
+    h_powers: &[[u8; 16]],
+    j0_share: &[u8; 16],
+) -> Result<[u8; 16], CoreError> {
+    let m = blocks.len();
+    if h_powers.len() < m {
+        return Err(CoreError::FrostError("insufficient cached GHASH H powers"));
+    }
+    let mut acc = *j0_share;
+    for k in 1..=m {
+        let blk = &blocks[m - k];
+        let term = crate::split_mx_gmw::gf128_mul(blk, &h_powers[k - 1]);
+        acc = xor16(acc, term);
+    }
+    Ok(acc)
+}
+
+// ----------------------------------------------------------------------------
+// Circuit 5: In-GC RFC 8446 Padding Strip + 0x17 Check + Carry-Tail EOD Detector
+// ----------------------------------------------------------------------------
+
+pub const GC_SEALED_EOD_MAX_TAIL_BYTES: usize = 48;
+pub const GC_SEALED_EOD_MAX_ZERO_PADDING: usize = 26;
+
+/// Number of Evaluator OT choice bits for `gc_sealed_record_eod_*` on a tail of `tail_len` bytes.
+pub fn gc_sealed_eod_eval_bits(tail_len: usize) -> usize {
+    (tail_len + 6) * 8
+}
+
+/// Secret-shared output of the in-GC sealed-record padding + EOD circuit.
+#[derive(Clone, Debug, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct SealedEodShareOut {
+    pub next_tail5: [u8; 5],
+    pub next_len: u8,
+    pub valid_app_bit: u8,
+    pub eod_bit: u8,
+}
+
+impl SealedEodShareOut {
+    /// Canonical 6-byte wire representation for Dual-Execution equality checks.
+    pub fn to_diff_bytes(&self) -> [u8; 6] {
+        let mut out = [0u8; 6];
+        out[0..5].copy_from_slice(&self.next_tail5);
+        out[5] = (self.next_len & 0x07)
+            | ((self.valid_app_bit & 1) << 3)
+            | ((self.eod_bit & 1) << 4);
+        out
+    }
+
+    fn from_decoded(decoded: &[u8]) -> Result<Self, CoreError> {
+        if decoded.len() != 6 {
+            return Err(CoreError::FrostError("GC sealed EOD decoded length mismatch"));
+        }
+        let mut next_tail5 = [0u8; 5];
+        next_tail5.copy_from_slice(&decoded[0..5]);
+        let flags = decoded[5];
+        Ok(Self {
+            next_tail5,
+            next_len: flags & 0x07,
+            valid_app_bit: (flags >> 3) & 1,
+            eod_bit: (flags >> 4) & 1,
+        })
+    }
+}
+
+fn gc_byte_eq_const<B: GcBackend>(
+    b: &mut B,
+    byte: &[Wire; 8],
+    target: u8,
+) -> Result<Wire, CoreError> {
+    let mut acc = if (target & 1) != 0 {
+        byte[0]
+    } else {
+        b.not(byte[0])
+    };
+    for bit in 1..8 {
+        let eq_bit = if ((target >> bit) & 1) != 0 {
+            byte[bit]
+        } else {
+            b.not(byte[bit])
+        };
+        acc = b.and(acc, eq_bit)?;
+    }
+    Ok(acc)
+}
+
+fn gc_or<B: GcBackend>(b: &mut B, x: Wire, y: Wire) -> Result<Wire, CoreError> {
+    let nx = b.not(x);
+    let ny = b.not(y);
+    let nand = b.and(nx, ny)?;
+    Ok(b.not(nand))
+}
+
+/// Computes `min(5, prev_len + add_const)` for `prev_len in 0..=5` and `add_const in 1..=4`.
+fn gc_add_clamp5<B: GcBackend>(
+    b: &mut B,
+    prev_len: &[Wire; 3],
+    add_const: u8,
+) -> Result<[Wire; 3], CoreError> {
+    let l0 = add_const & 1;
+    let l1 = (add_const >> 1) & 1;
+    let l2 = (add_const >> 2) & 1;
+
+    let s0 = if l0 != 0 {
+        b.not(prev_len[0])
+    } else {
+        prev_len[0]
+    };
+    let c1 = if l0 != 0 {
+        prev_len[0]
+    } else {
+        b.const_zero()
+    };
+
+    let t1 = if l1 != 0 {
+        b.not(prev_len[1])
+    } else {
+        prev_len[1]
+    };
+    let s1 = b.xor(t1, c1);
+    let a1 = if l1 != 0 {
+        prev_len[1]
+    } else {
+        b.const_zero()
+    };
+    let tc1 = b.and(t1, c1)?;
+    let c2 = b.xor(a1, tc1);
+
+    let t2 = if l2 != 0 {
+        b.not(prev_len[2])
+    } else {
+        prev_len[2]
+    };
+    let s2 = b.xor(t2, c2);
+    let a2 = if l2 != 0 {
+        prev_len[2]
+    } else {
+        b.const_zero()
+    };
+    let tc2 = b.and(t2, c2)?;
+    let s3 = b.xor(a2, tc2);
+
+    // ge5 = s3 | (s2 & (s1 | s0))
+    let s1_or_s0 = gc_or(b, s1, s0)?;
+    let s2_and = b.and(s2, s1_or_s0)?;
+    let ge5 = gc_or(b, s3, s2_and)?;
+
+    let out0 = gc_or(b, ge5, s0)?;
+    let nge5 = b.not(ge5);
+    let out1 = b.and(nge5, s1)?;
+    let out2 = gc_or(b, ge5, s2)?;
+    Ok([out0, out1, out2])
+}
+
+/// Evaluates RFC 8446 trailing zero-padding removal, inner content-type (`0x17`)
+/// verification, sliding 5-byte carry-tail update, and `\r\n.\r\n` EOD detection
+/// completely inside the 2PC garbled circuit so NEITHER party learns any trailing
+/// keystream byte, padding length, or plaintext byte.
+fn build_sealed_record_eod_circuit<B: GcBackend>(
+    b: &mut B,
+    eval_in: &[Wire],
+    garb_in: &[Wire],
+    tail_len: usize,
+    is_partial_tail: bool,
+) -> Result<Vec<Wire>, CoreError> {
+    const TARGET: [u8; 5] = *b"\r\n.\r\n";
+    if tail_len == 0 || tail_len > GC_SEALED_EOD_MAX_TAIL_BYTES {
+        return Err(CoreError::FrostError("GC sealed EOD tail_len out of range"));
+    }
+    let party_bits = (tail_len + 6) * 8;
+    if eval_in.len() != party_bits || garb_in.len() != party_bits + 48 {
+        return Err(CoreError::FrostError(
+            "GC sealed EOD input wire count mismatch",
+        ));
+    }
+
+    // Reconstruct plain_tail[0..tail_len] = eval_tail ^ garb_tail (0 AND gates)
+    let mut plain = Vec::with_capacity(tail_len);
+    for i in 0..tail_len {
+        let mut byte = [[0u8; 16]; 8];
+        for bit in 0..8 {
+            byte[bit] = b.xor(eval_in[i * 8 + bit], garb_in[i * 8 + bit]);
+        }
+        plain.push(byte);
+    }
+
+    let prev_off = tail_len * 8;
+    let mut prev_tail5 = [[[0u8; 16]; 8]; 5];
+    for j in 0..5 {
+        for bit in 0..8 {
+            let idx = prev_off + j * 8 + bit;
+            prev_tail5[j][bit] = b.xor(eval_in[idx], garb_in[idx]);
+        }
+    }
+    let len_off = (tail_len + 5) * 8;
+    let prev_len = [
+        b.xor(eval_in[len_off], garb_in[len_off]),
+        b.xor(eval_in[len_off + 1], garb_in[len_off + 1]),
+        b.xor(eval_in[len_off + 2], garb_in[len_off + 2]),
+    ];
+
+    // Scan right-to-left: strip trailing 0x00 bytes, locate first non-zero byte (content type).
+    let mut seen_nonzero = b.const_zero();
+    let mut valid_type = b.const_zero();
+    let mut is_first_nz = vec![b.const_zero(); tail_len];
+    for i in (0..tail_len).rev() {
+        let is_zero_i = gc_byte_eq_const(b, &plain[i], 0x00)?;
+        let nz_i = b.not(is_zero_i);
+        let not_seen = b.not(seen_nonzero);
+        let first_i = b.and(not_seen, nz_i)?;
+        is_first_nz[i] = first_i;
+
+        let zeros_stripped = (tail_len - 1) - i;
+        let allowed_pos =
+            zeros_stripped <= GC_SEALED_EOD_MAX_ZERO_PADDING && (!is_partial_tail || i >= 5);
+        if allowed_pos {
+            let is_17 = gc_byte_eq_const(b, &plain[i], 0x17)?;
+            let hit = b.and(first_i, is_17)?;
+            valid_type = b.xor(valid_type, hit);
+        }
+        seen_nonzero = gc_or(b, seen_nonzero, nz_i)?;
+    }
+
+    // Precompute min(5, prev_len + L) for L = 1..=4 (only 4 tiny 3-bit adders).
+    let len_plus = [
+        prev_len,
+        gc_add_clamp5(b, &prev_len, 1)?,
+        gc_add_clamp5(b, &prev_len, 2)?,
+        gc_add_clamp5(b, &prev_len, 3)?,
+        gc_add_clamp5(b, &prev_len, 4)?,
+    ];
+    let const_len_5 = [b.const_one(), b.const_zero(), b.const_one()];
+
+    // One-hot mux over L = 0..tail_len (where plain[L] is the inner content-type byte).
+    let zero_byte = const_byte_wires(b, 0);
+    let mut next_tail5 = [zero_byte; 5];
+    let mut next_len = [b.const_zero(), b.const_zero(), b.const_zero()];
+
+    for l in 0..tail_len {
+        let sel = is_first_nz[l];
+        for k in 0..5 {
+            let src_byte = if l >= 5 {
+                plain[l - 5 + k]
+            } else if k < 5 - l {
+                prev_tail5[k + l]
+            } else {
+                plain[k - (5 - l)]
+            };
+            for bit in 0..8 {
+                let masked = b.and(sel, src_byte[bit])?;
+                next_tail5[k][bit] = b.xor(next_tail5[k][bit], masked);
+            }
+        }
+        let cand_len = if l >= 5 { const_len_5 } else { len_plus[l] };
+        for bit in 0..3 {
+            let masked = b.and(sel, cand_len[bit])?;
+            next_len[bit] = b.xor(next_len[bit], masked);
+        }
+    }
+
+    // Check EOD: valid_type && (next_len == 5) && (next_tail5 == "\r\n.\r\n")
+    let n_len1 = b.not(next_len[1]);
+    let has_5_a = b.and(next_len[2], next_len[0])?;
+    let has_5 = b.and(has_5_a, n_len1)?;
+    let mut tail_eq = b.const_one();
+    for k in 0..5 {
+        let eq_k = gc_byte_eq_const(b, &next_tail5[k], TARGET[k])?;
+        tail_eq = b.and(tail_eq, eq_k)?;
+    }
+    let eod_valid = b.and(valid_type, has_5)?;
+    let is_eod = b.and(eod_valid, tail_eq)?;
+
+    // Mask all 45 output bits with Garbler's random 6-byte output mask (top 3 bits zero).
+    let mask_off = party_bits;
+    let mask_tail5 = slice_to_bytes::<5>(&garb_in[mask_off..mask_off + 40]);
+    let mask_flags = &garb_in[mask_off + 40..mask_off + 48];
+
+    let mut out = Vec::with_capacity(48);
+    for k in 0..5 {
+        let masked_byte = xor_byte(b, &next_tail5[k], &mask_tail5[k]);
+        out.extend_from_slice(&masked_byte);
+    }
+    out.push(b.xor(next_len[0], mask_flags[0]));
+    out.push(b.xor(next_len[1], mask_flags[1]));
+    out.push(b.xor(next_len[2], mask_flags[2]));
+    out.push(b.xor(valid_type, mask_flags[3]));
+    out.push(b.xor(is_eod, mask_flags[4]));
+    out.push(b.const_zero());
+    out.push(b.const_zero());
+    out.push(b.const_zero());
+    Ok(out)
+}
+
+pub fn gc_sealed_record_eod_garble(
+    tail_share_self: &[u8],
+    prev_tail5_self: &[u8; 5],
+    prev_len_self: u8,
+    is_partial_tail: bool,
+    ot_batch: &IknpSenderBatch,
+) -> Result<(GcPayload, SealedEodShareOut), CoreError> {
+    let tail_len = tail_share_self.len();
+    if tail_len == 0 || tail_len > GC_SEALED_EOD_MAX_TAIL_BYTES {
+        return Err(CoreError::FrostError("GC sealed EOD tail_len out of range"));
+    }
+    let mut mask_raw = [0u8; 6];
+    fill_random(&mut mask_raw)?;
+    mask_raw[5] &= 0x1f;
+
+    let eval_bits = gc_sealed_eod_eval_bits(tail_len);
+    let garb_bits_len = eval_bits + 48;
+
+    let mut g = HalfGatesGarbler::new(tail_len * 64 + 128)?;
+    let eval_zeros = g.alloc_input_zeros(eval_bits)?;
+    let garb_zeros = g.alloc_input_zeros(garb_bits_len)?;
+
+    let mut garb_bytes = Zeroizing::new(vec![0u8; tail_len + 12]);
+    garb_bytes[0..tail_len].copy_from_slice(tail_share_self);
+    garb_bytes[tail_len..tail_len + 5].copy_from_slice(prev_tail5_self);
+    garb_bytes[tail_len + 5] = prev_len_self & 0x07;
+    garb_bytes[tail_len + 6..tail_len + 12].copy_from_slice(&mask_raw);
+
+    let out_wires = build_sealed_record_eod_circuit(
+        &mut g,
+        &eval_zeros,
+        &garb_zeros,
+        tail_len,
+        is_partial_tail,
+    )?;
+    let garbler_labels = g.encode_garbler_bits(&garb_zeros, &garb_bytes)?;
+    let ot_masked_eval_labels = g.mask_eval_inputs_with_ot(&eval_zeros, ot_batch)?;
+    let output_decoding = HalfGatesGarbler::encode_output_decoding(&out_wires);
+    let garbled_table = g.take_table();
+
+    let out_share = SealedEodShareOut::from_decoded(&mask_raw)?;
+    Ok((
+        GcPayload {
+            garbler_labels,
+            ot_masked_eval_labels,
+            garbled_table,
+            output_decoding,
+        },
+        out_share,
+    ))
+}
+
+pub fn gc_sealed_record_eod_eval(
+    tail_share_self: &[u8],
+    prev_tail5_self: &[u8; 5],
+    prev_len_self: u8,
+    is_partial_tail: bool,
+    payload: &GcPayload,
+    ot_batch: &IknpReceiverBatch,
+) -> Result<SealedEodShareOut, CoreError> {
+    let tail_len = tail_share_self.len();
+    if tail_len == 0 || tail_len > GC_SEALED_EOD_MAX_TAIL_BYTES {
+        return Err(CoreError::FrostError("GC sealed EOD tail_len out of range"));
+    }
+    let eval_bits = gc_sealed_eod_eval_bits(tail_len);
+    let garb_bits_len = eval_bits + 48;
+
+    let mut eval_bytes = Zeroizing::new(vec![0u8; tail_len + 6]);
+    eval_bytes[0..tail_len].copy_from_slice(tail_share_self);
+    eval_bytes[tail_len..tail_len + 5].copy_from_slice(prev_tail5_self);
+    eval_bytes[tail_len + 5] = prev_len_self & 0x07;
+
+    let eval_in = HalfGatesEvaluator::unmask_eval_inputs_with_ot(
+        &payload.ot_masked_eval_labels,
+        &eval_bytes,
+        eval_bits,
+        ot_batch,
+    )?;
+    let garb_in =
+        HalfGatesEvaluator::parse_garbler_labels(&payload.garbler_labels, garb_bits_len)?;
+    let mut ev = HalfGatesEvaluator::new(&payload.garbled_table)?;
+    let out_wires =
+        build_sealed_record_eod_circuit(&mut ev, &eval_in, &garb_in, tail_len, is_partial_tail)?;
+    ev.verify_consumed()?;
+    let decoded = HalfGatesEvaluator::decode_outputs(&out_wires, &payload.output_decoding)?;
+    SealedEodShareOut::from_decoded(&decoded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1796,5 +2427,199 @@ mod tests {
         let (p5, eod_b2) = gc_eod_garble(&tail_match_b, &snd5).unwrap();
         let eod_a2 = gc_eod_eval(&tail_miss_a, &p5, &rec5).unwrap();
         assert_eq!(eod_a2 ^ eod_b2, 0);
+    }
+
+    #[test]
+    fn dual_exec_detects_tampered_garbled_gate_in_handshake_app_and_aes() {
+        let (mut iknp_s_ab, mut iknp_r_ab) = make_iknp_pair();
+        let (mut iknp_s_ba, mut iknp_r_ba) = make_iknp_pair();
+        let session_id = [0x33u8; 32];
+
+        let u_a = Fe25519::random().unwrap();
+        let u_b = Fe25519::random().unwrap();
+        let d0 = [0x11u8; 32];
+        let th_sh = [0x22u8; 32];
+
+        // Exec 1: B garbles, A evaluates
+        let (m1, r1) = iknp_r_ab
+            .extend(&u_a.to_le_bytes(), GC_HANDSHAKE_EVAL_BITS)
+            .unwrap();
+        let s1 = iknp_s_ab.process_matrix(&m1).unwrap();
+        let (p1, d1_b) = gc_handshake_garble(u_b, &d0, &th_sh, &s1).unwrap();
+        let (c_hs1, s_hs1, d1_a) = gc_handshake_eval(u_a, &d0, &th_sh, &p1, &r1).unwrap();
+
+        // Exec 2 (swapped): A garbles masked, B evaluates
+        let (m2, r2) = iknp_r_ba
+            .extend(&u_b.to_le_bytes(), GC_HANDSHAKE_EVAL_BITS)
+            .unwrap();
+        let s2 = iknp_s_ba.process_matrix(&m2).unwrap();
+        let (p2, cm2, sm2, dm2) = gc_handshake_garble_masked(u_a, &d0, &th_sh, &s2).unwrap();
+        let (c2_b, s2_b, d2_b) = gc_handshake_eval_masked(u_b, &d0, &th_sh, &p2, &r2).unwrap();
+
+        let mut diff_a = [0u8; 96];
+        let mut diff_b = [0u8; 96];
+        for i in 0..32 {
+            diff_a[i] = c_hs1[i] ^ cm2[i];
+            diff_a[32 + i] = s_hs1[i] ^ sm2[i];
+            diff_a[64 + i] = d1_a[i] ^ dm2[i];
+            diff_b[i] = c2_b[i];
+            diff_b[32 + i] = s2_b[i];
+            diff_b[64 + i] = d1_b[i] ^ d2_b[i];
+        }
+        assert_eq!(
+            dual_exec_eq_tag(&session_id, b"handshake", &diff_a),
+            dual_exec_eq_tag(&session_id, b"handshake", &diff_b),
+            "honest dual-execution handshake tags must match"
+        );
+
+        // Tamper garbled table gates in Exec 1 (simulating malicious garbler mx-2).
+        // Flip both half-gate ciphertexts across 16 gates so active truth-table rows
+        // deterministically diverge regardless of random point-and-permute masks.
+        let mut bad_p1 = p1.clone();
+        for g in 0..16 {
+            bad_p1.garbled_table[1024 + g * 32] ^= 0x01;
+            bad_p1.garbled_table[1024 + g * 32 + 16] ^= 0x01;
+        }
+        let (bad_c, bad_s, bad_d1) =
+            gc_handshake_eval(u_a, &d0, &th_sh, &bad_p1, &r1).unwrap();
+        let mut bad_diff_a = [0u8; 96];
+        for i in 0..32 {
+            bad_diff_a[i] = bad_c[i] ^ cm2[i];
+            bad_diff_a[32 + i] = bad_s[i] ^ sm2[i];
+            bad_diff_a[64 + i] = bad_d1[i] ^ dm2[i];
+        }
+        assert_ne!(
+            dual_exec_eq_tag(&session_id, b"handshake", &bad_diff_a),
+            dual_exec_eq_tag(&session_id, b"handshake", &diff_b),
+            "tampered garbled gate must diverge in dual-exec equality check"
+        );
+
+        // App secrets dual-execution roundtrip
+        let th_sf = [0x44u8; 32];
+        let (ma1, ra1) = iknp_r_ab.extend(&d1_a, GC_APP_SECRETS_EVAL_BITS).unwrap();
+        let sa1 = iknp_s_ab.process_matrix(&ma1).unwrap();
+        let (pa1, iv1_b, rk1_b) = gc_app_secrets_garble(&d1_b, &th_sf, &sa1).unwrap();
+        let (sap1_a, iv1_a, rk1_a) = gc_app_secrets_eval(&d1_a, &th_sf, &pa1, &ra1).unwrap();
+
+        let (ma2, ra2) = iknp_r_ba.extend(&d1_b, GC_APP_SECRETS_EVAL_BITS).unwrap();
+        let sa2 = iknp_s_ba.process_matrix(&ma2).unwrap();
+        let (pa2, sap2_m, iv2_m, rk2_m) =
+            gc_app_secrets_garble_masked(&d1_a, &th_sf, &sa2).unwrap();
+        let (sap2_b, iv2_b, rk2_b) =
+            gc_app_secrets_eval_masked(&d1_b, &th_sf, &pa2, &ra2).unwrap();
+
+        let mut app_diff_a = [0u8; 220];
+        let mut app_diff_b = [0u8; 220];
+        for i in 0..32 {
+            app_diff_a[i] = sap1_a[i] ^ sap2_m[i];
+            app_diff_b[i] = sap2_b[i];
+        }
+        for i in 0..12 {
+            app_diff_a[32 + i] = iv1_a[i] ^ iv2_m[i];
+            app_diff_b[32 + i] = iv1_b[i] ^ iv2_b[i];
+        }
+        for r in 0..11 {
+            for j in 0..16 {
+                let off = 44 + r * 16 + j;
+                app_diff_a[off] = rk1_a[r][j] ^ rk2_m[r][j];
+                app_diff_b[off] = rk1_b[r][j] ^ rk2_b[r][j];
+            }
+        }
+        assert_eq!(
+            dual_exec_eq_tag(&session_id, b"app", &app_diff_a),
+            dual_exec_eq_tag(&session_id, b"app", &app_diff_b),
+            "honest dual-execution app_secrets tags must match"
+        );
+    }
+
+    #[test]
+    fn sealed_record_eod_gc_strips_rfc8446_padding_handles_boundary_and_rejects_bad_type() {
+        let (mut iknp_s, mut iknp_r) = make_iknp_pair();
+
+        let run_step = |iknp_s: &mut IknpSender,
+                        iknp_r: &mut IknpReceiver,
+                        plain_tail: &[u8],
+                        prev_a: &[u8; 5],
+                        prev_b: &[u8; 5],
+                        len_a: u8,
+                        len_b: u8,
+                        is_partial: bool|
+         -> (SealedEodShareOut, SealedEodShareOut, bool, bool) {
+            let n = plain_tail.len();
+            let mut ks_b = vec![0u8; n];
+            fill_random(&mut ks_b).unwrap();
+            let mut share_a = vec![0u8; n];
+            for i in 0..n {
+                share_a[i] = plain_tail[i] ^ ks_b[i];
+            }
+            let mut eval_bytes = vec![0u8; n + 6];
+            eval_bytes[0..n].copy_from_slice(&share_a);
+            eval_bytes[n..n + 5].copy_from_slice(prev_a);
+            eval_bytes[n + 5] = len_a & 0x07;
+            let (mat, rec) = iknp_r
+                .extend(&eval_bytes, gc_sealed_eod_eval_bits(n))
+                .unwrap();
+            let snd = iknp_s.process_matrix(&mat).unwrap();
+            let (payload, out_b) =
+                gc_sealed_record_eod_garble(&ks_b, prev_b, len_b, is_partial, &snd).unwrap();
+            let out_a =
+                gc_sealed_record_eod_eval(&share_a, prev_a, len_a, is_partial, &payload, &rec)
+                    .unwrap();
+            let valid = ((out_a.valid_app_bit ^ out_b.valid_app_bit) & 1) == 1;
+            let is_eod = ((out_a.eod_bit ^ out_b.eod_bit) & 1) == 1;
+            (out_a, out_b, valid, is_eod)
+        };
+
+        // 1. Cross-record boundary split: Record 0 ends with "\r\n" + 0x17 + 8 zeros,
+        //    Record 1 has ".\r\n" + 0x17 + 12 zeros -> EOD detected without revealing any byte!
+        let mut rec0 = b"Hello world\r\n".to_vec();
+        rec0.push(0x17);
+        rec0.extend_from_slice(&[0u8; 8]);
+        let (a0, b0, valid0, eod0) =
+            run_step(&mut iknp_s, &mut iknp_r, &rec0, &[0; 5], &[0; 5], 0, 0, false);
+        assert!(valid0);
+        assert!(!eod0);
+        assert_eq!((a0.next_len ^ b0.next_len) & 0x07, 5);
+
+        let mut rec1 = b".\r\n".to_vec();
+        rec1.push(0x17);
+        rec1.extend_from_slice(&[0u8; 12]);
+        let (a1, b1, valid1, eod1) = run_step(
+            &mut iknp_s,
+            &mut iknp_r,
+            &rec1,
+            &a0.next_tail5,
+            &b0.next_tail5,
+            a0.next_len,
+            b0.next_len,
+            false,
+        );
+        assert!(valid1);
+        assert!(eod1);
+        assert_eq!((a1.next_len ^ b1.next_len) & 0x07, 5);
+
+        // 2. Non-application inner type (0x15 alert) must fail valid_app_bit = false.
+        let alert = [0x01u8, 0x00, 0x15, 0x00, 0x00];
+        let (_a2, _b2, valid2, eod2) =
+            run_step(&mut iknp_s, &mut iknp_r, &alert, &[0; 5], &[0; 5], 0, 0, false);
+        assert!(!valid2);
+        assert!(!eod2);
+
+        // 3. Excessive zero padding (> 26 zero bytes) must fail valid_app_bit = false.
+        let mut over_padded = b"abc\r\n.\r\n".to_vec();
+        over_padded.push(0x17);
+        over_padded.extend_from_slice(&[0u8; 27]);
+        let (_a3, _b3, valid3, eod3) = run_step(
+            &mut iknp_s,
+            &mut iknp_r,
+            &over_padded,
+            &[0; 5],
+            &[0; 5],
+            0,
+            0,
+            false,
+        );
+        assert!(!valid3);
+        assert!(!eod3);
     }
 }

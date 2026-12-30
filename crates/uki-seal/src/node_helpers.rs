@@ -66,6 +66,42 @@ pub fn compute_dedicated_node_report_data(
     out
 }
 
+/// Computes `REPORT_DATA` binding `isolation_level` and `control_plane_admin_mode`
+/// into hardware-attested SEV-SNP `REPORT_DATA` when either field is present,
+/// falling back to `elektrine-dedicated-node-sev-snp-v1` when both are empty.
+pub fn compute_dedicated_node_report_data_with_isolation(
+    pub_b64: &str,
+    hostname: &str,
+    boot_id: &str,
+    role_mask_digest: &str,
+    isolation_level: &str,
+    control_plane_admin_mode: &str,
+) -> [u8; 64] {
+    let iso = isolation_level.trim().to_ascii_lowercase();
+    let admin = control_plane_admin_mode.trim().to_ascii_lowercase();
+    if iso.is_empty() && admin.is_empty() {
+        return compute_dedicated_node_report_data(pub_b64, hostname, boot_id, role_mask_digest);
+    }
+    let norm_host = hostname.trim().trim_matches('.').to_ascii_lowercase();
+    let mut hasher = Sha512::new();
+    hasher.update(b"elektrine-dedicated-node-sev-snp-v2\0");
+    hasher.update(pub_b64.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(norm_host.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(boot_id.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(role_mask_digest.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(iso.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(admin.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 64];
+    out.copy_from_slice(&digest);
+    out
+}
+
 /// Computes `SHA-512("elektrine-node-bootstrap-v1:" || node_id || ":" || bootstrap_nonce || ":" || x25519_pub_b64)`.
 pub fn compute_node_bootstrap_report_data(
     node_id: &str,
@@ -349,8 +385,36 @@ pub fn build_attestation_json_from_env() -> Result<String, String> {
     let signing_key = parse_ed25519_signing_key(&key_pem_raw)?;
     let pub_b64 = BASE64.encode(signing_key.verifying_key().as_bytes());
 
-    let report_data =
-        compute_dedicated_node_report_data(&pub_b64, &hostname, &boot_id, &role_mask_digest);
+    let isolation_level = env_var("NODE_ATT_ISOLATION_LEVEL")
+        .trim()
+        .to_ascii_lowercase();
+    if !isolation_level.is_empty()
+        && !matches!(
+            isolation_level.as_str(),
+            "hardware_isolated" | "operator_managed_tee"
+        )
+    {
+        return Err(format!("invalid NODE_ATT_ISOLATION_LEVEL: {isolation_level}"));
+    }
+    let control_plane_admin_mode = env_var("NODE_ATT_CONTROL_PLANE_ADMIN_MODE")
+        .trim()
+        .to_ascii_lowercase();
+    if !control_plane_admin_mode.is_empty()
+        && !matches!(control_plane_admin_mode.as_str(), "enabled" | "disabled")
+    {
+        return Err(format!(
+            "invalid NODE_ATT_CONTROL_PLANE_ADMIN_MODE: {control_plane_admin_mode}"
+        ));
+    }
+
+    let report_data = compute_dedicated_node_report_data_with_isolation(
+        &pub_b64,
+        &hostname,
+        &boot_id,
+        &role_mask_digest,
+        &isolation_level,
+        &control_plane_admin_mode,
+    );
 
     let rd_out_path = env_var("NODE_ATT_REPORT_DATA_OUT");
     let rd_out_path = rd_out_path.trim();
@@ -567,6 +631,16 @@ pub fn build_attestation_json_from_env() -> Result<String, String> {
         && apps_seq > 0
     {
         measurements.insert("node_apps_state_seq".into(), Value::Number(apps_seq.into()));
+    }
+
+    if !isolation_level.is_empty() {
+        measurements.insert("isolation_level".into(), Value::String(isolation_level));
+    }
+    if !control_plane_admin_mode.is_empty() {
+        measurements.insert(
+            "control_plane_admin_mode".into(),
+            Value::String(control_plane_admin_mode),
+        );
     }
 
     let mut canonical = format!("{version}\n");
@@ -1252,6 +1326,21 @@ mod tests {
         let brd = compute_node_bootstrap_report_data("nod_12345678", "nonce1", "pub1");
         let expected_b = Sha512::digest(b"elektrine-node-bootstrap-v1:nod_12345678:nonce1:pub1");
         assert_eq!(brd.as_slice(), expected_b.as_slice());
+
+        // Isolation-bound v2 REPORT_DATA binds isolation_level and control_plane_admin_mode.
+        let rd_v2 = compute_dedicated_node_report_data_with_isolation(
+            "AAAA",
+            "Node.Example.COM.",
+            "boot-1",
+            "ABCDEF",
+            "hardware_isolated",
+            "disabled",
+        );
+        let expected_v2 = Sha512::digest(
+            b"elektrine-dedicated-node-sev-snp-v2\0AAAA\0node.example.com\0boot-1\0abcdef\0hardware_isolated\0disabled",
+        );
+        assert_eq!(rd_v2.as_slice(), expected_v2.as_slice());
+        assert_ne!(rd_v2, rd);
     }
 
     #[test]

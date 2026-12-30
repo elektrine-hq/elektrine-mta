@@ -1,6 +1,6 @@
 //! Signal-style Zero-Knowledge Private Groups via Chase-Meiklejohn-Zaverucha
-//! Keyed-Verification Anonymous Credentials (KVAC) over Ristretto255 + 1-of-N
-//! CDS OR-Sigma group membership proofs.
+//! Keyed-Verification Anonymous Credentials (CMZ14 MAC_GGM) over Ristretto255 +
+//! 1-of-N CDS OR-Sigma group membership proofs.
 //!
 //! Matches `Elektrine.Messaging.Kvac` (Elixir) and `kvac_private_groups.js` (JS)
 //! byte-for-byte.
@@ -8,9 +8,12 @@
 //! Cryptographic properties:
 //! - **Zero `user_id` membership table**: Server stores only information-theoretically
 //!   hiding Pedersen commitments `M_i = m0_i * G + r_i * G_mac` alongside the
-//!   PQ-MLS encrypted group state & roster.
-//! - **Anti-tagging issuance**: Server publishes `(W, X0, X1) = (w*G_mac, x0*G_mac, x1*G_mac)`
-//!   and attaches a Chaum-Pedersen DLEQ proof that `V = (w + x0*m0 + x1*m1) * U`.
+//!   PQ-MLS encrypted group state and roster.
+//! - **Unforgeable anti-tagging issuance (CMZ14 MAC_GGM)**: Server holds 4 secret
+//!   scalars `(w, w_prime, x0, x1)` and publishes Pedersen-blinded
+//!   `C_W = w * G_w + w_prime * G_mac` alongside `X0 = x0 * G_mac`, `X1 = x1 * G_mac`
+//!   (NEVER unblinded `w * G_mac`), attaching a 4-witness Schnorr Sigma proof that
+//!   `V = (w + x0*m0 + x1*m1) * U` under the committed `(w, w_prime, x0, x1)`.
 //! - **Unlinkable anonymous group auth**: Member re-randomizes `(U, V)` into
 //!   `(U' = t*U, C_m0 = m0*U' + z*G_mac, V' = t*V + z*X0)` and attaches a 1-of-N
 //!   CDS OR-Sigma proof that `C_m0` commits to the same `m0` as some `M_j` in the
@@ -27,12 +30,21 @@ use zeroize::Zeroize;
 
 use crate::{CoreError, fill_random};
 
-const GEN_MAC_DOMAIN: &[u8] = b"elektrine:kvac:v1:gen:mac";
-const ISSUE_DLEQ_DOMAIN: &[u8] = b"elektrine:kvac:v1:issue:dleq|";
-const RING_PROOF_DOMAIN: &[u8] = b"elektrine:kvac:v1:ring:or|";
+const GEN_W_DOMAIN: &[u8] = b"elektrine:kvac:g_w:v2";
+const GEN_MAC_DOMAIN: &[u8] = b"elektrine:kvac:g_mac:v2";
+const ISSUE_SIGMA_DOMAIN: &[u8] = b"elektrine:kvac:issue:v2";
+const RING_PROOF_DOMAIN: &[u8] = b"elektrine:kvac:v2:ring:or|";
 const UID_SCALAR_DOMAIN: &[u8] = b"elektrine:kvac:v1:uid|";
 
 pub const KVAC_MAX_RING_SIZE: usize = 256;
+
+/// Nothing-up-my-sleeve generator `G_w` on Ristretto255 for Pedersen commitment `C_W`.
+pub fn kvac_gen_w() -> RistrettoPoint {
+    let digest = Sha512::digest(GEN_W_DOMAIN);
+    let mut wide = [0u8; 64];
+    wide.copy_from_slice(&digest);
+    RistrettoPoint::from_uniform_bytes(&wide)
+}
 
 /// Nothing-up-my-sleeve secondary generator `G_mac` on Ristretto255.
 pub fn kvac_gen_mac() -> RistrettoPoint {
@@ -74,19 +86,23 @@ fn decode_nonzero_point(bytes: &[u8; 32]) -> Result<RistrettoPoint, CoreError> {
     Ok(pt)
 }
 
-fn decode_any_point(bytes: &[u8; 32]) -> Result<RistrettoPoint, CoreError> {
-    CompressedRistretto(*bytes)
-        .decompress()
-        .ok_or(CoreError::InvalidPublicKeyBundle)
+fn decode_scalar(bytes: &[u8; 32]) -> Result<Scalar, CoreError> {
+    Option::from(Scalar::from_canonical_bytes(*bytes))
+        .ok_or(CoreError::PrivacyPassVerificationFailed)
 }
 
-fn decode_scalar(bytes: &[u8; 32]) -> Result<Scalar, CoreError> {
-    Option::from(Scalar::from_canonical_bytes(*bytes)).ok_or(CoreError::PrivacyPassVerificationFailed)
+fn decode_nonzero_scalar(bytes: &[u8; 32]) -> Result<Scalar, CoreError> {
+    let s = decode_scalar(bytes)?;
+    if s == Scalar::ZERO {
+        return Err(CoreError::PrivacyPassVerificationFailed);
+    }
+    Ok(s)
 }
 
 #[derive(Clone)]
 pub struct KvacServerKey {
     pub w: Scalar,
+    pub w_prime: Scalar,
     pub x0: Scalar,
     pub x1: Scalar,
 }
@@ -94,6 +110,7 @@ pub struct KvacServerKey {
 impl Drop for KvacServerKey {
     fn drop(&mut self) {
         self.w.zeroize();
+        self.w_prime.zeroize();
         self.x0.zeroize();
         self.x1.zeroize();
     }
@@ -101,7 +118,7 @@ impl Drop for KvacServerKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvacServerParams {
-    pub w_pub: [u8; 32],
+    pub c_w: [u8; 32],
     pub x0_pub: [u8; 32],
     pub x1_pub: [u8; 32],
 }
@@ -113,7 +130,10 @@ pub struct KvacCredential {
     pub u: [u8; 32],
     pub v: [u8; 32],
     pub issue_c: [u8; 32],
-    pub issue_s: [u8; 32],
+    pub issue_s_w: [u8; 32],
+    pub issue_s_wp: [u8; 32],
+    pub issue_s_x0: [u8; 32],
+    pub issue_s_x1: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,7 +157,7 @@ impl KvacServerKey {
     pub fn from_seed(seed: &[u8]) -> Self {
         let derive = |label: &[u8]| -> Scalar {
             let mut h = Sha512::new();
-            h.update(b"elektrine:kvac:v1:sk|");
+            h.update(b"elektrine:kvac:v2:sk|");
             h.update(label);
             h.update(seed);
             let mut wide = [0u8; 64];
@@ -148,54 +168,102 @@ impl KvacServerKey {
         };
         Self {
             w: derive(b"w|"),
+            w_prime: derive(b"w_prime|"),
             x0: derive(b"x0|"),
             x1: derive(b"x1|"),
         }
     }
 
     pub fn public_params(&self) -> KvacServerParams {
+        let g_w = kvac_gen_w();
         let g_mac = kvac_gen_mac();
         KvacServerParams {
-            w_pub: (self.w * g_mac).compress().to_bytes(),
+            c_w: (self.w * g_w + self.w_prime * g_mac).compress().to_bytes(),
             x0_pub: (self.x0 * g_mac).compress().to_bytes(),
             x1_pub: (self.x1 * g_mac).compress().to_bytes(),
         }
     }
 
-    /// Issues an algebraic MAC credential `(U, V)` for `(m0, m1_epoch)` along with
-    /// a Chaum-Pedersen DLEQ proof against public `(W, X0, X1)` preventing user tagging.
+    /// Issues an algebraic CMZ14 MAC_GGM credential `(U, V)` for `(m0, m1_epoch)`
+    /// along with a 4-witness Schnorr Sigma proof proving knowledge of
+    /// `(w, w_prime, x0, x1)` opening `(C_W, X0, X1)` and satisfying
+    /// `V = (w + x0*m0 + x1*m1) * U` without ever exposing unblinded `w * G_mac`.
     pub fn issue(&self, m0: Scalar, m1_epoch: u64) -> Result<KvacCredential, CoreError> {
+        if m0 == Scalar::ZERO {
+            return Err(CoreError::InvalidPublicKeyBundle);
+        }
+
         let m1 = Scalar::from(m1_epoch);
-        let u_scalar = random_nonzero_scalar()?;
+        let mut u_scalar = random_nonzero_scalar()?;
         let u_pt = u_scalar * G;
-        let alpha = self.w + self.x0 * m0 + self.x1 * m1;
+        let mut alpha = self.w + self.x0 * m0 + self.x1 * m1;
         let v_pt = alpha * u_pt;
+        u_scalar.zeroize();
+        alpha.zeroize();
 
+        if u_pt.is_identity() || v_pt.is_identity() {
+            return Err(CoreError::PrivacyPassVerificationFailed);
+        }
+
+        let g_w = kvac_gen_w();
         let g_mac = kvac_gen_mac();
-        let pub_combined = alpha * g_mac;
-        let k = random_nonzero_scalar()?;
-        let r1 = k * g_mac;
-        let r2 = k * u_pt;
+        let c_w_pt = self.w * g_w + self.w_prime * g_mac;
+        let x0_pt = self.x0 * g_mac;
+        let x1_pt = self.x1 * g_mac;
+        if c_w_pt.is_identity() || x0_pt.is_identity() || x1_pt.is_identity() {
+            return Err(CoreError::PrivacyPassVerificationFailed);
+        }
 
-        let c = issue_dleq_challenge(
+        let mut k_w = random_nonzero_scalar()?;
+        let mut k_wp = random_nonzero_scalar()?;
+        let mut k_x0 = random_nonzero_scalar()?;
+        let mut k_x1 = random_nonzero_scalar()?;
+
+        let r_cw = k_w * g_w + k_wp * g_mac;
+        let r_x0 = k_x0 * g_mac;
+        let r_x1 = k_x1 * g_mac;
+        let r_v = (k_w + k_x0 * m0 + k_x1 * m1) * u_pt;
+
+        let u_bytes = u_pt.compress().to_bytes();
+        let v_bytes = v_pt.compress().to_bytes();
+        let m0_bytes = m0.to_bytes();
+
+        let c = issue_sigma_challenge(
+            &g_w.compress().to_bytes(),
             &g_mac.compress().to_bytes(),
-            &pub_combined.compress().to_bytes(),
-            &u_pt.compress().to_bytes(),
-            &v_pt.compress().to_bytes(),
-            &r1.compress().to_bytes(),
-            &r2.compress().to_bytes(),
-            &m0.to_bytes(),
+            &c_w_pt.compress().to_bytes(),
+            &x0_pt.compress().to_bytes(),
+            &x1_pt.compress().to_bytes(),
+            &u_bytes,
+            &v_bytes,
+            &r_cw.compress().to_bytes(),
+            &r_x0.compress().to_bytes(),
+            &r_x1.compress().to_bytes(),
+            &r_v.compress().to_bytes(),
+            &m0_bytes,
             m1_epoch,
         );
-        let s = k + c * alpha;
+
+        let s_w = k_w + c * self.w;
+        let s_wp = k_wp + c * self.w_prime;
+        let s_x0 = k_x0 + c * self.x0;
+        let s_x1 = k_x1 + c * self.x1;
+
+        k_w.zeroize();
+        k_wp.zeroize();
+        k_x0.zeroize();
+        k_x1.zeroize();
 
         Ok(KvacCredential {
-            m0: m0.to_bytes(),
+            m0: m0_bytes,
             m1_epoch,
-            u: u_pt.compress().to_bytes(),
-            v: v_pt.compress().to_bytes(),
+            u: u_bytes,
+            v: v_bytes,
             issue_c: c.to_bytes(),
-            issue_s: s.to_bytes(),
+            issue_s_w: s_w.to_bytes(),
+            issue_s_wp: s_wp.to_bytes(),
+            issue_s_x0: s_x0.to_bytes(),
+            issue_s_x1: s_x1.to_bytes(),
         })
     }
 
@@ -214,8 +282,8 @@ impl KvacServerKey {
         }
 
         let u_prime = decode_nonzero_point(&pres.u_prime)?;
-        let c_m0 = decode_any_point(&pres.c_m0)?;
-        let v_prime = decode_any_point(&pres.v_prime)?;
+        let c_m0 = decode_nonzero_point(&pres.c_m0)?;
+        let v_prime = decode_nonzero_point(&pres.v_prime)?;
         let m1 = Scalar::from(pres.m1_epoch);
 
         // 1. Keyed-verification MAC check:
@@ -232,7 +300,7 @@ impl KvacServerKey {
         let mut c_sum = Scalar::ZERO;
 
         for (i, m_bytes) in member_commitments.iter().enumerate() {
-            let m_pt = decode_any_point(m_bytes)?;
+            let m_pt = decode_nonzero_point(m_bytes)?;
             let br = &pres.branches[i];
             let ci = decode_scalar(&br.c)?;
             let s_m = decode_scalar(&br.s_m)?;
@@ -265,33 +333,45 @@ impl KvacServerKey {
     }
 }
 
-/// Client verifies the server's anti-tagging issuance DLEQ proof against public `(W, X0, X1)`.
+/// Client verifies the server's 4-witness anti-tagging issuance Sigma proof
+/// against pinned public parameters `(C_W, X0, X1)`.
 pub fn kvac_verify_issuance(
     params: &KvacServerParams,
     cred: &KvacCredential,
 ) -> Result<(), CoreError> {
-    let w_pt = decode_any_point(&params.w_pub)?;
-    let x0_pt = decode_any_point(&params.x0_pub)?;
-    let x1_pt = decode_any_point(&params.x1_pub)?;
+    let c_w_pt = decode_nonzero_point(&params.c_w)?;
+    let x0_pt = decode_nonzero_point(&params.x0_pub)?;
+    let x1_pt = decode_nonzero_point(&params.x1_pub)?;
     let u_pt = decode_nonzero_point(&cred.u)?;
-    let v_pt = decode_any_point(&cred.v)?;
-    let m0 = decode_scalar(&cred.m0)?;
+    let v_pt = decode_nonzero_point(&cred.v)?;
+    let m0 = decode_nonzero_scalar(&cred.m0)?;
     let c = decode_scalar(&cred.issue_c)?;
-    let s = decode_scalar(&cred.issue_s)?;
+    let s_w = decode_scalar(&cred.issue_s_w)?;
+    let s_wp = decode_scalar(&cred.issue_s_wp)?;
+    let s_x0 = decode_scalar(&cred.issue_s_x0)?;
+    let s_x1 = decode_scalar(&cred.issue_s_x1)?;
     let m1 = Scalar::from(cred.m1_epoch);
 
+    let g_w = kvac_gen_w();
     let g_mac = kvac_gen_mac();
-    let pub_combined = w_pt + m0 * x0_pt + m1 * x1_pt;
-    let r1 = s * g_mac - c * pub_combined;
-    let r2 = s * u_pt - c * v_pt;
 
-    let expected = issue_dleq_challenge(
+    let r_cw = s_w * g_w + s_wp * g_mac - c * c_w_pt;
+    let r_x0 = s_x0 * g_mac - c * x0_pt;
+    let r_x1 = s_x1 * g_mac - c * x1_pt;
+    let r_v = (s_w + s_x0 * m0 + s_x1 * m1) * u_pt - c * v_pt;
+
+    let expected = issue_sigma_challenge(
+        &g_w.compress().to_bytes(),
         &g_mac.compress().to_bytes(),
-        &pub_combined.compress().to_bytes(),
+        &params.c_w,
+        &params.x0_pub,
+        &params.x1_pub,
         &cred.u,
         &cred.v,
-        &r1.compress().to_bytes(),
-        &r2.compress().to_bytes(),
+        &r_cw.compress().to_bytes(),
+        &r_x0.compress().to_bytes(),
+        &r_x1.compress().to_bytes(),
+        &r_v.compress().to_bytes(),
         &cred.m0,
         cred.m1_epoch,
     );
@@ -304,9 +384,12 @@ pub fn kvac_verify_issuance(
 
 /// Computes an information-theoretically hiding Pedersen commitment `M = m0 * G + r * G_mac`.
 pub fn kvac_member_commitment(m0: &[u8; 32], blinding_r: &[u8; 32]) -> Result<[u8; 32], CoreError> {
-    let m0_s = decode_scalar(m0)?;
-    let r_s = decode_scalar(blinding_r)?;
+    let m0_s = decode_nonzero_scalar(m0)?;
+    let r_s = decode_nonzero_scalar(blinding_r)?;
     let pt = m0_s * G + r_s * kvac_gen_mac();
+    if pt.is_identity() {
+        return Err(CoreError::InvalidPublicKeyBundle);
+    }
     Ok(pt.compress().to_bytes())
 }
 
@@ -327,18 +410,25 @@ pub fn kvac_present_group_membership(
         return Err(CoreError::InvalidPublicKeyBundle);
     }
 
-    let x0_pt = decode_any_point(&params.x0_pub)?;
+    let _c_w_pt = decode_nonzero_point(&params.c_w)?;
+    let x0_pt = decode_nonzero_point(&params.x0_pub)?;
+    let _x1_pt = decode_nonzero_point(&params.x1_pub)?;
     let u_pt = decode_nonzero_point(&cred.u)?;
-    let v_pt = decode_any_point(&cred.v)?;
-    let m0 = decode_scalar(&cred.m0)?;
-    let r_j = decode_scalar(blinding_r)?;
+    let v_pt = decode_nonzero_point(&cred.v)?;
+    let m0 = decode_nonzero_scalar(&cred.m0)?;
+    let r_j = decode_nonzero_scalar(blinding_r)?;
     let g_mac = kvac_gen_mac();
 
-    let t = random_nonzero_scalar()?;
-    let z = random_nonzero_scalar()?;
+    let mut t = random_nonzero_scalar()?;
+    let mut z = random_nonzero_scalar()?;
     let u_prime = t * u_pt;
     let c_m0 = m0 * u_prime + z * g_mac;
     let v_prime = t * v_pt + z * x0_pt;
+    if u_prime.is_identity() || c_m0.is_identity() || v_prime.is_identity() {
+        t.zeroize();
+        z.zeroize();
+        return Err(CoreError::PrivacyPassVerificationFailed);
+    }
 
     let u_prime_b = u_prime.compress().to_bytes();
     let c_m0_b = c_m0.compress().to_bytes();
@@ -358,7 +448,7 @@ pub fn kvac_present_group_membership(
     let mut c_other_sum = Scalar::ZERO;
 
     for (i, m_bytes) in member_commitments.iter().enumerate() {
-        let m_pt = decode_any_point(m_bytes)?;
+        let m_pt = decode_nonzero_point(m_bytes)?;
         if i == member_index {
             let a_j = k_m * u_prime + k_z * g_mac;
             let b_j = k_m * G + k_r * g_mac;
@@ -398,6 +488,8 @@ pub fn kvac_present_group_membership(
     sim_sz[member_index] = k_z + c_j * z;
     sim_sr[member_index] = k_r + c_j * r_j;
 
+    t.zeroize();
+    z.zeroize();
     k_m.zeroize();
     k_z.zeroize();
     k_r.zeroize();
@@ -421,24 +513,34 @@ pub fn kvac_present_group_membership(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn issue_dleq_challenge(
+fn issue_sigma_challenge(
+    g_w: &[u8; 32],
     g_mac: &[u8; 32],
-    pub_combined: &[u8; 32],
+    c_w: &[u8; 32],
+    x0: &[u8; 32],
+    x1: &[u8; 32],
     u: &[u8; 32],
     v: &[u8; 32],
-    r1: &[u8; 32],
-    r2: &[u8; 32],
+    r_cw: &[u8; 32],
+    r_x0: &[u8; 32],
+    r_x1: &[u8; 32],
+    r_v: &[u8; 32],
     m0: &[u8; 32],
     m1_epoch: u64,
 ) -> Scalar {
     let mut h = Sha512::new();
-    h.update(ISSUE_DLEQ_DOMAIN);
+    h.update(ISSUE_SIGMA_DOMAIN);
+    h.update(g_w);
     h.update(g_mac);
-    h.update(pub_combined);
+    h.update(c_w);
+    h.update(x0);
+    h.update(x1);
     h.update(u);
     h.update(v);
-    h.update(r1);
-    h.update(r2);
+    h.update(r_cw);
+    h.update(r_x0);
+    h.update(r_x1);
+    h.update(r_v);
     h.update(m0);
     h.update(m1_epoch.to_be_bytes());
     let mut wide = [0u8; 64];
@@ -503,7 +605,7 @@ mod tests {
             kvac_member_commitment(&m_alice.to_bytes(), &r_alice).unwrap(),
         ];
 
-        let ctx = b"group:abc:commit:epoch=1";
+        let ctx = b"elektrine:pg:commit:v2|group|epoch=1|ct=aa|welcome=bb|state=cc|roster=dd|members=ee";
         let pres1 =
             kvac_present_group_membership(&params, &cred_alice, &roster, 1, &r_alice, ctx).unwrap();
         let pres2 =
@@ -516,10 +618,14 @@ mod tests {
         sk.verify_group_presentation(&pres1, &roster, ctx).unwrap();
         sk.verify_group_presentation(&pres2, &roster, ctx).unwrap();
 
-        // Wrong context fails.
+        // Wrong context (e.g. altered next_state or next_members) fails.
         assert!(
-            sk.verify_group_presentation(&pres1, &roster, b"group:abc:commit:epoch=2")
-                .is_err()
+            sk.verify_group_presentation(
+                &pres1,
+                &roster,
+                b"elektrine:pg:commit:v2|group|epoch=1|ct=aa|welcome=bb|state=TAMPERED|roster=dd|members=ee"
+            )
+            .is_err()
         );
 
         // Outsider Mallory cannot forge a proof for Alice's roster slot.
@@ -527,5 +633,67 @@ mod tests {
             kvac_present_group_membership(&params, &cred_mallory, &roster, 1, &r_alice, ctx)
                 .unwrap();
         assert!(sk.verify_group_presentation(&forged, &roster, ctx).is_err());
+    }
+
+    #[test]
+    fn kvac_pedersen_cw_blocks_mac_forgery_and_identity_points() {
+        let sk = KvacServerKey::from_seed(b"test-kvac-c2-seed");
+        let params = sk.public_params();
+        let g_mac = kvac_gen_mac();
+
+        // C-2: C_W is blinded under G_w + w_prime*G_mac, so treating C_W as w*G_mac fails MAC check.
+        let m_forged = kvac_uid_scalar(b"pepper", b"user:attacker");
+        let m1 = Scalar::from(20261229u64);
+        let c_w_pt = decode_nonzero_point(&params.c_w).unwrap();
+        let x0_pt = decode_nonzero_point(&params.x0_pub).unwrap();
+        let x1_pt = decode_nonzero_point(&params.x1_pub).unwrap();
+        let fake_u = g_mac;
+        let fake_v = c_w_pt + m_forged * x0_pt + m1 * x1_pt;
+        let fake_cred = KvacCredential {
+            m0: m_forged.to_bytes(),
+            m1_epoch: 20261229,
+            u: fake_u.compress().to_bytes(),
+            v: fake_v.compress().to_bytes(),
+            issue_c: [0u8; 32],
+            issue_s_w: [0u8; 32],
+            issue_s_wp: [0u8; 32],
+            issue_s_x0: [0u8; 32],
+            issue_s_x1: [0u8; 32],
+        };
+        assert!(kvac_verify_issuance(&params, &fake_cred).is_err());
+
+        let r_forged = random_nonzero_scalar().unwrap().to_bytes();
+        let roster = [kvac_member_commitment(&m_forged.to_bytes(), &r_forged).unwrap()];
+        let forged_pres = kvac_present_group_membership(
+            &params,
+            &fake_cred,
+            &roster,
+            0,
+            &r_forged,
+            b"forgery-ctx",
+        )
+        .unwrap();
+        assert!(sk.verify_group_presentation(&forged_pres, &roster, b"forgery-ctx").is_err());
+
+        // M-17: Identity points in params, cred, commitments, and presentation are rejected.
+        let zero = [0u8; 32];
+        let valid_cred = sk.issue(m_forged, 20261229).unwrap();
+        assert!(kvac_verify_issuance(&KvacServerParams { c_w: zero, ..params.clone() }, &valid_cred).is_err());
+        assert!(kvac_verify_issuance(&KvacServerParams { x0_pub: zero, ..params.clone() }, &valid_cred).is_err());
+        assert!(kvac_verify_issuance(&KvacServerParams { x1_pub: zero, ..params.clone() }, &valid_cred).is_err());
+        assert!(kvac_verify_issuance(&params, &KvacCredential { v: zero, ..valid_cred.clone() }).is_err());
+
+        let valid_pres = kvac_present_group_membership(
+            &params,
+            &valid_cred,
+            &roster,
+            0,
+            &r_forged,
+            b"id-ctx",
+        )
+        .unwrap();
+        assert!(sk.verify_group_presentation(&KvacGroupPresentation { c_m0: zero, ..valid_pres.clone() }, &roster, b"id-ctx").is_err());
+        assert!(sk.verify_group_presentation(&KvacGroupPresentation { v_prime: zero, ..valid_pres.clone() }, &roster, b"id-ctx").is_err());
+        assert!(sk.verify_group_presentation(&valid_pres, &[zero], b"id-ctx").is_err());
     }
 }

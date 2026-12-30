@@ -301,14 +301,27 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
     per_visitor_source: bool,
     now: u64,
 ) -> Result<(), ()> {
-    if !state.rate_limiter.check_and_increment(
-        RL_RULE_LINK_PREVIEW_BOT,
-        host,
+    let metric_host = origin.host.as_str();
+    let is_platform = origin.is_platform();
+    let allowed_global = state.rate_limiter.check_and_increment(
+        RL_RULE_LINK_PREVIEW_BOT_GLOBAL,
+        "__link_preview__",
         source_token,
         now,
         60,
         DEFAULT_LINK_PREVIEW_RATE_LIMIT_PER_MIN,
-    ) {
+    );
+    let allowed_origin = allowed_global
+        && state.rate_limiter.check_and_increment(
+            RL_RULE_LINK_PREVIEW_BOT,
+            metric_host,
+            source_token,
+            now,
+            60,
+            DEFAULT_LINK_PREVIEW_RATE_LIMIT_PER_MIN,
+        );
+    if !allowed_origin {
+        state.metrics.record_host_mitigation(metric_host, "rate_limit");
         return write_origin_error_response(
             client,
             state,
@@ -330,7 +343,18 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
     if state.cache_enabled
         && let Some(hit) = state.cache.get(&cache_key)
     {
-        return write_cached_response(client, state, &head.method, hit, rewrites, "HIT").await;
+        return write_cached_response(
+            client,
+            state,
+            host,
+            metric_host,
+            is_platform,
+            &head.method,
+            hit,
+            rewrites,
+            "HIT",
+        )
+        .await;
     }
 
     let forward_host = if origin.origin_type == "public" {
@@ -389,8 +413,18 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
             if state.cache_enabled
                 && let Some(stale) = state.cache.get_stale(&cache_key)
             {
-                return write_cached_response(client, state, &head.method, stale, rewrites, "STALE")
-                    .await;
+                return write_cached_response(
+                    client,
+                    state,
+                    host,
+                    metric_host,
+                    is_platform,
+                    &head.method,
+                    stale,
+                    rewrites,
+                    "STALE",
+                )
+                .await;
             }
             return write_origin_error_response(client, state, origin, 502, b"Bad Gateway\n", None)
                 .await;
@@ -401,8 +435,18 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
         if state.cache_enabled
             && let Some(stale) = state.cache.get_stale(&cache_key)
         {
-            return write_cached_response(client, state, &head.method, stale, rewrites, "STALE")
-                .await;
+            return write_cached_response(
+                client,
+                state,
+                host,
+                metric_host,
+                is_platform,
+                &head.method,
+                stale,
+                rewrites,
+                "STALE",
+            )
+            .await;
         }
         return write_origin_error_response(client, state, origin, 502, b"Bad Gateway\n", None)
             .await;
@@ -446,8 +490,18 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
         if state.cache_enabled
             && let Some(stale) = state.cache.get_stale(&cache_key)
         {
-            return write_cached_response(client, state, &head.method, stale, rewrites, "STALE")
-                .await;
+            return write_cached_response(
+                client,
+                state,
+                host,
+                metric_host,
+                is_platform,
+                &head.method,
+                stale,
+                rewrites,
+                "STALE",
+            )
+            .await;
         }
         return write_origin_error_response(client, state, origin, 502, b"Bad Gateway\n", None)
             .await;
@@ -467,6 +521,9 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
             return write_proxied_head_and_body(
                 client,
                 state,
+                host,
+                metric_host,
+                is_platform,
                 status,
                 default_reason(status),
                 &redir_headers,
@@ -485,7 +542,7 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
         } else {
             b"Not Found\n".as_slice()
         };
-        state.metrics.record_response(status, msg.len());
+        state.metrics.record_host_response(metric_host, status, msg.len());
         return write_http_response(client, status, "text/plain", msg).await;
     }
 
@@ -493,8 +550,18 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
         if state.cache_enabled
             && let Some(stale) = state.cache.get_stale(&cache_key)
         {
-            return write_cached_response(client, state, &head.method, stale, rewrites, "STALE")
-                .await;
+            return write_cached_response(
+                client,
+                state,
+                host,
+                metric_host,
+                is_platform,
+                &head.method,
+                stale,
+                rewrites,
+                "STALE",
+            )
+            .await;
         }
         return write_origin_error_response(client, state, origin, 502, b"Bad Gateway\n", None)
             .await;
@@ -567,6 +634,9 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
         return write_proxied_head_and_body(
             client,
             state,
+            host,
+            metric_host,
+            is_platform,
             200,
             "OK",
             &preview_headers,
@@ -577,9 +647,11 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
         .await;
     }
 
-    if bare_ct.starts_with("image/") {
+    // M-24: Exclude SVG (`image/svg+xml` or any svg subtype) from raw preview
+    // passthrough so active SVG scripts cannot bypass Atomine Gate.
+    if bare_ct.starts_with("image/") && bare_ct != "image/svg+xml" && !bare_ct.contains("svg") {
         if !content_encoding.is_empty() && content_encoding != "identity" {
-            state.metrics.record_response(502, 12);
+            state.metrics.record_host_response(metric_host, 502, 12);
             return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
         }
         let Ok(img_bytes) = read_bounded_preview_body(
@@ -592,7 +664,7 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
         )
         .await
         else {
-            state.metrics.record_response(413, 18);
+            state.metrics.record_host_response(metric_host, 413, 18);
             return write_http_response(client, 413, "text/plain", b"Payload Too Large\n").await;
         };
         let img_headers = vec![
@@ -624,6 +696,9 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
         return write_proxied_head_and_body(
             client,
             state,
+            host,
+            metric_host,
+            is_platform,
             200,
             "OK",
             &img_headers,

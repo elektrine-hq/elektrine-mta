@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CACHE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_CACHE_KEY_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CachedResponse {
@@ -14,6 +15,37 @@ pub struct CachedResponse {
     pub expires_at_secs: u64,
     pub stale_until_secs: u64,
     pub inserted_seq: u64,
+    pub mem_bytes: usize,
+}
+
+fn entry_mem_bytes(key: &str, headers: &[(String, String)], body: &[u8]) -> usize {
+    let headers_bytes: usize = headers
+        .iter()
+        .fold(0usize, |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()));
+    key.len()
+        .saturating_add(headers_bytes)
+        .saturating_add(body.len())
+}
+
+fn accept_encoding_allows(ae_lower: &str, coding: &str) -> bool {
+    for raw_item in ae_lower.split(',') {
+        let mut parts = raw_item.split(';');
+        let Some(name) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if name != coding {
+            continue;
+        }
+        let mut q_val = 1.0f32;
+        for param in parts {
+            let p = param.trim();
+            if let Some(raw_q) = p.strip_prefix("q=") {
+                q_val = raw_q.trim().parse::<f32>().unwrap_or(0.0);
+            }
+        }
+        return q_val > 0.0;
+    }
+    false
 }
 
 #[derive(Debug)]
@@ -62,11 +94,11 @@ impl EdgeResponseCache {
             .find(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
             .map(|(_, v)| v.to_ascii_lowercase())
             .unwrap_or_default();
-        let enc_tag = if ae.contains("zstd") {
+        let enc_tag = if accept_encoding_allows(&ae, "zstd") {
             "zstd"
-        } else if ae.contains("br") {
+        } else if accept_encoding_allows(&ae, "br") {
             "br"
-        } else if ae.contains("gzip") {
+        } else if accept_encoding_allows(&ae, "gzip") {
             "gzip"
         } else {
             ""
@@ -93,12 +125,27 @@ impl EdgeResponseCache {
             if lower == "set-cookie" {
                 return false;
             }
-            if lower == "cache-control"
-                && (val_lower.contains("no-store")
-                    || val_lower.contains("private")
-                    || val_lower.contains("no-cache"))
-            {
-                return false;
+            if lower == "cache-control" {
+                for directive in val_lower.split(',') {
+                    let d = directive.trim();
+                    if d == "no-store"
+                        || d == "private"
+                        || d.starts_with("private=")
+                        || d == "no-cache"
+                        || d.starts_with("no-cache=")
+                    {
+                        return false;
+                    }
+                    if let Some(rest) = d
+                        .strip_prefix("max-age=")
+                        .or_else(|| d.strip_prefix("s-maxage="))
+                    {
+                        let secs = rest.trim().trim_matches('"').parse::<u64>().ok();
+                        if secs == Some(0) {
+                            return false;
+                        }
+                    }
+                }
             }
             if lower == "vary" {
                 for part in val_lower.split(',') {
@@ -113,6 +160,9 @@ impl EdgeResponseCache {
     }
 
     pub fn get(&self, key: &str) -> Option<CachedResponse> {
+        if key.len() > MAX_CACHE_KEY_BYTES {
+            return None;
+        }
         let now = unix_now();
         let mut inner = self.inner.lock().ok()?;
         let entry = inner.entries.get(key)?.clone();
@@ -120,7 +170,7 @@ impl EdgeResponseCache {
             if entry.stale_until_secs <= now
                 && let Some(removed) = inner.entries.remove(key)
             {
-                inner.total_bytes = inner.total_bytes.saturating_sub(removed.body.len());
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.mem_bytes);
             }
             return None;
         }
@@ -130,12 +180,15 @@ impl EdgeResponseCache {
     /// Returns a cached response (fresh or stale) when the origin is unreachable or
     /// returns 5xx (`stale-if-error` / Always Online), bounded by `stale_until_secs`.
     pub fn get_stale(&self, key: &str) -> Option<CachedResponse> {
+        if key.len() > MAX_CACHE_KEY_BYTES {
+            return None;
+        }
         let now = unix_now();
         let mut inner = self.inner.lock().ok()?;
         let entry = inner.entries.get(key)?.clone();
         if entry.stale_until_secs <= now {
             if let Some(removed) = inner.entries.remove(key) {
-                inner.total_bytes = inner.total_bytes.saturating_sub(removed.body.len());
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.mem_bytes);
             }
             return None;
         }
@@ -165,7 +218,14 @@ impl EdgeResponseCache {
         ttl_seconds: u64,
         stale_if_error_seconds: u64,
     ) {
-        if body.len() > MAX_CACHE_ENTRY_BYTES || (ttl_seconds == 0 && stale_if_error_seconds == 0) {
+        if key.len() > MAX_CACHE_KEY_BYTES
+            || body.len() > MAX_CACHE_ENTRY_BYTES
+            || (ttl_seconds == 0 && stale_if_error_seconds == 0)
+        {
+            return;
+        }
+        let entry_bytes = entry_mem_bytes(&key, &headers, &body);
+        if entry_bytes > MAX_CACHE_ENTRY_BYTES || entry_bytes > self.max_total_bytes {
             return;
         }
         let now = unix_now();
@@ -181,16 +241,16 @@ impl EdgeResponseCache {
             .collect();
         for ek in expired_keys {
             if let Some(removed) = inner.entries.remove(&ek) {
-                inner.total_bytes = inner.total_bytes.saturating_sub(removed.body.len());
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.mem_bytes);
             }
         }
 
         if let Some(prev) = inner.entries.remove(&key) {
-            inner.total_bytes = inner.total_bytes.saturating_sub(prev.body.len());
+            inner.total_bytes = inner.total_bytes.saturating_sub(prev.mem_bytes);
         }
 
         // Evict oldest while over cap.
-        while inner.total_bytes + body.len() > self.max_total_bytes {
+        while inner.total_bytes.saturating_add(entry_bytes) > self.max_total_bytes {
             let Some(oldest_key) = inner
                 .entries
                 .iter()
@@ -200,7 +260,7 @@ impl EdgeResponseCache {
                 break;
             };
             if let Some(removed) = inner.entries.remove(&oldest_key) {
-                inner.total_bytes = inner.total_bytes.saturating_sub(removed.body.len());
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.mem_bytes);
             }
         }
 
@@ -209,7 +269,7 @@ impl EdgeResponseCache {
 
         inner.seq = inner.seq.saturating_add(1);
         let seq = inner.seq;
-        inner.total_bytes = inner.total_bytes.saturating_add(body.len());
+        inner.total_bytes = inner.total_bytes.saturating_add(entry_bytes);
         inner.entries.insert(
             key,
             CachedResponse {
@@ -220,6 +280,7 @@ impl EdgeResponseCache {
                 expires_at_secs: expires_at,
                 stale_until_secs: stale_until,
                 inserted_seq: seq,
+                mem_bytes: entry_bytes,
             },
         );
     }
@@ -326,5 +387,49 @@ mod tests {
         assert_eq!(stale.body, b"stale-ok");
         // Cache epoch bump invalidates both fresh and stale lookups immediately.
         assert!(cache.get_stale(&k_e1).is_none());
+    }
+
+    #[test]
+    fn m24_cache_key_cap_header_accounting_q0_and_zero_max_age() {
+        // q=0 exclusions must not select a rejected encoding
+        let k_q0 = EdgeResponseCache::build_key(
+            "site.example",
+            "/p",
+            &[("Accept-Encoding".to_string(), "zstd;q=0, br; q=0.0, gzip;q=1".to_string())],
+        );
+        assert!(k_q0.ends_with("|gzip"), "key={k_q0}");
+        let k_all_zero = EdgeResponseCache::build_key(
+            "site.example",
+            "/p",
+            &[("Accept-Encoding".to_string(), "zstd;q=0, br;q=0, gzip;q=0".to_string())],
+        );
+        assert!(k_all_zero.ends_with("|"), "key={k_all_zero}");
+
+        // max-age=0 and s-maxage=0 must be treated as non-cacheable
+        assert!(!EdgeResponseCache::is_cacheable_response(
+            200,
+            &[("Cache-Control".to_string(), "public, max-age=0".to_string())]
+        ));
+        assert!(!EdgeResponseCache::is_cacheable_response(
+            200,
+            &[("Cache-Control".to_string(), "s-maxage=0, public".to_string())]
+        ));
+        assert!(EdgeResponseCache::is_cacheable_response(
+            200,
+            &[("Cache-Control".to_string(), "public, max-age=60".to_string())]
+        ));
+
+        // Oversized cache keys (> 4 KiB) are not stored
+        let cache = EdgeResponseCache::new(MAX_CACHE_ENTRY_BYTES);
+        let huge_key = format!("site.example|e0|/{}|", "a".repeat(MAX_CACHE_KEY_BYTES + 1));
+        cache.put(huge_key.clone(), 200, "OK".into(), vec![], b"ok".to_vec(), 60);
+        assert!(cache.get(&huge_key).is_none());
+
+        // Memory accounting includes key + headers + body
+        let k1 = "site.example|e0|/1|".to_string();
+        let big_hdr = vec![("x-pad".to_string(), "z".repeat(4096))];
+        cache.put(k1.clone(), 200, "OK".into(), big_hdr, vec![], 60);
+        let hit = cache.get(&k1).expect("stored");
+        assert!(hit.mem_bytes >= k1.len() + 5 + 4096);
     }
 }

@@ -180,6 +180,7 @@ pub struct SevSnpReport {
 pub struct VerifyOptions {
     pub pinned_ark_fingerprints: HashMap<AmdGeneration, String>,
     pub allowed_measurements: Vec<[u8; 48]>,
+    pub allow_unpinned_measurements: bool,
     pub enforce_tcb_floors: bool,
 }
 
@@ -192,6 +193,7 @@ impl Default for VerifyOptions {
         Self {
             pinned_ark_fingerprints: fps,
             allowed_measurements: Vec::new(),
+            allow_unpinned_measurements: false,
             enforce_tcb_floors: true,
         }
     }
@@ -355,11 +357,17 @@ pub fn verify_sev_snp_bundle(
         SevSnpTcb::decode(&parsed.reported_tcb_raw, bundle.generation)
     };
 
-    if !opts.allowed_measurements.is_empty()
-        && !opts
-            .allowed_measurements
-            .iter()
-            .any(|m| bool::from(m.ct_eq(&parsed.measurement)))
+    if opts.allowed_measurements.is_empty() {
+        if !opts.allow_unpinned_measurements {
+            return Err(
+                "SEV-SNP measurement allowlist is empty (fail-closed; pin expected measurements)"
+                    .to_string(),
+            );
+        }
+    } else if !opts
+        .allowed_measurements
+        .iter()
+        .any(|m| bool::from(m.ct_eq(&parsed.measurement)))
     {
         return Err(format!(
             "SEV-SNP measurement {} is not in pinned allowlist",
@@ -384,10 +392,21 @@ pub fn verify_sev_snp_bundle(
         ));
     }
 
-    // 2. Parse X.509 DER certificates and verify ARK -> ASK -> VCEK trust chain.
+    // 2. Parse X.509 DER certificates and verify ARK -> ASK -> VCEK trust chain,
+    // BasicConstraints (cA=TRUE for ARK/ASK, cA=FALSE for VCEK), validity windows, and DN chaining.
     let ark = parse_x509_der(&bundle.ark_der).map_err(|e| format!("invalid ARK cert: {e}"))?;
     let ask = parse_x509_der(&bundle.ask_der).map_err(|e| format!("invalid ASK cert: {e}"))?;
     let vcek = parse_x509_der(&bundle.vcek_der).map_err(|e| format!("invalid VCEK cert: {e}"))?;
+
+    if !ark.is_ca {
+        return Err("ARK certificate lacks BasicConstraints cA=TRUE".to_string());
+    }
+    if !ask.is_ca {
+        return Err("ASK certificate lacks BasicConstraints cA=TRUE".to_string());
+    }
+    if vcek.is_ca {
+        return Err("VCEK leaf certificate must have BasicConstraints cA=FALSE".to_string());
+    }
 
     verify_cert_signed_by(&ark, &ark).map_err(|e| format!("ARK self-signature invalid: {e}"))?;
     verify_cert_signed_by(&ask, &ark).map_err(|e| format!("ASK signature under ARK invalid: {e}"))?;
@@ -502,6 +521,10 @@ pub fn capture_local_sev_snp_bundle(
     report_data: &[u8; 64],
 ) -> Result<SevSnpAttestationBundle, String> {
     let cpu_gen = detect_local_amd_generation();
+    let self_verify_opts = VerifyOptions {
+        allow_unpinned_measurements: true,
+        ..Default::default()
+    };
 
     // Try extended report first (zero outbound network if hypervisor caches VCEK/ASK/ARK).
     if let Ok((report_bytes, Some((vcek_der, ask_der, ark_der)))) =
@@ -514,7 +537,7 @@ pub fn capture_local_sev_snp_bundle(
             ask_der,
             ark_der,
         };
-        if verify_sev_snp_bundle(&bundle, report_data, &VerifyOptions::default()).is_ok() {
+        if verify_sev_snp_bundle(&bundle, report_data, &self_verify_opts).is_ok() {
             return Ok(bundle);
         }
     }
@@ -538,7 +561,7 @@ pub fn capture_local_sev_snp_bundle(
                 ask_der: certs[1].clone(),
                 ark_der: certs[2].clone(),
             };
-            verify_sev_snp_bundle(&bundle, report_data, &VerifyOptions::default())?;
+            verify_sev_snp_bundle(&bundle, report_data, &self_verify_opts)?;
             return Ok(bundle);
         }
     }
@@ -561,7 +584,7 @@ pub fn capture_local_sev_snp_bundle(
                     ask_der,
                     ark_der,
                 };
-                match verify_sev_snp_bundle(&bundle, report_data, &VerifyOptions::default()) {
+                match verify_sev_snp_bundle(&bundle, report_data, &self_verify_opts) {
                     Ok(_) => return Ok(bundle),
                     Err(e) => last_err = e,
                 }

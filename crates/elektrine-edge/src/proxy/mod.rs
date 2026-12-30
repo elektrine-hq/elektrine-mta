@@ -23,12 +23,13 @@ use zeroize::Zeroizing;
 
 use crate::atomine::{
     cookie_scope, embedded_asset, parse_form_urlencoded, safe_return_to, AdaptiveAtomineGate,
-    AtomineEdgeGate, ATOMINE_CLEARANCE_TTL_SECS, ATOMINE_COOKIE_NAME, ATOMINE_VERIFY_PATH,
+    AtomineEdgeGate, PowAlgorithm, SolvedGateMode, ATOMINE_CLEARANCE_TTL_SECS,
+    ATOMINE_COOKIE_NAME, ATOMINE_VERIFY_PATH,
 };
 use crate::attest::EdgeRuntimeIdentity;
 use crate::cache::{EdgeResponseCache, DEFAULT_CACHE_MAX_BYTES, MAX_CACHE_ENTRY_BYTES};
 use crate::config_sync::{EdgeMetrics, OriginEntry, SharedOriginTable};
-use crate::edge_intel::EdgeIntelTable;
+use crate::edge_intel::{canonical_ip, EdgeIntelTable, PeerClassification};
 use crate::masque::{bridge_capsule_udp_stream, parse_masque_udp_path, MasqueConfig};
 use crate::attested_rln::{AttestedRlnVerifier, EdgeRlnOutcome};
 use crate::rules::{
@@ -66,12 +67,17 @@ const RL_RULE_EXEMPT_DEFAULT: u64 = u64::MAX - 3;
 const RL_RULE_LINK_PREVIEW_BOT: u64 = u64::MAX - 4;
 const RL_RULE_SEO_CRAWLER: u64 = u64::MAX - 5;
 const RL_RULE_ATOMINE_VERIFY: u64 = u64::MAX - 6;
+const RL_RULE_ATOMINE_VERIFY_GLOBAL: u64 = u64::MAX - 7;
+const RL_RULE_PIR_QUERY: u64 = u64::MAX - 8;
+const RL_RULE_OHTTP_RELAY: u64 = u64::MAX - 9;
+const RL_RULE_LINK_PREVIEW_BOT_GLOBAL: u64 = u64::MAX - 10;
 const DEFAULT_UNFURL_RATE_LIMIT_PER_MIN: u64 = 30;
 const DEFAULT_OHTTP_RATE_LIMIT_PER_MIN: u64 = 120;
 const DEFAULT_EXEMPT_RATE_LIMIT_PER_MIN: u64 = 300;
-const DEFAULT_LINK_PREVIEW_RATE_LIMIT_PER_MIN: u64 = 30;
+const DEFAULT_LINK_PREVIEW_RATE_LIMIT_PER_MIN: u64 = 15;
 const DEFAULT_SEO_CRAWLER_RATE_LIMIT_PER_MIN: u64 = 60;
 const DEFAULT_ATOMINE_VERIFY_RATE_LIMIT_PER_MIN: u64 = 30;
+const DEFAULT_PIR_QUERY_RATE_LIMIT_PER_MIN: u64 = 60;
 const LINK_PREVIEW_CACHE_TTL_SECS: u64 = 300;
 const MAX_LINK_PREVIEW_HTML_BYTES: usize = 512 * 1024;
 const MAX_LINK_PREVIEW_IMAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -413,6 +419,8 @@ pub struct EdgeProxyState {
     pub pow_l4_gate: Arc<crate::pow_l4::PowBlindL4Gate>,
     pub pow_gate_only: bool,
     pub pir_store: Arc<crate::pir::EdgePirStore>,
+    pub argon2_verify_semaphore: Arc<Semaphore>,
+    pub pir_eval_semaphore: Arc<Semaphore>,
     pub unfurl_config: UnfurlConfig,
     tls_connector: TlsConnector,
     insecure_tls_connector: TlsConnector,
@@ -480,6 +488,16 @@ impl EdgeProxyState {
             pow_l4_gate: Arc::new(crate::pow_l4::PowBlindL4Gate::default()),
             pow_gate_only: false,
             pir_store: Arc::new(crate::pir::EdgePirStore::new()),
+            argon2_verify_semaphore: Arc::new(Semaphore::new(
+                std::thread::available_parallelism()
+                    .map(|n| (n.get() * 2).clamp(8, 16))
+                    .unwrap_or(8),
+            )),
+            pir_eval_semaphore: Arc::new(Semaphore::new(
+                std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, 8))
+                    .unwrap_or(4),
+            )),
             unfurl_config: UnfurlConfig::default(),
             tls_connector: build_tls_connector(),
             insecure_tls_connector: build_insecure_tls_connector(),
@@ -924,7 +942,7 @@ async fn handle_single_request<S: AsyncRead + AsyncWrite + Unpin>(
                 .map(|_| false)
         }
         ("POST", "/_edge/pir/query") => {
-            handle_pir_query_connection(stream, state, head, leftover)
+            handle_pir_query_connection(stream, peer_ip, state, head, leftover)
                 .await
                 .map(|_| false)
         }
@@ -939,9 +957,11 @@ async fn handle_single_request<S: AsyncRead + AsyncWrite + Unpin>(
                 .await
                 .map(|_| false)
         }
-        ("POST", "/ohttp/relay") => handle_ohttp_relay_connection(stream, state, head, leftover)
-            .await
-            .map(|_| false),
+        ("POST", "/ohttp/relay") => {
+            handle_ohttp_relay_connection(stream, peer_ip, state, head, leftover)
+                .await
+                .map(|_| false)
+        }
         (_, "/ohttp/relay") => {
             let body =
                 b"Elektrine Blind OHTTP Relay (RFC 9458): POST message/ohttp-req to this endpoint.\n";
@@ -1232,10 +1252,27 @@ async fn handle_direct_unfurl_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn handle_pir_query_connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
+    peer_ip: IpAddr,
     state: &EdgeProxyState,
     head: &ParsedHttpHead,
     leftover: Vec<u8>,
 ) -> Result<(), ()> {
+    let (source_token, _) = resolve_source_token(peer_ip, &head.headers, state);
+    let now = AtomineEdgeGate::unix_now();
+    if !state.rate_limiter.check_and_increment(
+        RL_RULE_PIR_QUERY,
+        "_edge/pir/query",
+        &source_token,
+        now,
+        60,
+        DEFAULT_PIR_QUERY_RATE_LIMIT_PER_MIN,
+    ) {
+        let err = br#"{"error":"rate_limited"}"#;
+        state.metrics.record_response(429, err.len());
+        return write_ohttp_cors_response(stream, 429, "application/json", err, "POST, OPTIONS")
+            .await;
+    }
+
     const MAX_PIR_QUERY_BODY: usize = 8 * 1024;
     let body = match read_bounded_body(stream, &head.headers, leftover, MAX_PIR_QUERY_BODY).await {
         Ok(b) => b,
@@ -1257,9 +1294,46 @@ async fn handle_pir_query_connection<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let table = parsed.get("table").and_then(|v| v.as_str()).unwrap_or("");
     let key_b64 = parsed.get("key_b64").and_then(|v| v.as_str()).unwrap_or("");
+    let requested_epoch = parsed
+        .get("epoch")
+        .and_then(|v| v.as_u64())
+        .or_else(|| extract_query_param(&head.path, "epoch").and_then(|s| s.parse::<u64>().ok()));
 
-    match state.pir_store.query_b64(table, key_b64) {
-        Ok((epoch, share_b64)) => {
+    // H-17 / M-15: Clone `Arc<PirTable>` under a brief read lock, releasing the
+    // `RwLock` immediately before offloading CPU-heavy DPF evaluation onto a
+    // semaphore-bounded blocking worker thread.
+    let table_arc = match state.pir_store.get_table(table, requested_epoch) {
+        Ok(t) => t,
+        Err((code, msg)) => {
+            let resp = serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default();
+            state.metrics.record_response(code, resp.len());
+            return write_ohttp_cors_response(stream, code, "application/json", &resp, "POST, OPTIONS")
+                .await;
+        }
+    };
+    let permit = match timeout(
+        Duration::from_millis(50),
+        state.pir_eval_semaphore.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            let err = br#"{"error":"pir_busy"}"#;
+            state.metrics.record_response(503, err.len());
+            return write_ohttp_cors_response(stream, 503, "application/json", err, "POST, OPTIONS")
+                .await;
+        }
+    };
+    let key_b64_owned = key_b64.to_string();
+    let eval_res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::pir::EdgePirStore::eval_table_b64(&table_arc, &key_b64_owned)
+    })
+    .await;
+
+    match eval_res {
+        Ok(Ok((epoch, share_b64))) => {
             let resp = serde_json::to_vec(&serde_json::json!({
                 "version": 1,
                 "table": table,
@@ -1270,11 +1344,16 @@ async fn handle_pir_query_connection<S: AsyncRead + AsyncWrite + Unpin>(
             state.metrics.record_response(200, resp.len());
             write_ohttp_cors_response(stream, 200, "application/json", &resp, "POST, OPTIONS").await
         }
-        Err((code, msg)) => {
+        Ok(Err((code, msg))) => {
             let resp = serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default();
             state.metrics.record_response(code, resp.len());
             write_ohttp_cors_response(stream, code, "application/json", &resp, "POST, OPTIONS")
                 .await
+        }
+        Err(_) => {
+            let err = br#"{"error":"pir_eval_failed"}"#;
+            state.metrics.record_response(500, err.len());
+            write_ohttp_cors_response(stream, 500, "application/json", err, "POST, OPTIONS").await
         }
     }
 }
@@ -1343,6 +1422,37 @@ async fn handle_pir_sync_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+async fn verify_pow_work_bounded(
+    state: &EdgeProxyState,
+    challenge: String,
+    solution: String,
+    algo: PowAlgorithm,
+    difficulty: u8,
+) -> Result<bool, u16> {
+    match algo {
+        PowAlgorithm::Sha256 => Ok(AtomineEdgeGate::verify_pow_work(
+            &challenge, &solution, algo, difficulty,
+        )),
+        PowAlgorithm::Argon2id => {
+            let permit = match timeout(
+                Duration::from_millis(25),
+                state.argon2_verify_semaphore.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                _ => return Err(503),
+            };
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                AtomineEdgeGate::verify_pow_work(&challenge, &solution, algo, difficulty)
+            })
+            .await
+            .map_err(|_| 500u16)
+        }
+    }
+}
+
 async fn handle_atomine_verify<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     peer_ip: IpAddr,
@@ -1350,21 +1460,51 @@ async fn handle_atomine_verify<S: AsyncRead + AsyncWrite + Unpin>(
     head: &ParsedHttpHead,
     body: &[u8],
 ) -> Result<(), ()> {
-    let host = first_header(&head.headers, "host").unwrap_or("");
+    let raw_host = first_header(&head.headers, "host").unwrap_or("");
+    let norm_host = ssrf::normalize_host(raw_host.split(':').next().unwrap_or(""));
+    // H-6 / H-24: Reject unknown/unconfigured hosts BEFORE running rate limits,
+    // Argon2id, or recording per-host metrics.
+    let Some(matched_origin) = state
+        .origins
+        .read()
+        .ok()
+        .and_then(|t| t.lookup(&norm_host).cloned())
+    else {
+        state.metrics.record_response(404, 13);
+        return write_http_response(stream, 404, "text/plain", b"Unknown host\n").await;
+    };
+    let metric_host = matched_origin.host.as_str();
     let ua = first_header(&head.headers, "user-agent").unwrap_or("");
-    let (source_token, _) = resolve_source_token(peer_ip, &head.headers, state);
+    let (source_token, _per_visitor, _peer_intel, effective_peer_ip) =
+        resolve_source_and_peer_info(peer_ip, &head.headers, state);
+    let client_bind = atomine_client_binding(peer_ip, effective_peer_ip, &source_token);
     let now = AtomineEdgeGate::unix_now();
-    if !state.rate_limiter.check_and_increment(
-        RL_RULE_ATOMINE_VERIFY,
-        host,
+
+    // H-6: Key verify rate-limits BOTH globally per visitor AND per canonical origin
+    // so attackers cannot multiply Argon2id verification rate by rotating Host headers.
+    let allowed_global = state.rate_limiter.check_and_increment(
+        RL_RULE_ATOMINE_VERIFY_GLOBAL,
+        "__atomine_verify__",
         &source_token,
         now,
         60,
         DEFAULT_ATOMINE_VERIFY_RATE_LIMIT_PER_MIN,
-    ) {
-        state.metrics.record_host_mitigation(host, "rate_limit");
+    );
+    let allowed_origin = allowed_global
+        && state.rate_limiter.check_and_increment(
+            RL_RULE_ATOMINE_VERIFY,
+            metric_host,
+            &source_token,
+            now,
+            60,
+            DEFAULT_ATOMINE_VERIFY_RATE_LIMIT_PER_MIN,
+        );
+    if !allowed_origin {
+        state.metrics.record_host_mitigation(metric_host, "rate_limit");
         let body = b"<h1>Too Many Requests</h1><p>Please wait and try again.</p>";
-        state.metrics.record_host_response(host, 429, body.len());
+        state
+            .metrics
+            .record_host_response(metric_host, 429, body.len());
         let resp = format!(
             "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html; charset=utf-8\r\nRetry-After: 5\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -1386,87 +1526,186 @@ async fn handle_atomine_verify<S: AsyncRead + AsyncWrite + Unpin>(
         .ok()
         .and_then(|t| t.atomine_secret().copied());
 
-    let verified = if !captcha_token.is_empty() {
-        match state.atomine_gate.verify_captcha_with_key(
-            host,
+    let verify_outcome: Result<Option<(SolvedGateMode, u8)>, u16> = if !captcha_token.is_empty() {
+        match state.atomine_gate.verify_captcha_bound(
+            &norm_host,
             ua,
+            &client_bind,
             captcha_token,
             captcha_answer,
             now,
             shared_secret.as_ref(),
         ) {
-            Some(false) => true,
-            Some(true) => state.atomine_gate.verify_solution_with_key(
-                host,
-                ua,
-                challenge,
-                solution,
-                now,
-                shared_secret.as_ref(),
-            ),
-            None => false,
+            Some(cap) if state.atomine_gate.is_challenge_spent(&cap.token_id, now) => Ok(None),
+            Some(cap) if !cap.require_pow => {
+                if state
+                    .atomine_gate
+                    .mark_challenge_spent(&cap.token_id, cap.exp, now)
+                {
+                    Ok(Some((SolvedGateMode::Captcha, 0)))
+                } else {
+                    Ok(None)
+                }
+            }
+            Some(cap) => {
+                if let Some(pow_pre) = state.atomine_gate.verify_solution_preflight_bound(
+                    &norm_host,
+                    ua,
+                    &client_bind,
+                    challenge,
+                    solution,
+                    now,
+                    shared_secret.as_ref(),
+                ) {
+                    if state.atomine_gate.is_challenge_spent(&pow_pre.token_id, now) {
+                        Ok(None)
+                    } else {
+                        match verify_pow_work_bounded(
+                            state,
+                            pow_pre.challenge,
+                            solution.trim().to_string(),
+                            pow_pre.algo,
+                            pow_pre.difficulty,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                let cap_fresh = state
+                                    .atomine_gate
+                                    .mark_challenge_spent(&cap.token_id, cap.exp, now);
+                                let pow_fresh = state
+                                    .atomine_gate
+                                    .mark_challenge_spent(&pow_pre.token_id, pow_pre.exp, now);
+                                if cap_fresh && pow_fresh {
+                                    Ok(Some((SolvedGateMode::Both, pow_pre.difficulty)))
+                                } else {
+                                    Ok(None)
+                                }
+                            }
+                            Ok(false) => Ok(None),
+                            Err(code) => Err(code),
+                        }
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
+            None => Ok(None),
+        }
+    } else if let Some(pow_pre) = state.atomine_gate.verify_solution_preflight_bound(
+        &norm_host,
+        ua,
+        &client_bind,
+        challenge,
+        solution,
+        now,
+        shared_secret.as_ref(),
+    ) {
+        if state.atomine_gate.is_challenge_spent(&pow_pre.token_id, now) {
+            Ok(None)
+        } else {
+            match verify_pow_work_bounded(
+                state,
+                pow_pre.challenge,
+                solution.trim().to_string(),
+                pow_pre.algo,
+                pow_pre.difficulty,
+            )
+            .await
+            {
+                Ok(true) => {
+                    if state
+                        .atomine_gate
+                        .mark_challenge_spent(&pow_pre.token_id, pow_pre.exp, now)
+                    {
+                        Ok(Some((SolvedGateMode::Pow, pow_pre.difficulty)))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Ok(false) => Ok(None),
+                Err(code) => Err(code),
+            }
         }
     } else {
-        state.atomine_gate.verify_solution_with_key(
-            host,
-            ua,
-            challenge,
-            solution,
-            now,
-            shared_secret.as_ref(),
-        )
+        Ok(None)
     };
 
-    if verified {
-        state.metrics.record_host_mitigation(host, "atomine_passed");
-        state.metrics.record_host_response(host, 303, 0);
-        let pow_blind_l4_ttl = state
-            .origins
-            .read()
-            .ok()
-            .and_then(|t| {
-                t.lookup(host).and_then(|o| {
-                    if state.pow_gate_only || o.mode == "pow_blind_l4" {
-                        Some(o.pow_l4_ttl_seconds)
-                    } else {
-                        None
-                    }
-                })
-            })
-            .or_else(|| state.pow_gate_only.then_some(crate::pow_l4::DEFAULT_POW_L4_TTL_SECS));
-        if let Some(ttl) = pow_blind_l4_ttl {
-            state.pow_l4_gate.admit(peer_ip, host, ttl, now);
-            // Force a fresh TCP connection without setting edge cookies or Alt-Svc
-            // so the browser immediately lands on `blind_l4` passthrough on reload.
+    match verify_outcome {
+        Err(503) => {
+            state.metrics.record_host_mitigation(metric_host, "rate_limit");
+            let body = b"<h1>Verification Busy</h1><p>Please retry in a moment.</p>";
+            state
+                .metrics
+                .record_host_response(metric_host, 503, body.len());
             let resp = format!(
-                "HTTP/1.1 303 See Other\r\nLocation: {return_to}\r\nAlt-Svc: clear\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html; charset=utf-8\r\nRetry-After: 2\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
             );
             stream.write_all(resp.as_bytes()).await.map_err(|_| ())?;
-            return stream.flush().await.map_err(|_| ());
+            stream.write_all(body).await.map_err(|_| ())?;
+            stream.flush().await.map_err(|_| ())
         }
-        let cookie_val = state.atomine_gate.issue_clearance_cookie_with_key(
-            host,
-            ua,
-            now,
-            shared_secret.as_ref(),
-        );
-        let set_cookie_headers = match cookie_scope(host).1 {
-            Some(domain) => format!(
-                "Set-Cookie: {ATOMINE_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0\r\nSet-Cookie: {ATOMINE_COOKIE_NAME}={cookie_val}; Path=/; Domain={domain}; HttpOnly; Secure; SameSite=Lax; Max-Age={ATOMINE_CLEARANCE_TTL_SECS}\r\n"
-            ),
-            None => format!(
-                "Set-Cookie: {ATOMINE_COOKIE_NAME}={cookie_val}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={ATOMINE_CLEARANCE_TTL_SECS}\r\n"
-            ),
-        };
-        let resp = format!(
-            "HTTP/1.1 303 See Other\r\nLocation: {return_to}\r\n{set_cookie_headers}Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(resp.as_bytes()).await.map_err(|_| ())?;
-        stream.flush().await.map_err(|_| ())
-    } else {
-        state.metrics.record_host_mitigation(host, "atomine_blocked");
-        state.metrics.record_host_response(host, 403, 23);
-        write_http_response(stream, 403, "text/plain", b"Security check failed.\n").await
+        Err(_) => {
+            state.metrics.record_host_response(metric_host, 500, 15);
+            write_http_response(stream, 500, "text/plain", b"Internal Error\n").await
+        }
+        Ok(Some((solved_mode, solved_difficulty))) => {
+            state
+                .metrics
+                .record_host_mitigation(metric_host, "atomine_passed");
+            state.metrics.record_host_response(metric_host, 303, 0);
+            let pow_blind_l4_ttl = if state.pow_gate_only || matched_origin.mode == "pow_blind_l4" {
+                Some(matched_origin.pow_l4_ttl_seconds)
+            } else {
+                None
+            };
+            if let Some(ttl) = pow_blind_l4_ttl {
+                // H-21: Admit the real external client IP resolved via ConnSourceMap
+                // (never admitting shared 127.0.0.1 for proxied external traffic).
+                if !effective_peer_ip.is_loopback() || !is_proxied_external_request(&head.headers) {
+                    state
+                        .pow_l4_gate
+                        .admit(effective_peer_ip, &norm_host, ttl, now);
+                }
+                // Force a fresh TCP connection without setting edge cookies or Alt-Svc
+                // so the browser immediately lands on `blind_l4` passthrough on reload.
+                let resp = format!(
+                    "HTTP/1.1 303 See Other\r\nLocation: {return_to}\r\nAlt-Svc: clear\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+                return stream.flush().await.map_err(|_| ());
+            }
+            let cookie_val = state.atomine_gate.issue_clearance_cookie_bound(
+                &norm_host,
+                ua,
+                &client_bind,
+                solved_mode,
+                solved_difficulty,
+                now,
+                shared_secret.as_ref(),
+            );
+            let set_cookie_headers = match cookie_scope(&norm_host).1 {
+                Some(domain) => format!(
+                    "Set-Cookie: {ATOMINE_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0\r\nSet-Cookie: {ATOMINE_COOKIE_NAME}={cookie_val}; Path=/; Domain={domain}; HttpOnly; Secure; SameSite=Lax; Max-Age={ATOMINE_CLEARANCE_TTL_SECS}\r\n"
+                ),
+                None => format!(
+                    "Set-Cookie: {ATOMINE_COOKIE_NAME}={cookie_val}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={ATOMINE_CLEARANCE_TTL_SECS}\r\n"
+                ),
+            };
+            let resp = format!(
+                "HTTP/1.1 303 See Other\r\nLocation: {return_to}\r\n{set_cookie_headers}Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).await.map_err(|_| ())?;
+            stream.flush().await.map_err(|_| ())
+        }
+        Ok(None) => {
+            state
+                .metrics
+                .record_host_mitigation(metric_host, "atomine_blocked");
+            state.metrics.record_host_response(metric_host, 403, 23);
+            write_http_response(stream, 403, "text/plain", b"Security check failed.\n").await
+        }
     }
 }
 
@@ -1544,36 +1783,42 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    if origin.billing_paused && !origin.is_platform() {
+    let metric_host = origin.host.as_str();
+    let is_platform = origin.is_platform() || crate::config_sync::is_platform_host(host);
+
+    if origin.billing_paused && !is_platform {
         let body = b"<!doctype html><html><head><meta charset=\"utf-8\"><title>Bandwidth Limit Reached</title></head><body style=\"font-family:monospace;padding:2rem;background:#0c0f14;color:#dce6f0\"><h1>503 Bandwidth Limit Reached</h1><p>Shared-edge forwarding for this site is temporarily paused because its prepaid bandwidth allowance was reached.</p></body></html>";
-        state.metrics.record_host_response(host, 503, body.len());
+        state
+            .metrics
+            .record_host_response(metric_host, 503, body.len());
         return write_http_response(client, 503, "text/html; charset=utf-8", body)
             .await
             .map(|_| false);
     }
     if origin.mode == "blind_l4" {
-        state.metrics.record_response(421, 20);
+        state.metrics.record_host_response(metric_host, 421, 20);
         return write_http_response(client, 421, "text/plain", b"Misdirected Request\n")
             .await
             .map(|_| false);
     }
     if origin.mode == "ohttp_relay" {
-        state.metrics.record_response(403, 21);
+        state.metrics.record_host_response(metric_host, 403, 21);
         return write_http_response(client, 403, "text/plain", b"OHTTP Relay Required\n")
             .await
             .map(|_| false);
     }
 
     let ua = first_header(&head.headers, "user-agent").unwrap_or("");
-    let (source_token, per_visitor_source) = resolve_source_token(peer_ip, &head.headers, state);
+    let (source_token, per_visitor_source, peer_intel, effective_peer_ip) =
+        resolve_source_and_peer_info(peer_ip, &head.headers, state);
+    let client_bind = atomine_client_binding(peer_ip, effective_peer_ip, &source_token);
     let now = AtomineEdgeGate::unix_now();
-    let peer_intel = state.edge_intel.classify(Some(peer_ip));
     if let Some(region) = peer_intel
         .country
         .as_deref()
         .or(peer_intel.continent.as_deref())
     {
-        state.metrics.record_host_region(host, region);
+        state.metrics.record_host_region(metric_host, region);
     }
 
     // Evaluate pre-origin Edge Rules (redirects, Geo, ACL, WAF, rate limits, rewrites, cache opt-in, gate).
@@ -1581,8 +1826,9 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         headers: &head.headers,
         body: (!leftover.is_empty()).then_some(leftover.as_slice()),
         peer_intel: Some(&peer_intel),
+        is_platform_origin: is_platform,
     };
-    let (rewrites, cache_rule, force_gate, bypass_gate, rule_difficulty, rule_gate_mode) =
+    let (mut rewrites, cache_rule, force_gate, bypass_gate, rule_difficulty, rule_gate_mode) =
         if !rules_snapshot.is_empty() {
             match evaluate_rules_with_context(
                 &rules_snapshot,
@@ -1595,7 +1841,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 Some(&waf_ctx),
             ) {
                 RuleOutcome::Redirect { status, location } => {
-                    state.metrics.record_host_response(host, status, 0);
+                    state.metrics.record_host_response(metric_host, status, 0);
                     let reason = default_reason(status);
                     let resp = format!(
                         "HTTP/1.1 {status} {reason}\r\nLocation: {location}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1613,7 +1859,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         DenyReason::Geo => "geo",
                         DenyReason::Acl => "acl",
                     };
-                    state.metrics.record_host_mitigation(host, kind);
+                    state.metrics.record_host_mitigation(metric_host, kind);
                     return write_origin_error_response(
                         client,
                         state,
@@ -1626,7 +1872,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     .map(|_| false);
                 }
                 RuleOutcome::RateLimited { retry_after_secs } => {
-                    state.metrics.record_host_mitigation(host, "rate_limit");
+                    state.metrics.record_host_mitigation(metric_host, "rate_limit");
                     return write_origin_error_response(
                         client,
                         state,
@@ -1657,6 +1903,10 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         } else {
             (HeaderRewrites::default(), None, false, false, None, None)
         };
+    if is_platform {
+        rewrites.request.clear();
+        rewrites.response.clear();
+    }
 
     // Native Rust Atomine PoW gate for public and platform origins (record gate, rule gate,
     // or adaptive under-attack auto-trigger). Exemptions come from universal RFC/edge/feed
@@ -1668,14 +1918,14 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         && !is_static_or_edge_plumbing_path(&head.path)
     {
         state.adaptive_gate.as_ref().and_then(|adaptive| {
-            adaptive.observe(host, &source_token, now, state.atomine_gate.difficulty)
+            adaptive.observe(metric_host, &source_token, now, state.atomine_gate.difficulty)
         })
     } else {
         None
     };
     let is_pow_blind_l4 = state.pow_gate_only || origin.mode == "pow_blind_l4";
     let normalized_rule_diff = rule_difficulty.map(|d| {
-        if state.atomine_gate.algorithm == crate::atomine::PowAlgorithm::Argon2id && d > 14 {
+        if state.atomine_gate.algorithm == PowAlgorithm::Argon2id && d > 14 {
             // Translate legacy SHA-256 scale rule difficulties (16..26) onto Argon2id scale (8..12).
             (8 + d.saturating_sub(16) / 2).clamp(1, 12)
         } else {
@@ -1683,6 +1933,12 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
     });
     let effective_difficulty = normalized_rule_diff.into_iter().chain(adaptive_diff).max();
+    let required_difficulty = effective_difficulty
+        .map(|d| {
+            d.max(state.atomine_gate.difficulty)
+                .clamp(1, state.atomine_gate.algorithm.max_difficulty())
+        })
+        .unwrap_or(state.atomine_gate.difficulty);
     let gate_active = is_pow_blind_l4
         || (is_public_or_platform
             && state.atomine_gate_enabled
@@ -1701,7 +1957,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         && !is_static_or_edge_plumbing_path(&head.path)
         && !state.rate_limiter.check_and_increment(
             RL_RULE_EXEMPT_DEFAULT,
-            host,
+            metric_host,
             &source_token,
             now,
             60,
@@ -1732,7 +1988,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         && adaptive_diff.is_none()
         && !is_auth_or_write_entry
         && is_verified_seo_crawler_request(
-            peer_ip,
+            effective_peer_ip,
             &head.method,
             &head.headers,
             &state.verified_crawler_cidrs,
@@ -1740,7 +1996,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     if seo_crawler_exempt
         && !state.rate_limiter.check_and_increment(
             RL_RULE_SEO_CRAWLER,
-            host,
+            metric_host,
             &source_token,
             now,
             60,
@@ -1758,11 +2014,14 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         .await
         .map(|_| false);
     }
+    // M-24: Gate link-preview UA exemption on adaptive_diff.is_none() and !is_auth_or_write_entry.
     if !is_pow_blind_l4
         && gate_active
         && !gate_exempt
         && !seo_crawler_exempt
         && !force_gate
+        && adaptive_diff.is_none()
+        && !is_auth_or_write_entry
         && is_link_preview_bot_request(&head.method, &head.headers)
     {
         return handle_link_preview_bot_request(
@@ -1780,11 +2039,13 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         .map(|_| false);
     }
     if is_pow_blind_l4 && seo_crawler_exempt {
-        state
-            .pow_l4_gate
-            .admit(peer_ip, host, origin.pow_l4_ttl_seconds, now);
+        if !effective_peer_ip.is_loopback() || !is_proxied_external_request(&head.headers) {
+            state
+                .pow_l4_gate
+                .admit(effective_peer_ip, host, origin.pow_l4_ttl_seconds, now);
+        }
         let return_to = safe_return_to(&head.path);
-        state.metrics.record_host_response(host, 303, 0);
+        state.metrics.record_host_response(metric_host, 303, 0);
         let resp = format!(
             "HTTP/1.1 303 See Other\r\nLocation: {return_to}\r\nAlt-Svc: clear\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
@@ -1792,20 +2053,42 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         return client.flush().await.map_err(|_| ()).map(|_| false);
     }
     if gate_active && !gate_exempt && !seo_crawler_exempt {
-        match evaluate_atomine_gate(state, host, &head.method, &head.path, ua, &head.headers, now).await {
+        match evaluate_atomine_gate(
+            state,
+            host,
+            &head.method,
+            &head.path,
+            ua,
+            &client_bind,
+            &head.headers,
+            now,
+            rule_gate_mode,
+            required_difficulty,
+        )
+        .await
+        {
             AtomineGateVerdict::Pass {
                 consumed_edge_auth: consumed,
             } => {
                 consumed_edge_auth = consumed;
-                state.metrics.record_host_mitigation(host, "atomine_passed");
+                state
+                    .metrics
+                    .record_host_mitigation(metric_host, "atomine_passed");
                 if is_pow_blind_l4 {
                     // Valid Attested RLN token or clearance cookie unlocks blind_l4
                     // and forces a fresh TCP connection; never proxy over L7.
-                    state
-                        .pow_l4_gate
-                        .admit(peer_ip, host, origin.pow_l4_ttl_seconds, now);
+                    if !effective_peer_ip.is_loopback()
+                        || !is_proxied_external_request(&head.headers)
+                    {
+                        state.pow_l4_gate.admit(
+                            effective_peer_ip,
+                            host,
+                            origin.pow_l4_ttl_seconds,
+                            now,
+                        );
+                    }
                     let return_to = safe_return_to(&head.path);
-                    state.metrics.record_host_response(host, 303, 0);
+                    state.metrics.record_host_response(metric_host, 303, 0);
                     let resp = format!(
                         "HTTP/1.1 303 See Other\r\nLocation: {return_to}\r\nAlt-Svc: clear\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     );
@@ -1816,13 +2099,17 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             AtomineGateVerdict::RlnSlashed {
                 slashed_commitment_hex,
             } => {
-                state.metrics.record_host_mitigation(host, "atomine_blocked");
+                state
+                    .metrics
+                    .record_host_mitigation(metric_host, "atomine_blocked");
                 let resp_body = serde_json::json!({
                     "error": "rln_slashed",
                     "slashed_commitment_hex": slashed_commitment_hex,
                 })
                 .to_string();
-                state.metrics.record_host_response(host, 403, resp_body.len());
+                state
+                    .metrics
+                    .record_host_response(metric_host, 403, resp_body.len());
                 return write_http_response(
                     client,
                     403,
@@ -1833,13 +2120,17 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 .map(|_| false);
             }
             AtomineGateVerdict::RlnRejected { reason } => {
-                state.metrics.record_host_mitigation(host, "atomine_blocked");
+                state
+                    .metrics
+                    .record_host_mitigation(metric_host, "atomine_blocked");
                 let resp_body = serde_json::json!({
                     "error": "rln_rejected",
                     "reason": reason,
                 })
                 .to_string();
-                state.metrics.record_host_response(host, 403, resp_body.len());
+                state
+                    .metrics
+                    .record_host_response(metric_host, 403, resp_body.len());
                 return write_http_response(
                     client,
                     403,
@@ -1854,13 +2145,16 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 wasm_integrity_json,
             } => {
                 if head.method == "GET" || head.method == "HEAD" {
-                    state.metrics.record_host_mitigation(host, "atomine_issued");
-                    state.metrics.record_host_response(host, 200, 0);
+                    state
+                        .metrics
+                        .record_host_mitigation(metric_host, "atomine_issued");
+                    state.metrics.record_host_response(metric_host, 200, 0);
                     let html = match rule_gate_mode {
                         Some(AtomineGateMode::Captcha) => {
-                            let (tok, svg) = state.atomine_gate.issue_captcha_with_key(
+                            let (tok, svg) = state.atomine_gate.issue_captcha_bound(
                                 host,
                                 ua,
+                                &client_bind,
                                 now,
                                 shared_secret.as_ref(),
                                 false,
@@ -1875,16 +2169,18 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                             )
                         }
                         Some(AtomineGateMode::Both) => {
-                            let chal = state.atomine_gate.issue_challenge_with_difficulty(
+                            let chal = state.atomine_gate.issue_challenge_bound(
                                 host,
                                 ua,
+                                &client_bind,
                                 now,
                                 shared_secret.as_ref(),
                                 effective_difficulty,
                             );
-                            let (tok, svg) = state.atomine_gate.issue_captcha_with_key(
+                            let (tok, svg) = state.atomine_gate.issue_captcha_bound(
                                 host,
                                 ua,
+                                &client_bind,
                                 now,
                                 shared_secret.as_ref(),
                                 true,
@@ -1899,9 +2195,10 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                             )
                         }
                         None | Some(AtomineGateMode::Pow) => {
-                            let chal = state.atomine_gate.issue_challenge_with_difficulty(
+                            let chal = state.atomine_gate.issue_challenge_bound(
                                 host,
                                 ua,
+                                &client_bind,
                                 now,
                                 shared_secret.as_ref(),
                                 effective_difficulty,
@@ -1935,8 +2232,10 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     return client.flush().await.map_err(|_| ()).map(|_| keep);
                 }
-                state.metrics.record_host_mitigation(host, "atomine_blocked");
-                state.metrics.record_host_response(host, 403, 20);
+                state
+                    .metrics
+                    .record_host_mitigation(metric_host, "atomine_blocked");
+                state.metrics.record_host_response(metric_host, 403, 20);
                 return write_http_response(client, 403, "text/plain", b"Verification Failed\n")
                     .await
                     .map(|_| false);
@@ -1947,7 +2246,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     // Hard fail-closed invariant: `pow_blind_l4` / PoW-gate-only connections NEVER
     // proxy HTTP requests to the customer origin over L7.
     if is_pow_blind_l4 {
-        state.metrics.record_host_response(host, 403, 22);
+        state.metrics.record_host_response(metric_host, 403, 22);
         return write_http_response(client, 403, "text/plain", b"Verification Required\n")
             .await
             .map(|_| false);
@@ -1965,12 +2264,14 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             origin.cache_epoch,
         );
         if let Some(hit) = state.cache.get(&key) {
-            state.metrics.record_host_cache(host, true);
+            state.metrics.record_host_cache(metric_host, true);
             let keep = allow_keep_alive && leftover.is_empty();
             return write_cached_response_with_keep_alive(
                 client,
                 state,
                 host,
+                metric_host,
+                is_platform,
                 &head.method,
                 hit,
                 &rewrites,
@@ -1980,7 +2281,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             .await
             .map(|_| keep);
         }
-        state.metrics.record_host_cache(host, false);
+        state.metrics.record_host_cache(metric_host, false);
         Some((key, policy.ttl_seconds))
     } else {
         None
@@ -1989,7 +2290,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let request_framing = match inspect_body_framing(&head.headers) {
         Ok(f) => f,
         Err(()) => {
-            state.metrics.record_response(400, 12);
+            state.metrics.record_host_response(metric_host, 400, 12);
             return write_http_response(client, 400, "text/plain", b"Bad Request\n")
                 .await
                 .map(|_| false);
@@ -1997,7 +2298,6 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     let is_ws_upgrade = is_websocket_upgrade(&head.headers);
-    let is_platform = origin.is_platform() || crate::config_sync::is_platform_host(host);
     let strip_client_ip = if is_platform {
         true
     } else {
@@ -2205,6 +2505,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                             client,
                             state,
                             host,
+                            metric_host,
+                            is_platform,
                             &head.method,
                             stale,
                             &rewrites,
@@ -2253,6 +2555,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         client,
                         state,
                         host,
+                        metric_host,
+                        is_platform,
                         &head.method,
                         stale,
                         &rewrites,
@@ -2289,9 +2593,15 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 && upstream.flush().await.is_ok();
             if write_ok {
                 if is_ws_upgrade {
-                    return proxy_websocket_handshake_and_tunnel(client, upstream, state)
-                        .await
-                        .map(|_| false);
+                    return proxy_websocket_handshake_and_tunnel(
+                        client,
+                        upstream,
+                        state,
+                        metric_host,
+                        is_platform,
+                    )
+                    .await
+                    .map(|_| false);
                 }
                 match read_upstream_response_head(
                     &mut upstream,
@@ -2335,6 +2645,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     client,
                     state,
                     host,
+                    metric_host,
+                    is_platform,
                     &head.method,
                     stale,
                     &rewrites,
@@ -2374,9 +2686,15 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 .await
                 .map(|_| false);
             }
-            return proxy_websocket_handshake_and_tunnel(client, upstream, state)
-                .await
-                .map(|_| false);
+            return proxy_websocket_handshake_and_tunnel(
+                client,
+                upstream,
+                state,
+                metric_host,
+                is_platform,
+            )
+            .await
+            .map(|_| false);
         }
 
         if stream_request_body(
@@ -2457,6 +2775,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 client,
                 state,
                 host,
+                metric_host,
+                is_platform,
                 &head.method,
                 stale,
                 &rewrites,
@@ -2479,6 +2799,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 client,
                 state,
                 host,
+                metric_host,
+                is_platform,
                 &head.method,
                 stale,
                 &rewrites,
@@ -2549,6 +2871,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 client,
                 state,
                 host,
+                metric_host,
+                is_platform,
                 status,
                 &reason,
                 &resp_headers,
@@ -2579,6 +2903,8 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         client,
                         state,
                         host,
+                        metric_host,
+                        is_platform,
                         status,
                         &reason,
                         &resp_headers,
@@ -2700,11 +3026,13 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         state.upstream_pool.put(pkey.clone(), upstream).await;
     }
 
-    state.metrics.record_host_response(host, status, forwarded_bytes);
+    state
+        .metrics
+        .record_host_response(metric_host, status, forwarded_bytes);
     if !is_platform {
         state
             .metrics
-            .record_host_forwarded_bytes(host, forwarded_bytes as u64);
+            .record_host_forwarded_bytes(metric_host, forwarded_bytes as u64);
     }
     client.flush().await.map_err(|_| ())?;
     let keep_after = resp_keep_alive
@@ -2936,10 +3264,13 @@ async fn try_buffer_for_cache(
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 async fn write_cached_response<S: AsyncRead + AsyncWrite + Unpin>(
     client: &mut S,
     state: &EdgeProxyState,
+    host: &str,
+    metric_host: &str,
+    is_platform: bool,
     method: &str,
     hit: crate::cache::CachedResponse,
     rewrites: &HeaderRewrites,
@@ -2948,7 +3279,9 @@ async fn write_cached_response<S: AsyncRead + AsyncWrite + Unpin>(
     write_cached_response_with_keep_alive(
         client,
         state,
-        "",
+        host,
+        metric_host,
+        is_platform,
         method,
         hit,
         rewrites,
@@ -2963,6 +3296,8 @@ async fn write_cached_response_with_keep_alive<S: AsyncRead + AsyncWrite + Unpin
     client: &mut S,
     state: &EdgeProxyState,
     host: &str,
+    metric_host: &str,
+    is_platform: bool,
     method: &str,
     hit: crate::cache::CachedResponse,
     rewrites: &HeaderRewrites,
@@ -2978,6 +3313,8 @@ async fn write_cached_response_with_keep_alive<S: AsyncRead + AsyncWrite + Unpin
         client,
         state,
         host,
+        metric_host,
+        is_platform,
         hit.status,
         &hit.reason,
         &hit.headers,
@@ -3022,6 +3359,9 @@ async fn write_origin_error_response<S: AsyncRead + AsyncWrite + Unpin>(
 async fn write_proxied_head_and_body<S: AsyncRead + AsyncWrite + Unpin>(
     client: &mut S,
     state: &EdgeProxyState,
+    host: &str,
+    metric_host: &str,
+    is_platform: bool,
     status: u16,
     reason: &str,
     headers: &[(String, String)],
@@ -3032,7 +3372,9 @@ async fn write_proxied_head_and_body<S: AsyncRead + AsyncWrite + Unpin>(
     write_proxied_head_and_body_with_keep_alive(
         client,
         state,
-        "",
+        host,
+        metric_host,
+        is_platform,
         status,
         reason,
         headers,
@@ -3049,6 +3391,8 @@ async fn write_proxied_head_and_body_with_keep_alive<S: AsyncRead + AsyncWrite +
     client: &mut S,
     state: &EdgeProxyState,
     host: &str,
+    metric_host: &str,
+    is_platform: bool,
     status: u16,
     reason: &str,
     headers: &[(String, String)],
@@ -3074,11 +3418,13 @@ async fn write_proxied_head_and_body_with_keep_alive<S: AsyncRead + AsyncWrite +
             .map_err(|_| ())?
             .map_err(|_| ())?;
     }
-    state.metrics.record_host_response(host, status, body.len());
-    if !crate::config_sync::is_platform_host(host) {
+    state
+        .metrics
+        .record_host_response(metric_host, status, body.len());
+    if !is_platform {
         state
             .metrics
-            .record_host_forwarded_bytes(host, body.len() as u64);
+            .record_host_forwarded_bytes(metric_host, body.len() as u64);
     }
     client.flush().await.map_err(|_| ())
 }
@@ -3199,12 +3545,14 @@ async fn proxy_websocket_handshake_and_tunnel<S: AsyncRead + AsyncWrite + Unpin>
     client: &mut S,
     mut upstream: UpstreamStream,
     state: &EdgeProxyState,
+    metric_host: &str,
+    is_platform: bool,
 ) -> Result<(), ()> {
     let Ok((status, reason, resp_headers, resp_leftover)) =
         read_upstream_response_head(&mut upstream, MAX_HTTP_HEAD_BYTES, UPSTREAM_HEAD_TIMEOUT)
             .await
     else {
-        state.metrics.record_response(502, 12);
+        state.metrics.record_host_response(metric_host, 502, 12);
         return write_http_response(client, 502, "text/plain", b"Bad Gateway\n").await;
     };
 
@@ -3233,10 +3581,17 @@ async fn proxy_websocket_handshake_and_tunnel<S: AsyncRead + AsyncWrite + Unpin>
                 .await
                 .map_err(|_| ())?;
         let total = resp_leftover.len() + usize::try_from(up_b + down_b).unwrap_or(0);
-        state.metrics.record_response(101, total);
+        state.metrics.record_host_response(metric_host, 101, total);
+        if !is_platform {
+            state
+                .metrics
+                .record_host_forwarded_bytes(metric_host, total as u64);
+        }
         Ok(())
     } else {
-        state.metrics.record_response(status, resp_leftover.len());
+        state
+            .metrics
+            .record_host_response(metric_host, status, resp_leftover.len());
         let _ = copy_with_idle_timeout(&mut upstream, client, state.stream_idle_timeout).await;
         client.flush().await.map_err(|_| ())
     }
@@ -3266,14 +3621,18 @@ enum AtomineGateVerdict {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn evaluate_atomine_gate(
     state: &EdgeProxyState,
     host: &str,
     method: &str,
     path: &str,
     ua: &str,
+    client_bind: &str,
     headers: &[(String, String)],
     now: u64,
+    required_mode: Option<AtomineGateMode>,
+    required_difficulty: u8,
 ) -> AtomineGateVerdict {
     let cookie_hdr = join_headers(headers, "cookie", "; ");
     let auth_hdr = first_header(headers, "authorization").unwrap_or("");
@@ -3357,12 +3716,15 @@ async fn evaluate_atomine_gate(
     };
 
     if attested_rln_ok
-        || state.atomine_gate.verify_clearance_cookie_with_key(
+        || state.atomine_gate.verify_clearance_cookie_bound(
             host,
             ua,
+            client_bind,
             &cookie_hdr,
             now,
             shared_secret.as_ref(),
+            required_mode,
+            required_difficulty,
         )
     {
         AtomineGateVerdict::Pass {
@@ -3682,32 +4044,126 @@ fn resolve_source_token(
     headers: &[(String, String)],
     state: &EdgeProxyState,
 ) -> (String, bool) {
+    let (tok, per_visitor, _, _) = resolve_source_and_peer_info(peer_ip, headers, state);
+    (tok, per_visitor)
+}
+
+fn resolve_source_and_peer_info(
+    peer_ip: IpAddr,
+    headers: &[(String, String)],
+    state: &EdgeProxyState,
+) -> (String, bool, PeerClassification, IpAddr) {
     if peer_ip.is_loopback() {
         if let Some(port_raw) = first_header(headers, EDGE_LOCAL_PORT_HEADER)
             && let Ok(local_port) = port_raw.trim().parse::<u16>()
         {
-            let tok = match first_header(headers, EDGE_LOCAL_PROTO_HEADER)
+            let info = match first_header(headers, EDGE_LOCAL_PROTO_HEADER)
                 .and_then(ConnProto::from_header_value)
             {
-                Some(proto) => state.conn_sources.lookup_proto(proto, local_port),
-                None => state.conn_sources.lookup(local_port),
+                Some(proto) => state.conn_sources.lookup_info_proto(proto, local_port),
+                None => state.conn_sources.lookup_info(local_port),
             };
-            if let Some(tok) = tok {
-                return (tok, true);
+            if let Some(info) = info {
+                let intel = info
+                    .peer_intel
+                    .unwrap_or_else(|| state.edge_intel.classify(Some(peer_ip)));
+                let effective_ip = intel.ip.unwrap_or(peer_ip);
+                return (info.source_token, true, intel, effective_ip);
             }
         }
         // Never sign and forward hash(127.0.0.1) as a shared visitor source
         // token when the loopback connection is missing from ConnSourceMap.
-        return (state.source_hasher.hash_ip(peer_ip), false);
+        return (
+            state.source_hasher.hash_ip(peer_ip),
+            false,
+            state.edge_intel.classify(Some(peer_ip)),
+            peer_ip,
+        );
     }
-    (state.source_hasher.hash_ip(peer_ip), true)
+    (
+        state.source_hasher.hash_ip(peer_ip),
+        true,
+        state.edge_intel.classify(Some(peer_ip)),
+        peer_ip,
+    )
+}
+
+fn atomine_client_binding(
+    peer_ip: IpAddr,
+    effective_peer_ip: IpAddr,
+    source_token: &str,
+) -> String {
+    let eff = canonical_ip(effective_peer_ip);
+    if !eff.is_loopback() {
+        match eff {
+            IpAddr::V4(v4) => {
+                let [a, b, c, _] = v4.octets();
+                return format!("v4:{a}.{b}.{c}.0/24");
+            }
+            IpAddr::V6(v6) => {
+                let o = v6.octets();
+                return format!(
+                    "v6:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}::/64",
+                    o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]
+                );
+            }
+        }
+    }
+    if !source_token.is_empty() {
+        format!("src:{source_token}")
+    } else {
+        format!("ip:{}", canonical_ip(peer_ip))
+    }
+}
+
+/// H-22: Fails closed whenever a URL path contains raw or percent-encoded
+/// dot-segments, backslashes, double slashes, or NUL/control bytes so
+/// unnormalized traversal paths can never claim an Atomine PoW or rate-limit
+/// exemption.
+fn has_unnormalized_or_tricky_path(bare: &str) -> bool {
+    if bare.is_empty() || !bare.starts_with('/') {
+        return true;
+    }
+    if bare
+        .bytes()
+        .any(|b| b == 0 || b == b'\\' || b < 0x20 || b == 0x7f)
+    {
+        return true;
+    }
+    if bare.contains("//")
+        || bare.contains("/./")
+        || bare.ends_with("/.")
+        || bare == "/."
+        || bare.contains("..")
+    {
+        return true;
+    }
+    let lower = bare.to_ascii_lowercase();
+    lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+}
+
+fn path_matches_exempt_prefix(bare: &str, prefix: &str) -> bool {
+    if prefix.is_empty() || !prefix.starts_with('/') || prefix == "/" {
+        return false;
+    }
+    if prefix.ends_with('/') {
+        bare.starts_with(prefix)
+    } else {
+        bare == prefix || bare.starts_with(&format!("{prefix}/"))
+    }
 }
 
 fn is_static_or_edge_plumbing_path(path_with_query: &str) -> bool {
     let bare = path_with_query.split('?').next().unwrap_or("/");
+    if has_unnormalized_or_tricky_path(bare) {
+        return false;
+    }
     EXEMPT_RATE_LIMIT_SKIP_PREFIXES
         .iter()
-        .any(|p| bare.starts_with(p))
+        .any(|p| path_matches_exempt_prefix(bare, p))
 }
 
 
@@ -3718,14 +4174,17 @@ fn is_atomine_exempt_for_origin(
     headers: &[(String, String)],
     bypass_by_rule: bool,
 ) -> bool {
+    let bare = path_with_query.split('?').next().unwrap_or("/");
+    if has_unnormalized_or_tricky_path(bare) {
+        return false;
+    }
     if bypass_by_rule {
         return true;
     }
-    let bare = path_with_query.split('?').next().unwrap_or("/");
     if UNIVERSAL_ATOMINE_EXEMPT_PATHS.contains(&bare)
         || UNIVERSAL_ATOMINE_EXEMPT_PREFIXES
             .iter()
-            .any(|p| bare.starts_with(p))
+            .any(|p| path_matches_exempt_prefix(bare, p))
     {
         return true;
     }
@@ -3733,7 +4192,7 @@ fn is_atomine_exempt_for_origin(
         || origin
             .atomine_exempt_prefixes
             .iter()
-            .any(|p| bare.starts_with(p.as_str()))
+            .any(|p| path_matches_exempt_prefix(bare, p.as_str()))
     {
         return true;
     }
@@ -3746,7 +4205,7 @@ fn is_atomine_exempt_for_origin(
             && (PLATFORM_FALLBACK_ATOMINE_EXEMPT_PATHS.contains(&bare)
                 || PLATFORM_FALLBACK_ATOMINE_EXEMPT_PREFIXES
                     .iter()
-                    .any(|p| bare.starts_with(p)))
+                    .any(|p| path_matches_exempt_prefix(bare, p)))
         {
             return true;
         }

@@ -48,6 +48,7 @@ const DOMAIN_TAG_CADDY_CACHE: u8 = 2;
 const DOMAIN_TAG_KT_WITNESS_STATE: u8 = 3;
 const DOMAIN_TAG_NODE_APPS_STATE: u8 = 4;
 const DOMAIN_TAG_MTA_STATE: u8 = 5;
+const DOMAIN_TAG_MONARCH_STATE: u8 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultDomain {
@@ -56,6 +57,7 @@ pub enum VaultDomain {
     KtWitnessState,
     NodeAppsState,
     MtaState,
+    MonarchState,
 }
 
 impl VaultDomain {
@@ -66,8 +68,9 @@ impl VaultDomain {
             "kt-witness-state" | "kt-witness" => Ok(Self::KtWitnessState),
             "node-apps-state" | "node-apps" => Ok(Self::NodeAppsState),
             "mta-state" | "mta" => Ok(Self::MtaState),
+            "monarch-state" | "monarch" => Ok(Self::MonarchState),
             other => Err(format!(
-                "unsupported vault domain '{other}' (expected secrets, caddy-cache, kt-witness-state, node-apps-state, or mta-state)"
+                "unsupported vault domain '{other}' (expected secrets, caddy-cache, kt-witness-state, node-apps-state, mta-state, or monarch-state)"
             )),
         }
     }
@@ -79,6 +82,7 @@ impl VaultDomain {
             Self::KtWitnessState => "kt-witness-state",
             Self::NodeAppsState => "node-apps-state",
             Self::MtaState => "mta-state",
+            Self::MonarchState => "monarch-state",
         }
     }
 
@@ -89,6 +93,7 @@ impl VaultDomain {
             Self::KtWitnessState => DOMAIN_TAG_KT_WITNESS_STATE,
             Self::NodeAppsState => DOMAIN_TAG_NODE_APPS_STATE,
             Self::MtaState => DOMAIN_TAG_MTA_STATE,
+            Self::MonarchState => DOMAIN_TAG_MONARCH_STATE,
         }
     }
 
@@ -99,13 +104,18 @@ impl VaultDomain {
             Self::KtWitnessState => b"elektrine-uki-seal-v2:domain:kt-witness-state\0",
             Self::NodeAppsState => b"elektrine-uki-seal-v2:domain:node-apps-state\0",
             Self::MtaState => b"elektrine-uki-seal-v2:domain:mta-state\0",
+            Self::MonarchState => b"elektrine-uki-seal-v2:domain:monarch-state\0",
         }
     }
 
     pub fn allows_upgrade_wrap_binding(self) -> bool {
         matches!(
             self,
-            Self::CaddyCache | Self::NodeAppsState | Self::MtaState | Self::KtWitnessState
+            Self::CaddyCache
+                | Self::NodeAppsState
+                | Self::MtaState
+                | Self::KtWitnessState
+                | Self::MonarchState
         )
     }
 
@@ -115,6 +125,7 @@ impl VaultDomain {
             Self::NodeAppsState => Some("NODE_APPS_STATE_WRAP_KEY"),
             Self::MtaState => Some("ELEKTRINE_STATE_SEAL_KEY_HEX"),
             Self::KtWitnessState => Some("KT_WITNESS_STATE_WRAP_KEY"),
+            Self::MonarchState => Some("MONARCH_STATE_WRAP_KEY"),
             Self::Secrets => None,
         }
     }
@@ -132,6 +143,7 @@ impl VaultDomain {
                 rel.starts_with("run/elektrine/mta-state/")
                     || rel.starts_with("var/lib/elektrine/dkim/")
             }
+            Self::MonarchState => rel.starts_with("var/lib/elektrine-monarch/"),
         }
     }
 }
@@ -256,6 +268,7 @@ pub const SUBTREE_ALLOWLIST: &[&str] = &[
     "opt/elektrine-mta/dkim/",
     "var/lib/elektrine/dkim/",
     "var/lib/kt-witness/",
+    "var/lib/elektrine-monarch/",
     "var/lib/elektrine-node-apps/",
     "run/caddy/",
     "run/elektrine/mta-state/",

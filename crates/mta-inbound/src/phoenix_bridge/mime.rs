@@ -185,6 +185,7 @@ pub fn parse_rfc5322_for_phoenix_with_policy(
     let mut html_body: Option<Zeroizing<String>> = None;
     let mut attachments = Vec::new();
 
+    let mut part_count = 0usize;
     extract_mime_parts_recursive(
         &top_content_type,
         &top_cte,
@@ -194,6 +195,7 @@ pub fn parse_rfc5322_for_phoenix_with_policy(
         &mut html_body,
         &mut attachments,
         0,
+        &mut part_count,
     );
 
     let snippet = build_preview_snippet(
@@ -619,6 +621,8 @@ pub(crate) fn append_body_slot(slot: &mut Option<Zeroizing<String>>, next_part: 
     }
 }
 
+const MAX_EXTRACTED_MIME_PARTS: usize = 512;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_mime_parts_recursive(
     content_type_hdr: &str,
@@ -629,10 +633,12 @@ pub(crate) fn extract_mime_parts_recursive(
     html_body: &mut Option<Zeroizing<String>>,
     out: &mut Vec<ExtractedMimeAttachment>,
     depth: usize,
+    part_count: &mut usize,
 ) {
-    if depth > 8 || out.len() >= 50 {
+    if depth > 8 || out.len() >= 50 || *part_count >= MAX_EXTRACTED_MIME_PARTS {
         return;
     }
+    *part_count += 1;
 
     let effective_ct = if content_type_hdr.trim().is_empty() {
         "text/plain; charset=utf-8"
@@ -655,6 +661,9 @@ pub(crate) fn extract_mime_parts_recursive(
         let end_delim = format!("--{boundary}--");
 
         for part in split_multipart_parts(body, delim.as_bytes(), end_delim.as_bytes()) {
+            if *part_count >= MAX_EXTRACTED_MIME_PARTS {
+                break;
+            }
             let (p_hdr_bytes, p_body) = split_headers_and_body(part);
             let mut p_hdrs = unfold_headers(p_hdr_bytes);
             let mut p_ct = String::from("text/plain");
@@ -699,9 +708,11 @@ pub(crate) fn extract_mime_parts_recursive(
                     html_body,
                     out,
                     depth + 1,
+                    part_count,
                 );
                 continue;
             }
+            *part_count += 1;
 
             let disp_type = p_disp
                 .split(';')

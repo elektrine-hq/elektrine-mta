@@ -19,7 +19,8 @@
 //! - Extended mul modulus: `M = Q * p0 * p1 * p2 * p3 * p4` (450-bit 9-prime NTT for exact BFV scaling)
 //! - Relinearization: base `2^20` (`10` digits covering 200 bits)
 //! - Range indicator: exact degree-128 even polynomial evaluated via balanced binary splitting (depth 8)
-//! - PVW LWE clue: `n = 64`, `m = 128`, weight `w = 10`, `q_clue = 257`, `r = 2` coords, `|d| <= 10`
+//! - PVW LWE clue: `n = 64`, `m = 128`, weight `w = 10`, `q_clue = 257`, `r = 4` coords, `|d| <= 10`
+//!   (multiplied in a balanced depth-2 tree for total depth 10, cutting false-positive rate to `~1/22,445`)
 //!
 //! Matches `Elektrine.Monarch.Omr` (Elixir) and `omr_client.js` (JS) byte-for-byte.
 
@@ -27,23 +28,31 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use aes_gcm::Aes256Gcm;
+use aes_gcm::aead::{Aead as AesAead, KeyInit as AesKeyInit, Payload as AesPayload};
 use sha2::{Digest, Sha256};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
+use zeroize::Zeroize;
 
-use crate::{CoreError, fill_random};
+use crate::{CoreError, fill_random, hmac_sha256_slices};
 
 pub const OMR_N: usize = 256;
 pub const OMR_T: u64 = 257;
 pub const OMR_LWE_N: usize = 64;
 pub const OMR_LWE_M: usize = 128;
 pub const OMR_LWE_W: usize = 10;
-pub const OMR_CLUE_COORDS: usize = 2;
+pub const OMR_CLUE_COORDS: usize = 4;
 pub const OMR_CLUE_BYTES: usize = OMR_CLUE_COORDS * (OMR_LWE_N + 1) * 2;
 pub const OMR_CLUE_PK_BYTES: usize = OMR_LWE_M * (OMR_LWE_N + 1) * 2;
 pub const OMR_CAS_POINTER_MAGIC: &[u8; 8] = b"EKOMRCAS";
 pub const OMR_CAS_POINTER_VERSION: u8 = 1;
+pub const OMR_CAS_POINTER_VERSION_V2: u8 = 2;
 pub const OMR_CAS_FLAG_SPLIT_MX_2PC: u8 = 0x01;
 pub const OMR_CAS_FLAG_CTX_TAG: u8 = 0x02;
+pub const OMR_CAS_FLAG_X25519_WRAPPED_KEY: u8 = 0x04;
 pub const OMR_RANGE_BOUND: u64 = 10;
+pub const OMR_CLUE_MIN_NONZERO: usize = 16;
+pub const OMR_CLUE_MIN_L1_NORM: u64 = 512;
 pub const OMR_PAYLOAD_LEN: usize = 256;
 pub const OMR_RLK_DIGITS: usize = 10;
 pub const OMR_RLK_BASE_BITS: u32 = 20;
@@ -737,6 +746,13 @@ pub struct OmrSecretKey {
     pub lwe_s: [u16; OMR_LWE_N],
 }
 
+impl Drop for OmrSecretKey {
+    fn drop(&mut self) {
+        self.bfv_s.zeroize();
+        self.lwe_s.zeroize();
+    }
+}
+
 /// Published PVW LWE clue public key `(A_pk, b_pk)` mod 257 (allows anyone to
 /// deposit a clue to this recipient without leaking the recipient's identity).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -752,7 +768,7 @@ pub struct OmrDetectionKey {
     pub rlk: Vec<BfvCiphertext>,
 }
 
-/// IND-CPA PVW LWE clue attached to each Ghost Pool message (2 coordinates).
+/// IND-CPA PVW LWE clue attached to each Ghost Pool message (4 coordinates).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OmrClue {
     pub a: [[u16; OMR_LWE_N]; OMR_CLUE_COORDS],
@@ -1003,6 +1019,34 @@ impl OmrDetectionKey {
     }
 }
 
+fn clue_coord_nondegenerate(a_coord: &[u16; OMR_LWE_N]) -> bool {
+    let mut nonzero = 0usize;
+    let mut l1 = 0u64;
+    for &v in a_coord {
+        let vu = v as u64;
+        if vu >= OMR_T {
+            return false;
+        }
+        if vu != 0 {
+            nonzero += 1;
+            let dist = vu.min(OMR_T - vu);
+            l1 += dist;
+        }
+    }
+    nonzero >= OMR_CLUE_MIN_NONZERO && l1 >= OMR_CLUE_MIN_L1_NORM
+}
+
+/// Validates that every clue coordinate is canonical mod 257 and non-degenerate
+/// (rejecting all-zero and low-norm universal-match DoS clues).
+pub fn omr_clue_is_valid(clue: &OmrClue) -> bool {
+    for c in 0..OMR_CLUE_COORDS {
+        if (clue.b[c] as u64) >= OMR_T || !clue_coord_nondegenerate(&clue.a[c]) {
+            return false;
+        }
+    }
+    true
+}
+
 impl OmrClue {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(OMR_CLUE_BYTES);
@@ -1040,7 +1084,11 @@ impl OmrClue {
             }
             b[c] = bv;
         }
-        Ok(Self { a, b })
+        let clue = Self { a, b };
+        if !omr_clue_is_valid(&clue) {
+            return Err(CoreError::MalformedEnvelope);
+        }
+        Ok(clue)
     }
 }
 
@@ -1118,6 +1166,304 @@ pub fn omr_cas_id(cas_ciphertext: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&d);
     out
+}
+
+/// Version 2 256-byte Ghost Pool pointer (`EKOMRCAS` v2) where `cas_key` is
+/// AES-256-GCM wrapped under an ephemeral X25519 KEM shared secret to the
+/// recipient's mailbox X25519 public key so false-positive third parties
+/// cannot unwrap `cas_key` or read outer CAS JSON metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmrCasPointerV2 {
+    pub flags: u8,
+    pub cas_id: [u8; 32],
+    pub wrapped_cas_key_ct: [u8; 32],
+    pub cas_nonce: [u8; 12],
+    pub cas_ctx_tag: [u8; 32],
+    pub blob_size: u32,
+    pub epoch: u64,
+    pub eph_x25519_pk: [u8; 32],
+    pub wrapped_cas_key_tag: [u8; 16],
+}
+
+impl OmrCasPointerV2 {
+    pub fn to_payload_256(&self) -> [u8; OMR_PAYLOAD_LEN] {
+        let mut out = [0u8; OMR_PAYLOAD_LEN];
+        out[0..8].copy_from_slice(OMR_CAS_POINTER_MAGIC);
+        out[8] = OMR_CAS_POINTER_VERSION_V2;
+        out[9] = self.flags;
+        out[10..42].copy_from_slice(&self.cas_id);
+        out[42..74].copy_from_slice(&self.wrapped_cas_key_ct);
+        out[74..86].copy_from_slice(&self.cas_nonce);
+        out[86..118].copy_from_slice(&self.cas_ctx_tag);
+        out[118..122].copy_from_slice(&self.blob_size.to_be_bytes());
+        out[122..130].copy_from_slice(&self.epoch.to_be_bytes());
+        out[130..162].copy_from_slice(&self.eph_x25519_pk);
+        out[162..178].copy_from_slice(&self.wrapped_cas_key_tag);
+        out
+    }
+
+    pub fn from_payload_256(bytes: &[u8; OMR_PAYLOAD_LEN]) -> Result<Self, CoreError> {
+        if &bytes[0..8] != OMR_CAS_POINTER_MAGIC || bytes[8] != OMR_CAS_POINTER_VERSION_V2 {
+            return Err(CoreError::MalformedEnvelope);
+        }
+        let mut cas_id = [0u8; 32];
+        let mut wrapped_cas_key_ct = [0u8; 32];
+        let mut cas_nonce = [0u8; 12];
+        let mut cas_ctx_tag = [0u8; 32];
+        let mut eph_x25519_pk = [0u8; 32];
+        let mut wrapped_cas_key_tag = [0u8; 16];
+        cas_id.copy_from_slice(&bytes[10..42]);
+        wrapped_cas_key_ct.copy_from_slice(&bytes[42..74]);
+        cas_nonce.copy_from_slice(&bytes[74..86]);
+        cas_ctx_tag.copy_from_slice(&bytes[86..118]);
+        let blob_size = u32::from_be_bytes([bytes[118], bytes[119], bytes[120], bytes[121]]);
+        let epoch = u64::from_be_bytes([
+            bytes[122], bytes[123], bytes[124], bytes[125], bytes[126], bytes[127], bytes[128],
+            bytes[129],
+        ]);
+        eph_x25519_pk.copy_from_slice(&bytes[130..162]);
+        wrapped_cas_key_tag.copy_from_slice(&bytes[162..178]);
+        Ok(Self {
+            flags: bytes[9],
+            cas_id,
+            wrapped_cas_key_ct,
+            cas_nonce,
+            cas_ctx_tag,
+            blob_size,
+            epoch,
+            eph_x25519_pk,
+            wrapped_cas_key_tag,
+        })
+    }
+}
+
+fn omr_cas_wrap_info(cas_id: &[u8; 32], epoch: u64, flags: u8) -> [u8; 67] {
+    let mut info = [0u8; 67];
+    info[0..26].copy_from_slice(b"elektrine:omr:cas-wrap:v2|");
+    info[26..58].copy_from_slice(cas_id);
+    info[58..66].copy_from_slice(&epoch.to_be_bytes());
+    info[66] = flags;
+    info
+}
+
+fn derive_cas_wrap_key_and_nonce(
+    shared: &[u8; 32],
+    eph_pk: &[u8; 32],
+    recipient_pk: &[u8; 32],
+    cas_id: &[u8; 32],
+    epoch: u64,
+    flags: u8,
+) -> ([u8; 32], [u8; 12], [u8; 67]) {
+    let mut salt = [0u8; 64];
+    salt[0..32].copy_from_slice(eph_pk);
+    salt[32..64].copy_from_slice(recipient_pk);
+    let info = omr_cas_wrap_info(cas_id, epoch, flags);
+    let mut prk = hmac_sha256_slices(&salt, &[shared]);
+    let wrap_key = hmac_sha256_slices(&prk, &[&info, &[1u8]]);
+    crate::zeroize_with_fence(&mut prk);
+
+    let mut nh = Sha256::new();
+    nh.update(b"elektrine:omr:cas-wrap-nonce:v2|");
+    nh.update(eph_pk);
+    nh.update(cas_id);
+    let nd = nh.finalize();
+    let mut wrap_nonce = [0u8; 12];
+    wrap_nonce.copy_from_slice(&nd[..12]);
+    (wrap_key, wrap_nonce, info)
+}
+
+/// Outer-seals an inbound E2EE email envelope into a blind CTX-AES-256-GCM CAS
+/// blob with an X25519-wrapped `cas_key` (`EKOMRCAS` v2 pointer).
+pub fn seal_ghost_inbound_cas_envelope_v2(
+    inner_envelope_bytes: &[u8],
+    epoch: u64,
+    split_mx_2pc: bool,
+    recipient_x25519_pk: &[u8; 32],
+) -> Result<([u8; OMR_PAYLOAD_LEN], Vec<u8>), CoreError> {
+    let mut cas_key = [0u8; 32];
+    let mut cas_nonce = [0u8; 12];
+    let mut eph_sk_bytes = [0u8; 32];
+    fill_random(&mut cas_key)?;
+    fill_random(&mut cas_nonce)?;
+    fill_random(&mut eph_sk_bytes)?;
+
+    let eph_sk = X25519Secret::from(eph_sk_bytes);
+    crate::zeroize_with_fence(&mut eph_sk_bytes);
+    let eph_pk = X25519PublicKey::from(&eph_sk).to_bytes();
+    let shared_obj = eph_sk.diffie_hellman(&X25519PublicKey::from(*recipient_x25519_pk));
+    let mut shared = shared_obj.to_bytes();
+    if bool::from(subtle::ConstantTimeEq::ct_eq(&shared[..], &[0u8; 32][..])) {
+        crate::zeroize_with_fence(&mut cas_key);
+        return Err(CoreError::InvalidPublicKeyBundle);
+    }
+
+    let flags = OMR_CAS_FLAG_CTX_TAG
+        | OMR_CAS_FLAG_X25519_WRAPPED_KEY
+        | if split_mx_2pc { OMR_CAS_FLAG_SPLIT_MX_2PC } else { 0 };
+    let aad = omr_cas_aad(epoch, flags);
+    let (ciphertext_and_tag, ctx_tag) = crate::ctx_aead::ctx_aes256gcm_encrypt(
+        &cas_key,
+        &cas_nonce,
+        inner_envelope_bytes,
+        &aad,
+    )?;
+    let cas_id = omr_cas_id(&ciphertext_and_tag);
+    let blob_size = u32::try_from(ciphertext_and_tag.len())
+        .map_err(|_| CoreError::MalformedEnvelope)?;
+
+    let (mut wrap_key, wrap_nonce, wrap_aad) = derive_cas_wrap_key_and_nonce(
+        &shared,
+        &eph_pk,
+        recipient_x25519_pk,
+        &cas_id,
+        epoch,
+        flags,
+    );
+    crate::zeroize_with_fence(&mut shared);
+
+    let cipher = Aes256Gcm::new_from_slice(&wrap_key).map_err(|_| CoreError::AeadSealFailed)?;
+    let wrapped_ct_and_tag = cipher
+        .encrypt(
+            (&wrap_nonce).into(),
+            AesPayload {
+                msg: &cas_key,
+                aad: &wrap_aad,
+            },
+        )
+        .map_err(|_| CoreError::AeadSealFailed)?;
+    crate::zeroize_with_fence(&mut wrap_key);
+    crate::zeroize_with_fence(&mut cas_key);
+
+    if wrapped_ct_and_tag.len() != 48 {
+        return Err(CoreError::AeadSealFailed);
+    }
+    let mut wrapped_cas_key_ct = [0u8; 32];
+    let mut wrapped_cas_key_tag = [0u8; 16];
+    wrapped_cas_key_ct.copy_from_slice(&wrapped_ct_and_tag[0..32]);
+    wrapped_cas_key_tag.copy_from_slice(&wrapped_ct_and_tag[32..48]);
+
+    let ptr = OmrCasPointerV2 {
+        flags,
+        cas_id,
+        wrapped_cas_key_ct,
+        cas_nonce,
+        cas_ctx_tag: ctx_tag,
+        blob_size,
+        epoch,
+        eph_x25519_pk: eph_pk,
+        wrapped_cas_key_tag,
+    };
+    Ok((ptr.to_payload_256(), ciphertext_and_tag))
+}
+
+/// Opens a v2 X25519-wrapped `EKOMRCAS` pointer (or v1 pointer when version == 1)
+/// and verifies `cas_id` + CTX-AES-256-GCM commitment.
+pub fn open_ghost_inbound_cas_envelope_v2(
+    pointer_256: &[u8; OMR_PAYLOAD_LEN],
+    cas_ciphertext: &[u8],
+    recipient_x25519_sk: Option<&[u8; 32]>,
+) -> Result<Vec<u8>, CoreError> {
+    if &pointer_256[0..8] != OMR_CAS_POINTER_MAGIC {
+        return Err(CoreError::MalformedEnvelope);
+    }
+    if pointer_256[8] == OMR_CAS_POINTER_VERSION {
+        return open_ghost_inbound_cas_envelope(pointer_256, cas_ciphertext);
+    }
+    let ptr = OmrCasPointerV2::from_payload_256(pointer_256)?;
+    let actual_id = omr_cas_id(cas_ciphertext);
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(&actual_id[..], &ptr.cas_id[..])) {
+        return Err(CoreError::AeadOpenFailed);
+    }
+    let sk_bytes = recipient_x25519_sk.ok_or(CoreError::AeadOpenFailed)?;
+    let recip_sk = X25519Secret::from(*sk_bytes);
+    let recip_pk = X25519PublicKey::from(&recip_sk).to_bytes();
+    let shared_obj = recip_sk.diffie_hellman(&X25519PublicKey::from(ptr.eph_x25519_pk));
+    let mut shared = shared_obj.to_bytes();
+    if bool::from(subtle::ConstantTimeEq::ct_eq(&shared[..], &[0u8; 32][..])) {
+        return Err(CoreError::AeadOpenFailed);
+    }
+
+    let (mut wrap_key, wrap_nonce, wrap_aad) = derive_cas_wrap_key_and_nonce(
+        &shared,
+        &ptr.eph_x25519_pk,
+        &recip_pk,
+        &ptr.cas_id,
+        ptr.epoch,
+        ptr.flags,
+    );
+    crate::zeroize_with_fence(&mut shared);
+
+    let mut wrapped_full = [0u8; 48];
+    wrapped_full[0..32].copy_from_slice(&ptr.wrapped_cas_key_ct);
+    wrapped_full[32..48].copy_from_slice(&ptr.wrapped_cas_key_tag);
+
+    let cipher = Aes256Gcm::new_from_slice(&wrap_key).map_err(|_| CoreError::AeadOpenFailed)?;
+    let unwrapped = cipher
+        .decrypt(
+            (&wrap_nonce).into(),
+            AesPayload {
+                msg: &wrapped_full,
+                aad: &wrap_aad,
+            },
+        )
+        .map_err(|_| CoreError::AeadOpenFailed)?;
+    crate::zeroize_with_fence(&mut wrap_key);
+
+    if unwrapped.len() != 32 {
+        return Err(CoreError::AeadOpenFailed);
+    }
+    let mut cas_key = [0u8; 32];
+    cas_key.copy_from_slice(&unwrapped);
+
+    let aad = omr_cas_aad(ptr.epoch, ptr.flags);
+    let res = crate::ctx_aead::ctx_aes256gcm_decrypt(
+        &cas_key,
+        &ptr.cas_nonce,
+        cas_ciphertext,
+        &aad,
+        &ptr.cas_ctx_tag,
+    );
+    crate::zeroize_with_fence(&mut cas_key);
+    res
+}
+
+/// Derives the authoritative 32-char lowercase hex `key_handle` deterministically
+/// from the serialized BFV `detection_key` bytes so callers cannot overwrite
+/// another user's handle (`SHA256("elektrine:omr:handle:v1|" || det_key)[0..16]`).
+pub fn derive_omr_key_handle(det_key_bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"elektrine:omr:handle:v1|");
+    h.update(det_key_bytes);
+    let d = h.finalize();
+    d[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Generates an independently randomized PVW `OmrCluePublicKey` for an existing
+/// `lwe_s` secret (fresh uniform matrix `A'`), breaking SQL joins between
+/// `monarch_omr_keys.clue_public_key` and `mailboxes.omr_clue_public_key`.
+pub fn omr_generate_clue_public_key(
+    lwe_s: &[u16; OMR_LWE_N],
+) -> Result<OmrCluePublicKey, CoreError> {
+    let mut a_rows = Vec::with_capacity(OMR_LWE_M);
+    let mut b_col = Vec::with_capacity(OMR_LWE_M);
+    let mut row_rand = [0u8; OMR_LWE_N * 2 + 1];
+    for _ in 0..OMR_LWE_M {
+        fill_random(&mut row_rand)?;
+        let mut row = [0u16; OMR_LWE_N];
+        let mut dot = 0u64;
+        for j in 0..OMR_LWE_N {
+            let v = u16::from_le_bytes([row_rand[2 * j], row_rand[2 * j + 1]]) % (OMR_T as u16);
+            row[j] = v;
+            dot = (dot + (v as u64) * (lwe_s[j] as u64)) % OMR_T;
+        }
+        let e_b0 = (row_rand[OMR_LWE_N * 2] & 1) as i64;
+        let e_b1 = ((row_rand[OMR_LWE_N * 2] >> 1) & 1) as i64;
+        let e = e_b0 - e_b1;
+        let b_val = ((dot as i64 + e).rem_euclid(OMR_T as i64)) as u16;
+        a_rows.push(row);
+        b_col.push(b_val);
+    }
+    Ok(OmrCluePublicKey { a_rows, b_col })
 }
 
 /// Outer-seals an inbound edge-sealed email envelope JSON into a blind
@@ -1412,28 +1758,38 @@ pub fn omr_generate_clue(clue_pk: &OmrCluePublicKey) -> Result<OmrClue, CoreErro
     let mut rand_buf = [0u8; 2];
 
     for coord in 0..OMR_CLUE_COORDS {
-        let mut chosen = [false; OMR_LWE_M];
-        let mut count = 0usize;
-        let mut acc_a = [0u64; OMR_LWE_N];
-        let mut acc_b = 0u64;
-        while count < OMR_LWE_W {
-            fill_random(&mut rand_buf)?;
-            let idx = (rand_buf[0] as usize) % OMR_LWE_M;
-            if !chosen[idx] {
-                chosen[idx] = true;
-                count += 1;
-                for j in 0..OMR_LWE_N {
-                    acc_a[j] = (acc_a[j] + clue_pk.a_rows[idx][j] as u64) % OMR_T;
+        for _attempt in 0..16 {
+            let mut chosen = [false; OMR_LWE_M];
+            let mut count = 0usize;
+            let mut acc_a = [0u64; OMR_LWE_N];
+            let mut acc_b = 0u64;
+            while count < OMR_LWE_W {
+                fill_random(&mut rand_buf)?;
+                let idx = (rand_buf[0] as usize) % OMR_LWE_M;
+                if !chosen[idx] {
+                    chosen[idx] = true;
+                    count += 1;
+                    for j in 0..OMR_LWE_N {
+                        acc_a[j] = (acc_a[j] + clue_pk.a_rows[idx][j] as u64) % OMR_T;
+                    }
+                    acc_b = (acc_b + clue_pk.b_col[idx] as u64) % OMR_T;
                 }
-                acc_b = (acc_b + clue_pk.b_col[idx] as u64) % OMR_T;
+            }
+            fill_random(&mut rand_buf)?;
+            let e = ((rand_buf[0] & 1) as i64) - (((rand_buf[0] >> 1) & 1) as i64);
+            let mut candidate = [0u16; OMR_LWE_N];
+            for j in 0..OMR_LWE_N {
+                candidate[j] = acc_a[j] as u16;
+            }
+            if clue_coord_nondegenerate(&candidate) {
+                a_out[coord] = candidate;
+                b_out[coord] = ((acc_b as i64 + e).rem_euclid(OMR_T as i64)) as u16;
+                break;
             }
         }
-        fill_random(&mut rand_buf)?;
-        let e = ((rand_buf[0] & 1) as i64) - (((rand_buf[0] >> 1) & 1) as i64);
-        for j in 0..OMR_LWE_N {
-            a_out[coord][j] = acc_a[j] as u16;
+        if !clue_coord_nondegenerate(&a_out[coord]) {
+            return Err(CoreError::InvalidPublicKeyBundle);
         }
-        b_out[coord] = ((acc_b as i64 + e).rem_euclid(OMR_T as i64)) as u16;
     }
 
     Ok(OmrClue { a: a_out, b: b_out })
@@ -1474,8 +1830,12 @@ pub fn omr_server_scan(
     let mut bucket_cts = vec![BfvCiphertext::zero(); num_buckets];
 
     for (idx, (clue, payload)) in pool.iter().enumerate() {
-        // Compute homomorphic pertinence p_i = prod_{c=0..2} Q((b_c - <a_c, Enc(s)>)^2)
-        let mut p_ct: Option<BfvCiphertext> = None;
+        if !omr_clue_is_valid(clue) {
+            return Err(CoreError::MalformedEnvelope);
+        }
+        // Compute homomorphic pertinence p_i = prod_{c=0..4} Q((b_c - <a_c, Enc(s)>)^2)
+        // using a balanced depth-2 multiplication tree (total multiplicative depth 10).
+        let mut inds = Vec::with_capacity(OMR_CLUE_COORDS);
         for c in 0..OMR_CLUE_COORDS {
             let mut dot_ct = BfvCiphertext::zero();
             for j in 0..OMR_LWE_N {
@@ -1487,13 +1847,21 @@ pub fn omr_server_scan(
             // enc_d = b_c - dot_ct (mod t)
             let neg_dot = BfvCiphertext::zero().sub(&dot_ct);
             let enc_d = bfv_add_plain_scalar(&pre, &neg_dot, clue.b[c]);
-            let ind_c = bfv_eval_range_indicator(&pre, &det_key.rlk, &enc_d);
-            p_ct = Some(match p_ct {
-                None => ind_c,
-                Some(prev) => bfv_mul(&pre, &det_key.rlk, &prev, &ind_c),
-            });
+            inds.push(bfv_eval_range_indicator(&pre, &det_key.rlk, &enc_d));
         }
-        let p_i = p_ct.unwrap();
+        while inds.len() > 1 {
+            let mut next = Vec::with_capacity((inds.len() + 1) / 2);
+            let mut iter = inds.into_iter();
+            while let Some(left) = iter.next() {
+                if let Some(right) = iter.next() {
+                    next.push(bfv_mul(&pre, &det_key.rlk, &left, &right));
+                } else {
+                    next.push(left);
+                }
+            }
+            inds = next;
+        }
+        let p_i = inds.pop().unwrap();
 
         // Pack p_i into coefficient `idx` of `pertinence_ct`
         pertinence_ct = pertinence_ct.add(&p_i.mul_monomial(idx));
@@ -1692,5 +2060,55 @@ mod tests {
         let mut bad_ct = cas_ct.clone();
         bad_ct[0] ^= 0xFF;
         assert!(open_ghost_inbound_cas_envelope(&ptr_256, &bad_ct).is_err());
+    }
+
+    #[test]
+    fn ghost_inbound_cas_v2_wraps_cas_key_for_recipient_and_blocks_third_party() {
+        let mut alice_sk_bytes = [0u8; 32];
+        let mut mallory_sk_bytes = [0u8; 32];
+        fill_random(&mut alice_sk_bytes).unwrap();
+        fill_random(&mut mallory_sk_bytes).unwrap();
+        let alice_pk = X25519PublicKey::from(&X25519Secret::from(alice_sk_bytes)).to_bytes();
+
+        let inner = br#"{"client_encrypted_payload":{"v":4,"blob":"ciphertext"}}"#;
+        let (ptr_v2, cas_ct) =
+            seal_ghost_inbound_cas_envelope_v2(inner, 500_000, false, &alice_pk).unwrap();
+        assert_eq!(ptr_v2[8], OMR_CAS_POINTER_VERSION_V2);
+        assert_ne!(ptr_v2[9] & OMR_CAS_FLAG_X25519_WRAPPED_KEY, 0);
+
+        // Recipient opens cleanly
+        let opened =
+            open_ghost_inbound_cas_envelope_v2(&ptr_v2, &cas_ct, Some(&alice_sk_bytes)).unwrap();
+        assert_eq!(opened.as_slice(), inner);
+
+        // Third party with wrong X25519 secret key cannot unwrap cas_key
+        assert!(
+            open_ghost_inbound_cas_envelope_v2(&ptr_v2, &cas_ct, Some(&mallory_sk_bytes)).is_err()
+        );
+        assert!(open_ghost_inbound_cas_envelope_v2(&ptr_v2, &cas_ct, None).is_err());
+    }
+
+    #[test]
+    fn degenerate_all_zero_and_low_norm_clues_are_rejected() {
+        let zero_bytes = vec![0u8; OMR_CLUE_BYTES];
+        assert!(OmrClue::from_bytes(&zero_bytes).is_err());
+
+        // Low-norm clue with a single 1 in each coordinate must also be rejected
+        let mut low_norm = OmrClue {
+            a: [[0u16; OMR_LWE_N]; OMR_CLUE_COORDS],
+            b: [0u16; OMR_CLUE_COORDS],
+        };
+        for c in 0..OMR_CLUE_COORDS {
+            low_norm.a[c][0] = 1;
+        }
+        assert!(!omr_clue_is_valid(&low_norm));
+        assert!(OmrClue::from_bytes(&low_norm.to_bytes()).is_err());
+
+        // Independently randomized clue public key is distinct yet valid for same lwe_s
+        let (sk, pk1, _det) = omr_keygen().unwrap();
+        let pk2 = omr_generate_clue_public_key(&sk.lwe_s).unwrap();
+        assert_ne!(pk1.to_bytes(), pk2.to_bytes());
+        let clue2 = omr_generate_clue(&pk2).unwrap();
+        assert!(omr_clue_is_valid(&clue2));
     }
 }

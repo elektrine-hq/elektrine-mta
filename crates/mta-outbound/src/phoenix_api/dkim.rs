@@ -13,6 +13,7 @@ use mail_auth::dkim::DkimSigner;
 use mail_auth::headers::{HeaderWriter, Writable};
 use monarch::{FrostQuorumConfig, monarch_http_post_json};
 use serde_json::{Value as JsonValue, json};
+use sha2::Digest;
 use zeroize::Zeroizing;
 
 use crate::tls_dane::RsaSigningKeyRef;
@@ -228,38 +229,67 @@ impl ThresholdRsaDkimConfig {
     }
 
     pub fn sign_sha256_digest_sync(&self, digest: &[u8; 32]) -> Result<Vec<u8>, String> {
+        self.sign_dkim_preimage_sync(digest, None)
+    }
+
+    pub fn sign_dkim_preimage_sync(
+        &self,
+        digest: &[u8; 32],
+        canonical_headers: Option<&[u8]>,
+    ) -> Result<Vec<u8>, String> {
         let api_key = self.api_key.clone();
-        self.sign_sha256_digest_with_transport(digest, move |url, path, body| {
-            monarch_http_post_json(url, path, &api_key, body)
-        })
+        self.sign_dkim_preimage_with_transport(
+            digest,
+            canonical_headers,
+            move |url, path, body| monarch_http_post_json(url, path, &api_key, body),
+        )
     }
 
     pub fn sign_sha256_digest_with_transport<F>(
         &self,
         digest: &[u8; 32],
+        transport: F,
+    ) -> Result<Vec<u8>, String>
+    where
+        F: FnMut(&str, &str, &[u8]) -> Result<JsonValue, String>,
+    {
+        self.sign_dkim_preimage_with_transport(digest, None, transport)
+    }
+
+    pub fn sign_dkim_preimage_with_transport<F>(
+        &self,
+        digest: &[u8; 32],
+        canonical_headers: Option<&[u8]>,
         mut transport: F,
     ) -> Result<Vec<u8>, String>
     where
         F: FnMut(&str, &str, &[u8]) -> Result<JsonValue, String>,
     {
         let digest_hex = HEXLOWER.encode(digest);
+        let canonical_headers_b64 = canonical_headers.map(|b| BASE64.encode(b));
         let mut last_err = "no live Monarch RSA-DKIM node pair".to_string();
         for a in 0..self.nodes.len() {
             for b in (a + 1)..self.nodes.len() {
                 let (id_a, ref url_a) = self.nodes[a];
                 let (id_b, ref url_b) = self.nodes[b];
-                let body_a = serde_json::to_vec(&json!({
+                let mut req_a = json!({
                     "key_id": self.key_id,
                     "peer_node_id": id_b,
                     "sha256_digest_hex": digest_hex,
-                }))
-                .map_err(|e| format!("serialize rsa-dkim req A failed: {e}"))?;
-                let body_b = serde_json::to_vec(&json!({
+                });
+                let mut req_b = json!({
                     "key_id": self.key_id,
                     "peer_node_id": id_a,
                     "sha256_digest_hex": digest_hex,
-                }))
-                .map_err(|e| format!("serialize rsa-dkim req B failed: {e}"))?;
+                });
+                if let Some(ref hdrs_b64) = canonical_headers_b64 {
+                    req_a["canonical_headers_b64"] = json!(hdrs_b64);
+                    req_b["canonical_headers_b64"] = json!(hdrs_b64);
+                }
+                let body_a = serde_json::to_vec(&req_a)
+                    .map_err(|e| format!("serialize rsa-dkim req A failed: {e}"))?;
+                let body_b = serde_json::to_vec(&req_b)
+                    .map_err(|e| format!("serialize rsa-dkim req B failed: {e}"))?;
 
                 let resp_a = match transport(url_a, "/api/v1/rsa-dkim/sign-partial", &body_a) {
                     Ok(v) => v,
@@ -309,7 +339,9 @@ impl ThresholdRsaDkimConfig {
     }
 
     pub fn sign_dkim_header(&self, headers: &[&str], mime: &[u8]) -> Result<String, String> {
-        let signer_key = ThresholdRsaSigningKey::new(|digest| self.sign_sha256_digest_sync(digest));
+        let signer_key = ThresholdRsaSigningKey::new(|digest, canonical_headers| {
+            self.sign_dkim_preimage_sync(digest, canonical_headers)
+        });
         DkimSigner::from_key(signer_key)
             .domain(&self.domain)
             .selector(&self.selector)
@@ -337,14 +369,14 @@ fn parse_node_url_pairs(raw: &str) -> Vec<(u16, String)> {
 
 pub struct ThresholdRsaSigningKey<F>
 where
-    F: Fn(&[u8; 32]) -> Result<Vec<u8>, String>,
+    F: Fn(&[u8; 32], Option<&[u8]>) -> Result<Vec<u8>, String>,
 {
     sign_fn: F,
 }
 
 impl<F> ThresholdRsaSigningKey<F>
 where
-    F: Fn(&[u8; 32]) -> Result<Vec<u8>, String>,
+    F: Fn(&[u8; 32], Option<&[u8]>) -> Result<Vec<u8>, String>,
 {
     pub fn new(sign_fn: F) -> Self {
         Self { sign_fn }
@@ -353,17 +385,15 @@ where
 
 impl<F> SigningKey for ThresholdRsaSigningKey<F>
 where
-    F: Fn(&[u8; 32]) -> Result<Vec<u8>, String>,
+    F: Fn(&[u8; 32], Option<&[u8]>) -> Result<Vec<u8>, String>,
 {
     type Hasher = MailSha256;
 
     fn sign(&self, input: impl Writable) -> mail_auth::Result<Vec<u8>> {
-        let hash = self.hash(input);
-        let digest: [u8; 32] = hash
-            .as_ref()
-            .try_into()
-            .map_err(|_| mail_auth::Error::Io("unexpected SHA-256 hash length".into()))?;
-        (self.sign_fn)(&digest).map_err(mail_auth::Error::Io)
+        let mut preimage = Vec::new();
+        input.write(&mut preimage);
+        let digest: [u8; 32] = sha2::Sha256::digest(&preimage).into();
+        (self.sign_fn)(&digest, Some(&preimage)).map_err(mail_auth::Error::Io)
     }
 
     fn algorithm(&self) -> Algorithm {

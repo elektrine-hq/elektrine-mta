@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use data_encoding::{HEXLOWER, HEXLOWER_PERMISSIVE};
@@ -14,6 +15,125 @@ pub const ATOMINE_ARGON2_M_KIB: u32 = 256;
 pub const ATOMINE_ARGON2_T_COST: u32 = 1;
 pub const ATOMINE_ARGON2_P_COST: u32 = 1;
 pub const ATOMINE_DEFAULT_ARGON2_DIFFICULTY: u8 = 8;
+const MAX_SPENT_CHALLENGES: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SolvedGateMode {
+    Pow,
+    Captcha,
+    Both,
+}
+
+impl SolvedGateMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pow => "pow",
+            Self::Captcha => "captcha",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pow" => Some(Self::Pow),
+            "captcha" => Some(Self::Captcha),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    pub fn satisfies(self, required: Option<crate::rules::AtomineGateMode>) -> bool {
+        match required {
+            None | Some(crate::rules::AtomineGateMode::Pow) => {
+                matches!(self, Self::Pow | Self::Both)
+            }
+            Some(crate::rules::AtomineGateMode::Captcha) => {
+                matches!(self, Self::Captcha | Self::Both)
+            }
+            Some(crate::rules::AtomineGateMode::Both) => matches!(self, Self::Both),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedPowPreflight {
+    pub algo: PowAlgorithm,
+    pub difficulty: u8,
+    pub exp: u64,
+    pub token_id: String,
+    pub challenge: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedCaptcha {
+    pub require_pow: bool,
+    pub exp: u64,
+    pub token_id: String,
+}
+
+#[derive(Debug, Default)]
+struct SpentChallengeInner {
+    entries: HashMap<[u8; 16], u64>,
+    order: VecDeque<([u8; 16], u64)>,
+}
+
+impl SpentChallengeInner {
+    fn digest_id(token_id: &str) -> [u8; 16] {
+        let full: [u8; 32] = Sha256::digest(token_id.as_bytes()).into();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&full[..16]);
+        out
+    }
+
+    fn prune(&mut self, now_secs: u64) {
+        while let Some(&(front_key, front_exp)) = self.order.front() {
+            if front_exp < now_secs {
+                self.order.pop_front();
+                if self.entries.get(&front_key).copied() == Some(front_exp) {
+                    self.entries.remove(&front_key);
+                }
+            } else {
+                break;
+            }
+        }
+        while self.entries.len() >= MAX_SPENT_CHALLENGES {
+            let Some((evict_key, evict_exp)) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            if self.entries.get(&evict_key).copied() == Some(evict_exp) {
+                self.entries.remove(&evict_key);
+            }
+        }
+    }
+
+    fn is_spent(&mut self, token_id: &str, now_secs: u64) -> bool {
+        let key = Self::digest_id(token_id);
+        match self.entries.get(&key).copied() {
+            Some(exp) if exp >= now_secs => true,
+            Some(_) => {
+                self.entries.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn mark_spent(&mut self, token_id: &str, exp_secs: u64, now_secs: u64) -> bool {
+        let key = Self::digest_id(token_id);
+        if let Some(existing_exp) = self.entries.get(&key).copied() {
+            if existing_exp >= now_secs {
+                return false;
+            }
+            self.entries.remove(&key);
+        }
+        self.prune(now_secs);
+        let bounded_exp = exp_secs.min(now_secs.saturating_add(ATOMINE_CHALLENGE_TTL_SECS + 60));
+        self.entries.insert(key, bounded_exp);
+        self.order.push_back((key, bounded_exp));
+        true
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PowAlgorithm {
@@ -466,6 +586,7 @@ pub struct AtomineEdgeGate {
     secret: Zeroizing<[u8; 32]>,
     pub difficulty: u8,
     pub algorithm: PowAlgorithm,
+    spent_challenges: Mutex<SpentChallengeInner>,
 }
 
 impl AtomineEdgeGate {
@@ -480,6 +601,7 @@ impl AtomineEdgeGate {
             secret,
             difficulty: difficulty.clamp(1, algorithm.max_difficulty()),
             algorithm,
+            spent_challenges: Mutex::new(SpentChallengeInner::default()),
         }
     }
 
@@ -498,7 +620,24 @@ impl AtomineEdgeGate {
             secret: Zeroizing::new(secret),
             difficulty: difficulty.clamp(1, algorithm.max_difficulty()),
             algorithm,
+            spent_challenges: Mutex::new(SpentChallengeInner::default()),
         }
+    }
+
+    pub fn is_challenge_spent(&self, token_id: &str, now_secs: u64) -> bool {
+        self.spent_challenges
+            .lock()
+            .map(|mut guard| guard.is_spent(token_id, now_secs))
+            .unwrap_or(false)
+    }
+
+    /// Marks a challenge or captcha token single-use spent until `exp_secs`.
+    /// Returns `true` if freshly recorded, or `false` if already spent (replay).
+    pub fn mark_challenge_spent(&self, token_id: &str, exp_secs: u64, now_secs: u64) -> bool {
+        self.spent_challenges
+            .lock()
+            .map(|mut guard| guard.mark_spent(token_id, exp_secs, now_secs))
+            .unwrap_or(false)
     }
 
     pub fn unix_now() -> u64 {
@@ -530,6 +669,18 @@ impl AtomineEdgeGate {
         shared_secret: Option<&[u8; 32]>,
         difficulty_override: Option<u8>,
     ) -> String {
+        self.issue_challenge_bound(host, user_agent, "", now_secs, shared_secret, difficulty_override)
+    }
+
+    pub fn issue_challenge_bound(
+        &self,
+        host: &str,
+        user_agent: &str,
+        client_bind: &str,
+        now_secs: u64,
+        shared_secret: Option<&[u8; 32]>,
+        difficulty_override: Option<u8>,
+    ) -> String {
         let max_diff = self.algorithm.max_difficulty();
         let diff = difficulty_override
             .map(|d| d.max(self.difficulty).clamp(1, max_diff))
@@ -541,15 +692,17 @@ impl AtomineEdgeGate {
         let (scope_host, _) = cookie_scope(host);
         let ua_hash = ua_sha256_hex(user_agent);
         let key = shared_secret.unwrap_or(&*self.secret);
+        let bind_suffix = client_bind_suffix(key, client_bind);
         match self.algorithm {
             PowAlgorithm::Sha256 => {
-                let msg = format!("v1|chal|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}");
+                let msg = format!("v1|chal|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}{bind_suffix}");
                 let mac_hex = sign_hex_with_key(key, msg.as_bytes());
                 format!("v1.{exp}.{diff}.{nonce_hex}.{mac_hex}")
             }
             PowAlgorithm::Argon2id => {
-                let msg =
-                    format!("v2|chal|argon2id|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}");
+                let msg = format!(
+                    "v2|chal|argon2id|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}{bind_suffix}"
+                );
                 let mac_hex = sign_hex_with_key(key, msg.as_bytes());
                 format!("v2.{exp}.{diff}.{nonce_hex}.{mac_hex}")
             }
@@ -576,71 +729,114 @@ impl AtomineEdgeGate {
         now_secs: u64,
         shared_secret: Option<&[u8; 32]>,
     ) -> bool {
+        let Some(preflight) = self.verify_solution_preflight_bound(
+            host,
+            user_agent,
+            "",
+            challenge,
+            solution,
+            now_secs,
+            shared_secret,
+        ) else {
+            return false;
+        };
+        Self::verify_pow_work(
+            &preflight.challenge,
+            solution.trim(),
+            preflight.algo,
+            preflight.difficulty,
+        )
+    }
+
+    /// Lightweight O(1) preflight check (HMAC, expiry, difficulty, client binding)
+    /// that runs BEFORE acquiring a blocking worker permit or running Argon2id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_solution_preflight_bound(
+        &self,
+        host: &str,
+        user_agent: &str,
+        client_bind: &str,
+        challenge: &str,
+        solution: &str,
+        now_secs: u64,
+        shared_secret: Option<&[u8; 32]>,
+    ) -> Option<VerifiedPowPreflight> {
         let trimmed_chal = challenge.trim();
         let mut parts = trimmed_chal.split('.');
         let chal_algo = match parts.next() {
             Some("v1") if self.algorithm == PowAlgorithm::Sha256 => PowAlgorithm::Sha256,
             Some("v2") if self.algorithm == PowAlgorithm::Argon2id => PowAlgorithm::Argon2id,
-            _ => return false,
+            _ => return None,
         };
-        let Some(exp_str) = parts.next() else {
-            return false;
-        };
-        let Some(diff_str) = parts.next() else {
-            return false;
-        };
-        let Some(nonce_hex) = parts.next() else {
-            return false;
-        };
-        let Some(mac_hex) = parts.next() else {
-            return false;
-        };
+        let exp_str = parts.next()?;
+        let diff_str = parts.next()?;
+        let nonce_hex = parts.next()?;
+        let mac_hex = parts.next()?;
         if parts.next().is_some() {
-            return false;
+            return None;
         }
 
-        let Ok(exp) = exp_str.parse::<u64>() else {
-            return false;
-        };
+        let exp = exp_str.parse::<u64>().ok()?;
         if now_secs > exp {
-            return false;
+            return None;
         }
-        let Ok(diff) = diff_str.parse::<u8>() else {
-            return false;
-        };
+        let diff = diff_str.parse::<u8>().ok()?;
         let max_valid = match chal_algo {
             PowAlgorithm::Sha256 => 32,
             PowAlgorithm::Argon2id => 16,
         };
         if diff < self.difficulty || !(1..=max_valid).contains(&diff) {
-            return false;
+            return None;
         }
 
         let trimmed_sol = solution.trim();
         if trimmed_sol.is_empty() || trimmed_sol.len() > 128 {
-            return false;
+            return None;
         }
 
         let (scope_host, _) = cookie_scope(host);
         let ua_hash = ua_sha256_hex(user_agent);
+        let key = shared_secret.unwrap_or(&*self.secret);
+        let bind_suffix = client_bind_suffix(key, client_bind);
         let msg = match chal_algo {
             PowAlgorithm::Sha256 => {
-                format!("v1|chal|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}")
+                format!("v1|chal|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}{bind_suffix}")
             }
             PowAlgorithm::Argon2id => {
-                format!("v2|chal|argon2id|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}")
+                format!(
+                    "v2|chal|argon2id|{scope_host}|{ua_hash}|{exp}|{diff}|{nonce_hex}{bind_suffix}"
+                )
             }
         };
-        let key = shared_secret.unwrap_or(&*self.secret);
         if !verify_hex_with_key(key, msg.as_bytes(), mac_hex) {
-            return false;
+            return None;
         }
 
-        match chal_algo {
+        Some(VerifiedPowPreflight {
+            algo: chal_algo,
+            difficulty: diff,
+            exp,
+            token_id: format!("pow:{nonce_hex}:{mac_hex}"),
+            challenge: trimmed_chal.to_string(),
+        })
+    }
+
+    pub fn verify_pow_work(
+        challenge: &str,
+        solution: &str,
+        algo: PowAlgorithm,
+        difficulty: u8,
+    ) -> bool {
+        let trimmed_chal = challenge.trim();
+        let trimmed_sol = solution.trim();
+        if trimmed_sol.is_empty() || trimmed_sol.len() > 128 {
+            return false;
+        }
+        match algo {
             PowAlgorithm::Sha256 => {
                 let pow_input = format!("{trimmed_chal}:{trimmed_sol}");
                 let digest: [u8; 32] = Sha256::digest(pow_input.as_bytes()).into();
-                has_leading_zero_bits(&digest, diff)
+                has_leading_zero_bits(&digest, difficulty)
             }
             PowAlgorithm::Argon2id => {
                 let salt_full: [u8; 32] = Sha256::digest(trimmed_chal.as_bytes()).into();
@@ -651,7 +847,7 @@ impl AtomineEdgeGate {
                     ATOMINE_ARGON2_T_COST,
                     ATOMINE_ARGON2_P_COST,
                 ) {
-                    Ok(digest) => has_leading_zero_bits(&*digest, diff),
+                    Ok(digest) => has_leading_zero_bits(&*digest, difficulty),
                     Err(_) => false,
                 }
             }
@@ -676,6 +872,30 @@ impl AtomineEdgeGate {
         let key = shared_secret.unwrap_or(&*self.secret);
         let mac_hex = sign_hex_with_key(key, msg.as_bytes());
         format!("v1.{exp}.{mac_hex}")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_clearance_cookie_bound(
+        &self,
+        host: &str,
+        user_agent: &str,
+        client_bind: &str,
+        solved_mode: SolvedGateMode,
+        solved_difficulty: u8,
+        now_secs: u64,
+        shared_secret: Option<&[u8; 32]>,
+    ) -> String {
+        let exp = now_secs.saturating_add(ATOMINE_CLEARANCE_TTL_SECS);
+        let (scope_host, _) = cookie_scope(host);
+        let ua_hash = ua_sha256_hex(user_agent);
+        let key = shared_secret.unwrap_or(&*self.secret);
+        let bind_tag = client_bind_tag(key, client_bind);
+        let mode_str = solved_mode.as_str();
+        let msg = format!(
+            "v2|clear|{scope_host}|{ua_hash}|{bind_tag}|{exp}|{mode_str}|{solved_difficulty}"
+        );
+        let mac_hex = sign_hex_with_key(key, msg.as_bytes());
+        format!("v2.{exp}.{mode_str}.{solved_difficulty}.{mac_hex}")
     }
 
     pub fn verify_clearance_cookie(
@@ -716,10 +936,62 @@ impl AtomineEdgeGate {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_clearance_cookie_bound(
+        &self,
+        host: &str,
+        user_agent: &str,
+        client_bind: &str,
+        cookie_header: &str,
+        now_secs: u64,
+        shared_secret: Option<&[u8; 32]>,
+        required_mode: Option<crate::rules::AtomineGateMode>,
+        required_difficulty: u8,
+    ) -> bool {
+        let (scope_host, _) = cookie_scope(host);
+        let ua_hash = ua_sha256_hex(user_agent);
+        let key = shared_secret.unwrap_or(&*self.secret);
+        let bind_tag = client_bind_tag(key, client_bind);
+        for part in cookie_header.split(';') {
+            let trimmed = part.trim();
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            if k.trim() != ATOMINE_COOKIE_NAME {
+                continue;
+            }
+            if verify_clearance_value_v2(
+                key,
+                &scope_host,
+                &ua_hash,
+                &bind_tag,
+                v.trim(),
+                now_secs,
+                required_mode,
+                required_difficulty,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn issue_captcha_with_key(
         &self,
         host: &str,
         user_agent: &str,
+        now_secs: u64,
+        shared_secret: Option<&[u8; 32]>,
+        require_pow: bool,
+    ) -> (String, String) {
+        self.issue_captcha_bound(host, user_agent, "", now_secs, shared_secret, require_pow)
+    }
+
+    pub fn issue_captcha_bound(
+        &self,
+        host: &str,
+        user_agent: &str,
+        client_bind: &str,
         now_secs: u64,
         shared_secret: Option<&[u8; 32]>,
         require_pow: bool,
@@ -736,8 +1008,11 @@ impl AtomineEdgeGate {
         let version = if require_pow { "c2" } else { "c1" };
         let (scope_host, _) = cookie_scope(host);
         let ua_hash = ua_sha256_hex(user_agent);
-        let msg = format!("{version}|captcha|{scope_host}|{ua_hash}|{exp}|{nonce_hex}|{code}");
         let key = shared_secret.unwrap_or(&*self.secret);
+        let bind_suffix = client_bind_suffix(key, client_bind);
+        let msg = format!(
+            "{version}|captcha|{scope_host}|{ua_hash}|{exp}|{nonce_hex}|{code}{bind_suffix}"
+        );
         let mac_hex = sign_hex_with_key(key, msg.as_bytes());
         let token = format!("{version}.{exp}.{nonce_hex}.{mac_hex}");
         let svg = render_captcha_svg(&code, &raw[6..14]);
@@ -753,6 +1028,21 @@ impl AtomineEdgeGate {
         now_secs: u64,
         shared_secret: Option<&[u8; 32]>,
     ) -> Option<bool> {
+        self.verify_captcha_bound(host, user_agent, "", token, answer, now_secs, shared_secret)
+            .map(|v| v.require_pow)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_captcha_bound(
+        &self,
+        host: &str,
+        user_agent: &str,
+        client_bind: &str,
+        token: &str,
+        answer: &str,
+        now_secs: u64,
+        shared_secret: Option<&[u8; 32]>,
+    ) -> Option<VerifiedCaptcha> {
         let mut parts = token.trim().split('.');
         let version = parts.next()?;
         let require_pow = match version {
@@ -777,9 +1067,16 @@ impl AtomineEdgeGate {
         }
         let (scope_host, _) = cookie_scope(host);
         let ua_hash = ua_sha256_hex(user_agent);
-        let msg = format!("{version}|captcha|{scope_host}|{ua_hash}|{exp}|{nonce_hex}|{clean}");
         let key = shared_secret.unwrap_or(&*self.secret);
-        verify_hex_with_key(key, msg.as_bytes(), mac_hex).then_some(require_pow)
+        let bind_suffix = client_bind_suffix(key, client_bind);
+        let msg = format!(
+            "{version}|captcha|{scope_host}|{ua_hash}|{exp}|{nonce_hex}|{clean}{bind_suffix}"
+        );
+        verify_hex_with_key(key, msg.as_bytes(), mac_hex).then(|| VerifiedCaptcha {
+            require_pow,
+            exp,
+            token_id: format!("cap:{nonce_hex}:{mac_hex}"),
+        })
     }
 
     pub fn render_captcha_html_with_meta(
@@ -1362,6 +1659,27 @@ fn parse_challenge_meta(
     (algo, diff)
 }
 
+fn client_bind_tag(key: &[u8; 32], client_bind: &str) -> String {
+    if client_bind.is_empty() {
+        return String::new();
+    }
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key)
+        .expect("HMAC accepts 32-byte key");
+    mac.update(b"elektrine-atomine-client-v1|");
+    mac.update(client_bind.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    HEXLOWER.encode(&digest[..8])
+}
+
+fn client_bind_suffix(key: &[u8; 32], client_bind: &str) -> String {
+    let tag = client_bind_tag(key, client_bind);
+    if tag.is_empty() {
+        String::new()
+    } else {
+        format!("|{tag}")
+    }
+}
+
 fn verify_clearance_value(
     key: &[u8; 32],
     scope_host: &str,
@@ -1389,6 +1707,62 @@ fn verify_clearance_value(
         return false;
     }
     let msg = format!("v1|clear|{scope_host}|{ua_hash}|{exp}");
+    verify_hex_with_key(key, msg.as_bytes(), mac_hex)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_clearance_value_v2(
+    key: &[u8; 32],
+    scope_host: &str,
+    ua_hash: &str,
+    bind_tag: &str,
+    val: &str,
+    now_secs: u64,
+    required_mode: Option<crate::rules::AtomineGateMode>,
+    required_difficulty: u8,
+) -> bool {
+    let mut parts = val.split('.');
+    let Some("v2") = parts.next() else {
+        return false;
+    };
+    let Some(exp_str) = parts.next() else {
+        return false;
+    };
+    let Some(mode_str) = parts.next() else {
+        return false;
+    };
+    let Some(diff_str) = parts.next() else {
+        return false;
+    };
+    let Some(mac_hex) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let Ok(exp) = exp_str.parse::<u64>() else {
+        return false;
+    };
+    if now_secs > exp {
+        return false;
+    }
+    let Some(solved_mode) = SolvedGateMode::parse(mode_str) else {
+        return false;
+    };
+    if !solved_mode.satisfies(required_mode) {
+        return false;
+    }
+    let Ok(solved_diff) = diff_str.parse::<u8>() else {
+        return false;
+    };
+    let needs_pow = !matches!(required_mode, Some(crate::rules::AtomineGateMode::Captcha));
+    if needs_pow && solved_diff < required_difficulty {
+        return false;
+    }
+    let msg = format!(
+        "v2|clear|{scope_host}|{ua_hash}|{bind_tag}|{exp}|{}|{solved_diff}",
+        solved_mode.as_str()
+    );
     verify_hex_with_key(key, msg.as_bytes(), mac_hex)
 }
 
@@ -1523,7 +1897,12 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn normalize_host_for_bind(host: &str) -> String {
-    host.split(':').next().unwrap_or("").trim().to_ascii_lowercase()
+    host.split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 fn ua_sha256_hex(user_agent: &str) -> String {
@@ -1946,6 +2325,129 @@ mod tests {
         assert!(captcha_html.contains(r#"data-difficulty="10""#));
         assert!(captcha_html.contains(r#"data-submit-btn="submit-btn""#));
         assert!(captcha_html.contains(EDGE_CHECK_SCRIPT));
+    }
+
+    #[test]
+    fn h6_bound_cookies_reject_client_swap_mode_downgrade_difficulty_downgrade_and_replay() {
+        let gate = AtomineEdgeGate::from_seed_for_test([0x55u8; 32], 4);
+        let now = 1_750_000_000u64;
+        let ua = "Mozilla/5.0 H6Test";
+
+        // Challenge bound to client A cannot be verified by client B
+        let chal = gate.issue_challenge_bound("example.com", ua, "v4:198.51.100.0/24", now, None, Some(6));
+        let sol = solve_pow(&chal, 6);
+        let pre = gate
+            .verify_solution_preflight_bound("example.com", ua, "v4:198.51.100.0/24", &chal, &sol, now + 1, None)
+            .expect("client A preflight passes");
+        assert_eq!(pre.difficulty, 6);
+        assert!(AtomineEdgeGate::verify_pow_work(&pre.challenge, &sol, pre.algo, pre.difficulty));
+        assert!(
+            gate.verify_solution_preflight_bound("example.com", ua, "v4:203.0.113.0/24", &chal, &sol, now + 1, None)
+                .is_none(),
+            "different client binding must fail preflight"
+        );
+
+        // Single-use spent cache rejects replay
+        assert!(!gate.is_challenge_spent(&pre.token_id, now + 1));
+        assert!(gate.mark_challenge_spent(&pre.token_id, pre.exp, now + 1));
+        assert!(gate.is_challenge_spent(&pre.token_id, now + 2));
+        assert!(!gate.mark_challenge_spent(&pre.token_id, pre.exp, now + 2));
+
+        // Bound clearance cookie enforces client, solved_mode, and solved_difficulty
+        let pow_cookie = gate.issue_clearance_cookie_bound(
+            "example.com",
+            ua,
+            "v4:198.51.100.0/24",
+            SolvedGateMode::Pow,
+            6,
+            now,
+            None,
+        );
+        let pow_hdr = format!("{ATOMINE_COOKIE_NAME}={pow_cookie}");
+        assert!(gate.verify_clearance_cookie_bound(
+            "example.com",
+            ua,
+            "v4:198.51.100.0/24",
+            &pow_hdr,
+            now + 5,
+            None,
+            Some(crate::rules::AtomineGateMode::Pow),
+            6,
+        ));
+        // Higher difficulty requirement must reject lower solved_difficulty
+        assert!(!gate.verify_clearance_cookie_bound(
+            "example.com",
+            ua,
+            "v4:198.51.100.0/24",
+            &pow_hdr,
+            now + 5,
+            None,
+            Some(crate::rules::AtomineGateMode::Pow),
+            8,
+        ));
+        // Pow-only cookie cannot satisfy Captcha or Both rule
+        assert!(!gate.verify_clearance_cookie_bound(
+            "example.com",
+            ua,
+            "v4:198.51.100.0/24",
+            &pow_hdr,
+            now + 5,
+            None,
+            Some(crate::rules::AtomineGateMode::Captcha),
+            0,
+        ));
+        assert!(!gate.verify_clearance_cookie_bound(
+            "example.com",
+            ua,
+            "v4:198.51.100.0/24",
+            &pow_hdr,
+            now + 5,
+            None,
+            Some(crate::rules::AtomineGateMode::Both),
+            6,
+        ));
+        // Different client cannot reuse cookie
+        assert!(!gate.verify_clearance_cookie_bound(
+            "example.com",
+            ua,
+            "v4:203.0.113.0/24",
+            &pow_hdr,
+            now + 5,
+            None,
+            Some(crate::rules::AtomineGateMode::Pow),
+            4,
+        ));
+        // Both-mode cookie satisfies Pow, Captcha, and Both
+        let both_cookie = gate.issue_clearance_cookie_bound(
+            "example.com",
+            ua,
+            "v4:198.51.100.0/24",
+            SolvedGateMode::Both,
+            8,
+            now,
+            None,
+        );
+        let both_hdr = format!("{ATOMINE_COOKIE_NAME}={both_cookie}");
+        assert!(gate.verify_clearance_cookie_bound(
+            "example.com",
+            ua,
+            "v4:198.51.100.0/24",
+            &both_hdr,
+            now + 5,
+            None,
+            Some(crate::rules::AtomineGateMode::Both),
+            8,
+        ));
+        assert!(gate.verify_clearance_cookie_bound(
+            "example.com",
+            ua,
+            "v4:198.51.100.0/24",
+            &both_hdr,
+            now + 5,
+            None,
+            Some(crate::rules::AtomineGateMode::Captcha),
+            0,
+        ));
     }
 }
 

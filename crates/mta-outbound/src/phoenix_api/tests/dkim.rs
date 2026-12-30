@@ -1218,8 +1218,8 @@ fn threshold_rsa2048_dkim_signs_valid_dkim_header_with_zero_ram_private_key() {
     };
 
     // Simulate node 1 being offline so quorum seamlessly uses pair (2, 3)!
-    let signer_key = ThresholdRsaSigningKey::new(|digest| {
-        cfg.sign_sha256_digest_with_transport(digest, |url, _path, body| {
+    let signer_key = ThresholdRsaSigningKey::new(|digest, canonical_headers| {
+        cfg.sign_dkim_preimage_with_transport(digest, canonical_headers, |url, _path, body| {
             let mut body_vec = body.to_vec();
             match url {
                 "http://node1" => Err("node 1 unreachable".to_string()),

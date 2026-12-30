@@ -3762,3 +3762,160 @@ async fn billing_paused_returns_503_without_origin_dial_and_meters_forwarded_byt
             >= b"METERED_ORIGIN_BODY_PAYLOAD".len() as u64
     );
 }
+
+#[test]
+fn h22_exempt_and_plumbing_paths_fail_closed_on_dot_segments_and_encoding() {
+    assert!(!is_atomine_exempt("/api/../admin", &[]));
+    assert!(!is_atomine_exempt("/api/%2e%2e/admin", &[]));
+    assert!(!is_atomine_exempt("/api/%2E%2E/admin", &[]));
+    assert!(!is_atomine_exempt("/health%2f../secret", &[]));
+    assert!(!is_atomine_exempt("/assets/./app.js", &[]));
+    assert!(!is_atomine_exempt("/api//v1/test", &[]));
+    assert!(!is_atomine_exempt("/api\\..\\admin", &[]));
+    assert!(!is_atomine_exempt("/api/v1/ok%00", &[]));
+    assert!(is_atomine_exempt("/api/v1/health", &[]));
+    assert!(is_atomine_exempt("/health", &[]));
+
+    assert!(!is_static_or_edge_plumbing_path("/assets/../login"));
+    assert!(!is_static_or_edge_plumbing_path("/assets/%2e%2e/login"));
+    assert!(!is_static_or_edge_plumbing_path("/static//file.css"));
+    assert!(is_static_or_edge_plumbing_path("/assets/app.js"));
+    assert!(is_static_or_edge_plumbing_path("/__atomine_edge/verify"));
+}
+
+#[tokio::test]
+async fn h24_h25_atomine_rejects_unknown_host_and_ohttp_enforces_pow_l4_billing_and_wildcard_metering() {
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = origin_listener.accept().await {
+            let (head, leftover) =
+                read_http_head(&mut sock, 65536, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            let _ = read_bounded_body(&mut sock, &head.headers, leftover, 65536)
+                .await
+                .unwrap();
+            let _ = write_http_response(&mut sock, 200, "text/plain", b"OHTTP_WILDCARD_BODY").await;
+        }
+    });
+
+    let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-h24-h25", 9, None));
+    let mut table = OriginTable::default();
+
+    let mut pow_l4 = public_origin("powl4.example", origin_addr.port());
+    pow_l4.mode = "pow_blind_l4".to_string();
+    table.insert_for_test(pow_l4);
+
+    let mut paused = public_origin("paused-ohttp.example", origin_addr.port());
+    paused.billing_paused = true;
+    table.insert_for_test(paused);
+
+    table.insert_for_test(public_origin("*.wildmeter.example", origin_addr.port()));
+
+    let metrics = Arc::new(EdgeMetrics::default());
+    let state = EdgeProxyState::new(
+        identity.clone(),
+        Arc::new(RwLock::new(table)),
+        metrics.clone(),
+        None,
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(true, Arc::new(AtomineEdgeGate::from_seed_for_test([0x33u8; 32], 4)));
+
+    // 1. Unknown Host on POST /__atomine_edge/verify returns 404 and does not pollute per_host.
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_addr = edge_listener.local_addr().unwrap();
+    let serve_state = state.clone();
+    tokio::spawn(async move {
+        let _ = serve(edge_listener, serve_state).await;
+    });
+
+    let body = "challenge=bogus&solution=0&return_to=%2F";
+    let mut c_unk = TcpStream::connect(edge_addr).await.unwrap();
+    let req = format!(
+        "POST /__atomine_edge/verify HTTP/1.1\r\nHost: random-unconfigured-12345.invalid\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    c_unk.write_all(req.as_bytes()).await.unwrap();
+    let resp_unk = parse_http_response(&read_raw_http_response(&mut c_unk).await).unwrap();
+    assert_eq!(resp_unk.status, 404);
+
+    let send_ohttp = |req: BhttpRequest, sk: [u8; 32]| {
+        let identity = identity.clone();
+        let state = state.clone();
+        async move {
+            let raw = encode_bhttp_request(&req).unwrap();
+            let (enc, ctx) =
+                encapsulate_request_deterministic(&identity.ohttp_key_config, &sk, &raw)
+                    .unwrap();
+            let (status, _, body) = handle_ohttp_request(
+                &state,
+                IpAddr::from([127, 0, 0, 1]),
+                &[],
+                "src-h25",
+                &enc,
+            )
+            .await;
+            assert_eq!(status, 200);
+            let dec = decapsulate_response(&ctx, &body).unwrap();
+            decode_bhttp_response(&dec).unwrap()
+        }
+    };
+
+    // 2. pow_blind_l4 rejected over OHTTP with 421.
+    let r_pow = send_ohttp(
+        BhttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            authority: "powl4.example".into(),
+            path: "/".into(),
+            headers: vec![],
+            body: vec![],
+        },
+        [0x41; 32],
+    )
+    .await;
+    assert_eq!(r_pow.status, 421);
+
+    // 3. billing_paused customer origin rejected over OHTTP with 503.
+    let r_paused = send_ohttp(
+        BhttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            authority: "paused-ohttp.example".into(),
+            path: "/".into(),
+            headers: vec![],
+            body: vec![],
+        },
+        [0x42; 32],
+    )
+    .await;
+    assert_eq!(r_paused.status, 503);
+
+    // 4. Wildcard origin forwarded over OHTTP meters forwarded_bytes under "*.wildmeter.example".
+    let r_wild = send_ohttp(
+        BhttpRequest {
+            method: "GET".into(),
+            scheme: "https".into(),
+            authority: "sub99.wildmeter.example".into(),
+            path: "/ok".into(),
+            headers: vec![],
+            body: vec![],
+        },
+        [0x43; 32],
+    )
+    .await;
+    assert_eq!(r_wild.status, 200);
+    assert_eq!(r_wild.body, b"OHTTP_WILDCARD_BODY");
+
+    let snap = metrics.snapshot();
+    assert!(snap["per_host"].get("random-unconfigured-12345.invalid").is_none());
+    assert!(snap["per_host"].get("sub99.wildmeter.example").is_none());
+    assert!(
+        snap["per_host"]["*.wildmeter.example"]["forwarded_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            >= b"OHTTP_WILDCARD_BODY".len() as u64
+    );
+}

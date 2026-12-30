@@ -614,6 +614,34 @@ impl ArblargRuntime {
             return Err("stale request timestamp".to_string());
         }
 
+        // M-23: Verify Host / x-arblarg-target-domain matches self.domain and bind
+        // target domain into the canonical signed payload to prevent cross-node replay.
+        let expected_target = normalize_target_domain(&self.domain);
+        let host_target = req
+            .header("host")
+            .map(normalize_target_domain)
+            .filter(|s| !s.is_empty());
+        let header_target = req
+            .header("x-arblarg-target-domain")
+            .map(normalize_target_domain)
+            .filter(|s| !s.is_empty());
+
+        if let Some(ref h) = host_target
+            && h != &expected_target
+        {
+            return Err("host header does not match local arblarg domain".to_string());
+        }
+        if let Some(ref t) = header_target
+            && t != &expected_target
+        {
+            return Err(
+                "x-arblarg-target-domain does not match local arblarg domain".to_string(),
+            );
+        }
+        if host_target.is_none() && header_target.is_none() {
+            return Err("missing host or x-arblarg-target-domain".to_string());
+        }
+
         let raw_sha256 = Sha256::digest(&req.body);
         let expected_b64url = BASE64URL_NOPAD.encode(&raw_sha256);
         let expected_legacy_hex = format!("sha-256={}", HEXLOWER.encode(&raw_sha256));
@@ -643,7 +671,7 @@ impl ArblargRuntime {
             .map_err(|_| "invalid signature base64url".to_string())?;
         let sig = Signature::from_slice(&sig_bytes).map_err(|_| "invalid signature".to_string())?;
 
-        let canonical = canonical_request_string(
+        let canonical = canonical_request_string_with_target(
             &domain,
             &req.method,
             &req.path,
@@ -651,6 +679,7 @@ impl ArblargRuntime {
             ts_raw,
             digest_trimmed,
             request_id,
+            &expected_target,
         );
         vk.verify_strict(canonical.as_bytes(), &sig)
             .map_err(|_| "request signature verification failed".to_string())?;
@@ -2309,6 +2338,45 @@ pub fn canonical_request_string(
     )
 }
 
+pub fn normalize_target_domain(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let host_only = trimmed
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.');
+    host_only.to_ascii_lowercase()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_request_string_with_target(
+    domain: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    timestamp: &str,
+    content_digest: &str,
+    request_id: &str,
+    target_domain: &str,
+) -> String {
+    let base = canonical_request_string(
+        domain,
+        method,
+        path,
+        query,
+        timestamp,
+        content_digest,
+        request_id,
+    );
+    let norm_target = normalize_target_domain(target_domain);
+    if norm_target.is_empty() {
+        base
+    } else {
+        format!("{base}\n{norm_target}")
+    }
+}
+
 fn decode_ed25519_pubkey(b64: &str) -> Result<VerifyingKey, String> {
     let bytes = BASE64URL_NOPAD
         .decode(b64.as_bytes())
@@ -2435,7 +2503,7 @@ mod tests {
         let digest = format!("sha-256={}", HEXLOWER.encode(&Sha256::digest(&body)));
         let ts = unix_now().to_string();
         let req_id = "req-001";
-        let canonical = canonical_request_string(
+        let canonical = canonical_request_string_with_target(
             "elektrine.com",
             "POST",
             "/_arblarg/events",
@@ -2443,9 +2511,12 @@ mod tests {
             &ts,
             &digest,
             req_id,
+            "chat.guild.test",
         );
         let sig = BASE64URL_NOPAD.encode(&sk2.sign(canonical.as_bytes()).to_bytes());
         let mut headers = HashMap::new();
+        headers.insert("host".into(), "chat.guild.test".into());
+        headers.insert("x-arblarg-target-domain".into(), "chat.guild.test".into());
         headers.insert("x-arblarg-domain".into(), "elektrine.com".into());
         headers.insert("x-arblarg-key-id".into(), "k2".into());
         headers.insert("x-arblarg-timestamp".into(), ts);
@@ -2714,7 +2785,7 @@ mod tests {
         }
         let ts = now_u.to_string();
         let req_id = "req-over-cap";
-        let canonical = canonical_request_string(
+        let canonical = canonical_request_string_with_target(
             "peer.example",
             "POST",
             "/_arblarg/events",
@@ -2722,9 +2793,12 @@ mod tests {
             &ts,
             &digest,
             req_id,
+            "chat.guild.test",
         );
         let sig_b64 = BASE64URL_NOPAD.encode(&sk.sign(canonical.as_bytes()).to_bytes());
         let mut headers_cap = HashMap::new();
+        headers_cap.insert("host".into(), "chat.guild.test".into());
+        headers_cap.insert("x-arblarg-target-domain".into(), "chat.guild.test".into());
         headers_cap.insert("x-arblarg-domain".into(), "peer.example".into());
         headers_cap.insert("x-arblarg-key-id".into(), "k1".into());
         headers_cap.insert("x-arblarg-timestamp".into(), ts);
@@ -3126,10 +3200,20 @@ mod tests {
         let sign_event = |path: &str, req_id: &str, body: &[u8]| {
             let ts = unix_now().to_string();
             let digest = format!("sha-256={}", HEXLOWER.encode(&Sha256::digest(body)));
-            let canonical =
-                canonical_request_string("peer.example", "POST", path, "", &ts, &digest, req_id);
+            let canonical = canonical_request_string_with_target(
+                "peer.example",
+                "POST",
+                path,
+                "",
+                &ts,
+                &digest,
+                req_id,
+                "chat.guild.test",
+            );
             let sig_b64 = BASE64URL_NOPAD.encode(&sk.sign(canonical.as_bytes()).to_bytes());
             let mut h = HashMap::new();
+            h.insert("host".into(), "chat.guild.test".into());
+            h.insert("x-arblarg-target-domain".into(), "chat.guild.test".into());
             h.insert("x-arblarg-domain".into(), "peer.example".into());
             h.insert("x-arblarg-key-id".into(), "k1".into());
             h.insert("x-arblarg-timestamp".into(), ts);
@@ -3298,10 +3382,12 @@ mod tests {
         let req_id = "sdk-req-1";
         let raw_digest = BASE64URL_NOPAD.encode(&Sha256::digest(body));
         let canonical = format!(
-            "sdk.example\npost\n/_arblarg/events\n\n{ts}\n{raw_digest}\n{req_id}"
+            "sdk.example\npost\n/_arblarg/events\n\n{ts}\n{raw_digest}\n{req_id}\nchat.guild.test"
         );
         let sig_b64 = BASE64URL_NOPAD.encode(&sk.sign(canonical.as_bytes()).to_bytes());
         let mut h = HashMap::new();
+        h.insert("host".into(), "chat.guild.test".into());
+        h.insert("x-arblarg-target-domain".into(), "chat.guild.test".into());
         h.insert("x-arblarg-domain".into(), "sdk.example".into());
         h.insert("x-arblarg-key-id".into(), "sdk-k1".into());
         h.insert("x-arblarg-timestamp".into(), ts);
@@ -3494,5 +3580,123 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn m23_target_domain_binding_blocks_cross_node_replay_and_host_mismatch() {
+        let rt_a = test_runtime(RetentionMode::RamOnly);
+        let dir_b = std::env::temp_dir().join(format!("arblarg-m23-b-{}", uuid::Uuid::new_v4()));
+        let rt_b = ArblargRuntime::new(
+            "other.guild.test".to_string(),
+            "adm-secret-12345".to_string(),
+            SealedStoreConfig {
+                retention: RetentionMode::RamOnly,
+                state_root: dir_b,
+            },
+            true,
+            true,
+            3478,
+            100,
+            24,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let sk = SigningKey::from_bytes(&[77u8; 32]);
+        let pk = BASE64URL_NOPAD.encode(sk.verifying_key().as_bytes());
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".into(), pk);
+        rt_a.apply_peer_discovery_keys("peer.example", keys.clone())
+            .unwrap();
+        rt_b.apply_peer_discovery_keys("peer.example", keys)
+            .unwrap();
+
+        let body = br#"{"stream_id":"general","payload":{"actor":"alice@peer.example","body":"hi"}}"#
+            .to_vec();
+        let digest = BASE64URL_NOPAD.encode(&Sha256::digest(&body));
+        let ts = unix_now().to_string();
+        let req_id = "m23-req-1";
+
+        let canonical_a = canonical_request_string_with_target(
+            "peer.example",
+            "POST",
+            "/_arblarg/events",
+            "",
+            &ts,
+            &digest,
+            req_id,
+            "chat.guild.test",
+        );
+        let sig_a = BASE64URL_NOPAD.encode(&sk.sign(canonical_a.as_bytes()).to_bytes());
+
+        let mut base_headers = HashMap::new();
+        base_headers.insert("x-arblarg-domain".into(), "peer.example".into());
+        base_headers.insert("x-arblarg-key-id".into(), "k1".into());
+        base_headers.insert("x-arblarg-timestamp".into(), ts.clone());
+        base_headers.insert("x-arblarg-content-digest".into(), digest.clone());
+        base_headers.insert("x-arblarg-request-id".into(), req_id.into());
+        base_headers.insert("x-arblarg-signature".into(), sig_a.clone());
+
+        // 1. Missing both Host and x-arblarg-target-domain is rejected.
+        let missing_err = rt_a
+            .verify_federation_request(&HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/events".into(),
+                query: String::new(),
+                headers: base_headers.clone(),
+                body: body.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing_err, "missing host or x-arblarg-target-domain");
+
+        // 2. Mismatched Host header is rejected.
+        let mut bad_host = base_headers.clone();
+        bad_host.insert("host".into(), "other.guild.test".into());
+        let host_err = rt_a
+            .verify_federation_request(&HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/events".into(),
+                query: String::new(),
+                headers: bad_host,
+                body: body.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(host_err, "host header does not match local arblarg domain");
+
+        // 3. Valid request bound to chat.guild.test succeeds on rt_a.
+        let mut valid_headers = base_headers.clone();
+        valid_headers.insert("host".into(), "chat.guild.test:443".into());
+        valid_headers.insert("x-arblarg-target-domain".into(), "chat.guild.test".into());
+        assert_eq!(
+            rt_a.verify_federation_request(&HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/events".into(),
+                query: String::new(),
+                headers: valid_headers,
+                body: body.clone(),
+            })
+            .await
+            .unwrap(),
+            "peer.example"
+        );
+
+        // 4. Replaying sig_a to rt_b (other.guild.test) fails even after rewriting Host & target header.
+        let mut replayed_to_b = base_headers;
+        replayed_to_b.insert("host".into(), "other.guild.test".into());
+        replayed_to_b.insert("x-arblarg-target-domain".into(), "other.guild.test".into());
+        let replay_err = rt_b
+            .verify_federation_request(&HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/events".into(),
+                query: String::new(),
+                headers: replayed_to_b,
+                body,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(replay_err, "request signature verification failed");
     }
 }

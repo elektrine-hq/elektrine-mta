@@ -35,6 +35,11 @@ const QUIC_MIN_INITIAL_DATAGRAM_BYTES: usize = 1200;
 const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const QUIC_DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 const QUIC_DEFAULT_MAX_SESSIONS_PER_IP: usize = 16;
+const ACME_TLS_ALPN_MAX_LIFETIME: Duration = Duration::from_secs(5);
+const ACME_TLS_ALPN_MAX_BYTES: u64 = 16 * 1024;
+const ACME_TLS_ALPN_RATE_WINDOW_SECS: u64 = 60;
+const ACME_TLS_ALPN_MAX_PER_IP_WINDOW: u32 = 10;
+const ACME_TLS_ALPN_MAX_TRACKED_IPS: usize = 16_384;
 
 #[derive(Clone)]
 pub struct ThresholdTlsRouter {
@@ -61,6 +66,7 @@ pub struct SniRouterState {
     pub threshold_hs_guard: Arc<ThresholdHandshakeGuard>,
     pub blind_l4_conn_guard: Arc<BlindL4ConnGuard>,
     pub edge_intel: Arc<EdgeIntelTable>,
+    acme_alpn_rate: Arc<Mutex<HashMap<IpAddr, (u64, u32)>>>,
 }
 
 impl SniRouterState {
@@ -86,7 +92,37 @@ impl SniRouterState {
             threshold_hs_guard: Arc::new(ThresholdHandshakeGuard::default()),
             blind_l4_conn_guard: Arc::new(BlindL4ConnGuard::default()),
             edge_intel: Arc::new(EdgeIntelTable::default()),
+            acme_alpn_rate: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn allow_acme_alpn_attempt(&self, peer_ip: IpAddr, now_unix: u64) -> bool {
+        let key_ip = match crate::edge_intel::canonical_ip(peer_ip) {
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+            IpAddr::V6(v6) => {
+                let o = v6.octets();
+                IpAddr::V6(std::net::Ipv6Addr::from([
+                    o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], 0, 0, 0, 0, 0, 0, 0, 0,
+                ]))
+            }
+        };
+        let win = now_unix / ACME_TLS_ALPN_RATE_WINDOW_SECS;
+        let Ok(mut map) = self.acme_alpn_rate.lock() else {
+            return false;
+        };
+        if map.len() >= ACME_TLS_ALPN_MAX_TRACKED_IPS && !map.contains_key(&key_ip) {
+            map.retain(|_, (w, _)| *w == win);
+            if map.len() >= ACME_TLS_ALPN_MAX_TRACKED_IPS {
+                return false;
+            }
+        }
+        let entry = map.entry(key_ip).or_insert((win, 0));
+        if entry.0 != win {
+            entry.0 = win;
+            entry.1 = 0;
+        }
+        entry.1 = entry.1.saturating_add(1);
+        entry.1 <= ACME_TLS_ALPN_MAX_PER_IP_WINDOW
     }
 
     pub fn with_pow_l4_gate(mut self, gate: Arc<PowBlindL4Gate>) -> Self {
@@ -348,7 +384,13 @@ pub async fn serve_quic_udp_router(
                 up_sock.local_addr(),
             ) {
                 let token = hasher.hash_ip(peer_ip);
-                Some(conn_sources.register_proto(ConnProto::Udp, local_addr.port(), token))
+                let peer_intel = state.edge_intel.classify(Some(peer_ip));
+                Some(conn_sources.register_proto_with_intel(
+                    ConnProto::Udp,
+                    local_addr.port(),
+                    token,
+                    peer_intel,
+                ))
             } else {
                 None
             };
@@ -439,26 +481,22 @@ async fn connect_blind_l4_origin(
     origin: &OriginEntry,
     state: &SniRouterState,
 ) -> Result<TcpStream, ()> {
-    let is_platform = origin.is_platform();
+    // H-32: Platform origins MUST NEVER use raw L4 passthrough.
+    if origin.is_platform() {
+        return Err(());
+    }
     let mut candidates: Vec<(String, u16)> = Vec::new();
-    if is_platform {
-        let Some((h, p)) = state.platform_origin_target.as_ref() else {
-            return Err(());
-        };
-        candidates.push((h.clone(), *p));
-    } else {
-        candidates.push((
-            origin
-                .origin_host
-                .as_deref()
-                .unwrap_or(&origin.host)
-                .to_string(),
-            origin.origin_port.unwrap_or(443),
-        ));
-        for backup_url in &origin.backup_origin_urls {
-            if let Some(hp) = parse_origin_host_port(backup_url) {
-                candidates.push(hp);
-            }
+    candidates.push((
+        origin
+            .origin_host
+            .as_deref()
+            .unwrap_or(&origin.host)
+            .to_string(),
+        origin.origin_port.unwrap_or(443),
+    ));
+    for backup_url in &origin.backup_origin_urls {
+        if let Some(hp) = parse_origin_host_port(backup_url) {
+            candidates.push(hp);
         }
     }
 
@@ -474,11 +512,7 @@ async fn connect_blind_l4_origin(
     };
 
     for (host, port) in candidates {
-        // Platform origins come from operator-sealed EDGE_ORIGIN_URL (often
-        // resolved to a WireGuard wg-mesh CGNAT IP via /etc/hosts), never
-        // untrusted customer DNS records, so skip the public-IP SSRF filter
-        // just like L7 platform routing does in proxy::tls::connect_origin_upstream.
-        let connected = if state.allow_private_origins || is_platform {
+        let connected = if state.allow_private_origins {
             timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect((host.as_str(), port)))
                 .await
                 .ok()
@@ -504,6 +538,83 @@ async fn connect_blind_l4_origin(
     }
 
     Err(())
+}
+
+async fn copy_with_byte_budget<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    remaining_budget: Arc<AtomicU64>,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut buf = [0u8; 4096];
+    let mut total = 0u64;
+    loop {
+        let avail = remaining_budget.load(Ordering::Acquire);
+        if avail == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "acme-tls/1 tunnel byte cap exceeded",
+            ));
+        }
+        let want = buf.len().min(usize::try_from(avail).unwrap_or(buf.len()));
+        let n = reader.read(&mut buf[..want]).await?;
+        if n == 0 {
+            return Ok(total);
+        }
+        let n_u64 = n as u64;
+        if remaining_budget
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_sub(n_u64)
+            })
+            .is_err()
+        {
+            remaining_budget.store(0, Ordering::Release);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "acme-tls/1 tunnel byte cap exceeded",
+            ));
+        }
+        writer.write_all(&buf[..n]).await?;
+        writer.flush().await?;
+        total = total.saturating_add(n_u64);
+    }
+}
+
+async fn copy_bidirectional_bounded<A, B>(
+    a: &mut A,
+    b: &mut B,
+    max_lifetime: Duration,
+    max_bytes: u64,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let budget = Arc::new(AtomicU64::new(max_bytes));
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    let c2u_budget = Arc::clone(&budget);
+    let u2c_budget = Arc::clone(&budget);
+
+    let client_to_upstream = async {
+        let n = copy_with_byte_budget(&mut ar, &mut bw, c2u_budget).await?;
+        let _ = bw.shutdown().await;
+        Ok::<u64, io::Error>(n)
+    };
+    let upstream_to_client = async {
+        let n = copy_with_byte_budget(&mut br, &mut aw, u2c_budget).await?;
+        let _ = aw.shutdown().await;
+        Ok::<u64, io::Error>(n)
+    };
+
+    timeout(max_lifetime, async {
+        tokio::try_join!(client_to_upstream, upstream_to_client)
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "acme-tls/1 tunnel lifetime exceeded"))?
 }
 
 struct PrefixedTcpStream {
@@ -567,7 +678,7 @@ async fn handle_sni_connection(
     let sni = hello_info.sni;
     let now_unix = AtomineEdgeGate::unix_now();
 
-    let (blind_origin, pow_gate_only, paused_reject) = match sni.as_deref() {
+    let decision = match sni.as_deref() {
         Some(host) => resolve_sni_l4_decision(
             host,
             hello_info.is_acme_tls_alpn,
@@ -575,14 +686,14 @@ async fn handle_sni_connection(
             &state,
             now_unix,
         ),
-        None => (None, false, false),
+        None => SniL4Decision::default(),
     };
 
-    if paused_reject {
+    if decision.paused_reject {
         return Err(());
     }
 
-    if blind_origin.is_none()
+    if decision.blind_origin.is_none()
         && let Some(ref threshold_tls) = state.threshold_tls
         && let Some(host) = sni.as_deref()
         && threshold_tls.resolver.matches_sni(host)
@@ -607,7 +718,7 @@ async fn handle_sni_connection(
         // Never advertise HTTP/3 (Alt-Svc: h3) over Threshold TLS connections so
         // browsers stay on Monarch-gated TCP :443 instead of upgrading onto Caddy UDP :443.
         let mut pstate = threshold_tls.proxy_state.clone().with_h3_enabled(false);
-        if pow_gate_only {
+        if decision.pow_gate_only {
             pstate = pstate.with_pow_gate_only(true);
         }
         return crate::proxy::handle_stream_keepalive(tls_stream, peer_ip, pstate).await;
@@ -615,14 +726,14 @@ async fn handle_sni_connection(
 
     let mut _source_guard = None;
     let mut _blind_l4_permit = None;
-    let blind_forwarded_host = blind_origin.as_ref().and_then(|o| {
+    let blind_forwarded_host = decision.blind_origin.as_ref().and_then(|o| {
         if o.is_platform() {
             None
         } else {
             Some(o.host.clone())
         }
     });
-    let mut upstream = match blind_origin {
+    let mut upstream = match decision.blind_origin {
         Some(origin) => {
             _blind_l4_permit = Some(
                 state
@@ -643,10 +754,12 @@ async fn handle_sni_connection(
                 stream.local_addr(),
             ) {
                 let token = hasher.hash_ip(peer_ip);
-                _source_guard = Some(conn_sources.register_proto(
+                let peer_intel = state.edge_intel.classify(Some(peer_ip));
+                _source_guard = Some(conn_sources.register_proto_with_intel(
                     ConnProto::Tcp,
                     local_addr.port(),
                     token,
+                    peer_intel,
                 ));
             }
             stream
@@ -654,11 +767,25 @@ async fn handle_sni_connection(
     };
 
     let _ = upstream.set_nodelay(true);
+    if decision.is_acme_alpn_tunnel && (initial.len() as u64) > ACME_TLS_ALPN_MAX_BYTES {
+        return Err(());
+    }
     upstream.write_all(&initial).await.map_err(|_| ())?;
-    let (up_bytes, down_bytes) =
+    let (up_bytes, down_bytes) = if decision.is_acme_alpn_tunnel {
+        let rem_budget = ACME_TLS_ALPN_MAX_BYTES.saturating_sub(initial.len() as u64);
+        copy_bidirectional_bounded(
+            &mut client,
+            &mut upstream,
+            ACME_TLS_ALPN_MAX_LIFETIME,
+            rem_budget,
+        )
+        .await
+        .map_err(|_| ())?
+    } else {
         copy_bidirectional_with_idle_timeout(&mut client, &mut upstream, state.stream_idle_timeout)
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| ())?
+    };
 
     let total_bytes = initial.len() + usize::try_from(up_bytes + down_bytes).unwrap_or(usize::MAX);
     state.metrics.record_response(200, total_bytes);
@@ -670,35 +797,58 @@ async fn handle_sni_connection(
     Ok(())
 }
 
+#[derive(Default)]
+struct SniL4Decision {
+    blind_origin: Option<OriginEntry>,
+    pow_gate_only: bool,
+    paused_reject: bool,
+    is_acme_alpn_tunnel: bool,
+}
+
 fn resolve_sni_l4_decision(
     sni: &str,
     is_acme_tls_alpn: bool,
     peer_ip: IpAddr,
     state: &SniRouterState,
     now_unix: u64,
-) -> (Option<OriginEntry>, bool, bool) {
+) -> SniL4Decision {
     let Some(entry) = lookup_l4_capable_origin(&state.origins, sni) else {
-        return (None, false, false);
+        return SniL4Decision::default();
     };
     if entry.billing_paused && !entry.is_platform() {
         // Never dial origin when billing is paused; pure blind_l4 drops TCP
         // cleanly while pow_blind_l4 routes through the edge HTTP handler to
         // return a clean 503 Bandwidth Limit Reached page without leaking origin IP.
         if entry.mode == "blind_l4" {
-            return (None, false, true);
+            return SniL4Decision {
+                paused_reject: true,
+                ..SniL4Decision::default()
+            };
         }
-        return (None, false, false);
+        return SniL4Decision::default();
     }
     if entry.mode == "blind_l4" {
-        return (Some(entry), false, false);
+        return SniL4Decision {
+            blind_origin: Some(entry),
+            ..SniL4Decision::default()
+        };
     }
     if entry.mode == "pow_blind_l4" {
-        // RFC 8737 TLS-ALPN-01 cert renewals strictly offer ONLY ["acme-tls/1"].
-        // Passing them directly to blind_l4 lets customer origins renew their own
-        // Let's Encrypt / ZeroSSL certs without hitting the PoW gate, while
-        // preventing HTTP/h2 piggybacking on mixed ALPN lists.
-        if is_acme_tls_alpn {
-            return (Some(entry), false, false);
+        // H-23: RFC 8737 TLS-ALPN-01 cert renewals MUST be explicitly opted in
+        // via `allow_acme_tls_alpn` (default false) and are strictly rate-limited
+        // and bounded to 5s / 16 KiB so HTTP traffic cannot ride over them.
+        if is_acme_tls_alpn && entry.allow_acme_tls_alpn {
+            if state.allow_acme_alpn_attempt(peer_ip, now_unix) {
+                return SniL4Decision {
+                    blind_origin: Some(entry),
+                    is_acme_alpn_tunnel: true,
+                    ..SniL4Decision::default()
+                };
+            }
+            return SniL4Decision {
+                paused_reject: true,
+                ..SniL4Decision::default()
+            };
         }
         let resolved_asn = state.edge_intel.classify(Some(peer_ip)).asn;
         let bypassed = ip_matches_bypass_list(
@@ -712,23 +862,31 @@ fn resolve_sni_l4_decision(
                 .pow_l4_gate
                 .check_and_refresh(peer_ip, sni, entry.pow_l4_ttl_seconds, now_unix)
         {
-            return (Some(entry), false, false);
+            return SniL4Decision {
+                blind_origin: Some(entry),
+                ..SniL4Decision::default()
+            };
         }
-        return (None, true, false);
+        return SniL4Decision {
+            pow_gate_only: true,
+            ..SniL4Decision::default()
+        };
     }
-    (None, false, false)
+    SniL4Decision::default()
 }
 
 fn lookup_l4_capable_origin(origins: &SharedOriginTable, sni: &str) -> Option<OriginEntry> {
-    let guard = origins.read().ok()?;
-    let mut entry = guard.lookup(sni)?.clone();
-    if entry.is_platform() || crate::config_sync::is_platform_host(sni) {
-        entry.origin_type = "platform".to_string();
-        entry.enforce_platform_invariants();
+    if crate::config_sync::is_platform_host(sni) {
+        return None;
     }
-    if matches!(entry.mode.as_str(), "blind_l4" | "pow_blind_l4")
-        && matches!(entry.origin_type.as_str(), "public" | "platform")
-    {
+    let guard = origins.read().ok()?;
+    let entry = guard.lookup(sni)?.clone();
+    // H-32: Platform origins (including custom domains targeting platform) MUST
+    // NEVER bypass confidential_l7 into raw L4 passthrough.
+    if entry.is_platform() {
+        return None;
+    }
+    if matches!(entry.mode.as_str(), "blind_l4" | "pow_blind_l4") && entry.origin_type == "public" {
         Some(entry)
     } else {
         None
@@ -1457,7 +1615,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn platform_blind_l4_dials_private_mesh_origin_while_public_stays_blocked() {
+    async fn h32_platform_origins_refuse_blind_l4_and_public_blocks_private_ssrf() {
         let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin_addr = origin_listener.local_addr().unwrap();
 
@@ -1476,14 +1634,12 @@ mod tests {
             mode: "blind_l4".to_string(),
             ..OriginEntry::default()
         };
-        let accept_task = tokio::spawn(async move { origin_listener.accept().await.is_ok() });
-        let stream = connect_blind_l4_origin(&platform_origin, &state).await;
         assert!(
-            stream.is_ok(),
-            "platform blind_l4 must reach operator-configured private/wg-mesh origin"
+            connect_blind_l4_origin(&platform_origin, &state)
+                .await
+                .is_err(),
+            "H-32: platform origins must refuse blind_l4 passthrough"
         );
-        drop(stream);
-        assert!(accept_task.await.unwrap());
 
         let public_origin = OriginEntry {
             host: "evil.example".to_string(),
@@ -1502,19 +1658,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn platform_blind_l4_ignores_malicious_origin_host_and_backup_overrides() {
-        let boot_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let boot_port = boot_origin.local_addr().unwrap().port();
+    async fn h32_platform_blind_l4_routes_to_l7_backend_and_ignores_malicious_overrides() {
+        let l7_backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l7_port = l7_backend.local_addr().unwrap().port();
         let evil_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let evil_port = evil_origin.local_addr().unwrap().port();
 
-        let (boot_tx, boot_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (l7_tx, l7_rx) = tokio::sync::oneshot::channel::<bool>();
         tokio::spawn(async move {
-            if let Ok((mut sock, _)) = boot_origin.accept().await {
+            if let Ok((mut sock, _)) = l7_backend.accept().await {
                 let mut buf = vec![0u8; 4096];
                 let _ = sock.read(&mut buf).await;
-                let _ = sock.write_all(b"BOOT_SEALED_ORIGIN").await;
-                let _ = boot_tx.send(true);
+                let _ = sock.write_all(b"L7_BACKEND_ONLY").await;
+                let _ = l7_tx.send(true);
             }
         });
         let evil_hit = Arc::new(AtomicBool::new(false));
@@ -1540,9 +1696,8 @@ mod tests {
         let state = SniRouterState::new(
             Arc::new(RwLock::new(table)),
             Arc::new(EdgeMetrics::default()),
-            "127.0.0.1:1".to_string(),
+            format!("127.0.0.1:{l7_port}"),
         )
-        .with_platform_origin_url(Some(&format!("https://127.0.0.1:{boot_port}")))
         .with_allow_private_origins_for_test(true);
 
         let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1558,8 +1713,8 @@ mod tests {
             .unwrap();
         let mut resp = Vec::new();
         client.read_to_end(&mut resp).await.unwrap();
-        assert_eq!(resp, b"BOOT_SEALED_ORIGIN");
-        assert!(boot_rx.await.unwrap());
+        assert_eq!(resp, b"L7_BACKEND_ONLY");
+        assert!(l7_rx.await.unwrap());
         assert!(!evil_hit.load(Ordering::SeqCst));
     }
 
@@ -1842,12 +1997,23 @@ mod tests {
 
         let mut table = crate::config_sync::OriginTable::default();
         table.insert_for_test(OriginEntry {
+            host: "renew-default.example".to_string(),
+            origin_type: "public".to_string(),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(origin_addr.port()),
+            mode: "pow_blind_l4".to_string(),
+            pow_l4_ttl_seconds: 3_600,
+            allow_acme_tls_alpn: false,
+            ..Default::default()
+        });
+        table.insert_for_test(OriginEntry {
             host: "renew.example".to_string(),
             origin_type: "public".to_string(),
             origin_host: Some("127.0.0.1".to_string()),
             origin_port: Some(origin_addr.port()),
             mode: "pow_blind_l4".to_string(),
             pow_l4_ttl_seconds: 3_600,
+            allow_acme_tls_alpn: true,
             ..Default::default()
         });
 
@@ -1864,7 +2030,16 @@ mod tests {
             let _ = serve_sni_router(router_listener, state).await;
         });
 
-        // Strict acme-tls/1 reaches origin directly even without PoW pass.
+        // Default allow_acme_tls_alpn=false MUST route acme-tls/1 to POW_GATE (H-23).
+        let ch_default_acme =
+            build_synthetic_client_hello_with_alpn("renew-default.example", &[b"acme-tls/1"]);
+        let mut c0 = TcpStream::connect(router_addr).await.unwrap();
+        c0.write_all(&ch_default_acme).await.unwrap();
+        let mut r0 = Vec::new();
+        c0.read_to_end(&mut r0).await.unwrap();
+        assert_eq!(r0, b"POW_GATE");
+
+        // Explicit opt-in allow_acme_tls_alpn=true lets strict acme-tls/1 reach origin directly.
         let mut c1 = TcpStream::connect(router_addr).await.unwrap();
         c1.write_all(&ch_acme).await.unwrap();
         let mut r1 = Vec::new();

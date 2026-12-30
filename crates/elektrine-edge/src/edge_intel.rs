@@ -38,10 +38,10 @@ struct RangeTable<T> {
     v6: Vec<V6Range<T>>,
 }
 
-impl<T: Clone> RangeTable<T> {
+impl<T: Clone + PartialEq> RangeTable<T> {
     fn sort(&mut self) {
-        self.v4.sort_by_key(|r| r.start);
-        self.v6.sort_by_key(|r| r.start);
+        self.v4 = normalize_v4_ranges(std::mem::take(&mut self.v4));
+        self.v6 = normalize_v6_ranges(std::mem::take(&mut self.v6));
     }
 
     fn lookup(&self, ip: IpAddr) -> Option<T> {
@@ -69,6 +69,146 @@ impl<T: Clone> RangeTable<T> {
             }
         }
     }
+}
+
+fn push_merged_v4<T: PartialEq>(out: &mut Vec<V4Range<T>>, start: u32, end: u32, value: T) {
+    if start > end {
+        return;
+    }
+    if let Some(prev) = out.last_mut()
+        && prev.value == value
+        && prev.end.checked_add(1) == Some(start)
+    {
+        prev.end = end;
+        return;
+    }
+    out.push(V4Range { start, end, value });
+}
+
+fn normalize_v4_ranges<T: Clone + PartialEq>(raw: Vec<V4Range<T>>) -> Vec<V4Range<T>> {
+    if raw.len() <= 1 {
+        return raw;
+    }
+    let mut indexed: Vec<(u32, u32, usize, T)> = raw
+        .into_iter()
+        .enumerate()
+        .map(|(order, r)| (r.start, r.end, order, r.value))
+        .collect();
+    // Broadest enclosing prefix first at any start address; for identical
+    // bounds, later insertion wins.
+    indexed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+
+    let mut out: Vec<V4Range<T>> = Vec::with_capacity(indexed.len());
+    let mut stack: Vec<(u32, T)> = Vec::new();
+    let mut cur: Option<u32> = None;
+
+    for (start, end, _order, value) in indexed {
+        while let Some(&(top_end, _)) = stack.last() {
+            if top_end < start {
+                let (e, v) = stack.pop().unwrap();
+                if let Some(c) = cur
+                    && c <= e
+                {
+                    push_merged_v4(&mut out, c, e, v);
+                    cur = e.checked_add(1);
+                }
+            } else {
+                break;
+            }
+        }
+        if !stack.is_empty() {
+            if let Some(c) = cur
+                && c < start
+            {
+                let v = stack.last().unwrap().1.clone();
+                push_merged_v4(&mut out, c, start - 1, v);
+            }
+            while stack.last().is_some_and(|&(top_end, _)| top_end <= end) {
+                stack.pop();
+            }
+        }
+        stack.push((end, value));
+        cur = Some(start);
+    }
+
+    while let Some((e, v)) = stack.pop() {
+        if let Some(c) = cur
+            && c <= e
+        {
+            push_merged_v4(&mut out, c, e, v);
+            cur = e.checked_add(1);
+        }
+    }
+    out
+}
+
+fn push_merged_v6<T: PartialEq>(out: &mut Vec<V6Range<T>>, start: u128, end: u128, value: T) {
+    if start > end {
+        return;
+    }
+    if let Some(prev) = out.last_mut()
+        && prev.value == value
+        && prev.end.checked_add(1) == Some(start)
+    {
+        prev.end = end;
+        return;
+    }
+    out.push(V6Range { start, end, value });
+}
+
+fn normalize_v6_ranges<T: Clone + PartialEq>(raw: Vec<V6Range<T>>) -> Vec<V6Range<T>> {
+    if raw.len() <= 1 {
+        return raw;
+    }
+    let mut indexed: Vec<(u128, u128, usize, T)> = raw
+        .into_iter()
+        .enumerate()
+        .map(|(order, r)| (r.start, r.end, order, r.value))
+        .collect();
+    indexed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+
+    let mut out: Vec<V6Range<T>> = Vec::with_capacity(indexed.len());
+    let mut stack: Vec<(u128, T)> = Vec::new();
+    let mut cur: Option<u128> = None;
+
+    for (start, end, _order, value) in indexed {
+        while let Some(&(top_end, _)) = stack.last() {
+            if top_end < start {
+                let (e, v) = stack.pop().unwrap();
+                if let Some(c) = cur
+                    && c <= e
+                {
+                    push_merged_v6(&mut out, c, e, v);
+                    cur = e.checked_add(1);
+                }
+            } else {
+                break;
+            }
+        }
+        if !stack.is_empty() {
+            if let Some(c) = cur
+                && c < start
+            {
+                let v = stack.last().unwrap().1.clone();
+                push_merged_v6(&mut out, c, start - 1, v);
+            }
+            while stack.last().is_some_and(|&(top_end, _)| top_end <= end) {
+                stack.pop();
+            }
+        }
+        stack.push((end, value));
+        cur = Some(start);
+    }
+
+    while let Some((e, v)) = stack.pop() {
+        if let Some(c) = cur
+            && c <= e
+        {
+            push_merged_v6(&mut out, c, e, v);
+            cur = e.checked_add(1);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -546,5 +686,56 @@ mod tests {
         assert!(!ip_matches_exact(ip, "203.0.113.18"));
         assert!(ip_in_cidr(ip, "203.0.113.0/24"));
         assert!(!ip_in_cidr(ip, "198.51.100.0/24"));
+    }
+
+    #[test]
+    fn overlapping_and_nested_cidrs_resolve_most_specific_without_misses() {
+        let mut table = EdgeIntelTable::default();
+        table.load_country_str(
+            "198.51.100.0/24 US\n\
+             198.51.100.64/26 DE\n\
+             198.51.100.80/28 FR\n\
+             2001:db8::/32 US\n\
+             2001:db8:1::/48 JP\n",
+        );
+        table.load_asn_str(
+            "198.51.100.0/24 AS100\n\
+             198.51.100.64/26 AS200\n",
+        );
+
+        // Before nested sub-prefix: hits parent /24
+        assert_eq!(
+            table.classify(Some("198.51.100.10".parse().unwrap())).country.as_deref(),
+            Some("US")
+        );
+        // Inside /26 before /28: hits /26
+        assert_eq!(
+            table.classify(Some("198.51.100.70".parse().unwrap())).country.as_deref(),
+            Some("DE")
+        );
+        // Inside most-specific /28: hits /28
+        assert_eq!(
+            table.classify(Some("198.51.100.85".parse().unwrap())).country.as_deref(),
+            Some("FR")
+        );
+        // Inside /26 after /28: hits /26
+        assert_eq!(
+            table.classify(Some("198.51.100.100".parse().unwrap())).country.as_deref(),
+            Some("DE")
+        );
+        // After nested /26 (previously a lookup miss!): hits parent /24
+        let after = table.classify(Some("198.51.100.200".parse().unwrap()));
+        assert_eq!(after.country.as_deref(), Some("US"));
+        assert_eq!(after.asn, Some(100));
+
+        // IPv6 nested and post-nested lookups
+        assert_eq!(
+            table.classify(Some("2001:db8:1::5".parse().unwrap())).country.as_deref(),
+            Some("JP")
+        );
+        assert_eq!(
+            table.classify(Some("2001:db8:ffff::1".parse().unwrap())).country.as_deref(),
+            Some("US")
+        );
     }
 }

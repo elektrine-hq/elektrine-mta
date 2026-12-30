@@ -23,6 +23,7 @@ use elektrine_core::{
     frost_aggregate,
 };
 use serde_json::{Value as JsonValue, json};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::http::compute_http_hmac_sha256_hex;
@@ -78,8 +79,6 @@ impl FrostQuorumConfig {
             .map_err(|_| "missing MONARCH_FROST_URLS / MONARCH_ORACLE_URLS".to_string())?;
         let api_key = std::env::var("MONARCH_FROST_API_KEY")
             .or_else(|_| std::env::var("MONARCH_ORACLE_API_KEY"))
-            .or_else(|_| std::env::var("MTA_HTTP_API_KEY"))
-            .or_else(|_| std::env::var("MTA_API_KEY"))
             .unwrap_or_default();
 
         let urls: Vec<String> = urls_raw
@@ -361,13 +360,14 @@ pub fn http_post_json(
     getrandom::fill(&mut nonce_bytes).map_err(|e| format!("OS entropy failed: {e}"))?;
     let nonce = HEXLOWER.encode(&nonce_bytes);
     let sig = compute_http_hmac_sha256_hex(api_key.as_bytes(), "POST", path, &ts, &nonce, body);
+    let key_fp = HEXLOWER.encode(&Sha256::digest(api_key.trim().as_bytes())[..8]);
 
     let head = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host_hdr}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
-         X-API-Key: {api_key}\r\n\
+         X-Elektrine-Key-Id: sha256={key_fp}\r\n\
          X-Elektrine-Timestamp: {ts}\r\n\
          X-Elektrine-Nonce: {nonce}\r\n\
          X-Elektrine-Signature: {sig}\r\n\

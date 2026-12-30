@@ -1,13 +1,13 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use data_encoding::{BASE64URL_NOPAD, HEXLOWER, HEXLOWER_PERMISSIVE};
+use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER, HEXLOWER_PERMISSIVE};
 use elektrine_core::*;
-use ring::signature::{ED25519, UnparsedPublicKey};
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha512};
@@ -1426,8 +1426,62 @@ struct MonarchRuntimeKeys {
     auto_sealed_at_unix: Option<u64>,
 }
 
+fn load_or_generate_r255_pss_identity_keypair() -> Ed25519KeyPair {
+    for env_name in [
+        "MONARCH_PSS_IDENTITY_SEED_HEX",
+        "MONARCH_FROST_DKG_IDENTITY_SEED_HEX",
+    ] {
+        if let Ok(raw) = std::env::var(env_name) {
+            let trimmed = raw.trim();
+            if let Ok(bytes) = HEXLOWER_PERMISSIVE.decode(trimmed.as_bytes())
+                && bytes.len() == 32
+                && let Ok(kp) = Ed25519KeyPair::from_seed_unchecked(&bytes)
+            {
+                return kp;
+            }
+        }
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *seed).expect("OS CSPRNG unavailable for R255 PSS identity key");
+    Ed25519KeyPair::from_seed_unchecked(&*seed).expect("valid 32-byte Ed25519 seed")
+}
+
+fn parse_r255_pss_peer_identities_env() -> BTreeMap<u16, [u8; 32]> {
+    let mut map = BTreeMap::new();
+    for env_name in [
+        "MONARCH_PSS_PEER_IDENTITIES",
+        "MONARCH_FROST_DKG_PEER_IDENTITIES",
+    ] {
+        if let Ok(raw) = std::env::var(env_name) {
+            for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((id_str, pk_hex)) = entry.split_once(':')
+                    && let Ok(nid) = id_str.trim().parse::<u16>()
+                    && nid > 0
+                    && let Ok(bytes) = HEXLOWER_PERMISSIVE.decode(pk_hex.trim().as_bytes())
+                    && bytes.len() == 32
+                {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    map.entry(nid).or_insert(arr);
+                }
+            }
+        }
+    }
+    map
+}
+
+pub fn canonical_r255_pss_transport_payload(transport_pubkey_hex: &str) -> String {
+    format!(
+        "elektrine-monarch-pss-transport-v1\nprotocol=r255\ntransport_pubkey={}\n",
+        transport_pubkey_hex.trim().to_ascii_lowercase()
+    )
+}
+
 pub struct MonarchOracleState {
     keys: RwLock<MonarchRuntimeKeys>,
+    pss_transport_kp: PssTransportKeypair,
+    pss_identity_kp: Ed25519KeyPair,
+    pss_peer_identities: RwLock<BTreeMap<u16, [u8; 32]>>,
     rate_limiter: BlindTokenBucket,
     abuse_guard: OracleAbuseGuard,
     deadman: DeadmanSwitchState,
@@ -1456,6 +1510,10 @@ impl MonarchOracleState {
                 auto_seal_reason: None,
                 auto_sealed_at_unix: None,
             }),
+            pss_transport_kp: PssTransportKeypair::generate()
+                .expect("OS CSPRNG unavailable for R255 PSS transport key"),
+            pss_identity_kp: load_or_generate_r255_pss_identity_keypair(),
+            pss_peer_identities: RwLock::new(parse_r255_pss_peer_identities_env()),
             rate_limiter: BlindTokenBucket::new(cfg.blind_rps, cfg.blind_burst),
             abuse_guard: OracleAbuseGuard::new(
                 cfg.max_queries_per_hour,
@@ -1472,6 +1530,73 @@ impl MonarchOracleState {
             r255_max_signers: cfg.r255_max_signers,
             ephemeral_r255_locked: cfg.ephemeral_r255_locked,
         }
+    }
+
+    pub fn r255_pss_transport_pubkey_hex(&self) -> String {
+        HEXLOWER.encode(&self.pss_transport_kp.public_key_bytes())
+    }
+
+    pub fn r255_pss_identity_pubkey_hex(&self) -> String {
+        HEXLOWER.encode(self.pss_identity_kp.public_key().as_ref())
+    }
+
+    pub fn r255_pss_transport_pubkey_sig_hex(&self) -> String {
+        let pk_hex = self.r255_pss_transport_pubkey_hex();
+        let payload = canonical_r255_pss_transport_payload(&pk_hex);
+        HEXLOWER.encode(self.pss_identity_kp.sign(payload.as_bytes()).as_ref())
+    }
+
+    /// Returns this node's signed X25519 PSS transport public key for R255 OPRF PSS
+    /// (`GET /api/v1/blind/r255/pss/transport-pubkey`).
+    pub fn handle_r255_pss_transport_pubkey(&self) -> (u16, JsonValue) {
+        (
+            200,
+            json!({
+                "ok": true,
+                "protocol": "r255",
+                "transport_pubkey_hex": self.r255_pss_transport_pubkey_hex(),
+                "identity_pubkey_hex": self.r255_pss_identity_pubkey_hex(),
+                "transport_pubkey_sig_hex": self.r255_pss_transport_pubkey_sig_hex(),
+            }),
+        )
+    }
+
+    fn verify_peer_r255_pss_transport_sig(
+        &self,
+        peer_node_id: u16,
+        pk_hex: &str,
+        sig_hex: Option<&str>,
+    ) -> Result<(), String> {
+        let pinned_pk = {
+            let guard = self
+                .pss_peer_identities
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return Ok(());
+            }
+            guard.get(&peer_node_id).copied()
+        };
+        let Some(identity_pk) = pinned_pk else {
+            return Err(format!(
+                "missing pinned PSS identity pubkey for peer node_id {peer_node_id}"
+            ));
+        };
+        let Some(sig_raw) = sig_hex.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(format!(
+                "missing transport_pubkey_sig_hex for peer node_id {peer_node_id}"
+            ));
+        };
+        let sig_bytes = HEXLOWER_PERMISSIVE
+            .decode(sig_raw.as_bytes())
+            .map_err(|_| "invalid transport_pubkey_sig_hex".to_string())?;
+        if sig_bytes.len() != 64 {
+            return Err("transport_pubkey_sig_hex must be 64 bytes".to_string());
+        }
+        let payload = canonical_r255_pss_transport_payload(pk_hex);
+        UnparsedPublicKey::new(&ED25519, &identity_pk)
+            .verify(payload.as_bytes(), &sig_bytes)
+            .map_err(|_| format!("invalid R255 PSS transport pubkey signature for node {peer_node_id}"))
     }
 
     pub fn rate_limited_count(&self) -> u64 {
@@ -2591,23 +2716,24 @@ impl MonarchOracleState {
     }
 
     /// Round 1 of Ristretto255 OPRF zero-sum Feldman VSS Proactive Secret Sharing (PSS).
+    /// Requires `peer_transport_pubkeys` and encrypts every recipient's delta end-to-end
+    /// with X25519 + HKDF-SHA256 + XChaCha20-Poly1305 so the coordinator never sees plaintext deltas.
     pub fn handle_r255_pss_propose(
         &self,
         mut body: Zeroizing<Vec<u8>>,
         peer_is_control: bool,
     ) -> (u16, JsonValue) {
-        #[derive(Deserialize, Default)]
+        #[derive(Deserialize)]
         struct Req {
             #[serde(default)]
             threshold: Option<u16>,
             #[serde(default)]
             max_signers: Option<u16>,
+            peer_transport_pubkeys: HashMap<String, String>,
+            #[serde(default)]
+            peer_transport_pubkey_sigs: HashMap<String, String>,
         }
-        let parsed: Result<Req, _> = if body.is_empty() {
-            Ok(Req::default())
-        } else {
-            serde_json::from_slice(&body)
-        };
+        let parsed: Result<Req, _> = serde_json::from_slice(&body);
         zeroize_with_fence(&mut *body);
         if self.ephemeral_r255_locked {
             return (403, json!({"error": "ephemeral_r255_immutable"}));
@@ -2620,7 +2746,12 @@ impl MonarchOracleState {
         }
         let req = match parsed {
             Ok(r) => r,
-            Err(_) => return (400, json!({"error": "invalid r255 pss/propose JSON body"})),
+            Err(_) => {
+                return (
+                    400,
+                    json!({"error": "invalid r255 pss/propose JSON body (requires peer_transport_pubkeys)"}),
+                );
+            }
         };
         let (node_id, epoch) = {
             let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
@@ -2631,13 +2762,58 @@ impl MonarchOracleState {
         };
         let threshold = req.threshold.unwrap_or(self.r255_threshold);
         let max_signers = req.max_signers.unwrap_or(self.r255_max_signers);
+        let target_epoch = epoch.saturating_add(1);
+
+        let mut peer_pks: BTreeMap<u16, [u8; PSS_TRANSPORT_PK_LEN]> = BTreeMap::new();
+        for recv_id in 1..=max_signers {
+            let id_key = recv_id.to_string();
+            let Some(pk_hex) = req.peer_transport_pubkeys.get(&id_key) else {
+                return (
+                    400,
+                    json!({"error": format!("missing peer_transport_pubkeys entry for node {recv_id}")}),
+                );
+            };
+            if let Err(e) = self.verify_peer_r255_pss_transport_sig(
+                recv_id,
+                pk_hex,
+                req.peer_transport_pubkey_sigs.get(&id_key).map(String::as_str),
+            ) {
+                return (403, json!({"error": e}));
+            }
+            let pk_bytes = match decode_exact_hex_fixed::<PSS_TRANSPORT_PK_LEN>(
+                pk_hex,
+                PSS_TRANSPORT_PK_LEN * 2,
+                "peer_transport_pubkey",
+            ) {
+                Ok(b) => *b,
+                Err(msg) => return (400, json!({"error": msg})),
+            };
+            peer_pks.insert(recv_id, pk_bytes);
+        }
+
         match r255_pss_generate_contribution(node_id, threshold, max_signers) {
             Ok(contrib) => {
-                let mut deltas_map = serde_json::Map::new();
+                let mut sealed_deltas = serde_json::Map::new();
                 for (recv_id, delta) in &contrib.deltas {
-                    deltas_map.insert(
+                    let Some(recv_pk) = peer_pks.get(recv_id) else {
+                        return (500, json!({"error": "missing recipient transport key"}));
+                    };
+                    let sealed = match pss_seal_scalar(
+                        &self.pss_transport_kp,
+                        recv_pk,
+                        "r255_pss",
+                        "r255_oprf",
+                        target_epoch,
+                        node_id,
+                        *recv_id,
+                        delta,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => return (400, json!({"error": e.to_string()})),
+                    };
+                    sealed_deltas.insert(
                         recv_id.to_string(),
-                        JsonValue::String(HEXLOWER.encode(&**delta)),
+                        JsonValue::String(BASE64.encode(&sealed)),
                     );
                 }
                 let commitments_hex: Vec<String> = contrib
@@ -2650,12 +2826,15 @@ impl MonarchOracleState {
                     json!({
                         "ok": true,
                         "sender_node_id": contrib.sender_node_id,
+                        "sender_transport_pubkey_hex": self.r255_pss_transport_pubkey_hex(),
+                        "sender_identity_pubkey_hex": self.r255_pss_identity_pubkey_hex(),
+                        "sender_transport_pubkey_sig_hex": self.r255_pss_transport_pubkey_sig_hex(),
                         "threshold": threshold,
                         "max_signers": max_signers,
                         "current_epoch": epoch,
-                        "target_epoch": epoch.saturating_add(1),
+                        "target_epoch": target_epoch,
                         "commitments_hex": commitments_hex,
-                        "deltas": deltas_map,
+                        "sealed_deltas": sealed_deltas,
                     }),
                 )
             }
@@ -2663,23 +2842,28 @@ impl MonarchOracleState {
         }
     }
 
-    /// Round 2 of Ristretto255 OPRF PSS: verifies all zero-constant Feldman commitments,
-    /// rotates this node's Shamir share in RAM without changing the group secret `K`,
-    /// increments `r255_pss_epoch`, and recaptures the SEV-SNP attestation report.
+    /// Round 2 of Ristretto255 OPRF PSS: decrypts end-to-end sealed deltas, verifies all
+    /// zero-constant Feldman commitments, rotates this node's Shamir share in RAM without
+    /// changing the group secret `K`, increments `r255_pss_epoch`, and recaptures the
+    /// SEV-SNP attestation report.
     pub fn handle_r255_pss_apply(
         &self,
         mut body: Zeroizing<Vec<u8>>,
         peer_is_control: bool,
     ) -> (u16, JsonValue) {
         #[derive(Deserialize)]
-        struct DeltaItem {
-            delta_hex: String,
+        struct SealedDeltaItem {
+            sender_node_id: u16,
+            sender_transport_pubkey_hex: String,
+            #[serde(default)]
+            sender_transport_pubkey_sig_hex: Option<String>,
+            sealed_delta_b64: String,
             commitments_hex: Vec<String>,
         }
         #[derive(Deserialize)]
         struct Req {
             expected_epoch: u64,
-            contributions: Vec<DeltaItem>,
+            contributions: Vec<SealedDeltaItem>,
         }
         let parsed: Result<Req, _> = serde_json::from_slice(&body);
         zeroize_with_fence(&mut *body);
@@ -2703,16 +2887,71 @@ impl MonarchOracleState {
             );
         }
 
+        let mut guard = self.keys.write().unwrap_or_else(|e| e.into_inner());
+        let Some(ref cur_key) = guard.r255_key else {
+            return (503, json!({"error": "monarch_oracle_sealed"}));
+        };
+        if req.expected_epoch != guard.r255_pss_epoch {
+            return (
+                409,
+                json!({
+                    "error": "pss epoch mismatch",
+                    "current_epoch": guard.r255_pss_epoch,
+                }),
+            );
+        }
+        let target_epoch = guard.r255_pss_epoch.saturating_add(1);
+        let cur_node_id = cur_key.node_id();
+
+        let mut seen_senders = BTreeSet::new();
         let mut decoded: Vec<([u8; R255_SCALAR_LEN], Vec<[u8; R255_ELEMENT_LEN]>)> =
             Vec::with_capacity(req.contributions.len());
         for item in &req.contributions {
-            let delta = match decode_exact_hex_fixed::<R255_SCALAR_LEN>(
-                &item.delta_hex,
-                R255_SCALAR_HEX_LEN,
-                "delta_hex",
+            if item.sender_node_id == 0
+                || item.sender_node_id > 16
+                || !seen_senders.insert(item.sender_node_id)
+            {
+                return (
+                    400,
+                    json!({"error": "invalid or duplicate sender_node_id in r255 pss/apply"}),
+                );
+            }
+            if let Err(e) = self.verify_peer_r255_pss_transport_sig(
+                item.sender_node_id,
+                &item.sender_transport_pubkey_hex,
+                item.sender_transport_pubkey_sig_hex.as_deref(),
+            ) {
+                return (403, json!({"error": e}));
+            }
+            let sender_pk = match decode_exact_hex_fixed::<PSS_TRANSPORT_PK_LEN>(
+                &item.sender_transport_pubkey_hex,
+                PSS_TRANSPORT_PK_LEN * 2,
+                "sender_transport_pubkey_hex",
+            ) {
+                Ok(pk) => *pk,
+                Err(msg) => return (400, json!({"error": msg})),
+            };
+            let sealed_raw = match BASE64.decode(item.sealed_delta_b64.trim().as_bytes()) {
+                Ok(v) if v.len() == PSS_SEALED_SCALAR_LEN => v,
+                _ => return (400, json!({"error": "invalid sealed_delta_b64 length"})),
+            };
+            let delta = match pss_open_scalar(
+                &self.pss_transport_kp,
+                &sender_pk,
+                "r255_pss",
+                "r255_oprf",
+                target_epoch,
+                item.sender_node_id,
+                cur_node_id,
+                &sealed_raw,
             ) {
                 Ok(d) => *d,
-                Err(msg) => return (400, json!({"error": msg})),
+                Err(_) => {
+                    return (
+                        400,
+                        json!({"error": "failed to decrypt sealed R255 PSS delta (AAD/tag mismatch)"}),
+                    );
+                }
             };
             if item.commitments_hex.is_empty() || item.commitments_hex.len() > 15 {
                 return (
@@ -2734,24 +2973,11 @@ impl MonarchOracleState {
             decoded.push((delta, comms));
         }
 
-        let mut guard = self.keys.write().unwrap_or_else(|e| e.into_inner());
-        let Some(ref cur_key) = guard.r255_key else {
-            return (503, json!({"error": "monarch_oracle_sealed"}));
-        };
-        if req.expected_epoch != guard.r255_pss_epoch {
-            return (
-                409,
-                json!({
-                    "error": "pss epoch mismatch",
-                    "current_epoch": guard.r255_pss_epoch,
-                }),
-            );
-        }
         let rotated = match cur_key.apply_pss_deltas(&decoded) {
             Ok(k) => Arc::new(k),
             Err(e) => return (400, json!({"error": e.to_string()})),
         };
-        let new_epoch = guard.r255_pss_epoch.saturating_add(1);
+        let new_epoch = target_epoch;
         let node_id = rotated.node_id();
         let pubkey_hex = HEXLOWER.encode(rotated.public_key_bytes());
         let canary = rotated.canary_hex().to_string();
@@ -2957,14 +3183,31 @@ mod status_tests {
             .collect();
         let gpk_before = r255_interpolate_group_pubkey(&pks_before[..2]).unwrap();
 
+        let mut peer_pks = serde_json::Map::new();
+        for (idx, s) in states.iter().enumerate() {
+            let (st, tp) = s.handle_r255_pss_transport_pubkey();
+            assert_eq!(st, 200);
+            peer_pks.insert((idx + 1).to_string(), tp["transport_pubkey_hex"].clone());
+        }
+
         let proposals: Vec<JsonValue> = states
             .iter()
             .map(|s| {
                 let (code, val) = s.handle_r255_pss_propose(
-                    Zeroizing::new(json!({"threshold": 2, "max_signers": 3}).to_string().into_bytes()),
+                    Zeroizing::new(
+                        json!({
+                            "threshold": 2,
+                            "max_signers": 3,
+                            "peer_transport_pubkeys": peer_pks,
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    ),
                     true,
                 );
                 assert_eq!(code, 200);
+                assert!(val.get("deltas").is_none());
+                assert!(val.get("sealed_deltas").is_some());
                 val
             })
             .collect();
@@ -2976,7 +3219,9 @@ mod status_tests {
                 .iter()
                 .map(|p| {
                     json!({
-                        "delta_hex": p["deltas"][nid.to_string()].as_str().unwrap(),
+                        "sender_node_id": p["sender_node_id"],
+                        "sender_transport_pubkey_hex": p["sender_transport_pubkey_hex"],
+                        "sealed_delta_b64": p["sealed_deltas"][nid.to_string()].as_str().unwrap(),
                         "commitments_hex": p["commitments_hex"],
                     })
                 })
