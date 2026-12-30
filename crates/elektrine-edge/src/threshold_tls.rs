@@ -103,7 +103,7 @@ impl EdgeMonarchRaConfig {
         let mode = parse_ra_mode_env("EDGE_MONARCH_RA_MODE", RaPeerMode::Auto);
         let allowed_measurements = load_allowed_measurements_env_or_file(
             "EDGE_MONARCH_RA_ALLOWED_MEASUREMENTS",
-            &["mx", "monarch"],
+            &["mx", "edge", "monarch"],
         );
         if mode == RaPeerMode::Required && allowed_measurements.is_empty() {
             eprintln!(

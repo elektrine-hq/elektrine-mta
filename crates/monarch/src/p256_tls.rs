@@ -2935,7 +2935,12 @@ impl MonarchP256State {
                         .map(|(_, share)| build_p256_spki_der(share.group_pubkey()))
                         .collect()
                 };
-                validate_acme_jws_preimage(message, &allowed_tls_spkis)
+                let extra_allowed_spki_hashes = parse_acme_allowed_tls_spkis_env();
+                validate_acme_jws_preimage(
+                    message,
+                    &allowed_tls_spkis,
+                    &extra_allowed_spki_hashes,
+                )
             }
             Some("tls13_cert_verify") => {
                 if !is_tls_p256_key_id(key_id) {
@@ -2971,14 +2976,35 @@ impl MonarchP256State {
     }
 }
 
+fn parse_acme_allowed_tls_spkis_env() -> BTreeSet<[u8; 32]> {
+    let mut set = BTreeSet::new();
+    let Ok(raw) = std::env::var("MONARCH_P256_ACME_ALLOWED_TLS_SPKIS") else {
+        return set;
+    };
+    for tok in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let trimmed = tok.trim();
+        if trimmed.len() == 64
+            && let Ok(bytes) = HEXLOWER_PERMISSIVE.decode(trimmed.as_bytes())
+            && bytes.len() == 32
+        {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&bytes);
+            set.insert(arr);
+        }
+    }
+    set
+}
+
 /// Validates an RFC 8555 ACME JWS signing input (`<b64url_protected>.<b64url_payload>`):
 /// - Protected header must parse as JSON with `"alg": "ES256"` and `"url"` starting with `"https://"`.
 /// - When the payload is a finalize order containing `"csr"`, validates that the embedded
-///   PKCS#10 CSR has valid DER structure and fails closed unless `allowed_tls_spkis` is
-///   non-empty and contains the CSR's exact SubjectPublicKeyInfo.
+///   PKCS#10 CSR has valid DER structure and fails closed unless `allowed_tls_spkis` or
+///   `extra_allowed_spki_hashes` (pinned SHA-256 digests from `MONARCH_P256_ACME_ALLOWED_TLS_SPKIS`)
+///   contains the CSR's exact SubjectPublicKeyInfo.
 fn validate_acme_jws_preimage(
     message: &[u8],
     allowed_tls_spkis: &[Vec<u8>],
+    extra_allowed_spki_hashes: &BTreeSet<[u8; 32]>,
 ) -> Result<(), (u16, String)> {
     let text = std::str::from_utf8(message)
         .map_err(|_| (400, "acme_jws preimage must be UTF-8".to_string()))?;
@@ -3016,9 +3042,12 @@ fn validate_acme_jws_preimage(
             let csr_spki = extract_spki_from_pkcs10_csr(&csr_der).ok_or_else(|| {
                 (400, "malformed PKCS#10 CSR in acme_jws finalize payload".to_string())
             })?;
-            // Fail closed whenever no Monarch threshold TLS keys are loaded or the CSR
-            // SPKI does not match an authorized Monarch threshold TLS SPKI.
-            if allowed_tls_spkis.is_empty() || !allowed_tls_spkis.iter().any(|s| s == csr_spki) {
+            let csr_spki_sha256: [u8; 32] = Sha256::digest(csr_spki).into();
+            let allowed_by_loaded = allowed_tls_spkis.iter().any(|s| s == csr_spki);
+            let allowed_by_pin = extra_allowed_spki_hashes.contains(&csr_spki_sha256);
+            // Fail closed whenever neither a loaded Monarch threshold TLS key nor a pinned
+            // SHA-256 SPKI hash in MONARCH_P256_ACME_ALLOWED_TLS_SPKIS authorizes the CSR.
+            if !allowed_by_loaded && !allowed_by_pin {
                 return Err((
                     403,
                     "acme_jws finalize CSR SPKI is not authorized by Monarch threshold TLS keys"
@@ -3990,8 +4019,8 @@ mod tests {
             &serde_json::to_vec(&json!({ "csr": BASE64URL_NOPAD.encode(&csr_der) })).unwrap(),
         );
         let jws_input = format!("{prot_b64}.{pay_b64}");
-        assert!(validate_acme_jws_preimage(jws_input.as_bytes(), &[]).is_err());
-        assert!(validate_acme_jws_preimage(jws_input.as_bytes(), &[tls_spki]).is_ok());
+        assert!(validate_acme_jws_preimage(jws_input.as_bytes(), &[], &BTreeSet::new()).is_err());
+        assert!(validate_acme_jws_preimage(jws_input.as_bytes(), &[tls_spki], &BTreeSet::new()).is_ok());
 
         // 2. DKLS18/19 rejects compromised Party A signing different message hash (C-5)
         for i in 0..3 {
@@ -4142,5 +4171,44 @@ mod tests {
         let (sti, installed) = nodes[2].handle_pss_recover_install(&mut inst_body, true);
         assert_eq!(sti, 200);
         assert_eq!(installed["pss_epoch"], 2);
+    }
+
+    #[test]
+    fn acme_jws_accepts_explicit_spki_sha256_pin_and_rejects_unpinned() {
+        let shares = p256_shamir_keygen_dealer(2, 3).unwrap();
+        let spki = build_p256_spki_der(shares[0].group_pubkey());
+        let spki_hash: [u8; 32] = Sha256::digest(&spki).into();
+
+        // Build minimal DER PKCS#10 CSR: SEQUENCE { SEQUENCE { INTEGER 0, SEQUENCE {}, SPKI }, ... }
+        let mut cri_body = vec![0x02, 0x01, 0x00, 0x30, 0x00];
+        cri_body.extend_from_slice(&spki);
+        let mut cri = vec![0x30, cri_body.len() as u8];
+        cri.extend_from_slice(&cri_body);
+        let mut csr_body = cri;
+        csr_body.extend_from_slice(&[0x30, 0x00, 0x03, 0x01, 0x00]);
+        let mut csr = vec![0x30, csr_body.len() as u8];
+        csr.extend_from_slice(&csr_body);
+
+        let prot = BASE64URL_NOPAD.encode(br#"{"alg":"ES256","url":"https://acme.example/finalize"}"#);
+        let payload = BASE64URL_NOPAD.encode(
+            serde_json::to_vec(&json!({ "csr": BASE64URL_NOPAD.encode(&csr) })).unwrap().as_slice(),
+        );
+        let signing_input = format!("{prot}.{payload}");
+
+        // Fail closed when neither loaded keys nor extra hashes contain the SPKI.
+        let err = validate_acme_jws_preimage(
+            signing_input.as_bytes(),
+            &[],
+            &BTreeSet::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 403);
+
+        // Succeeds when explicitly pinned via SHA-256 hash.
+        let mut pinned = BTreeSet::new();
+        pinned.insert(spki_hash);
+        assert!(
+            validate_acme_jws_preimage(signing_input.as_bytes(), &[], &pinned).is_ok()
+        );
     }
 }
