@@ -134,10 +134,24 @@ impl SocialPdsRuntime {
         let identity = if retention == RetentionMode::SealedNvme
             && let Some(mut saved) = store.load_json::<SocialIdentity>("identity.json")
         {
+            let mut changed = false;
             if saved.p256_private_pkcs8_b64.is_empty() || saved.p256_public_multibase.is_empty() {
                 let (p256_pkcs8, p256_multibase) = generate_p256_keypair()?;
                 saved.p256_private_pkcs8_b64 = BASE64.encode(&p256_pkcs8);
                 saved.p256_public_multibase = p256_multibase;
+                changed = true;
+            }
+            let desired_handle = sanitize_handle(&handle);
+            if !desired_handle.is_empty() && saved.handle != desired_handle {
+                saved.handle = desired_handle;
+                changed = true;
+            }
+            let desired_did = format!("did:web:{handle_domain}");
+            if !handle_domain.is_empty() && saved.did != desired_did {
+                saved.did = desired_did;
+                changed = true;
+            }
+            if changed {
                 let _ = store.save_json("identity.json", &saved, true);
             }
             saved
@@ -975,6 +989,115 @@ impl SocialPdsRuntime {
             None => None,
         };
         Ok((inbox, shared))
+    }
+
+    /// Extracts a same-host actor URI (`attributedTo` or `actor`) from a remote
+    /// ActivityPub object document so `like` and `announce` interactions can resolve
+    /// the author's real inbox without cross-host SSRF.
+    pub(crate) fn extract_object_actor_uri(
+        object_uri: &str,
+        doc: &serde_json::Value,
+    ) -> Result<(String, String), String> {
+        let trimmed = object_uri.trim();
+        let obj_parsed = parse_https_url(trimmed)?;
+        let canonical_id = if let Some(doc_id) = doc["id"].as_str() {
+            let id_parsed = parse_https_url(doc_id)?;
+            if !id_parsed.host.eq_ignore_ascii_case(&obj_parsed.host) {
+                return Err("object document id host mismatch".to_string());
+            }
+            doc_id.trim().to_string()
+        } else {
+            trimmed.to_string()
+        };
+
+        let extract_uri = |val: &serde_json::Value| -> Option<String> {
+            if let Some(s) = val.as_str() {
+                return Some(s.trim().to_string());
+            }
+            if let Some(obj) = val.as_object() {
+                if let Some(s) = obj.get("id").and_then(|v| v.as_str()) {
+                    return Some(s.trim().to_string());
+                }
+                if let Some(s) = obj.get("href").and_then(|v| v.as_str()) {
+                    return Some(s.trim().to_string());
+                }
+            }
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        return Some(s.trim().to_string());
+                    }
+                    if let Some(s) = item.get("id").and_then(|v| v.as_str()) {
+                        return Some(s.trim().to_string());
+                    }
+                    if let Some(s) = item.get("href").and_then(|v| v.as_str()) {
+                        return Some(s.trim().to_string());
+                    }
+                }
+            }
+            None
+        };
+
+        let raw_actor = extract_uri(&doc["attributedTo"])
+            .or_else(|| extract_uri(&doc["actor"]))
+            .ok_or_else(|| "object missing attributedTo actor".to_string())?;
+        let actor_uri = Self::validate_same_host_inbox_url(&raw_actor, &obj_parsed.host)?;
+        Ok((canonical_id, actor_uri))
+    }
+
+    /// Resolves `(canonical_target, target_inbox)` for outbound `POST /api/admin/interact`
+    /// actions using SSRF-safe HTTPS fetches instead of guessing `<target>/inbox`.
+    pub(crate) async fn resolve_interaction_target(
+        &self,
+        action: &str,
+        target: &str,
+    ) -> Result<(String, String), String> {
+        let trimmed = target.trim();
+        let parsed = parse_https_url(trimmed)?;
+        crate::ssrf::resolve_and_validate_host(&parsed.host).await?;
+
+        match action {
+            "like" | "announce" | "boost" => {
+                let resp = safe_https_get_same_host(
+                    trimmed,
+                    "application/activity+json, application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\", application/json",
+                    256 * 1024,
+                )
+                .await?;
+                if resp.status != 200 {
+                    return Err(format!("remote object returned HTTP {}", resp.status));
+                }
+                let doc: serde_json::Value = serde_json::from_slice(&resp.body)
+                    .map_err(|_| "remote object returned invalid JSON".to_string())?;
+                let (canonical_id, actor_uri) = Self::extract_object_actor_uri(trimmed, &doc)?;
+                let inbox = self
+                    .resolve_remote_actor_inbox(&actor_uri, true)
+                    .await
+                    .ok_or_else(|| "could not resolve remote author inbox".to_string())?;
+                Ok((canonical_id, inbox))
+            }
+            "follow" | "unfollow" => {
+                let resp = safe_https_get_same_host(
+                    trimmed,
+                    "application/activity+json, application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\", application/json",
+                    256 * 1024,
+                )
+                .await?;
+                if resp.status != 200 {
+                    return Err(format!("remote actor returned HTTP {}", resp.status));
+                }
+                let doc: serde_json::Value = serde_json::from_slice(&resp.body)
+                    .map_err(|_| "remote actor returned invalid JSON".to_string())?;
+                let canonical_id = if let Some(doc_id) = doc["id"].as_str() {
+                    Self::validate_same_host_inbox_url(doc_id, &parsed.host)?
+                } else {
+                    trimmed.to_string()
+                };
+                let (inbox, _shared) = Self::extract_validated_actor_inboxes(trimmed, &doc)?;
+                Ok((canonical_id, inbox))
+            }
+            _ => Err("invalid_action".to_string()),
+        }
     }
 
     pub async fn resolve_remote_actor_inbox(
@@ -2579,23 +2702,54 @@ impl SocialPdsRuntime {
                     Err(_) => return HttpResponse::json(400, &serde_json::json!({"ok": false})),
                 };
                 let action = parsed["action"].as_str().unwrap_or("");
-                let target = parsed["target"]
+                if !matches!(action, "follow" | "unfollow" | "like" | "announce" | "boost") {
+                    return HttpResponse::json(
+                        422,
+                        &serde_json::json!({"ok": false, "error": "invalid_action"}),
+                    );
+                }
+                let raw_target = parsed["target"]
                     .as_str()
                     .or_else(|| parsed["object"].as_str())
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let inbox = parsed["inbox"]
+                let target_parsed = match parse_https_url(&raw_target) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return HttpResponse::json(
+                            422,
+                            &serde_json::json!({"ok": false, "error": "invalid_target_url"}),
+                        );
+                    }
+                };
+                let (target, inbox) = match parsed["inbox"]
                     .as_str()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| s.starts_with("https://"))
-                    .unwrap_or_else(|| format!("{}/inbox", target.trim_end_matches('/')));
-                if !target.starts_with("https://") || !inbox.starts_with("https://") {
-                    return HttpResponse::json(
-                        422,
-                        &serde_json::json!({"ok": false, "error": "invalid_target_url"}),
-                    );
-                }
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(explicit_inbox) => {
+                        match Self::validate_same_host_inbox_url(explicit_inbox, &target_parsed.host)
+                        {
+                            Ok(valid_inbox) => (raw_target, valid_inbox),
+                            Err(e) => {
+                                return HttpResponse::json(
+                                    422,
+                                    &serde_json::json!({"ok": false, "error": "invalid_inbox_url", "detail": e}),
+                                );
+                            }
+                        }
+                    }
+                    None => match self.resolve_interaction_target(action, &raw_target).await {
+                        Ok(resolved) => resolved,
+                        Err(e) => {
+                            return HttpResponse::json(
+                                422,
+                                &serde_json::json!({"ok": false, "error": "inbox_resolution_failed", "detail": e}),
+                            );
+                        }
+                    },
+                };
                 let actor_uri = format!("https://{}{}", self.domain, actor_path);
                 let act_id = format!("https://{}/activities/{}", self.domain, uuid::Uuid::new_v4());
                 let activity = match action {
@@ -2643,21 +2797,17 @@ impl SocialPdsRuntime {
                         "cc": [format!("{actor_uri}/followers")],
                         "object": target
                     }),
-                    _ => {
-                        return HttpResponse::json(
-                            422,
-                            &serde_json::json!({"ok": false, "error": "invalid_action"}),
-                        );
-                    }
+                    _ => unreachable!(),
                 };
                 let body = serde_json::to_vec(&activity).unwrap_or_default();
                 let rt = Arc::clone(self);
+                let delivery_inbox = inbox.clone();
                 tokio::spawn(async move {
-                    if let Ok(headers) = rt.sign_outbound_activity_headers(&inbox, &body) {
-                        let _ = safe_https_post(&inbox, "application/activity+json", &headers, &body).await;
+                    if let Ok(headers) = rt.sign_outbound_activity_headers(&delivery_inbox, &body) {
+                        let _ = safe_https_post(&delivery_inbox, "application/activity+json", &headers, &body).await;
                     }
                 });
-                HttpResponse::json(202, &serde_json::json!({"ok": true, "activity": activity}))
+                HttpResponse::json(202, &serde_json::json!({"ok": true, "inbox": inbox, "activity": activity}))
             }
             ("POST", "/api/admin/request-crawl") => {
                 if !self.is_admin_authorized(&req) {
@@ -2765,13 +2915,37 @@ impl SocialPdsRuntime {
                         .take(256)
                         .collect();
                 }
+                let mut reboot_required_fields: Vec<&str> = Vec::new();
+                if let Some(req_handle) = parsed
+                    .get("handle")
+                    .and_then(|v| v.as_str())
+                    .map(sanitize_handle)
+                    .filter(|h| !h.is_empty())
+                    && req_handle != self.identity.handle
+                {
+                    reboot_required_fields.push("handle");
+                }
+                if let Some(req_handle_domain) = parsed
+                    .get("handle_domain")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                    .filter(|s| is_valid_domain_entry(s))
+                    && req_handle_domain != self.handle_domain
+                {
+                    reboot_required_fields.push("handle_domain");
+                }
+                let reboot_required = !reboot_required_fields.is_empty();
                 let _ = self.store.save_json("state.json", &*st, false);
                 HttpResponse::json(
                     200,
                     &serde_json::json!({
                         "ok": true,
                         "char_limit": st.char_limit,
-                        "blocked_domains": st.blocked_domains
+                        "blocked_domains": st.blocked_domains,
+                        "handle": self.identity.handle,
+                        "handle_domain": self.handle_domain,
+                        "reboot_required": reboot_required,
+                        "reboot_required_fields": reboot_required_fields
                     }),
                 )
             }

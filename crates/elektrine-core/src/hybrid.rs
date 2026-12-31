@@ -124,6 +124,11 @@ impl HybridSecretKeyBundle {
     }
 
     #[inline]
+    pub const fn x25519_secret_key(&self) -> &[u8; X25519_KEY_LEN] {
+        &self.x25519_sk
+    }
+
+    #[inline]
     pub const fn mlkem768_encapsulation_key(&self) -> &[u8; MLKEM768_EK_LEN] {
         &self.mlkem768_ek
     }

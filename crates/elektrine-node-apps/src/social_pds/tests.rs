@@ -1303,3 +1303,144 @@ async fn social_pds_blocks_cross_host_and_ssrf_actor_inboxes() {
     assert_eq!(ok_inbox, "https://peer.example/users/alice/inbox");
     assert_eq!(ok_shared.as_deref(), Some("https://peer.example/inbox"));
 }
+
+#[tokio::test]
+async fn social_pds_extracts_object_actor_uri_and_validates_admin_interact() {
+    let note_doc = serde_json::json!({
+        "id": "https://peer.example/users/alice/statuses/123",
+        "type": "Note",
+        "attributedTo": "https://peer.example/users/alice"
+    });
+    let (obj_id, actor_uri) = SocialPdsRuntime::extract_object_actor_uri(
+        "https://peer.example/users/alice/statuses/123",
+        &note_doc,
+    )
+    .unwrap();
+    assert_eq!(obj_id, "https://peer.example/users/alice/statuses/123");
+    assert_eq!(actor_uri, "https://peer.example/users/alice");
+
+    // Array / object attributedTo is supported.
+    let arr_doc = serde_json::json!({
+        "id": "https://peer.example/notes/456",
+        "type": "Note",
+        "attributedTo": [{"type": "Person", "id": "https://peer.example/users/bob"}]
+    });
+    let (_, actor_uri2) =
+        SocialPdsRuntime::extract_object_actor_uri("https://peer.example/notes/456", &arr_doc)
+            .unwrap();
+    assert_eq!(actor_uri2, "https://peer.example/users/bob");
+
+    // Cross-host attributedTo is rejected to prevent SSRF.
+    let evil_doc = serde_json::json!({
+        "id": "https://attacker.example/notes/1",
+        "type": "Note",
+        "attributedTo": "https://victim.example/users/admin"
+    });
+    assert!(
+        SocialPdsRuntime::extract_object_actor_uri("https://attacker.example/notes/1", &evil_doc)
+            .is_err()
+    );
+
+    // POST /api/admin/interact rejects cross-host explicit inbox and SSRF target URLs.
+    let rt = test_pds();
+    let cross_host_body = serde_json::to_vec(&serde_json::json!({
+        "action": "like",
+        "target": "https://peer.example/users/alice/statuses/123",
+        "inbox": "https://victim.example/inbox"
+    }))
+    .unwrap();
+    let r1 = rt
+        .handle(HttpRequest {
+            method: "POST".into(),
+            path: "/api/admin/interact".into(),
+            query: String::new(),
+            headers: signed_admin_hdr(&rt.admin_token, "POST", "/api/admin/interact", &cross_host_body),
+            body: cross_host_body,
+        })
+        .await;
+    assert_eq!(r1.status, 422);
+
+    let ssrf_body = serde_json::to_vec(&serde_json::json!({
+        "action": "like",
+        "target": "https://127.0.0.1/notes/1"
+    }))
+    .unwrap();
+    let r2 = rt
+        .handle(HttpRequest {
+            method: "POST".into(),
+            path: "/api/admin/interact".into(),
+            query: String::new(),
+            headers: signed_admin_hdr(&rt.admin_token, "POST", "/api/admin/interact", &ssrf_body),
+            body: ssrf_body,
+        })
+        .await;
+    assert_eq!(r2.status, 422);
+}
+
+#[tokio::test]
+async fn social_pds_admin_config_reports_reboot_required_for_handle_changes_and_applies_on_restart() {
+    let dir = std::env::temp_dir().join(format!("pds-handle-{}", uuid::Uuid::new_v4()));
+    let tok = "pds-handle-tok".to_string();
+
+    {
+        let store = SealedStoreConfig {
+            retention: RetentionMode::SealedNvme,
+            state_root: dir.clone(),
+        };
+        let pds = Arc::new(
+            SocialPdsRuntime::new(
+                "social.alice.org".into(),
+                "alice.org".into(),
+                "alice".into(),
+                tok.clone(),
+                5000,
+                true,
+                store,
+                None,
+            )
+            .unwrap(),
+        );
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "char_limit": 2000,
+            "handle": "alice2",
+            "handle_domain": "newalice.org"
+        }))
+        .unwrap();
+        let resp = pds
+            .handle(HttpRequest {
+                method: "POST".into(),
+                path: "/api/admin/config".into(),
+                query: String::new(),
+                headers: signed_admin_hdr(&tok, "POST", "/api/admin/config", &body),
+                body,
+            })
+            .await;
+        assert_eq!(resp.status, 200);
+        let j: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(j["char_limit"], 2000);
+        assert_eq!(j["reboot_required"], true);
+        assert_eq!(j["reboot_required_fields"], serde_json::json!(["handle", "handle_domain"]));
+    }
+
+    // Restarting SealedNvme runtime with updated handle & handle_domain applies them cleanly.
+    let store2 = SealedStoreConfig {
+        retention: RetentionMode::SealedNvme,
+        state_root: dir.clone(),
+    };
+    let pds2 = SocialPdsRuntime::new(
+        "social.alice.org".into(),
+        "newalice.org".into(),
+        "alice2".into(),
+        tok,
+        5000,
+        true,
+        store2,
+        None,
+    )
+    .unwrap();
+    assert_eq!(pds2.identity.handle, "alice2");
+    assert_eq!(pds2.identity.did, "did:web:newalice.org");
+    assert_eq!(pds2.handle_domain, "newalice.org");
+    let _ = std::fs::remove_dir_all(&dir);
+}

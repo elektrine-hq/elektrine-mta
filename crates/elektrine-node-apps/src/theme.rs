@@ -401,7 +401,7 @@ pub fn sanitize_hex_color(raw: &str, fallback: &str) -> String {
 
 pub fn sanitize_safe_image_url(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if s.is_empty() || s.len() > 64 * 1024 {
+    if s.is_empty() || s.len() > 350 * 1024 {
         return None;
     }
     if s.starts_with('/') && !s.starts_with("//") && !s.contains('"') && !s.contains('<') {
@@ -411,7 +411,8 @@ pub fn sanitize_safe_image_url(raw: &str) -> Option<String> {
     let lower = s.to_ascii_lowercase();
     if (lower.starts_with("data:image/png;base64,")
         || lower.starts_with("data:image/webp;base64,")
-        || lower.starts_with("data:image/jpeg;base64,"))
+        || lower.starts_with("data:image/jpeg;base64,")
+        || lower.starts_with("data:image/gif;base64,"))
         && !s.contains('<')
         && !s.contains('>')
         && !s.contains('"')
@@ -522,5 +523,16 @@ mod tests {
         assert_eq!(clean.custom_css, ".card { border-width: 2px; }");
         assert!(clean.logo_data_url.is_some());
         assert!(clean.render_css().contains("--elk-accent: #10b981;"));
+    }
+
+    #[test]
+    fn theme_sanitizer_accepts_gif_and_100kb_raster_data_urls() {
+        let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        let large_png = format!("data:image/png;base64,{}", "A".repeat(120 * 1024));
+        let oversized_png = format!("data:image/png;base64,{}", "A".repeat(360 * 1024));
+
+        assert_eq!(sanitize_safe_image_url(gif).as_deref(), Some(gif));
+        assert_eq!(sanitize_safe_image_url(&large_png).as_deref(), Some(large_png.as_str()));
+        assert!(sanitize_safe_image_url(&oversized_png).is_none());
     }
 }
