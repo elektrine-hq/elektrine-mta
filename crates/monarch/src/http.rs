@@ -57,6 +57,7 @@ pub struct ParsedHttpHead {
     pub ra_signature: Option<String>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum HttpHeadOutcome {
     EofOrTimeout,
     HeadTooLargeOrTooMany,

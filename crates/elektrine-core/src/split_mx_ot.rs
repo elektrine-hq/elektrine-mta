@@ -630,12 +630,14 @@ pub fn gf128_pack_choice_bits(elements: &[[u8; 16]]) -> Vec<u8> {
     out
 }
 
+pub type Gf128CrossSenderOutput = (Vec<[u8; 16]>, Vec<[u8; 16]>);
+
 /// Sender side of `U_sender * V_receiver` in `GF(2^128)` for `count` parallel elements
 /// (`count * 128` correlated OTs).
 pub fn ot_gf128_cross_sender(
     u_sender: &[[u8; 16]],
     batch: &IknpSenderBatch,
-) -> Result<(Vec<[u8; 16]>, Vec<[u8; 16]>), CoreError> {
+) -> Result<Gf128CrossSenderOutput, CoreError> {
     let count = u_sender.len();
     if batch.rows_q.len() != count * 128 {
         return Err(CoreError::FrostError(
@@ -768,6 +770,7 @@ impl Fe25519 {
         ))
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, rhs: Self) -> Self {
         Self(
             self.0
@@ -775,6 +778,7 @@ impl Fe25519 {
         )
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn sub(self, rhs: Self) -> Self {
         Self(
             self.0
@@ -782,10 +786,12 @@ impl Fe25519 {
         )
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn neg(self) -> Self {
         Self::ZERO.sub(self)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Self {
         let (lo, hi) = self.0.widening_mul(&rhs.0);
         Self(U256::rem_wide(

@@ -24,6 +24,8 @@
 //!
 //! Matches `Elektrine.Monarch.Omr` (Elixir) and `omr_client.js` (JS) byte-for-byte.
 
+#![allow(clippy::needless_range_loop)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -943,7 +945,7 @@ fn bfv_eval_range_indicator(
     // Balanced binary merge: y^8 (depth 5) -> y^16 (depth 6) -> y^32 (depth 7) -> y^64 (depth 8)
     for power in [&y8, &y16, &y32, &y64] {
         let mut next = Vec::with_capacity(blocks.len() / 2);
-        for pair in blocks.chunks_exact(2) {
+        for pair in blocks.as_chunks::<2>().0 {
             let hi = bfv_mul(pre, rlk, power, &pair[1]);
             next.push(pair[0].add(&hi));
         }
@@ -1850,7 +1852,7 @@ pub fn omr_server_scan(
             inds.push(bfv_eval_range_indicator(&pre, &det_key.rlk, &enc_d));
         }
         while inds.len() > 1 {
-            let mut next = Vec::with_capacity((inds.len() + 1) / 2);
+            let mut next = Vec::with_capacity(inds.len().div_ceil(2));
             let mut iter = inds.into_iter();
             while let Some(left) = iter.next() {
                 if let Some(right) = iter.next() {
@@ -1927,8 +1929,7 @@ pub fn omr_client_decode(
     }
 
     // Gaussian elimination over F_257
-    let mut pivot_row = 0usize;
-    for col in 0..k {
+    for (pivot_row, col) in (0..k).enumerate() {
         let mut found = None;
         for r in pivot_row..m {
             if mat[r][col] != 0 {
@@ -1961,7 +1962,6 @@ pub fn omr_client_decode(
                 }
             }
         }
-        pivot_row += 1;
     }
 
     let mut recovered = Vec::with_capacity(k);

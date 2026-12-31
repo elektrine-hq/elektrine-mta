@@ -301,18 +301,23 @@ impl OriginEntry {
 
     /// Enforces hardcoded, non-downgradeable platform invariants.
     ///
-    /// Platform origins ALWAYS use `confidential_l7`, ALWAYS strip client IP
-    /// headers, ALWAYS verify upstream TLS, and NEVER accept dynamic
-    /// `origin_host`, `origin_port`, `origin_scheme`, `origin_host_header`,
-    /// `origin_tls_spki_sha256`, or `backup_origin_urls` overrides so platform
-    /// traffic strictly routes to the UKI's boot-sealed `EDGE_ORIGIN_URL`.
+    /// Platform origins ALWAYS use `confidential_l7` (except pinned NetBird gRPC
+    /// `netbird.elektrine.com` which may retain `blind_l4` strictly to the UKI's
+    /// boot-sealed `EDGE_ORIGIN_URL`), ALWAYS strip client IP headers, ALWAYS
+    /// verify upstream TLS, and NEVER accept dynamic `origin_host`, `origin_port`,
+    /// `origin_scheme`, `origin_host_header`, `origin_tls_spki_sha256`, or
+    /// `backup_origin_urls` overrides.
     /// Customer origins (`!self.is_platform()`) are left intact.
     pub fn enforce_platform_invariants(&mut self) {
         if !self.is_platform() {
             return;
         }
         self.origin_type = "platform".to_string();
-        self.mode = default_mode();
+        if is_platform_blind_l4_host(&self.host) && self.mode == "blind_l4" {
+            self.mode = "blind_l4".to_string();
+        } else {
+            self.mode = default_mode();
+        }
         self.allow_acme_tls_alpn = false;
         self.origin_scheme = None;
         self.origin_host = None;
@@ -341,6 +346,10 @@ impl OriginEntry {
             self.origin_tls_verify
         }
     }
+}
+
+pub fn is_platform_blind_l4_host(host: &str) -> bool {
+    normalize_host_header(host) == "netbird.elektrine.com"
 }
 
 pub fn is_platform_host(host: &str) -> bool {

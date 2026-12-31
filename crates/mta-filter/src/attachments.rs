@@ -1657,14 +1657,12 @@ mod tests {
         pe[64..68].copy_from_slice(b"PE\0\0");
 
         // 1. Mid-line `--bnd--` inside part 1 MUST NOT halt scanning before part 2.
-        let msg_midline = format!(
-            "From: a@example.com\r\nTo: b@elektrine.com\r\nMIME-Version: 1.0\r\n\
+        let msg_midline = "From: a@example.com\r\nTo: b@elektrine.com\r\nMIME-Version: 1.0\r\n\
              Content-Type: multipart/mixed; boundary=\"bnd\"\r\n\r\n\
              --bnd\r\nContent-Type: text/plain\r\n\r\nharmless decoy --bnd-- mid-line text\r\n\
              --bnd\r\nContent-Type: application/octet-stream\r\n\
              Content-Disposition: attachment; filename=\"payload.exe\"\r\n\r\nhello\r\n\
-             --bnd--\r\n"
-        );
+             --bnd--\r\n";
         let f_mid = scan_attachments(msg_midline.as_bytes());
         assert!(
             f_mid

@@ -331,6 +331,7 @@ fn is_tls_p256_key_id(key_id: &str) -> bool {
     key_id.starts_with("tls_") || key_id == "edge_tls_p256"
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_dkls_sign_session_ctx(
     key_id: &str,
     node_a: u16,
@@ -3181,6 +3182,7 @@ fn normalize_requester_node_id(requester_node_id: Option<&str>) -> Option<String
 
 /// Parses a single canonical ASN.1 DER TLV element.
 /// Returns `(tag, full_tlv_bytes, value_bytes, remaining_bytes)`.
+#[allow(clippy::type_complexity)]
 fn parse_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
     if input.len() < 2 {
         return None;
@@ -3960,9 +3962,9 @@ mod tests {
         let tls = generate_p256_ceremony("tls_p256", 2, 3).unwrap();
 
         let nodes: Vec<MonarchP256State> = (0..3).map(|_| MonarchP256State::default()).collect();
-        for i in 0..3 {
-            nodes[i].unseal_token(&dnssec.node_tokens[i].1).unwrap();
-            nodes[i].unseal_token(&acme.node_tokens[i].1).unwrap();
+        for (i, node) in nodes.iter().enumerate() {
+            node.unseal_token(&dnssec.node_tokens[i].1).unwrap();
+            node.unseal_token(&acme.node_tokens[i].1).unwrap();
         }
         let th: [u8; 32] = Sha256::digest(b"cross-purpose-test").into();
         let tls_preimage = build_tls13_server_cert_verify_preimage(&th).unwrap();
@@ -4023,8 +4025,8 @@ mod tests {
         assert!(validate_acme_jws_preimage(jws_input.as_bytes(), &[tls_spki], &BTreeSet::new()).is_ok());
 
         // 2. DKLS18/19 rejects compromised Party A signing different message hash (C-5)
-        for i in 0..3 {
-            nodes[i].unseal_token(&tls.node_tokens[i].1).unwrap();
+        for (i, node) in nodes.iter().enumerate() {
+            node.unseal_token(&tls.node_tokens[i].1).unwrap();
         }
         let th2: [u8; 32] = Sha256::digest(b"evil-other-transcript").into();
         let evil_preimage = build_tls13_server_cert_verify_preimage(&th2).unwrap();
@@ -4070,8 +4072,8 @@ mod tests {
 
         // 3. End-to-end encrypted PSS refresh + encrypted pairwise-blinded recovery (C-6)
         let mut peer_pks = serde_json::Map::new();
-        for i in 0..3usize {
-            let (st, tp) = nodes[i].handle_pss_transport_pubkey();
+        for (i, node) in nodes.iter().enumerate() {
+            let (st, tp) = node.handle_pss_transport_pubkey();
             assert_eq!(st, 200);
             peer_pks.insert((i + 1).to_string(), tp["transport_pubkey_hex"].clone());
         }

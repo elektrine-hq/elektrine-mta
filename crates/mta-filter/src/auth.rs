@@ -347,9 +347,50 @@ mod tests {
         }
     }
 
+    struct OfflineTxtCache(Mutex<HashMap<Box<str>, TxtRecord>>);
+
+    impl Default for OfflineTxtCache {
+        fn default() -> Self {
+            Self(Mutex::new(HashMap::new()))
+        }
+    }
+
+    impl ResolverCache<Box<str>, TxtRecord> for OfflineTxtCache {
+        fn get<Q>(&self, key: &Q) -> Option<TxtRecord>
+        where
+            Box<str>: Borrow<Q>,
+            Q: Hash + Eq + ?Sized,
+        {
+            Some(
+                self.0
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        TxtRecord::Error(mail_auth::Error::Dns(
+                            mail_auth::DnsError::RecordNotFound(
+                                hickory_resolver::proto::op::ResponseCode::NXDomain,
+                            ),
+                        ))
+                    }),
+            )
+        }
+        fn remove<Q>(&self, key: &Q) -> Option<TxtRecord>
+        where
+            Box<str>: Borrow<Q>,
+            Q: Hash + Eq + ?Sized,
+        {
+            self.0.lock().unwrap().remove(key)
+        }
+        fn insert(&self, key: Box<str>, value: TxtRecord, _: Instant) {
+            self.0.lock().unwrap().insert(key, value);
+        }
+    }
+
     #[derive(Default)]
     struct TestCaches {
-        txt: MapCache<Box<str>, TxtRecord>,
+        txt: OfflineTxtCache,
         mx: MapCache<Box<str>, Result<RecordSet<Mx>, Negative>>,
         ptr: MapCache<IpAddr, Result<RecordSet<Box<str>>, Negative>>,
         ipv4: MapCache<Box<str>, Result<RecordSet<Ipv4Addr>, Negative>>,
@@ -357,7 +398,7 @@ mod tests {
     }
 
     impl DnsCache for TestCaches {
-        type Txt = MapCache<Box<str>, TxtRecord>;
+        type Txt = OfflineTxtCache;
         type Mx = MapCache<Box<str>, Result<RecordSet<Mx>, Negative>>;
         type Ptr = MapCache<IpAddr, Result<RecordSet<Box<str>>, Negative>>;
         type Ipv4 = MapCache<Box<str>, Result<RecordSet<Ipv4Addr>, Negative>>;

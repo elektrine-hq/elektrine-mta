@@ -765,6 +765,7 @@ impl ThresholdHandshakeGuard {
         true
     }
 
+    #[allow(clippy::result_unit_err)]
     pub async fn acquire(
         &self,
         peer_ip: IpAddr,

@@ -21,6 +21,7 @@ pub(super) fn scrub_upstream_request_headers(
         let lower = k.to_ascii_lowercase();
         if lower == "host"
             || lower == "connection"
+            || lower == "expect"
             || lower == "x-forwarded-proto"
             || lower == "x-elektrine-edge-proxy"
             || lower == "x-elektrine-origin-auth"

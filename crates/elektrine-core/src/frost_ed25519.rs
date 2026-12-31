@@ -389,12 +389,16 @@ pub fn lagrange_coefficient(node_id: u16, signer_ids: &[u16]) -> Result<Scalar, 
     Ok(num * den.invert())
 }
 
+type NormalizedCommitment = (u16, EdwardsPoint, EdwardsPoint, [u8; 32], [u8; 32]);
+type BindingFactorsAndCommitment = (BTreeMap<u16, Scalar>, EdwardsPoint, [u8; FROST_ELEMENT_LEN]);
+type VerifiedDkgSum = (Scalar, EdwardsPoint, BTreeMap<u16, Vec<EdwardsPoint>>);
+
 /// Validates and sorts Round-1 commitments strictly ascending by `node_id`,
 /// checking that all points are valid canonical prime-order Ed25519 points.
 fn normalize_commitments(
     commitments: &[FrostSigningCommitment],
     min_signers: usize,
-) -> Result<Vec<(u16, EdwardsPoint, EdwardsPoint, [u8; 32], [u8; 32])>, CoreError> {
+) -> Result<Vec<NormalizedCommitment>, CoreError> {
     if commitments.len() < min_signers || commitments.len() > FROST_MAX_SIGNERS as usize {
         return Err(CoreError::FrostError("invalid commitment signer count"));
     }
@@ -420,9 +424,7 @@ fn normalize_commitments(
     Ok(out)
 }
 
-fn encode_commitments_sorted(
-    sorted: &[(u16, EdwardsPoint, EdwardsPoint, [u8; 32], [u8; 32])],
-) -> Vec<u8> {
+fn encode_commitments_sorted(sorted: &[NormalizedCommitment]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(sorted.len() * 96);
     for (node_id, _, _, hiding_bytes, binding_bytes) in sorted {
         buf.extend_from_slice(&serialize_identifier(*node_id));
@@ -434,9 +436,9 @@ fn encode_commitments_sorted(
 
 fn compute_binding_factors_and_group_commitment(
     group_pubkey: &[u8; FROST_ELEMENT_LEN],
-    sorted: &[(u16, EdwardsPoint, EdwardsPoint, [u8; 32], [u8; 32])],
+    sorted: &[NormalizedCommitment],
     message: &[u8],
-) -> Result<(BTreeMap<u16, Scalar>, EdwardsPoint, [u8; FROST_ELEMENT_LEN]), CoreError> {
+) -> Result<BindingFactorsAndCommitment, CoreError> {
     let msg_hash = h4(message);
     let encoded_commitments = encode_commitments_sorted(sorted);
     let com_hash = h5(&encoded_commitments);
@@ -901,7 +903,7 @@ fn verify_dkg_packages_and_sum(
     secret: &FrostDkgRound1Secret,
     round1_packages: &[FrostDkgRound1Package],
     received_shares: &[FrostDkgRound2Share],
-) -> Result<(Scalar, EdwardsPoint, BTreeMap<u16, Vec<EdwardsPoint>>), CoreError> {
+) -> Result<VerifiedDkgSum, CoreError> {
     let expected_n = secret.max_signers as usize;
     let expected_t = secret.threshold as usize;
     if round1_packages.len() != expected_n || received_shares.len() != expected_n {

@@ -181,18 +181,22 @@ impl P256Scalar {
         Err(CoreError::EntropyUnavailable)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, rhs: Self) -> Self {
         Self(self.0.add_mod(&rhs.0, &NonZero::new(P256_N).unwrap()))
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn sub(self, rhs: Self) -> Self {
         Self(self.0.sub_mod(&rhs.0, &NonZero::new(P256_N).unwrap()))
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn neg(self) -> Self {
         Self::ZERO.sub(self)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Self {
         let (lo, hi) = self.0.widening_mul(&rhs.0);
         Self(U256::rem_wide((lo, hi), &NonZero::new(P256_N).unwrap()))
@@ -340,6 +344,7 @@ impl P256Point {
     /// Complete constant-time projective addition for `a = -3` (Renes-Costello-Batina 2015,
     /// Algorithm 4). Exception-free for all inputs including `P = O`, `Q = O`, `P = Q`,
     /// and `P = -Q` with zero secret-dependent branches.
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, rhs: Self) -> Self {
         let t0 = self.x.mul(rhs.x);
         let t1 = self.y.mul(rhs.y);
@@ -1115,6 +1120,7 @@ impl P256ThresholdKeyShare {
 
     /// Generates an independent random secret share and its public point + Schnorr PoK
     /// for zero-dealer 2-of-2 P-256 key generation.
+    #[allow(clippy::type_complexity)]
     pub fn generate_dkg_contribution()
     -> Result<(Zeroizing<[u8; 32]>, [u8; 65], [u8; 65], [u8; 32]), CoreError> {
         let mut d = P256Scalar::random_nonzero()?;
@@ -1252,11 +1258,15 @@ impl P256ThresholdNonce {
     }
 
     /// Message-independent offline presignature MtA inputs (3 scalars, 768 OTs):
+    ///
     /// - Party A (`x_in`): `[phi_a, phi_a * d_a, phi_a]`
     /// - Party B (`y_in`): `[phi_b, phi_b, phi_b * d_b]`
+    ///
     /// After OT-MtA (`a_i + b_i = x_i * y_i mod n`):
+    ///
     /// - `alpha_a = a_0`, `alpha_b = b_0` satisfy `alpha_a + alpha_b = k^-1`
     /// - `beta_a = a_1 + a_2`, `beta_b = b_1 + b_2` satisfy `beta_a + beta_b = k^-1 * d`
+    ///
     /// Online 1-RTT signing for any `z = SHA256(msg)`: `s_i = alpha_i * z + r * beta_i mod n`.
     pub fn prepare_presign_mta_inputs(
         self,
@@ -1432,8 +1442,7 @@ impl P256ShamirKeyShare {
         group_pubkey: &[u8; 65],
     ) -> Result<Self, CoreError> {
         if threshold != 2
-            || max_signers < 2
-            || max_signers > 16
+            || !(2..=16).contains(&max_signers)
             || node_id < 1
             || node_id > max_signers
         {
@@ -1507,7 +1516,7 @@ pub fn p256_shamir_keygen_dealer(
     threshold: u16,
     max_signers: u16,
 ) -> Result<Vec<P256ShamirKeyShare>, CoreError> {
-    if threshold != 2 || max_signers < 2 || max_signers > 16 {
+    if threshold != 2 || !(2..=16).contains(&max_signers) {
         return Err(CoreError::FrostError(
             "P-256 Shamir keygen requires threshold=2 and 2<=n<=16",
         ));
@@ -1772,7 +1781,7 @@ pub fn p256_pss_generate_contribution(
     sender_node_id: u16,
     max_signers: u16,
 ) -> Result<P256PssContribution, CoreError> {
-    if max_signers < 2 || max_signers > 16 || sender_node_id < 1 || sender_node_id > max_signers {
+    if !(2..=16).contains(&max_signers) || sender_node_id < 1 || sender_node_id > max_signers {
         return Err(CoreError::FrostError("invalid P-256 PSS parameters"));
     }
     let mut a = P256Scalar::random_nonzero()?;
@@ -1953,7 +1962,7 @@ impl PssTransportKeypair {
             sk.diffie_hellman(&X25519PublicKey::from(*peer_pk))
                 .to_bytes(),
         );
-        if bool::from((&*shared).ct_eq(&[0u8; 32])) {
+        if bool::from((*shared).ct_eq(&[0u8; 32])) {
             return Err(CoreError::FrostError(
                 "low-order X25519 peer public key in PSS transport",
             ));
@@ -1962,6 +1971,7 @@ impl PssTransportKeypair {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_pss_transport_aead_key_and_aad(
     shared_secret: &[u8; 32],
     domain: &str,
@@ -2007,6 +2017,7 @@ fn derive_pss_transport_aead_key_and_aad(
 /// Seals a 32-byte PSS scalar (refresh delta or recovery partial) end-to-end using
 /// X25519 + HKDF-SHA256 + XChaCha20-Poly1305 with domain-separated AAD binding
 /// `(domain, key_id, epoch, from_node_id, to_node_id, sender_pk, recipient_pk)`.
+#[allow(clippy::too_many_arguments)]
 pub fn pss_seal_scalar(
     sender_kp: &PssTransportKeypair,
     recipient_pk: &[u8; PSS_TRANSPORT_PK_LEN],
@@ -2051,6 +2062,7 @@ pub fn pss_seal_scalar(
 }
 
 /// Decrypts a 32-byte PSS scalar sealed with `pss_seal_scalar`.
+#[allow(clippy::too_many_arguments)]
 pub fn pss_open_scalar(
     recipient_kp: &PssTransportKeypair,
     sender_pk: &[u8; PSS_TRANSPORT_PK_LEN],
@@ -2103,6 +2115,7 @@ pub fn pss_open_scalar(
 /// the blinding scalar. Returns `(blind_be, add_blind)` where the lower `node_id`
 /// adds `+blind` and the higher `node_id` subtracts `-blind` so the blind cancels
 /// exactly upon summing the decrypted partials at `target_node_id`.
+#[allow(clippy::too_many_arguments)]
 pub fn pss_derive_pairwise_recovery_blind(
     own_kp: &PssTransportKeypair,
     other_helper_pk: &[u8; PSS_TRANSPORT_PK_LEN],
@@ -2607,15 +2620,15 @@ mod tests {
         let c3 = p256_pss_generate_contribution(3, 3).unwrap();
 
         let mut new_shares = Vec::new();
-        for idx in 0..3usize {
+        for (idx, old_share) in old_shares.iter().enumerate().take(3) {
             let deltas = vec![
                 (*c1.deltas[idx].1, c1.commitment),
                 (*c2.deltas[idx].1, c2.commitment),
                 (*c3.deltas[idx].1, c3.commitment),
             ];
-            let rotated = old_shares[idx].apply_pss_deltas(&deltas).unwrap();
+            let rotated = old_share.apply_pss_deltas(&deltas).unwrap();
             assert_eq!(rotated.group_pubkey(), &group_pk);
-            assert_ne!(&*rotated.signing_share_bytes(), &*old_shares[idx].signing_share_bytes());
+            assert_ne!(&*rotated.signing_share_bytes(), &*old_share.signing_share_bytes());
             new_shares.push(rotated);
         }
 

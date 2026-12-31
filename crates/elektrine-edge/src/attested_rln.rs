@@ -153,14 +153,12 @@ impl RlnState {
         entry: SeenNullifier,
         now_unix: u64,
     ) -> Result<(), &'static str> {
-        if !self.seen.contains_key(&nullifier) {
+        if !self.seen.contains_key(&nullifier) && self.seen.len() >= MAX_SEEN_NULLIFIERS {
+            // Prune entries from expired hourly epochs (> 2 hours old) before
+            // enforcing the active-window saturation cap.
+            self.prune_expired_seen(now_unix);
             if self.seen.len() >= MAX_SEEN_NULLIFIERS {
-                // Prune entries from expired hourly epochs (> 2 hours old) before
-                // enforcing the active-window saturation cap.
-                self.prune_expired_seen(now_unix);
-                if self.seen.len() >= MAX_SEEN_NULLIFIERS {
-                    return Err("rln_nullifier_cache_full");
-                }
+                return Err("rln_nullifier_cache_full");
             }
         }
         self.seen.insert(nullifier, entry);

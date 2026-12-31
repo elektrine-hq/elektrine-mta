@@ -675,15 +675,15 @@ pub fn r255_interpolate_group_pubkey(
         parsed.push((*id, parse_r255_point(pk)?));
     }
     let mut acc = RistrettoPoint::default();
-    for i in 0..parsed.len() {
-        let xi = Scalar::from(parsed[i].0 as u64);
+    for (i, &(xi_id, xi_pt)) in parsed.iter().enumerate() {
+        let xi = Scalar::from(xi_id as u64);
         let mut num = Scalar::ONE;
         let mut den = Scalar::ONE;
-        for j in 0..parsed.len() {
+        for (j, &(xj_id, _)) in parsed.iter().enumerate() {
             if i == j {
                 continue;
             }
-            let xj = Scalar::from(parsed[j].0 as u64);
+            let xj = Scalar::from(xj_id as u64);
             num *= xj;
             den *= xj - xi;
         }
@@ -691,7 +691,7 @@ pub fn r255_interpolate_group_pubkey(
             return Err(CoreError::InvalidVoprfElement);
         }
         let lambda = num * den.invert();
-        acc += parsed[i].1 * lambda;
+        acc += xi_pt * lambda;
     }
     let out = acc.compress().to_bytes();
     if out == [0u8; R255_ELEMENT_LEN] {

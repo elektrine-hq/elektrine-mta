@@ -108,8 +108,7 @@ impl ThresholdRsaNodeShare {
         spki_der: Vec<u8>,
         pair_shares: BTreeMap<u16, Zeroizing<Vec<u8>>>,
     ) -> Result<Self, CoreError> {
-        if max_signers < 2
-            || max_signers > 8
+        if !(2..=8).contains(&max_signers)
             || node_id < 1
             || node_id > max_signers
             || modulus_be.len() != THRESHOLD_RSA_MODULUS_BYTES
@@ -187,8 +186,8 @@ pub fn threshold_rsa2048_keygen_dealer(max_signers: u16) -> Result<ThresholdRsaC
     if primes.len() < 2 {
         return Err(CoreError::MalformedEnvelope);
     }
-    let p_minus_1 = primes[0].as_ref().wrapping_sub(&BoxedUint::one_with_precision(primes[0].as_ref().bits_precision()));
-    let q_minus_1 = primes[1].as_ref().wrapping_sub(&BoxedUint::one_with_precision(primes[1].as_ref().bits_precision()));
+    let p_minus_1 = primes[0].as_ref().wrapping_sub(BoxedUint::one_with_precision(primes[0].as_ref().bits_precision()));
+    let q_minus_1 = primes[1].as_ref().wrapping_sub(BoxedUint::one_with_precision(primes[1].as_ref().bits_precision()));
     let phi_wide = p_minus_1.concatenating_mul(&q_minus_1);
     let phi_bits = phi_wide.bits_precision().max(2048);
     let phi = BoxedUint::from_be_slice(&boxed_uint_to_be_fixed(&phi_wide, THRESHOLD_RSA_MODULUS_BYTES), phi_bits)

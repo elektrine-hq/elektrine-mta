@@ -14,7 +14,9 @@ use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 
 use crate::atomine::AtomineEdgeGate;
-use crate::config_sync::{EdgeMetrics, OriginEntry, SharedOriginTable, is_platform_host};
+use crate::config_sync::{
+    EdgeMetrics, OriginEntry, SharedOriginTable, is_platform_blind_l4_host, is_platform_host,
+};
 use crate::edge_intel::EdgeIntelTable;
 use crate::pow_l4::{
     BlindL4ConnGuard, PowBlindL4Gate, ThresholdHandshakeGuard, ip_matches_bypass_list,
@@ -481,9 +483,21 @@ async fn connect_blind_l4_origin(
     origin: &OriginEntry,
     state: &SniRouterState,
 ) -> Result<TcpStream, ()> {
-    // H-32: Platform origins MUST NEVER use raw L4 passthrough.
+    // H-32: Platform origins MUST NEVER use raw L4 passthrough to arbitrary
+    // origin_host targets. Only pinned NetBird gRPC (`netbird.elektrine.com`)
+    // may pass through strictly to the configured `platform_origin_target`.
     if origin.is_platform() {
-        return Err(());
+        if !is_platform_blind_l4_host(&origin.host) || origin.mode != "blind_l4" {
+            return Err(());
+        }
+        let Some((h, p)) = state.platform_origin_target.as_ref() else {
+            return Err(());
+        };
+        return timeout(UPSTREAM_DIAL_TIMEOUT, TcpStream::connect((h.as_str(), *p)))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .ok_or(());
     }
     let mut candidates: Vec<(String, u16)> = Vec::new();
     candidates.push((
@@ -565,12 +579,22 @@ where
             return Ok(total);
         }
         let n_u64 = n as u64;
-        if remaining_budget
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                cur.checked_sub(n_u64)
-            })
-            .is_err()
-        {
+        let mut cur = remaining_budget.load(Ordering::Acquire);
+        let deducted = loop {
+            let Some(next) = cur.checked_sub(n_u64) else {
+                break false;
+            };
+            match remaining_budget.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break true,
+                Err(observed) => cur = observed,
+            }
+        };
+        if !deducted {
             remaining_budget.store(0, Ordering::Release);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -876,11 +900,20 @@ fn resolve_sni_l4_decision(
 }
 
 fn lookup_l4_capable_origin(origins: &SharedOriginTable, sni: &str) -> Option<OriginEntry> {
-    if crate::config_sync::is_platform_host(sni) {
+    let is_netbird_l4 = is_platform_blind_l4_host(sni);
+    if crate::config_sync::is_platform_host(sni) && !is_netbird_l4 {
         return None;
     }
     let guard = origins.read().ok()?;
-    let entry = guard.lookup(sni)?.clone();
+    let mut entry = guard.lookup(sni)?.clone();
+    if is_netbird_l4 {
+        if entry.mode == "blind_l4" {
+            entry.origin_type = "platform".to_string();
+            entry.enforce_platform_invariants();
+            return Some(entry);
+        }
+        return None;
+    }
     // H-32: Platform origins (including custom domains targeting platform) MUST
     // NEVER bypass confidential_l7 into raw L4 passthrough.
     if entry.is_platform() {
@@ -1629,7 +1662,7 @@ mod tests {
         assert!(!state.allow_private_origins);
 
         let platform_origin = OriginEntry {
-            host: "netbird.elektrine.com".to_string(),
+            host: "elektrine.com".to_string(),
             origin_type: "platform".to_string(),
             mode: "blind_l4".to_string(),
             ..OriginEntry::default()
@@ -1639,6 +1672,64 @@ mod tests {
                 .await
                 .is_err(),
             "H-32: platform origins must refuse blind_l4 passthrough"
+        );
+
+        let mut netbird_origin = OriginEntry {
+            host: "netbird.elektrine.com".to_string(),
+            origin_type: "platform".to_string(),
+            origin_host: Some("203.0.113.99".to_string()),
+            mode: "blind_l4".to_string(),
+            ..OriginEntry::default()
+        };
+        netbird_origin.enforce_platform_invariants();
+        assert_eq!(
+            netbird_origin.mode, "blind_l4",
+            "enforce_platform_invariants must preserve blind_l4 for pinned netbird.elektrine.com"
+        );
+        assert!(
+            netbird_origin.origin_host.is_none(),
+            "enforce_platform_invariants must still strip dynamic origin_host overrides on netbird.elektrine.com"
+        );
+        assert!(
+            connect_blind_l4_origin(&netbird_origin, &state)
+                .await
+                .is_ok(),
+            "pinned netbird.elektrine.com blind_l4 must connect strictly to platform_origin_target"
+        );
+
+        let table = OriginTable::from_bundle(&crate::config_sync::ConfigBundle {
+            origins: vec![netbird_origin.clone(), platform_origin.clone()],
+            ..Default::default()
+        });
+        let shared_origins = Arc::new(RwLock::new(table));
+        let routing_state = SniRouterState::new(
+            shared_origins,
+            Arc::new(EdgeMetrics::default()),
+            "127.0.0.1:18443".to_string(),
+        )
+        .with_platform_origin_url(Some(&format!("https://127.0.0.1:{}", origin_addr.port())));
+        let netbird_decision = resolve_sni_l4_decision(
+            "netbird.elektrine.com",
+            false,
+            "198.51.100.10".parse().unwrap(),
+            &routing_state,
+            1000,
+        );
+        assert_eq!(
+            netbird_decision.blind_origin.as_ref().map(|o| o.host.as_str()),
+            Some("netbird.elektrine.com"),
+            "netbird.elektrine.com must resolve to blind_l4 after bundle sanitization"
+        );
+        let root_decision = resolve_sni_l4_decision(
+            "elektrine.com",
+            false,
+            "198.51.100.10".parse().unwrap(),
+            &routing_state,
+            1000,
+        );
+        assert!(
+            root_decision.blind_origin.is_none(),
+            "non-netbird platform hosts must still stay on confidential_l7"
         );
 
         let public_origin = OriginEntry {
@@ -1684,7 +1775,7 @@ mod tests {
         let mut table = OriginTable::default();
         // Deliberately insert an unclamped entry directly to verify runtime defense-in-depth.
         table.insert_for_test(OriginEntry {
-            host: "netbird.elektrine.com".to_string(),
+            host: "mail.elektrine.com".to_string(),
             origin_type: "public".to_string(),
             origin_host: Some("127.0.0.1".to_string()),
             origin_port: Some(evil_port),
@@ -1708,7 +1799,7 @@ mod tests {
 
         let mut client = TcpStream::connect(router_addr).await.unwrap();
         client
-            .write_all(&build_synthetic_client_hello("netbird.elektrine.com"))
+            .write_all(&build_synthetic_client_hello("mail.elektrine.com"))
             .await
             .unwrap();
         let mut resp = Vec::new();

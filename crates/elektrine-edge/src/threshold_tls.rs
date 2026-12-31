@@ -56,9 +56,18 @@ const THRESHOLD_TLS_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const MONARCH_NODE_COOLDOWN_BASE: Duration = Duration::from_secs(30);
 const MONARCH_NODE_COOLDOWN_MAX: Duration = Duration::from_secs(300);
 const MAX_MONARCH_RESP_BYTES: usize = 512 * 1024;
+#[cfg(not(test))]
 const PRESIG_POOL_TARGET: usize = 64;
+#[cfg(test)]
+const PRESIG_POOL_TARGET: usize = 4;
+#[cfg(not(test))]
 const PRESIG_POOL_LOW_WATERMARK: usize = 48;
+#[cfg(test)]
+const PRESIG_POOL_LOW_WATERMARK: usize = 2;
+#[cfg(not(test))]
 const PRESIG_REFILL_WORKERS: usize = 4;
+#[cfg(test)]
+const PRESIG_REFILL_WORKERS: usize = 1;
 const MAX_IDLE_CONNS_PER_URL: usize = 16;
 const PRESIG_MAX_AGE: Duration = Duration::from_secs(90);
 const EDGE_MONARCH_RA_CONTEXT: &str = "elektrine-edge-monarch-v1";
@@ -2138,49 +2147,21 @@ mod tests {
         presign_sign_count: Arc<std::sync::atomic::AtomicUsize>,
     ) -> String {
         use elektrine_core::{
-            BaseOtSender, DKLS_MTA_GADGET_BITS, DklsMtaChoiceEncoding, DklsMtaSenderProof,
-            IKNP_KAPPA, IknpExtMatrix, IknpReceiver, IknpReceiverBatch, IknpSender, P256Point,
-            P256ThresholdNonce, PartyId, base_ot_receiver_respond, derive_customer_tls_tweak,
-            dkls_mta_p256_prepare_choices, dkls_mta_p256_receiver, dkls_mta_p256_sender,
-            dkls_p256_presign_check_points, dkls_p256_signing_check_points_with_tweak,
-            normalize_and_validate_tweak_domain,
+            BaseOtSender, DKLS_MTA_GADGET_BITS, DklsMtaSenderProof, IKNP_KAPPA, IknpExtMatrix,
+            IknpReceiver, IknpSender, P256Point, P256ThresholdNonce, PartyId,
+            base_ot_receiver_respond, derive_customer_tls_tweak, dkls_mta_p256_prepare_choices,
+            dkls_mta_p256_receiver, dkls_mta_p256_sender, dkls_p256_presign_check_points,
+            dkls_p256_signing_check_points_with_tweak, normalize_and_validate_tweak_domain,
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            let mut r1_b: BTreeMap<String, (P256ThresholdNonce, BaseOtSender)> = BTreeMap::new();
-            let mut r2_a: BTreeMap<
-                String,
-                ([u8; 32], [P256Scalar; 2], [P256Point; 2], [u8; 32], IknpSender),
-            > = BTreeMap::new();
-            let mut r3_b: BTreeMap<
-                String,
-                (
-                    [u8; 32],
-                    DklsMtaChoiceEncoding,
-                    [P256Point; 2],
-                    [P256Point; 2],
-                    [u8; 32],
-                    IknpReceiverBatch,
-                ),
-            > = BTreeMap::new();
-            let mut pr2_a: BTreeMap<
-                String,
-                ([u8; 32], [P256Scalar; 3], [P256Point; 3], [u8; 32], IknpSender),
-            > = BTreeMap::new();
-            let mut pr3_b: BTreeMap<
-                String,
-                (
-                    [u8; 32],
-                    DklsMtaChoiceEncoding,
-                    [P256Point; 3],
-                    [P256Point; 3],
-                    [u8; 32],
-                    IknpReceiverBatch,
-                ),
-            > = BTreeMap::new();
-            let mut presigs: BTreeMap<String, ([u8; 32], P256Scalar, P256Scalar)> =
-                BTreeMap::new();
+            let mut r1_b = BTreeMap::new();
+            let mut r2_a = BTreeMap::new();
+            let mut r3_b = BTreeMap::new();
+            let mut pr2_a = BTreeMap::new();
+            let mut pr3_b = BTreeMap::new();
+            let mut presigs = BTreeMap::new();
             let mut seq: u64 = 1;
             let parse_tweak = |req: &JsonValue| -> Option<P256Scalar> {
                 let dom = req.get("tweak_domain").and_then(|v| v.as_str())?;
@@ -2238,10 +2219,7 @@ mod tests {
                 let mut raw = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let mut expected_total: Option<usize> = None;
-                loop {
-                    let Ok(n) = stream.read(&mut tmp) else {
-                        break;
-                    };
+                while let Ok(n) = stream.read(&mut tmp) {
                     if n == 0 {
                         break;
                     }
@@ -2677,6 +2655,7 @@ mod tests {
             .build_csr_pem()
             .expect_err("internet-facing edge CSR signing must fail closed by default");
         assert!(csr_err.contains("EDGE_THRESHOLD_TLS_ALLOW_CSR_SIGNING"));
+        drop(gated_resolver);
 
         // 4. With explicit control-peer opt-in, build multi-SAN PKCS#10 CSR via 2-of-3 quorum.
         let mut admin_cfg = cfg;
@@ -2852,7 +2831,7 @@ mod tests {
         (cert_der, pem)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn customer_threshold_tls_end_to_end_spki_check_wildcards_sni_alt_svc_no_resumption_and_quarantine() {
         use crate::attest::EdgeRuntimeIdentity;
         use crate::atomine::AtomineEdgeGate;
@@ -2880,6 +2859,10 @@ mod tests {
         let off3 = Arc::new(AtomicBool::new(false));
         let sign_cnt1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let presign_cnt1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sign_cnt2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let presign_cnt2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sign_cnt3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let presign_cnt3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let u1 = spawn_mock_p256_monarch_node_with_counters(
             sh1,
@@ -2888,8 +2871,30 @@ mod tests {
             Arc::clone(&sign_cnt1),
             Arc::clone(&presign_cnt1),
         );
-        let u2 = spawn_mock_p256_monarch_node(sh2, Arc::clone(&q2), Arc::clone(&off2));
-        let u3 = spawn_mock_p256_monarch_node(sh3, Arc::clone(&q3), Arc::clone(&off3));
+        let u2 = spawn_mock_p256_monarch_node_with_counters(
+            sh2,
+            Arc::clone(&q2),
+            Arc::clone(&off2),
+            Arc::clone(&sign_cnt2),
+            Arc::clone(&presign_cnt2),
+        );
+        let u3 = spawn_mock_p256_monarch_node_with_counters(
+            sh3,
+            Arc::clone(&q3),
+            Arc::clone(&off3),
+            Arc::clone(&sign_cnt3),
+            Arc::clone(&presign_cnt3),
+        );
+        let total_signs = || {
+            sign_cnt1.load(Ordering::Relaxed)
+                + sign_cnt2.load(Ordering::Relaxed)
+                + sign_cnt3.load(Ordering::Relaxed)
+        };
+        let total_presign_signs = || {
+            presign_cnt1.load(Ordering::Relaxed)
+                + presign_cnt2.load(Ordering::Relaxed)
+                + presign_cnt3.load(Ordering::Relaxed)
+        };
 
         let cfg = MonarchThresholdP256TlsConfig {
             node_id: "nl-edge-cust-test".to_string(),
@@ -3047,6 +3052,7 @@ mod tests {
                 );
                 let _ = s.write_all(resp.as_bytes()).await;
                 let _ = s.write_all(body).await;
+                let _ = s.shutdown().await;
             }
         });
 
@@ -3109,6 +3115,31 @@ mod tests {
         );
         let connector = tokio_rustls::TlsConnector::from(Arc::clone(&client_cfg));
 
+        async fn read_http_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&chunk[..n]),
+                    // On Linux loopback, the server closing a Connection: close
+                    // TLS stream right after close_notify can deliver TCP RST
+                    // before the client sends its own close_notify.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::UnexpectedEof
+                        ) && !out.is_empty() =>
+                    {
+                        break;
+                    }
+                    Err(e) => panic!("failed reading HTTP response over Threshold-TLS: {e:?}"),
+                }
+            }
+            out
+        }
+
         // 1. Handshake #1: shop.example.com (uses shared warm presignature pool + tweaked Q_shop!)
         let tcp1 = TokioTcpStream::connect(sni_addr).await.unwrap();
         let mut tls1 = connector
@@ -3118,16 +3149,16 @@ mod tests {
         tls1.write_all(b"GET /hello HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
-        let mut resp1 = Vec::new();
-        tls1.read_to_end(&mut resp1).await.unwrap();
+        tls1.flush().await.unwrap();
+        let resp1 = read_http_response(&mut tls1).await;
         let resp1_str = String::from_utf8_lossy(&resp1);
         assert!(resp1_str.contains("CUSTOMER_THRESHOLD_OK"), "{resp1_str}");
         assert!(resp1_str.contains("Alt-Svc: clear\r\n"), "{resp1_str}");
         assert!(!resp1_str.contains("h3=\":443\""), "{resp1_str}");
-        let count_after_1 = sign_cnt1.load(Ordering::Relaxed);
-        assert!(count_after_1 >= 1, "first handshake must hit Monarch");
+        let count_after_1 = total_signs();
+        assert!(count_after_1 >= 2, "first handshake must hit 2-of-3 Monarch quorum");
         assert!(
-            presign_cnt1.load(Ordering::Relaxed) >= 1,
+            total_presign_signs() >= 2,
             "customer handshake should reuse warm presignature pool"
         );
 
@@ -3140,14 +3171,24 @@ mod tests {
         tls2.write_all(b"GET /two HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
-        let mut resp2 = Vec::new();
-        tls2.read_to_end(&mut resp2).await.unwrap();
+        tls2.flush().await.unwrap();
+        let resp2 = read_http_response(&mut tls2).await;
         assert!(String::from_utf8_lossy(&resp2).contains("CUSTOMER_THRESHOLD_OK"));
-        let count_after_2 = sign_cnt1.load(Ordering::Relaxed);
+        let count_after_2 = total_signs();
         assert!(
-            count_after_2 > count_after_1,
+            count_after_2 >= count_after_1 + 2,
             "TLS 1.3 resumption must be disabled so second handshake hits Monarch (before={count_after_1}, after={count_after_2})"
         );
+
+        // Wait for the background refill worker to stock at least 1 warm presignature
+        // before handshake #3 so debug CI never falls back to a slow inline 2-round
+        // DKLS signing inside sni_router's 10s TLS accept timeout.
+        for _ in 0..600 {
+            if resolver.signing_key.presig_pool.fresh_len() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
 
         // 3. Handshake #3: wildcard customer domain app.wild.example.org!
         let tcp3 = TokioTcpStream::connect(sni_addr).await.unwrap();
@@ -3160,8 +3201,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut resp3 = Vec::new();
-        tls3.read_to_end(&mut resp3).await.unwrap();
+        tls3.flush().await.unwrap();
+        let resp3 = read_http_response(&mut tls3).await;
         let resp3_str = String::from_utf8_lossy(&resp3);
         assert!(resp3_str.contains("CUSTOMER_THRESHOLD_OK"), "{resp3_str}");
         assert!(resp3_str.contains("Alt-Svc: clear\r\n"), "{resp3_str}");

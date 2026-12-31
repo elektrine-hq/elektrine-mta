@@ -55,6 +55,7 @@ pub struct SealedRecordsDataOutput {
     pub records: Vec<SealedTls13Record>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum SplitTlsAcceptOutcome<S> {
     Accepted(SplitMxTls13Session<S>),
     /// Sender did not offer TLS 1.3 + AES_128_GCM_SHA256 + X25519; replay these
@@ -177,12 +178,12 @@ fn parse_client_hello(handshake_msg: &[u8]) -> Option<ParsedClientHello> {
 
     let cs_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
-    if cs_len % 2 != 0 || pos + cs_len + 1 > body.len() {
+    if !cs_len.is_multiple_of(2) || pos + cs_len + 1 > body.len() {
         return None;
     }
     let mut has_aes128_gcm = false;
-    for chunk in body[pos..pos + cs_len].chunks_exact(2) {
-        if u16::from_be_bytes([chunk[0], chunk[1]]) == TLS_CIPHER_AES_128_GCM_SHA256 {
+    for chunk in body[pos..pos + cs_len].as_chunks::<2>().0 {
+        if u16::from_be_bytes(*chunk) == TLS_CIPHER_AES_128_GCM_SHA256 {
             has_aes128_gcm = true;
             break;
         }
@@ -223,9 +224,9 @@ fn parse_client_hello(handshake_msg: &[u8]) -> Option<ParsedClientHello> {
             // supported_groups (0x000a)
             0x000a if edata.len() >= 2 => {
                 let glen = u16::from_be_bytes([edata[0], edata[1]]) as usize;
-                if 2 + glen <= edata.len() && glen % 2 == 0 {
-                    for chunk in edata[2..2 + glen].chunks_exact(2) {
-                        if u16::from_be_bytes([chunk[0], chunk[1]]) == TLS_GROUP_X25519 {
+                if 2 + glen <= edata.len() && glen.is_multiple_of(2) {
+                    for chunk in edata[2..2 + glen].as_chunks::<2>().0 {
+                        if u16::from_be_bytes(*chunk) == TLS_GROUP_X25519 {
                             offers_x25519_group = true;
                         }
                     }
@@ -234,9 +235,9 @@ fn parse_client_hello(handshake_msg: &[u8]) -> Option<ParsedClientHello> {
             // supported_versions (0x002b)
             0x002b if !edata.is_empty() => {
                 let vlen = edata[0] as usize;
-                if 1 + vlen <= edata.len() && vlen % 2 == 0 {
-                    for chunk in edata[1..1 + vlen].chunks_exact(2) {
-                        if u16::from_be_bytes([chunk[0], chunk[1]]) == TLS_VERSION_1_3 {
+                if vlen < edata.len() && vlen.is_multiple_of(2) {
+                    for chunk in edata[1..1 + vlen].as_chunks::<2>().0 {
+                        if u16::from_be_bytes(*chunk) == TLS_VERSION_1_3 {
                             has_tls13 = true;
                         }
                     }
@@ -265,11 +266,9 @@ fn parse_client_hello(handshake_msg: &[u8]) -> Option<ParsedClientHello> {
             // signature_algorithms (0x000d)
             0x000d if edata.len() >= 2 => {
                 let slen = u16::from_be_bytes([edata[0], edata[1]]) as usize;
-                if 2 + slen <= edata.len() && slen % 2 == 0 {
-                    for chunk in edata[2..2 + slen].chunks_exact(2) {
-                        sig_schemes.push(SignatureScheme::from(u16::from_be_bytes([
-                            chunk[0], chunk[1],
-                        ])));
+                if 2 + slen <= edata.len() && slen.is_multiple_of(2) {
+                    for chunk in edata[2..2 + slen].as_chunks::<2>().0 {
+                        sig_schemes.push(SignatureScheme::from(u16::from_be_bytes(*chunk)));
                     }
                 }
             }
@@ -899,6 +898,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SplitMxTls13Session<S> {
     ///
     /// On refusal or error, returns `(self, err)` so the caller can still send a clean
     /// SMTP `451` reply over `server_app_key` before closing.
+    #[allow(clippy::result_large_err)]
     pub async fn into_plaintext_fallback(self) -> Result<LocalTls13Bridge, (Self, String)>
     where
         S: Send + 'static,
@@ -906,6 +906,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SplitMxTls13Session<S> {
         self.into_plaintext_fallback_with_kt(None).await
     }
 
+    #[allow(clippy::result_large_err)]
     pub async fn into_plaintext_fallback_with_kt(
         mut self,
         kt_non_membership_proof: Option<&JsonValue>,

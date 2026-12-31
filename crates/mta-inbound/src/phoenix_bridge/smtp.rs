@@ -431,10 +431,9 @@ fn parse_mail_from_size_param(arg: &str) -> Option<usize> {
     for token in rest.split_whitespace() {
         if let Some((k, v)) = token.split_once('=')
             && k.eq_ignore_ascii_case("SIZE")
+            && let Ok(parsed) = v.parse::<usize>()
         {
-            if let Ok(parsed) = v.parse::<usize>() {
-                return Some(parsed);
-            }
+            return Some(parsed);
         }
     }
     None

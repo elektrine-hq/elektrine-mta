@@ -238,7 +238,7 @@ pub fn refresh_frost_tokens(tokens: &[String]) -> Result<MonarchFrostCeremonyOut
     let mut verifying_shares = Vec::with_capacity(max_signers as usize);
     let mut node_tokens = Vec::with_capacity(max_signers as usize);
 
-    for (p, sec) in parsed.iter().zip(r1_secrets.into_iter()) {
+    for (p, sec) in parsed.iter().zip(r1_secrets) {
         let mine: Vec<_> = all_r2
             .iter()
             .filter(|s| s.recipient_id == p.key_share.node_id)
@@ -2557,13 +2557,13 @@ impl MonarchFrostState {
 
         // Threshold-TLS (`tls_cert` / `tls_cert_*`): only sign valid RFC 8446 server
         // CertificateVerify preimages.
-        if key_id == "tls_cert" || key_id.starts_with("tls_cert_") {
-            if !is_valid_tls13_server_cert_verify_preimage(&message) {
-                return (
-                    400,
-                    json!({ "error": "tls_cert signing policy requires valid RFC 8446 server CertificateVerify preimage" }),
-                );
-            }
+        if (key_id == "tls_cert" || key_id.starts_with("tls_cert_"))
+            && !is_valid_tls13_server_cert_verify_preimage(&message)
+        {
+            return (
+                400,
+                json!({ "error": "tls_cert signing policy requires valid RFC 8446 server CertificateVerify preimage" }),
+            );
         }
 
         // DNSSEC core-record policy gate (`dnssec` / `dnssec_*`): enforce valid RFC 4034
@@ -3666,6 +3666,7 @@ pub fn is_allowed_non_tree_kt_message(message: &[u8], peer_is_control: bool) -> 
 /// Parses `(origin, timestamp_sec, tree_size, root_hash, checkpoint_body_bytes)`
 /// from a standard C2SP `cosignature/v1` signed text payload:
 /// `"cosignature/v1\ntime <uint>\n<origin>\n<tree_size>\n<base64(32B root)>\n"`
+#[allow(clippy::type_complexity)]
 pub fn extract_c2sp_cosignature_v1_full(
     message: &[u8],
 ) -> Option<(String, u64, u64, [u8; 32], &[u8])> {
@@ -3845,7 +3846,7 @@ fn parse_rfc4034_rrsig_preimage(message: &[u8]) -> Option<ParsedRrsigPreimage> {
         return None;
     }
     let algorithm = message[2];
-    if !matches!(algorithm, 13 | 14 | 15 | 16) {
+    if !matches!(algorithm, 13..=16) {
         return None;
     }
     let labels = message[3];

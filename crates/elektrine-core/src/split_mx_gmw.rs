@@ -564,8 +564,8 @@ impl GmwAes128Blocks {
                     if r < 10 {
                         aes_mix_columns(&mut st);
                     }
-                    for i in 0..16 {
-                        st[i] ^= self.rk[r][i];
+                    for (dst, rk_b) in st.iter_mut().zip(self.rk[r].iter()) {
+                        *dst ^= *rk_b;
                     }
                     blocks[b] = st;
                 }
@@ -728,6 +728,7 @@ impl GmwGhashTag {
         total
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn start(
         party: PartyId,
         h_share: [u8; 16],
@@ -1101,6 +1102,7 @@ impl GmwKoggeStoneAdd {
     }
 
     /// Returns `Ok(Err(wire))` while prefix rounds continue, or `Ok(Ok((sum_bits, cout_bits)))`.
+    #[allow(clippy::type_complexity)]
     pub fn advance(
         &mut self,
         peer_wire: &[u8],
@@ -1151,7 +1153,7 @@ impl GmwKoggeStoneAdd {
         if self.stride >= self.width {
             let mut sum = vec![0u8; self.count * self.width];
             let mut cout = vec![0u8; self.count];
-            for lane in 0..self.count {
+            for (lane, cout_slot) in cout.iter_mut().enumerate() {
                 let base = lane * self.width;
                 let cin_share = if self.party == PartyId::A {
                     self.cin[lane] & 1
@@ -1162,7 +1164,7 @@ impl GmwKoggeStoneAdd {
                 for i in 1..self.width {
                     sum[base + i] = self.p_init[base + i] ^ self.g[base + i - 1];
                 }
-                cout[lane] = self.g[base + self.width - 1];
+                *cout_slot = self.g[base + self.width - 1];
             }
             Ok(Ok((sum, cout)))
         } else {
@@ -1170,6 +1172,7 @@ impl GmwKoggeStoneAdd {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn start_prefix_step(
         &mut self,
         cursor: &mut BoolTripleCursor,
@@ -1358,16 +1361,16 @@ pub const SHA256_IV: [u32; 8] = [
 
 fn u32_to_bits_le(v: u32) -> [u8; 32] {
     let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = ((v >> i) & 1) as u8;
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = ((v >> i) & 1) as u8;
     }
     out
 }
 
 fn bits_le_to_u32(bits: &[u8]) -> u32 {
     let mut v = 0u32;
-    for i in 0..32 {
-        v |= ((bits[i] & 1) as u32) << i;
+    for (i, &bit) in bits.iter().take(32).enumerate() {
+        v |= ((bit & 1) as u32) << i;
     }
     v
 }
@@ -1384,9 +1387,7 @@ fn rotr_bits(x: &[u8; 32], n: usize) -> [u8; 32] {
 #[inline]
 fn shr_bits(x: &[u8; 32], n: usize) -> [u8; 32] {
     let mut out = [0u8; 32];
-    for i in 0..(32 - n) {
-        out[i] = x[i + n];
-    }
+    out[..(32 - n)].copy_from_slice(&x[n..32]);
     out
 }
 
@@ -1959,13 +1960,7 @@ pub fn sha256_pad_share(party: PartyId, msg_share: &[u8]) -> Vec<[u8; 64]> {
         let last = buf.len();
         buf[last - 8..last].copy_from_slice(&bit_len.to_be_bytes());
     }
-    buf.chunks_exact(64)
-        .map(|c| {
-            let mut b = [0u8; 64];
-            b.copy_from_slice(c);
-            b
-        })
-        .collect()
+    buf.as_chunks::<64>().0.to_vec()
 }
 
 /// Builds a 2PC HMAC-SHA-256 inner/outer block pair for a 32-byte key share and

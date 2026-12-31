@@ -805,6 +805,7 @@ fn client_wants_keep_alive(headers: &[(String, String)]) -> bool {
     true
 }
 
+#[allow(clippy::result_unit_err)]
 pub async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     peer_ip: IpAddr,
@@ -826,6 +827,7 @@ pub async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// Persistent HTTP/1.1 keep-alive handler for direct TLS 1.3 clients (e.g.
 /// Monarch Threshold-TLS on port 443), avoiding a new TLS handshake per asset.
+#[allow(clippy::result_unit_err)]
 pub async fn handle_stream_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     peer_ip: IpAddr,

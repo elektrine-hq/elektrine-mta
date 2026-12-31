@@ -847,7 +847,7 @@ impl AtomineEdgeGate {
                     ATOMINE_ARGON2_T_COST,
                     ATOMINE_ARGON2_P_COST,
                 ) {
-                    Ok(digest) => has_leading_zero_bits(&*digest, difficulty),
+                    Ok(digest) => has_leading_zero_bits(&digest, difficulty),
                     Err(_) => false,
                 }
             }
@@ -2193,7 +2193,7 @@ mod tests {
                 ATOMINE_ARGON2_P_COST,
             )
             .expect("argon2id derive");
-            if has_leading_zero_bits(&*digest, diff) {
+            if has_leading_zero_bits(&digest, diff) {
                 return candidate;
             }
         }

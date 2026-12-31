@@ -63,7 +63,7 @@ pub fn format_rsa_dkim_share_token(
     let mut raw_json = Zeroizing::new(
         serde_json::to_vec(&wire).map_err(|e| format!("failed encoding rsa-dkim token: {e}"))?,
     );
-    let encoded = Zeroizing::new(format!("mr1:{}", BASE64.encode(&*raw_json)));
+    let encoded = Zeroizing::new(format!("mr1:{}", BASE64.encode(&raw_json)));
     zeroize_with_fence(&mut *raw_json);
     Ok(encoded)
 }

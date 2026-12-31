@@ -1138,21 +1138,11 @@ impl RrlPrefix {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RrlSlot {
     prefix: Option<RrlPrefix>,
     window_sec: u64,
     count: u32,
-}
-
-impl Default for RrlSlot {
-    fn default() -> Self {
-        Self {
-            prefix: None,
-            window_sec: 0,
-            count: 0,
-        }
-    }
 }
 
 /// Fixed-size, 2-way set-associative O(1) UDP response rate limiter.

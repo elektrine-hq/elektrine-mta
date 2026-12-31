@@ -3061,14 +3061,16 @@ mod status_tests {
 
     #[tokio::test]
     async fn hourly_query_budget_auto_seals_oracle_ram() {
-        let mut cfg = MonarchBlindOracleConfig::default();
-        cfg.r255_key = Some(Arc::new(RistrettoOracleNodeKey::from_secret_seed(
-            b"budget-test-seed",
-            1,
-        )));
-        cfg.max_queries_per_hour = 2;
-        cfg.blind_rps = 100.0;
-        cfg.blind_burst = 100.0;
+        let cfg = MonarchBlindOracleConfig {
+            r255_key: Some(Arc::new(RistrettoOracleNodeKey::from_secret_seed(
+                b"budget-test-seed",
+                1,
+            ))),
+            max_queries_per_hour: 2,
+            blind_rps: 100.0,
+            blind_burst: 100.0,
+            ..MonarchBlindOracleConfig::default()
+        };
         let state = MonarchOracleState::new(&cfg);
         let pt_hex = HEXLOWER.encode(&r255_hash_to_point("username", b"alice").compress().to_bytes());
         let make_body = || Zeroizing::new(json!({"blinded_hex": pt_hex}).to_string().into_bytes());
@@ -3087,14 +3089,16 @@ mod status_tests {
 
     #[tokio::test]
     async fn rate_limit_spike_auto_seals_oracle_ram() {
-        let mut cfg = MonarchBlindOracleConfig::default();
-        cfg.r255_key = Some(Arc::new(RistrettoOracleNodeKey::from_secret_seed(
-            b"spike-test-seed",
-            1,
-        )));
-        cfg.blind_rps = 0.001;
-        cfg.blind_burst = 1.0;
-        cfg.autoseal_rate_limited_spike = 2;
+        let cfg = MonarchBlindOracleConfig {
+            r255_key: Some(Arc::new(RistrettoOracleNodeKey::from_secret_seed(
+                b"spike-test-seed",
+                1,
+            ))),
+            blind_rps: 0.001,
+            blind_burst: 1.0,
+            autoseal_rate_limited_spike: 2,
+            ..MonarchBlindOracleConfig::default()
+        };
         let state = MonarchOracleState::new(&cfg);
         let pt_hex = HEXLOWER.encode(&r255_hash_to_point("username", b"bob").compress().to_bytes());
         let make_body = || Zeroizing::new(json!({"blinded_hex": pt_hex}).to_string().into_bytes());
@@ -3122,13 +3126,15 @@ mod status_tests {
         let mut pubkey = [0u8; 32];
         pubkey.copy_from_slice(kp.public_key().as_ref());
 
-        let mut cfg = MonarchBlindOracleConfig::default();
-        cfg.r255_key = Some(Arc::new(RistrettoOracleNodeKey::from_secret_seed(
-            b"deadman-test-seed",
-            1,
-        )));
-        cfg.deadman_ttl_secs = 3600;
-        cfg.deadman_pubkey = Some(pubkey);
+        let cfg = MonarchBlindOracleConfig {
+            r255_key: Some(Arc::new(RistrettoOracleNodeKey::from_secret_seed(
+                b"deadman-test-seed",
+                1,
+            ))),
+            deadman_ttl_secs: 3600,
+            deadman_pubkey: Some(pubkey),
+            ..MonarchBlindOracleConfig::default()
+        };
         let state = MonarchOracleState::new(&cfg);
 
         let (code_unsigned, _) = state.handle_heartbeat(Zeroizing::new(b"{}".to_vec()), true);
@@ -3164,10 +3170,12 @@ mod status_tests {
         let states: Vec<MonarchOracleState> = shares
             .iter()
             .map(|(nid, s)| {
-                let mut cfg = MonarchBlindOracleConfig::default();
-                cfg.r255_key = Some(Arc::new(
-                    RistrettoOracleNodeKey::from_raw_scalar_le(s, *nid).unwrap(),
-                ));
+                let cfg = MonarchBlindOracleConfig {
+                    r255_key: Some(Arc::new(
+                        RistrettoOracleNodeKey::from_raw_scalar_le(s, *nid).unwrap(),
+                    )),
+                    ..MonarchBlindOracleConfig::default()
+                };
                 MonarchOracleState::new(&cfg)
             })
             .collect();

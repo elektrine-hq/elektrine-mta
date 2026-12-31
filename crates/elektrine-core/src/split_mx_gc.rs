@@ -136,13 +136,7 @@ impl HalfGatesGarbler {
     pub fn alloc_input_zeros(&self, n_bits: usize) -> Result<Vec<Wire>, CoreError> {
         let mut raw = Zeroizing::new(vec![0u8; n_bits * 16]);
         fill_random(&mut raw)?;
-        let mut out = Vec::with_capacity(n_bits);
-        for chunk in raw.chunks_exact(16) {
-            let mut w = [0u8; 16];
-            w.copy_from_slice(chunk);
-            out.push(w);
-        }
-        Ok(out)
+        Ok(raw.as_chunks::<16>().0.to_vec())
     }
 
     /// Encodes Garbler's own input bits as active labels `W0 ^ (bit * Delta)` to send to Evaluator.
@@ -277,13 +271,7 @@ impl<'a> HalfGatesEvaluator<'a> {
         if raw.len() != n_bits * 16 {
             return Err(CoreError::FrostError("GC garbler label length mismatch"));
         }
-        let mut out = Vec::with_capacity(n_bits);
-        for chunk in raw.chunks_exact(16) {
-            let mut w = [0u8; 16];
-            w.copy_from_slice(chunk);
-            out.push(w);
-        }
-        Ok(out)
+        Ok(raw.as_chunks::<16>().0.to_vec())
     }
 
     pub fn unmask_eval_inputs_with_ot(
@@ -392,16 +380,16 @@ impl<'a> GcBackend for HalfGatesEvaluator<'a> {
 
 fn const_byte_wires<B: GcBackend>(b: &B, val: u8) -> [Wire; 8] {
     let mut w = [[0u8; 16]; 8];
-    for i in 0..8 {
-        w[i] = b.const_bit((val >> i) & 1);
+    for (i, slot) in w.iter_mut().enumerate() {
+        *slot = b.const_bit((val >> i) & 1);
     }
     w
 }
 
 fn const_u32_wires<B: GcBackend>(b: &B, val: u32) -> [Wire; 32] {
     let mut w = [[0u8; 16]; 32];
-    for i in 0..32 {
-        w[i] = b.const_bit(((val >> i) & 1) as u8);
+    for (i, slot) in w.iter_mut().enumerate() {
+        *slot = b.const_bit(((val >> i) & 1) as u8);
     }
     w
 }
@@ -753,6 +741,7 @@ fn build_hmac_second_block_wires<B: GcBackend>(
 }
 
 /// Precomputes the `(ipad_state, opad_state)` SHA-256 chaining values for a 32-byte secret key.
+#[allow(clippy::type_complexity)]
 fn gc_hmac_key_states<B: GcBackend>(
     b: &mut B,
     key: &[[Wire; 8]; 32],
@@ -1081,7 +1070,7 @@ fn gc_aes128_encrypt_block<B: GcBackend>(
         st[i] = xor_byte(b, &pt, &rk[0][i]);
     }
 
-    for r in 1..=10 {
+    for (r, rk_round) in rk.iter().enumerate().skip(1) {
         // SubBytes
         let mut sub = [[[0u8; 16]; 8]; 16];
         for i in 0..16 {
@@ -1096,7 +1085,7 @@ fn gc_aes128_encrypt_block<B: GcBackend>(
             gc_aes_mix_columns(b, &mut st);
         }
         for i in 0..16 {
-            st[i] = xor_byte(b, &st[i], &rk[r][i]);
+            st[i] = xor_byte(b, &st[i], &rk_round[i]);
         }
     }
     Ok(st)
@@ -1210,6 +1199,7 @@ pub const GC_HANDSHAKE_EVAL_BITS: usize = 256;
 /// (`c_hs`, `s_hs`, `derived_1`) with fresh random masks so the swapped-role
 /// evaluator (`mx-2`) learns zero bits of handshake traffic secrets while still
 /// enabling a committed equality check against Exec 1.
+#[allow(clippy::type_complexity)]
 pub fn gc_handshake_garble_masked(
     u_self: Fe25519,
     public_d0: &[u8; 32],
@@ -1253,6 +1243,7 @@ pub fn gc_handshake_garble_masked(
     ))
 }
 
+#[allow(clippy::type_complexity)]
 pub fn gc_handshake_eval_masked(
     u_self: Fe25519,
     public_d0: &[u8; 32],
@@ -1316,6 +1307,7 @@ pub fn gc_handshake_garble(
     ))
 }
 
+#[allow(clippy::type_complexity)]
 pub fn gc_handshake_eval(
     u_a: Fe25519,
     public_d0: &[u8; 32],
@@ -1427,10 +1419,10 @@ fn build_app_secrets_circuit_inner<B: GcBackend>(
         iv_a[i] = xor_byte(b, &iv_full[i], &iv_mask_b[i]);
     }
     let mut rk_a = [[[0u8; 16]; 8]; 176];
-    for r in 0..11 {
-        for j in 0..16 {
+    for (r, rk_round) in rk.iter().enumerate() {
+        for (j, rk_byte) in rk_round.iter().enumerate() {
             let idx = r * 16 + j;
-            rk_a[idx] = xor_byte(b, &rk[r][j], &rk_mask_b[idx]);
+            rk_a[idx] = xor_byte(b, rk_byte, &rk_mask_b[idx]);
         }
     }
 
@@ -1455,6 +1447,7 @@ pub const GC_APP_SECRETS_EVAL_BITS: usize = 256;
 /// Dual-execution variant of `gc_app_secrets_garble` that also masks
 /// `server_app_secret` so swapped-role evaluator (`mx-2`) learns zero bits of
 /// `s_ap`, `client_app_iv`, or `rk` before the committed equality check passes.
+#[allow(clippy::type_complexity)]
 pub fn gc_app_secrets_garble_masked(
     derived_1_self: &[u8; 32],
     th_sf: &[u8; 32],
@@ -1502,6 +1495,7 @@ pub fn gc_app_secrets_garble_masked(
     ))
 }
 
+#[allow(clippy::type_complexity)]
 pub fn gc_app_secrets_eval_masked(
     derived_1_self: &[u8; 32],
     th_sf: &[u8; 32],
@@ -1531,6 +1525,7 @@ pub fn gc_app_secrets_eval_masked(
     Ok((s_ap, iv, rk))
 }
 
+#[allow(clippy::type_complexity)]
 pub fn gc_app_secrets_garble(
     derived_1_b: &[u8; 32],
     th_sf: &[u8; 32],
@@ -1573,6 +1568,7 @@ pub fn gc_app_secrets_garble(
     ))
 }
 
+#[allow(clippy::type_complexity)]
 pub fn gc_app_secrets_eval(
     derived_1_a: &[u8; 32],
     th_sf: &[u8; 32],
@@ -1668,12 +1664,7 @@ pub fn gc_aes128_blocks_garble(
     let output_decoding = HalfGatesGarbler::encode_output_decoding(&out_wires);
     let garbled_table = g.take_table();
 
-    let mut out_b = Vec::with_capacity(n);
-    for chunk in masks_raw.chunks_exact(16) {
-        let mut b16 = [0u8; 16];
-        b16.copy_from_slice(chunk);
-        out_b.push(b16);
-    }
+    let out_b = masks_raw.as_chunks::<16>().0.to_vec();
 
     Ok((
         GcPayload {
@@ -1710,12 +1701,7 @@ pub fn gc_aes128_blocks_eval(
     ev.verify_consumed()?;
     let decoded = HalfGatesEvaluator::decode_outputs(&out_wires, &payload.output_decoding)?;
 
-    let mut out_a = Vec::with_capacity(n);
-    for chunk in decoded.chunks_exact(16) {
-        let mut b16 = [0u8; 16];
-        b16.copy_from_slice(chunk);
-        out_a.push(b16);
-    }
+    let out_a = decoded.as_chunks::<16>().0.to_vec();
     Ok(out_a)
 }
 
@@ -1742,8 +1728,8 @@ fn build_eod_circuit<B: GcBackend>(
         eq_bits[i] = b.not(x);
     }
     let mut acc = eq_bits[0];
-    for i in 1..40 {
-        acc = b.and(acc, eq_bits[i])?;
+    for &eq_bit in &eq_bits[1..] {
+        acc = b.and(acc, eq_bit)?;
     }
     let masked = b.xor(acc, mask_b);
     Ok(vec![masked])
@@ -1813,9 +1799,9 @@ pub fn dual_exec_eq_tag(session_id: &[u8; 32], context: &[u8], diff: &[u8]) -> [
     let mut h = Sha256::new();
     h.update(b"elektrine-split-mx-dual-exec-eq-v1\0");
     h.update(session_id);
-    h.update(&(context.len() as u32).to_be_bytes());
+    h.update((context.len() as u32).to_be_bytes());
     h.update(context);
-    h.update(&(diff.len() as u64).to_be_bytes());
+    h.update((diff.len() as u64).to_be_bytes());
     h.update(diff);
     h.finalize().into()
 }
@@ -1831,7 +1817,7 @@ pub fn dual_exec_eq_commit(
     let mut h = Sha256::new();
     h.update(b"elektrine-split-mx-dual-exec-commit-v1\0");
     h.update(session_id);
-    h.update(&(context.len() as u32).to_be_bytes());
+    h.update((context.len() as u32).to_be_bytes());
     h.update(context);
     h.update(party_label);
     h.update(nonce);
@@ -1918,11 +1904,11 @@ fn gc_byte_eq_const<B: GcBackend>(
     } else {
         b.not(byte[0])
     };
-    for bit in 1..8 {
+    for (bit, &byte_wire) in byte.iter().enumerate().skip(1) {
         let eq_bit = if ((target >> bit) & 1) != 0 {
-            byte[bit]
+            byte_wire
         } else {
-            b.not(byte[bit])
+            b.not(byte_wire)
         };
         acc = b.and(acc, eq_bit)?;
     }
@@ -2031,10 +2017,10 @@ fn build_sealed_record_eod_circuit<B: GcBackend>(
 
     let prev_off = tail_len * 8;
     let mut prev_tail5 = [[[0u8; 16]; 8]; 5];
-    for j in 0..5 {
-        for bit in 0..8 {
+    for (j, tail_byte) in prev_tail5.iter_mut().enumerate() {
+        for (bit, slot) in tail_byte.iter_mut().enumerate() {
             let idx = prev_off + j * 8 + bit;
-            prev_tail5[j][bit] = b.xor(eval_in[idx], garb_in[idx]);
+            *slot = b.xor(eval_in[idx], garb_in[idx]);
         }
     }
     let len_off = (tail_len + 5) * 8;

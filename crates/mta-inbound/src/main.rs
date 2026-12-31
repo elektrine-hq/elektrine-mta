@@ -653,32 +653,31 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    if let Some(split_cfg) = split_mx_env {
-        if split_cfg.role == mta_inbound::split_mx::SplitMxRole::Secondary
-            && let Some(ref listen_addr) = split_cfg.listen_addr
-        {
-            let split_listener = TcpListener::bind(listen_addr)
-                .await
-                .map_err(|e| format!("failed to bind SPLIT_MX_LISTEN_ADDR {listen_addr}: {e}"))?;
-            let peer_srv = Arc::new(
-                mta_inbound::split_mx::SplitMxPeerServer::new_with_threshold_tls(
-                    split_cfg.hmac_key.to_vec(),
-                    split_cfg.threshold_tls.clone(),
-                )
-                .with_phoenix_bridge(Arc::clone(&bridge_cfg)),
-            );
-            let cert_mode = if split_cfg.threshold_tls.is_some() {
-                "2-of-2 threshold CertVerify"
-            } else {
-                "data-plane only"
-            };
-            eprintln!(
-                "mta-inbound: Split-MX 2PC secondary peer listening on {listen_addr} ({cert_mode})"
-            );
-            tokio::spawn(async move {
-                let _ = peer_srv.serve(split_listener).await;
-            });
-        }
+    if let Some(split_cfg) = split_mx_env
+        && split_cfg.role == mta_inbound::split_mx::SplitMxRole::Secondary
+        && let Some(ref listen_addr) = split_cfg.listen_addr
+    {
+        let split_listener = TcpListener::bind(listen_addr)
+            .await
+            .map_err(|e| format!("failed to bind SPLIT_MX_LISTEN_ADDR {listen_addr}: {e}"))?;
+        let peer_srv = Arc::new(
+            mta_inbound::split_mx::SplitMxPeerServer::new_with_threshold_tls(
+                split_cfg.hmac_key.to_vec(),
+                split_cfg.threshold_tls.clone(),
+            )
+            .with_phoenix_bridge(Arc::clone(&bridge_cfg)),
+        );
+        let cert_mode = if split_cfg.threshold_tls.is_some() {
+            "2-of-2 threshold CertVerify"
+        } else {
+            "data-plane only"
+        };
+        eprintln!(
+            "mta-inbound: Split-MX 2PC secondary peer listening on {listen_addr} ({cert_mode})"
+        );
+        tokio::spawn(async move {
+            let _ = peer_srv.serve(split_listener).await;
+        });
     }
 
     serve_phoenix_smtp_listener(

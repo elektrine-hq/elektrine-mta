@@ -1330,12 +1330,7 @@ async fn exchange_gf128_triples(
     if corr_in_raw.len() != count * 128 * 16 {
         return Err("invalid GF128 OT correction size".to_string());
     }
-    let mut corr_in = Vec::with_capacity(count * 128);
-    for chunk in corr_in_raw.chunks_exact(16) {
-        let mut blk = [0u8; 16];
-        blk.copy_from_slice(chunk);
-        corr_in.push(blk);
-    }
+    let corr_in = corr_in_raw.as_chunks::<16>().0.to_vec();
     let cross_in = ot_gf128_cross_receiver(&v, &corr_in, &rb).map_err(|e| e.to_string())?;
     let triples =
         assemble_gf128_beaver_triples(&u, &v, &cross_out, &cross_in).map_err(|e| e.to_string())?;
@@ -1374,12 +1369,7 @@ async fn run_mta_receiver(
     if ct_flat.len() != ys.len() * 255 * 32 {
         return Err("invalid MtA ciphertext payload".to_string());
     }
-    let mut cts = Vec::with_capacity(ys.len() * 255);
-    for chunk in ct_flat.chunks_exact(32) {
-        let mut c = [0u8; 32];
-        c.copy_from_slice(chunk);
-        cts.push(c);
-    }
+    let cts = ct_flat.as_chunks::<32>().0.to_vec();
     ot_mta_mod_p_receiver(ys, &cts, &rb).map_err(|e| e.to_string())
 }
 

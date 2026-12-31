@@ -667,9 +667,10 @@ fn ioctl_get_report(report_data: &[u8; 64]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn ioctl_get_ext_report(
-    report_data: &[u8; 64],
-) -> Result<(Vec<u8>, Option<(Vec<u8>, Vec<u8>, Vec<u8>)>), String> {
+type SevExtReportResult = (Vec<u8>, Option<(Vec<u8>, Vec<u8>, Vec<u8>)>);
+
+#[cfg(target_os = "linux")]
+fn ioctl_get_ext_report(report_data: &[u8; 64]) -> Result<SevExtReportResult, String> {
     use std::os::unix::io::AsRawFd;
 
     // AMD GHCB Spec Table: Cert Table Entry GUIDs (mixed-endian UUID wire layout).
