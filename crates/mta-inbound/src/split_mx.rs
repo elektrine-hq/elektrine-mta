@@ -55,6 +55,7 @@ use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
@@ -62,7 +63,7 @@ use zeroize::Zeroizing;
 const MAX_RPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const SPLIT_MX_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const SPLIT_MX_PEER_COOLDOWN: Duration = Duration::from_secs(30);
-const SPLIT_MX_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const SPLIT_MX_IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// Chunk size for 1-RTT Half-Gates Yao GC AES-128-CTR evaluation (64 blocks =
 /// ~10.5 MB garbled table, well under MAX_RPC_FRAME_BYTES and bounded to ~25 MB
 /// temporary locked RAM even for full 16 KB RFC 8446 TLS 1.3 DATA records).
@@ -637,7 +638,8 @@ fn mark_peer_legacy_v3(addr: &str) {
 }
 
 struct AuthChannel {
-    stream: TcpStream,
+    reader: OwnedReadHalf,
+    writer: OwnedWriteHalf,
     hmac_key: Zeroizing<Vec<u8>>,
     session_id: [u8; 32],
     send_dir: &'static [u8],
@@ -730,9 +732,11 @@ impl AuthChannel {
             .map_err(|e| format!("invalid split-MX RA v4 server hello json: {e}"))?;
         let keys = id.finish_client_handshake(hs_state, &s_hello, &ra.policy, Some(&hmac_key))?;
         let aead = RaAeadCipher::new(&keys, true)?;
+        let (reader, writer) = stream.into_split();
 
         Ok(Self {
-            stream,
+            reader,
+            writer,
             hmac_key: Zeroizing::new(hmac_key),
             session_id: keys.session_id,
             send_dir: b"c2s",
@@ -776,9 +780,11 @@ impl AuthChannel {
         h.update(nonce_a);
         h.update(nonce_b);
         let session_id: [u8; 32] = h.finalize().into();
+        let (reader, writer) = stream.into_split();
 
         Ok(Self {
-            stream,
+            reader,
+            writer,
             hmac_key: Zeroizing::new(hmac_key),
             session_id,
             send_dir: b"c2s",
@@ -862,9 +868,11 @@ impl AuthChannel {
                 .map_err(|_| "split-MX RA v4 server hello write timeout".to_string())?
                 .map_err(|e| format!("split-MX RA v4 server hello write failed: {e}"))?;
             let aead = RaAeadCipher::new(&keys, false)?;
+            let (reader, writer) = stream.into_split();
 
             return Ok(Self {
-                stream,
+                reader,
+                writer,
                 hmac_key: Zeroizing::new(hmac_key),
                 session_id: keys.session_id,
                 send_dir: b"s2c",
@@ -916,9 +924,11 @@ impl AuthChannel {
         h.update(nonce_a);
         h.update(nonce_b);
         let session_id: [u8; 32] = h.finalize().into();
+        let (reader, writer) = stream.into_split();
 
         Ok(Self {
-            stream,
+            reader,
+            writer,
             hmac_key: Zeroizing::new(hmac_key),
             session_id,
             send_dir: b"s2c",
@@ -930,7 +940,7 @@ impl AuthChannel {
         })
     }
 
-    async fn send_bytes(&mut self, payload: &[u8]) -> Result<(), String> {
+    fn build_outbound_frame(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
         if payload.len() > MAX_RPC_FRAME_BYTES {
             return Err("split-MX frame exceeds size limit".to_string());
         }
@@ -958,16 +968,19 @@ impl AuthChannel {
         frame.extend_from_slice(&len);
         frame.extend_from_slice(&mac);
         frame.extend_from_slice(wire_payload);
-        timeout(SPLIT_MX_IO_TIMEOUT, self.stream.write_all(&frame))
-            .await
-            .map_err(|_| "split-MX write timeout".to_string())?
-            .map_err(|e| format!("split-MX write failed: {e}"))?;
-        Ok(())
+        Ok(frame)
     }
 
-    async fn recv_bytes(&mut self) -> Result<Vec<u8>, String> {
+    async fn read_inbound_frame(
+        reader: &mut OwnedReadHalf,
+        hmac_key: &[u8],
+        session_id: &[u8; 32],
+        recv_dir: &'static [u8],
+        seq: u64,
+        aead: Option<&RaAeadCipher>,
+    ) -> Result<Vec<u8>, String> {
         let mut hdr = [0u8; 36];
-        timeout(SPLIT_MX_IO_TIMEOUT, self.stream.read_exact(&mut hdr))
+        timeout(SPLIT_MX_IO_TIMEOUT, reader.read_exact(&mut hdr))
             .await
             .map_err(|_| "split-MX read timeout".to_string())?
             .map_err(|e| format!("split-MX read failed: {e}"))?;
@@ -977,31 +990,77 @@ impl AuthChannel {
         }
         let mut payload = vec![0u8; len];
         if len > 0 {
-            timeout(SPLIT_MX_IO_TIMEOUT, self.stream.read_exact(&mut payload))
+            timeout(SPLIT_MX_IO_TIMEOUT, reader.read_exact(&mut payload))
                 .await
                 .map_err(|_| "split-MX payload timeout".to_string())?
                 .map_err(|e| format!("split-MX payload read failed: {e}"))?;
         }
+        let expected = Self::compute_frame_mac(hmac_key, session_id, recv_dir, seq, &payload);
+        if !bool::from(hdr[4..36].ct_eq(&expected)) {
+            return Err("split-MX HMAC authentication failed".to_string());
+        }
+        if let Some(aead) = aead {
+            aead.open(seq, &payload)
+        } else {
+            Ok(payload)
+        }
+    }
+
+    async fn send_bytes(&mut self, payload: &[u8]) -> Result<(), String> {
+        let frame = self.build_outbound_frame(payload)?;
+        timeout(SPLIT_MX_IO_TIMEOUT, self.writer.write_all(&frame))
+            .await
+            .map_err(|_| "split-MX write timeout".to_string())?
+            .map_err(|e| format!("split-MX write failed: {e}"))?;
+        Ok(())
+    }
+
+    async fn recv_bytes(&mut self) -> Result<Vec<u8>, String> {
         let seq = self.recv_seq;
         self.recv_seq = self
             .recv_seq
             .checked_add(1)
             .ok_or_else(|| "split-MX recv_seq overflow".to_string())?;
-        let expected = Self::compute_frame_mac(
+        Self::read_inbound_frame(
+            &mut self.reader,
             &self.hmac_key,
             &self.session_id,
             self.recv_dir,
             seq,
-            &payload,
-        );
-        if !bool::from(hdr[4..36].ct_eq(&expected)) {
-            return Err("split-MX HMAC authentication failed".to_string());
-        }
-        if let Some(ref aead) = self.aead {
-            aead.open(seq, &payload)
-        } else {
-            Ok(payload)
-        }
+            self.aead.as_ref(),
+        )
+        .await
+    }
+
+    /// Full-duplex simultaneous frame exchange over TCP (`write_all` + `read_exact`
+    /// concurrently), doubling WAN throughput on dual-execution garbled circuits
+    /// and halving RTTs on symmetric commit/open rounds.
+    async fn send_and_recv_bytes(&mut self, outbound: &[u8]) -> Result<Vec<u8>, String> {
+        let frame = self.build_outbound_frame(outbound)?;
+        let recv_seq = self.recv_seq;
+        self.recv_seq = self
+            .recv_seq
+            .checked_add(1)
+            .ok_or_else(|| "split-MX recv_seq overflow".to_string())?;
+
+        let writer = &mut self.writer;
+        let reader = &mut self.reader;
+        let hmac_key = &self.hmac_key;
+        let session_id = &self.session_id;
+        let recv_dir = self.recv_dir;
+        let aead = self.aead.as_ref();
+
+        let write_fut = async {
+            timeout(SPLIT_MX_IO_TIMEOUT, writer.write_all(&frame))
+                .await
+                .map_err(|_| "split-MX write timeout".to_string())?
+                .map_err(|e| format!("split-MX write failed: {e}"))?;
+            Ok::<(), String>(())
+        };
+        let read_fut = Self::read_inbound_frame(reader, hmac_key, session_id, recv_dir, recv_seq, aead);
+
+        let ((), inbound) = tokio::try_join!(write_fut, read_fut)?;
+        Ok(inbound)
     }
 
     async fn send_json<T: Serialize>(&mut self, msg: &T) -> Result<(), String> {
@@ -1776,21 +1835,11 @@ fn validate_envelope_smtp_chunk(
 }
 
 async fn exchange_round_bytes(
-    party: PartyId,
+    _party: PartyId,
     ch: &mut AuthChannel,
     wire_self: &[u8],
 ) -> Result<Vec<u8>, String> {
-    match party {
-        PartyId::A => {
-            ch.send_bytes(wire_self).await?;
-            ch.recv_bytes().await
-        }
-        PartyId::B => {
-            let peer = ch.recv_bytes().await?;
-            ch.send_bytes(wire_self).await?;
-            Ok(peer)
-        }
-    }
+    ch.send_and_recv_bytes(wire_self).await
 }
 
 /// Public RFC 8446 constant: `derived_0 = Derive-Secret(HKDF-Extract(0, 0), "derived", "")`.
@@ -1902,18 +1951,8 @@ async fn verify_dual_exec_equality(
         Ok(())
     };
 
-    match party {
-        PartyId::A => {
-            ch.send_bytes(&open_self).await?;
-            let open_peer_raw = ch.recv_bytes().await?;
-            verify_peer_open(&open_peer_raw)?;
-        }
-        PartyId::B => {
-            let open_peer_raw = ch.recv_bytes().await?;
-            verify_peer_open(&open_peer_raw)?;
-            ch.send_bytes(&open_self).await?;
-        }
-    }
+    let open_peer_raw = ch.send_and_recv_bytes(&open_self).await?;
+    verify_peer_open(&open_peer_raw)?;
     Ok(())
 }
 
@@ -2036,18 +2075,8 @@ async fn run_2pc_gcm_verify_tag_with_j0(
             .map_err(|_| "2PC AES-128-GCM tag verification failed".to_string())
     };
 
-    match party {
-        PartyId::A => {
-            ch.send_bytes(&open_self).await?;
-            let open_peer_raw = ch.recv_bytes().await?;
-            verify_peer_tag(&open_peer_raw)?;
-        }
-        PartyId::B => {
-            let open_peer_raw = ch.recv_bytes().await?;
-            verify_peer_tag(&open_peer_raw)?;
-            ch.send_bytes(&open_self).await?;
-        }
-    }
+    let open_peer_raw = ch.send_and_recv_bytes(&open_self).await?;
+    verify_peer_tag(&open_peer_raw)?;
     Ok(())
 }
 
@@ -2246,98 +2275,65 @@ async fn run_2pc_aes_ctr_blocks(
         rk_flat[r * 16..(r + 1) * 16].copy_from_slice(&rk[r]);
     }
 
+    let gc_sem = match party {
+        PartyId::A => split_mx_client_gc_sem(),
+        PartyId::B => split_mx_server_gc_sem(),
+    };
+
     let mut all_out = Vec::with_capacity(pub_blocks.len());
     for chunk in pub_blocks.chunks(GC_CHUNK_AES_BLOCKS) {
+        // Full-duplex concurrent Dual-Execution: both parties exchange OT
+        // matrices in 1 RTT, garble in parallel, exchange garbled tables
+        // simultaneously over full-duplex TCP, then evaluate in parallel.
+        let (mat_self, rec_self) = iknp_r
+            .extend(&*rk_flat, GC_AES_BLOCKS_EVAL_BITS)
+            .map_err(|e| e.to_string())?;
+        let mat_peer_raw = ch.send_and_recv_bytes(&encode_iknp_matrix(&mat_self)).await?;
+        let mat_peer = decode_iknp_matrix(&mat_peer_raw)?;
+        drop(mat_peer_raw);
+        let snd_self = iknp_s.process_matrix(&mat_peer).map_err(|e| e.to_string())?;
+
+        let chunk_garb = chunk.to_vec();
+        let (p_self, garb_out) = {
+            let _gc_permit = gc_sem
+                .acquire()
+                .await
+                .map_err(|_| "split-mx GC semaphore closed".to_string())?;
+            tokio::task::spawn_blocking(move || {
+                gc_aes128_blocks_garble(&rk, &chunk_garb, &snd_self)
+            })
+            .await
+            .map_err(|e| format!("GC garble join error: {e}"))?
+            .map_err(|e| e.to_string())?
+        };
+        let wire_self = encode_gc_payload(&p_self);
+        drop(p_self);
+        release_gc_heap_pages();
+
+        let p_peer_raw = ch.send_and_recv_bytes(&wire_self).await?;
+        drop(wire_self);
+        let p_peer = decode_gc_payload(&p_peer_raw)?;
+        drop(p_peer_raw);
+
+        let chunk_eval = chunk.to_vec();
+        let eval_out = {
+            let _gc_permit = gc_sem
+                .acquire()
+                .await
+                .map_err(|_| "split-mx GC semaphore closed".to_string())?;
+            tokio::task::spawn_blocking(move || {
+                gc_aes128_blocks_eval(&rk, &chunk_eval, &p_peer, &rec_self)
+            })
+            .await
+            .map_err(|e| format!("GC eval join error: {e}"))?
+            .map_err(|e| e.to_string())?
+        };
+        release_gc_heap_pages();
+
+        // Exec 1 has B as garbler and A as evaluator; keep Exec 1 share on both sides.
         let (out1_self, out2_self) = match party {
-            PartyId::A => {
-                // Acquire mx-1 GC permit before sending the Exec 1 OT matrix so
-                // semaphore acquisition order is strictly A -> B (deadlock-free).
-                let _gc_permit = split_mx_client_gc_sem()
-                    .acquire()
-                    .await
-                    .map_err(|_| "split-mx GC semaphore closed".to_string())?;
-
-                // Exec 1: B garbles, A evaluates
-                let (mat1, rec1) = iknp_r
-                    .extend(&*rk_flat, GC_AES_BLOCKS_EVAL_BITS)
-                    .map_err(|e| e.to_string())?;
-                ch.send_bytes(&encode_iknp_matrix(&mat1)).await?;
-                let p1_raw = ch.recv_bytes().await?;
-                let p1 = decode_gc_payload(&p1_raw)?;
-                drop(p1_raw);
-                let chunk_vec1 = chunk.to_vec();
-                let out1_a = tokio::task::spawn_blocking(move || {
-                    gc_aes128_blocks_eval(&rk, &chunk_vec1, &p1, &rec1)
-                })
-                .await
-                .map_err(|e| format!("GC eval join error: {e}"))?
-                .map_err(|e| e.to_string())?;
-                release_gc_heap_pages();
-
-                // Exec 2 (swapped): A garbles, B evaluates
-                let mat2_raw = ch.recv_bytes().await?;
-                let mat2 = decode_iknp_matrix(&mat2_raw)?;
-                drop(mat2_raw);
-                let snd2 = iknp_s.process_matrix(&mat2).map_err(|e| e.to_string())?;
-                let chunk_vec2 = chunk.to_vec();
-                let (p2, out2_a) = tokio::task::spawn_blocking(move || {
-                    gc_aes128_blocks_garble(&rk, &chunk_vec2, &snd2)
-                })
-                .await
-                .map_err(|e| format!("GC garble join error: {e}"))?
-                .map_err(|e| e.to_string())?;
-                let wire2 = encode_gc_payload(&p2);
-                drop(p2);
-                ch.send_bytes(&wire2).await?;
-                drop(wire2);
-                release_gc_heap_pages();
-
-                (out1_a, out2_a)
-            }
-            PartyId::B => {
-                // Receive mx-1's Exec 1 OT matrix BEFORE acquiring server permit (A -> B).
-                let mat1_raw = ch.recv_bytes().await?;
-                let _gc_permit = split_mx_server_gc_sem()
-                    .acquire()
-                    .await
-                    .map_err(|_| "split-mx GC semaphore closed".to_string())?;
-                let mat1 = decode_iknp_matrix(&mat1_raw)?;
-                drop(mat1_raw);
-
-                // Exec 1: B garbles, A evaluates
-                let snd1 = iknp_s.process_matrix(&mat1).map_err(|e| e.to_string())?;
-                let chunk_vec1 = chunk.to_vec();
-                let (p1, out1_b) = tokio::task::spawn_blocking(move || {
-                    gc_aes128_blocks_garble(&rk, &chunk_vec1, &snd1)
-                })
-                .await
-                .map_err(|e| format!("GC garble join error: {e}"))?
-                .map_err(|e| e.to_string())?;
-                let wire1 = encode_gc_payload(&p1);
-                drop(p1);
-                ch.send_bytes(&wire1).await?;
-                drop(wire1);
-                release_gc_heap_pages();
-
-                // Exec 2 (swapped): A garbles, B evaluates
-                let (mat2, rec2) = iknp_r
-                    .extend(&*rk_flat, GC_AES_BLOCKS_EVAL_BITS)
-                    .map_err(|e| e.to_string())?;
-                ch.send_bytes(&encode_iknp_matrix(&mat2)).await?;
-                let p2_raw = ch.recv_bytes().await?;
-                let p2 = decode_gc_payload(&p2_raw)?;
-                drop(p2_raw);
-                let chunk_vec2 = chunk.to_vec();
-                let out2_b = tokio::task::spawn_blocking(move || {
-                    gc_aes128_blocks_eval(&rk, &chunk_vec2, &p2, &rec2)
-                })
-                .await
-                .map_err(|e| format!("GC eval join error: {e}"))?
-                .map_err(|e| e.to_string())?;
-                release_gc_heap_pages();
-
-                (out1_b, out2_b)
-            }
+            PartyId::A => (eval_out, garb_out),
+            PartyId::B => (garb_out, eval_out),
         };
 
         let mut diff = Zeroizing::new(Vec::with_capacity(chunk.len() * 16));
@@ -2375,73 +2371,37 @@ async fn run_2pc_sealed_record_eod_gc(
     eval_bytes[tail_len..tail_len + 5].copy_from_slice(prev_tail5_self);
     eval_bytes[tail_len + 5] = prev_len_self & 0x07;
 
+    // Full-duplex concurrent Dual-Execution for the tiny EOD circuit.
+    let (mat_self, rec_self) = iknp_r
+        .extend(&eval_bytes, eval_bits)
+        .map_err(|e| e.to_string())?;
+    let mat_peer_raw = ch.send_and_recv_bytes(&encode_iknp_matrix(&mat_self)).await?;
+    let mat_peer = decode_iknp_matrix(&mat_peer_raw)?;
+    let snd_self = iknp_s.process_matrix(&mat_peer).map_err(|e| e.to_string())?;
+
+    let (p_self, garb_out) = gc_sealed_record_eod_garble(
+        tail_share_self,
+        prev_tail5_self,
+        prev_len_self,
+        is_partial_tail,
+        &snd_self,
+    )
+    .map_err(|e| e.to_string())?;
+    let p_peer_raw = ch.send_and_recv_bytes(&encode_gc_payload(&p_self)).await?;
+    let p_peer = decode_gc_payload(&p_peer_raw)?;
+    let eval_out = gc_sealed_record_eod_eval(
+        tail_share_self,
+        prev_tail5_self,
+        prev_len_self,
+        is_partial_tail,
+        &p_peer,
+        &rec_self,
+    )
+    .map_err(|e| e.to_string())?;
+
     let (out1_self, out2_self) = match party {
-        PartyId::A => {
-            // Exec 1: B garbles, A evaluates
-            let (mat1, rec1) = iknp_r
-                .extend(&eval_bytes, eval_bits)
-                .map_err(|e| e.to_string())?;
-            ch.send_bytes(&encode_iknp_matrix(&mat1)).await?;
-            let p1_raw = ch.recv_bytes().await?;
-            let p1 = decode_gc_payload(&p1_raw)?;
-            let out1_a = gc_sealed_record_eod_eval(
-                tail_share_self,
-                prev_tail5_self,
-                prev_len_self,
-                is_partial_tail,
-                &p1,
-                &rec1,
-            )
-            .map_err(|e| e.to_string())?;
-
-            // Exec 2 (swapped): A garbles, B evaluates
-            let mat2_raw = ch.recv_bytes().await?;
-            let mat2 = decode_iknp_matrix(&mat2_raw)?;
-            let snd2 = iknp_s.process_matrix(&mat2).map_err(|e| e.to_string())?;
-            let (p2, out2_a) = gc_sealed_record_eod_garble(
-                tail_share_self,
-                prev_tail5_self,
-                prev_len_self,
-                is_partial_tail,
-                &snd2,
-            )
-            .map_err(|e| e.to_string())?;
-            ch.send_bytes(&encode_gc_payload(&p2)).await?;
-            (out1_a, out2_a)
-        }
-        PartyId::B => {
-            // Exec 1: B garbles, A evaluates
-            let mat1_raw = ch.recv_bytes().await?;
-            let mat1 = decode_iknp_matrix(&mat1_raw)?;
-            let snd1 = iknp_s.process_matrix(&mat1).map_err(|e| e.to_string())?;
-            let (p1, out1_b) = gc_sealed_record_eod_garble(
-                tail_share_self,
-                prev_tail5_self,
-                prev_len_self,
-                is_partial_tail,
-                &snd1,
-            )
-            .map_err(|e| e.to_string())?;
-            ch.send_bytes(&encode_gc_payload(&p1)).await?;
-
-            // Exec 2 (swapped): A garbles, B evaluates
-            let (mat2, rec2) = iknp_r
-                .extend(&eval_bytes, eval_bits)
-                .map_err(|e| e.to_string())?;
-            ch.send_bytes(&encode_iknp_matrix(&mat2)).await?;
-            let p2_raw = ch.recv_bytes().await?;
-            let p2 = decode_gc_payload(&p2_raw)?;
-            let out2_b = gc_sealed_record_eod_eval(
-                tail_share_self,
-                prev_tail5_self,
-                prev_len_self,
-                is_partial_tail,
-                &p2,
-                &rec2,
-            )
-            .map_err(|e| e.to_string())?;
-            (out1_b, out2_b)
-        }
+        PartyId::A => (eval_out, garb_out),
+        PartyId::B => (garb_out, eval_out),
     };
 
     let d1 = out1_self.to_diff_bytes();
@@ -2749,15 +2709,16 @@ static SPLIT_MX_CLIENT_GC_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
     std::sync::OnceLock::new();
 
 fn split_mx_server_gc_sem() -> &'static tokio::sync::Semaphore {
-    // Serialize Half-Gates Yao GC evaluations on mx-2 so concurrent Split-MX
-    // TLS 1.3 handshakes never multiply peak locked RAM (mlockall).
-    SPLIT_MX_SERVER_GC_SEM.get_or_init(|| tokio::sync::Semaphore::new(1))
+    // Bound concurrent CPU-intensive Half-Gates Yao GC evaluations on mx-2
+    // strictly around spawn_blocking (never across WAN I/O) so concurrent
+    // Split-MX handshakes never head-of-line block or spike mlockall RSS.
+    SPLIT_MX_SERVER_GC_SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
 }
 
 fn split_mx_client_gc_sem() -> &'static tokio::sync::Semaphore {
-    // Serialize Half-Gates Yao GC evaluations on mx-1 so concurrent Split-MX
-    // TLS 1.3 handshakes never multiply peak locked RAM (mlockall).
-    SPLIT_MX_CLIENT_GC_SEM.get_or_init(|| tokio::sync::Semaphore::new(1))
+    // Bound concurrent CPU-intensive Half-Gates Yao GC evaluations on mx-1
+    // strictly around spawn_blocking (never across WAN I/O).
+    SPLIT_MX_CLIENT_GC_SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
 }
 
 #[inline]
@@ -2920,10 +2881,6 @@ impl SplitMxPeerServer {
                     .await?;
                 }
                 PeerCmd::DeriveHandshakeSecrets { th_sh_b64 } => {
-                    let _gc_permit = split_mx_server_gc_sem()
-                        .acquire()
-                        .await
-                        .map_err(|_| "split-mx GC semaphore closed".to_string())?;
                     let th_sh: [u8; 32] = decode_fixed_b64(&th_sh_b64)?;
                     saved_th_sh = Some(th_sh);
                     let share = x25519_b
@@ -2946,40 +2903,52 @@ impl SplitMxPeerServer {
                     )
                     .await?;
 
-                    // Dual-Execution with Committed Equality Check (malicious garbler defense):
-                    // Exec 1: mx-2 garbles, mx-1 evaluates.
+                    // Full-duplex concurrent Dual-Execution with Committed Equality Check:
+                    // Exec 1 (B garbles, A evaluates) and Exec 2 (A garbles masked, B evaluates masked)
+                    // run simultaneously over full-duplex TCP.
                     let d0 = tls13_derived_0();
-                    let mat1_raw = ch.recv_bytes().await?;
-                    let mat1 = decode_iknp_matrix(&mat1_raw)?;
-                    drop(mat1_raw);
-                    let snd1 = iknp_s.process_matrix(&mat1).map_err(|e| e.to_string())?;
-                    let (payload1, d1_b) = tokio::task::spawn_blocking(move || {
-                        gc_handshake_garble(u_b, &d0, &th_sh, &snd1)
-                    })
-                    .await
-                    .map_err(|e| format!("GC handshake garble join error: {e}"))?
-                    .map_err(|e| e.to_string())?;
-                    let wire1 = encode_gc_payload(&payload1);
-                    drop(payload1);
-                    ch.send_bytes(&wire1).await?;
-                    drop(wire1);
-                    release_gc_heap_pages();
-
-                    // Exec 2 (swapped): mx-1 garbles masked, mx-2 evaluates masked.
                     let u_b_le = Zeroizing::new(u_b.to_le_bytes());
                     let (mat2, rec2) = iknp_r
                         .extend(&*u_b_le, GC_HANDSHAKE_EVAL_BITS)
                         .map_err(|e| e.to_string())?;
-                    ch.send_bytes(&encode_iknp_matrix(&mat2)).await?;
-                    let p2_raw = ch.recv_bytes().await?;
+                    let mat1_raw = ch.send_and_recv_bytes(&encode_iknp_matrix(&mat2)).await?;
+                    let mat1 = decode_iknp_matrix(&mat1_raw)?;
+                    drop(mat1_raw);
+                    let snd1 = iknp_s.process_matrix(&mat1).map_err(|e| e.to_string())?;
+
+                    let (payload1, d1_b) = {
+                        let _gc_permit = split_mx_server_gc_sem()
+                            .acquire()
+                            .await
+                            .map_err(|_| "split-mx GC semaphore closed".to_string())?;
+                        tokio::task::spawn_blocking(move || {
+                            gc_handshake_garble(u_b, &d0, &th_sh, &snd1)
+                        })
+                        .await
+                        .map_err(|e| format!("GC handshake garble join error: {e}"))?
+                        .map_err(|e| e.to_string())?
+                    };
+                    let wire1 = encode_gc_payload(&payload1);
+                    drop(payload1);
+                    release_gc_heap_pages();
+
+                    let p2_raw = ch.send_and_recv_bytes(&wire1).await?;
+                    drop(wire1);
                     let p2 = decode_gc_payload(&p2_raw)?;
                     drop(p2_raw);
-                    let (c2_b, s2_b, d2_b) = tokio::task::spawn_blocking(move || {
-                        gc_handshake_eval_masked(u_b, &d0, &th_sh, &p2, &rec2)
-                    })
-                    .await
-                    .map_err(|e| format!("GC handshake dual-exec eval join error: {e}"))?
-                    .map_err(|e| e.to_string())?;
+
+                    let (c2_b, s2_b, d2_b) = {
+                        let _gc_permit = split_mx_server_gc_sem()
+                            .acquire()
+                            .await
+                            .map_err(|_| "split-mx GC semaphore closed".to_string())?;
+                        tokio::task::spawn_blocking(move || {
+                            gc_handshake_eval_masked(u_b, &d0, &th_sh, &p2, &rec2)
+                        })
+                        .await
+                        .map_err(|e| format!("GC handshake dual-exec eval join error: {e}"))?
+                        .map_err(|e| e.to_string())?
+                    };
                     release_gc_heap_pages();
 
                     let mut diff_b = Zeroizing::new([0u8; 96]);
@@ -3136,47 +3105,55 @@ impl SplitMxPeerServer {
                     break;
                 }
                 PeerCmd::DeriveAppSecrets { th_sf_b64 } => {
-                    let _gc_permit = split_mx_server_gc_sem()
-                        .acquire()
-                        .await
-                        .map_err(|_| "split-mx GC semaphore closed".to_string())?;
                     let th_sf: [u8; 32] = decode_fixed_b64(&th_sf_b64)?;
                     let d1_b = derived_1_b
                         .take()
                         .ok_or_else(|| "missing derived_1_b".to_string())?;
 
-                    // Dual-Execution with Committed Equality Check (malicious garbler defense):
-                    // Exec 1: mx-2 garbles, mx-1 evaluates.
-                    let mat1_raw = ch.recv_bytes().await?;
-                    let mat1 = decode_iknp_matrix(&mat1_raw)?;
-                    drop(mat1_raw);
-                    let snd1 = iknp_s.process_matrix(&mat1).map_err(|e| e.to_string())?;
-                    let (payload1, iv_share_b, rkeys) = tokio::task::spawn_blocking(move || {
-                        gc_app_secrets_garble(&d1_b, &th_sf, &snd1)
-                    })
-                    .await
-                    .map_err(|e| format!("GC app garble join error: {e}"))?
-                    .map_err(|e| e.to_string())?;
-                    let wire1 = encode_gc_payload(&payload1);
-                    drop(payload1);
-                    ch.send_bytes(&wire1).await?;
-                    drop(wire1);
-                    release_gc_heap_pages();
-
-                    // Exec 2 (swapped): mx-1 garbles masked, mx-2 evaluates masked.
+                    // Full-duplex concurrent Dual-Execution with Committed Equality Check:
+                    // Exec 1 (B garbles, A evaluates) and Exec 2 (A garbles masked, B evaluates masked)
+                    // transfer their 11.7 MB garbled tables simultaneously over full-duplex TCP.
                     let (mat2, rec2) = iknp_r
                         .extend(&d1_b, GC_APP_SECRETS_EVAL_BITS)
                         .map_err(|e| e.to_string())?;
-                    ch.send_bytes(&encode_iknp_matrix(&mat2)).await?;
-                    let p2_raw = ch.recv_bytes().await?;
+                    let mat1_raw = ch.send_and_recv_bytes(&encode_iknp_matrix(&mat2)).await?;
+                    let mat1 = decode_iknp_matrix(&mat1_raw)?;
+                    drop(mat1_raw);
+                    let snd1 = iknp_s.process_matrix(&mat1).map_err(|e| e.to_string())?;
+
+                    let (payload1, iv_share_b, rkeys) = {
+                        let _gc_permit = split_mx_server_gc_sem()
+                            .acquire()
+                            .await
+                            .map_err(|_| "split-mx GC semaphore closed".to_string())?;
+                        tokio::task::spawn_blocking(move || {
+                            gc_app_secrets_garble(&d1_b, &th_sf, &snd1)
+                        })
+                        .await
+                        .map_err(|e| format!("GC app garble join error: {e}"))?
+                        .map_err(|e| e.to_string())?
+                    };
+                    let wire1 = encode_gc_payload(&payload1);
+                    drop(payload1);
+                    release_gc_heap_pages();
+
+                    let p2_raw = ch.send_and_recv_bytes(&wire1).await?;
+                    drop(wire1);
                     let p2 = decode_gc_payload(&p2_raw)?;
                     drop(p2_raw);
-                    let (sap2_b, iv2_b, rk2_b) = tokio::task::spawn_blocking(move || {
-                        gc_app_secrets_eval_masked(&d1_b, &th_sf, &p2, &rec2)
-                    })
-                    .await
-                    .map_err(|e| format!("GC app dual-exec eval join error: {e}"))?
-                    .map_err(|e| e.to_string())?;
+
+                    let (sap2_b, iv2_b, rk2_b) = {
+                        let _gc_permit = split_mx_server_gc_sem()
+                            .acquire()
+                            .await
+                            .map_err(|_| "split-mx GC semaphore closed".to_string())?;
+                        tokio::task::spawn_blocking(move || {
+                            gc_app_secrets_eval_masked(&d1_b, &th_sf, &p2, &rec2)
+                        })
+                        .await
+                        .map_err(|e| format!("GC app dual-exec eval join error: {e}"))?
+                        .map_err(|e| e.to_string())?
+                    };
                     release_gc_heap_pages();
 
                     // Verify dual-execution equality BEFORE revealing a single bit of iv_share_b!
@@ -3196,10 +3173,9 @@ impl SplitMxPeerServer {
                     rk_b = Some(rkeys);
                     ghash_h_powers_b.clear();
 
-                    // Exchange public client_app_iv shares (12B) so mx-2 enforces monotonic
-                    // TLS 1.3 client_app_seq nonces on every record!
-                    ch.send_bytes(&iv_share_b).await?;
-                    let iv_share_a_raw = ch.recv_bytes().await?;
+                    // Exchange public client_app_iv shares (12B) concurrently so mx-2 enforces
+                    // monotonic TLS 1.3 client_app_seq nonces on every record.
+                    let iv_share_a_raw = ch.send_and_recv_bytes(&iv_share_b).await?;
                     let iv_share_a: [u8; 12] = iv_share_a_raw
                         .try_into()
                         .map_err(|_| "invalid iv_share_a from mx-1".to_string())?;
@@ -3866,10 +3842,6 @@ impl SplitMxPeerClient {
         &mut self,
         th_sh: &[u8; 32],
     ) -> Result<HandshakeTrafficSecrets, String> {
-        let _gc_permit = split_mx_client_gc_sem()
-            .acquire()
-            .await
-            .map_err(|_| "split-mx GC semaphore closed".to_string())?;
         let share = self
             .x25519_a
             .take()
@@ -3898,43 +3870,58 @@ impl SplitMxPeerClient {
         )
         .await?;
 
-        // Dual-Execution with Committed Equality Check (malicious garbler defense):
-        // Exec 1: mx-2 garbles, mx-1 evaluates.
+        // Full-duplex concurrent Dual-Execution with Committed Equality Check:
+        // Exec 1 (mx-2 garbles, mx-1 evaluates) and Exec 2 (mx-1 garbles masked, mx-2 evaluates masked)
+        // run simultaneously over full-duplex TCP.
         let d0 = tls13_derived_0();
         let u_a_le = Zeroizing::new(u_a.to_le_bytes());
         let (mat1, rec1) = self
             .iknp_r
             .extend(&*u_a_le, GC_HANDSHAKE_EVAL_BITS)
             .map_err(|e| e.to_string())?;
-        self.ch.send_bytes(&encode_iknp_matrix(&mat1)).await?;
-        let p1_raw = self.ch.recv_bytes().await?;
-        let p1 = decode_gc_payload(&p1_raw)?;
-        drop(p1_raw);
-        let th_sh_copy = *th_sh;
-        let (client_hs_secret, server_hs_secret, d1_a) = tokio::task::spawn_blocking(move || {
-            gc_handshake_eval(u_a, &d0, &th_sh_copy, &p1, &rec1)
-        })
-        .await
-        .map_err(|e| format!("GC handshake eval join error: {e}"))?
-        .map_err(|e| e.to_string())?;
-        release_gc_heap_pages();
-
-        // Exec 2 (swapped): mx-1 garbles masked, mx-2 evaluates masked.
-        let mat2_raw = self.ch.recv_bytes().await?;
+        let mat2_raw = self
+            .ch
+            .send_and_recv_bytes(&encode_iknp_matrix(&mat1))
+            .await?;
         let mat2 = decode_iknp_matrix(&mat2_raw)?;
         drop(mat2_raw);
         let snd2 = self.iknp_s.process_matrix(&mat2).map_err(|e| e.to_string())?;
+
         let th_sh_copy2 = *th_sh;
-        let (p2, cm2, sm2, dm2) = tokio::task::spawn_blocking(move || {
-            gc_handshake_garble_masked(u_a, &d0, &th_sh_copy2, &snd2)
-        })
-        .await
-        .map_err(|e| format!("GC handshake dual-exec garble join error: {e}"))?
-        .map_err(|e| e.to_string())?;
+        let (p2, cm2, sm2, dm2) = {
+            let _gc_permit = split_mx_client_gc_sem()
+                .acquire()
+                .await
+                .map_err(|_| "split-mx GC semaphore closed".to_string())?;
+            tokio::task::spawn_blocking(move || {
+                gc_handshake_garble_masked(u_a, &d0, &th_sh_copy2, &snd2)
+            })
+            .await
+            .map_err(|e| format!("GC handshake dual-exec garble join error: {e}"))?
+            .map_err(|e| e.to_string())?
+        };
         let wire2 = encode_gc_payload(&p2);
         drop(p2);
-        self.ch.send_bytes(&wire2).await?;
+        release_gc_heap_pages();
+
+        let p1_raw = self.ch.send_and_recv_bytes(&wire2).await?;
         drop(wire2);
+        let p1 = decode_gc_payload(&p1_raw)?;
+        drop(p1_raw);
+
+        let th_sh_copy = *th_sh;
+        let (client_hs_secret, server_hs_secret, d1_a) = {
+            let _gc_permit = split_mx_client_gc_sem()
+                .acquire()
+                .await
+                .map_err(|_| "split-mx GC semaphore closed".to_string())?;
+            tokio::task::spawn_blocking(move || {
+                gc_handshake_eval(u_a, &d0, &th_sh_copy, &p1, &rec1)
+            })
+            .await
+            .map_err(|e| format!("GC handshake eval join error: {e}"))?
+            .map_err(|e| e.to_string())?
+        };
         release_gc_heap_pages();
 
         let mut diff_a = Zeroizing::new([0u8; 96]);
@@ -4056,10 +4043,6 @@ impl SplitMxPeerClient {
         &mut self,
         th_sf: &[u8; 32],
     ) -> Result<AppTrafficSecrets, String> {
-        let _gc_permit = split_mx_client_gc_sem()
-            .acquire()
-            .await
-            .map_err(|_| "split-mx GC semaphore closed".to_string())?;
         let d1_a = self
             .derived_1_a
             .take()
@@ -4070,41 +4053,56 @@ impl SplitMxPeerClient {
             })
             .await?;
 
-        // Dual-Execution with Committed Equality Check (malicious garbler defense):
-        // Exec 1: mx-2 garbles, mx-1 evaluates.
+        // Full-duplex concurrent Dual-Execution with Committed Equality Check:
+        // Exec 1 (mx-2 garbles, mx-1 evaluates) and Exec 2 (mx-1 garbles masked, mx-2 evaluates masked)
+        // transfer their 11.7 MB garbled tables simultaneously over full-duplex TCP.
         let (mat1, rec1) = self
             .iknp_r
             .extend(&d1_a, GC_APP_SECRETS_EVAL_BITS)
             .map_err(|e| e.to_string())?;
-        self.ch.send_bytes(&encode_iknp_matrix(&mat1)).await?;
-        let p1_raw = self.ch.recv_bytes().await?;
-        let p1 = decode_gc_payload(&p1_raw)?;
-        drop(p1_raw);
-        let th_sf_copy = *th_sf;
-        let (server_app_secret, iv_share_a, rkeys) = tokio::task::spawn_blocking(move || {
-            gc_app_secrets_eval(&d1_a, &th_sf_copy, &p1, &rec1)
-        })
-        .await
-        .map_err(|e| format!("GC app eval join error: {e}"))?
-        .map_err(|e| e.to_string())?;
-        release_gc_heap_pages();
-
-        // Exec 2 (swapped): mx-1 garbles masked, mx-2 evaluates masked.
-        let mat2_raw = self.ch.recv_bytes().await?;
+        let mat2_raw = self
+            .ch
+            .send_and_recv_bytes(&encode_iknp_matrix(&mat1))
+            .await?;
         let mat2 = decode_iknp_matrix(&mat2_raw)?;
         drop(mat2_raw);
         let snd2 = self.iknp_s.process_matrix(&mat2).map_err(|e| e.to_string())?;
+
         let th_sf_copy2 = *th_sf;
-        let (p2, sap2_m, iv2_m, rk2_m) = tokio::task::spawn_blocking(move || {
-            gc_app_secrets_garble_masked(&d1_a, &th_sf_copy2, &snd2)
-        })
-        .await
-        .map_err(|e| format!("GC app dual-exec garble join error: {e}"))?
-        .map_err(|e| e.to_string())?;
+        let (p2, sap2_m, iv2_m, rk2_m) = {
+            let _gc_permit = split_mx_client_gc_sem()
+                .acquire()
+                .await
+                .map_err(|_| "split-mx GC semaphore closed".to_string())?;
+            tokio::task::spawn_blocking(move || {
+                gc_app_secrets_garble_masked(&d1_a, &th_sf_copy2, &snd2)
+            })
+            .await
+            .map_err(|e| format!("GC app dual-exec garble join error: {e}"))?
+            .map_err(|e| e.to_string())?
+        };
         let wire2 = encode_gc_payload(&p2);
         drop(p2);
-        self.ch.send_bytes(&wire2).await?;
+        release_gc_heap_pages();
+
+        let p1_raw = self.ch.send_and_recv_bytes(&wire2).await?;
         drop(wire2);
+        let p1 = decode_gc_payload(&p1_raw)?;
+        drop(p1_raw);
+
+        let th_sf_copy = *th_sf;
+        let (server_app_secret, iv_share_a, rkeys) = {
+            let _gc_permit = split_mx_client_gc_sem()
+                .acquire()
+                .await
+                .map_err(|_| "split-mx GC semaphore closed".to_string())?;
+            tokio::task::spawn_blocking(move || {
+                gc_app_secrets_eval(&d1_a, &th_sf_copy, &p1, &rec1)
+            })
+            .await
+            .map_err(|e| format!("GC app eval join error: {e}"))?
+            .map_err(|e| e.to_string())?
+        };
         release_gc_heap_pages();
 
         // Verify dual-execution equality BEFORE revealing a single bit of iv_share_a!
@@ -4125,12 +4123,10 @@ impl SplitMxPeerClient {
         self.rk_a = Some(rkeys);
         self.ghash_h_powers_a.clear();
 
-        let iv_share_b_raw = self.ch.recv_bytes().await?;
+        let iv_share_b_raw = self.ch.send_and_recv_bytes(&iv_share_a).await?;
         if iv_share_b_raw.len() != 12 {
             return Err("invalid iv_share_b from mx-2".to_string());
         }
-        // Send iv_share_a to mx-2 so mx-2 computes and enforces monotonic TLS 1.3 nonces
-        self.ch.send_bytes(&iv_share_a).await?;
         let mut client_app_iv = [0u8; 12];
         for i in 0..12 {
             client_app_iv[i] = iv_share_a[i] ^ iv_share_b_raw[i];
