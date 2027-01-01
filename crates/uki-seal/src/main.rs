@@ -1,9 +1,10 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use data_encoding::HEXLOWER;
 use serde::Deserialize;
+use sha2::{Digest, Sha512};
 use zeroize::{Zeroize, Zeroizing};
 
 use uki_seal::bootstrap::{
@@ -26,7 +27,10 @@ use uki_seal::raw_store::{
     probe_raw_store, read_raw_meta, seal_directory_to_raw_store_with_binding,
     unseal_from_raw_store_with_min_seq_and_binding, write_raw_meta, write_seq_file,
 };
-use uki_seal::sev_snp::{derive_hardware_sealing_key, derive_hardware_upgrade_wrap_key};
+use uki_seal::sev_snp::{
+    SEV_SNP_REPORT_BYTES, derive_hardware_sealing_key, derive_hardware_upgrade_wrap_key,
+    fetch_attestation_report_from_dev,
+};
 use uki_seal::stage_tree::{StageTreeConfig, stage_tree};
 use uki_seal::vault::{
     BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT, BINDING_SEV_SNP_VCEK_POLICY_MEASUREMENT_MONARCH_HALF,
@@ -53,6 +57,7 @@ fn usage() -> &'static str {
   uki-seal acme-dns <add|remove> <fqdn> <value> [--env-file <path>]
   uki-seal node-report-data <pub_b64> <hostname> <boot_id> <role_mask_digest>
   uki-seal node-bootstrap-report-data <node_id> <bootstrap_nonce> <x25519_pub_b64>
+  uki-seal node-app-report <binding> <out_path>
   uki-seal node-check-mlockall [proc_root]
   uki-seal node-check-rlimit-core [proc_root]
   uki-seal node-uuid
@@ -142,6 +147,111 @@ fn load_secret_from_env_or_file(
 fn compute_hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     let mac = elektrine_core::hmac_sha256_slices(key, &[msg]);
     HEXLOWER.encode(&mac)
+}
+
+fn compute_node_app_report_data(binding: &str) -> [u8; 64] {
+    Sha512::digest(binding.as_bytes()).into()
+}
+
+fn write_node_app_report_file(out_path: &Path, report: &[u8]) -> Result<(), String> {
+    if report.len() != SEV_SNP_REPORT_BYTES {
+        return Err(format!(
+            "unexpected SEV-SNP report length {} (expected {SEV_SNP_REPORT_BYTES})",
+            report.len()
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(out_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write SEV-SNP report through symlink {}",
+                out_path.display()
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to overwrite non-regular file {}",
+                out_path.display()
+            ));
+        }
+    }
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "failed to create report directory {}: {e}",
+            parent.display()
+        )
+    })?;
+
+    let file_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid report output path {}", out_path.display()))?;
+    let mut rand_suffix = [0u8; 8];
+    getrandom::fill(&mut rand_suffix)
+        .map_err(|e| format!("failed to generate temporary report filename suffix: {e}"))?;
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        HEXLOWER.encode(&rand_suffix)
+    ));
+
+    let write_res: Result<(), String> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o444).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|e| {
+            format!(
+                "failed to create temporary report file {}: {e}",
+                tmp_path.display()
+            )
+        })?;
+        file.write_all(report).map_err(|e| {
+            format!(
+                "failed to write temporary report file {}: {e}",
+                tmp_path.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o444))
+                .map_err(|e| {
+                    format!(
+                        "failed to set 0444 permissions on {}: {e}",
+                        tmp_path.display()
+                    )
+                })?;
+        }
+        drop(file);
+
+        if let Ok(meta) = std::fs::symlink_metadata(out_path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            return Err(format!(
+                "refusing to replace symlink or non-regular target {}",
+                out_path.display()
+            ));
+        }
+
+        std::fs::rename(&tmp_path, out_path).map_err(|e| {
+            format!(
+                "failed to atomically install report at {}: {e}",
+                out_path.display()
+            )
+        })
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 #[derive(Deserialize)]
@@ -628,6 +738,35 @@ fn run() -> Result<(), (u8, String)> {
             println!("{}", HEXLOWER.encode(&rd));
             Ok(())
         }
+        "node-app-report" => {
+            if rest.len() != 2 {
+                return Err((
+                    1,
+                    "usage: uki-seal node-app-report <binding> <out_path>".to_string(),
+                ));
+            }
+            let binding = rest[0].trim();
+            if binding.is_empty() {
+                return Err((1, "node-app-report binding must not be empty".to_string()));
+            }
+            let out_path = Path::new(&rest[1]);
+            let report_data = compute_node_app_report_data(binding);
+            let dev_path = std::env::var("NODE_SEV_GUEST_DEV")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/dev/sev-guest"));
+            let (report, _measurement) =
+                fetch_attestation_report_from_dev(&dev_path, &report_data).map_err(map_err)?;
+            write_node_app_report_file(out_path, &report).map_err(map_err)?;
+            println!(
+                "node_app_report_written=true bytes={} path={}",
+                report.len(),
+                out_path.display()
+            );
+            Ok(())
+        }
         "node-check-mlockall" => {
             let proc_root = rest.first().map(String::as_str).unwrap_or("/proc");
             println!(
@@ -859,5 +998,59 @@ mod tests {
             mac,
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn h10_node_app_report_data_matches_sha512_and_writes_0444_refusing_symlinks() {
+        let binding = "elektrine-arblarg-v1:chat.example.test";
+        let expected: [u8; 64] = Sha512::digest(binding.as_bytes()).into();
+        assert_eq!(compute_node_app_report_data(binding), expected);
+
+        let dir = std::env::temp_dir().join(format!(
+            "uki-seal-node-app-report-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let report_path = dir.join("arblarg.report");
+        let report_bytes = vec![0x42u8; SEV_SNP_REPORT_BYTES];
+
+        // Rejects wrong length.
+        assert!(write_node_app_report_file(&report_path, &report_bytes[..100]).is_err());
+
+        // Writes exact 1184 bytes with 0444 permissions.
+        write_node_app_report_file(&report_path, &report_bytes).unwrap();
+        let stored = std::fs::read(&report_path).unwrap();
+        assert_eq!(stored, report_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&report_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o444);
+        }
+
+        // Re-staging atomically replaces an existing 0444 regular report file.
+        let report_bytes_2 = vec![0x24u8; SEV_SNP_REPORT_BYTES];
+        write_node_app_report_file(&report_path, &report_bytes_2).unwrap();
+        assert_eq!(std::fs::read(&report_path).unwrap(), report_bytes_2);
+
+        // Refuses symlink destination.
+        #[cfg(unix)]
+        {
+            let target = dir.join("real-target");
+            std::fs::write(&target, b"do-not-overwrite").unwrap();
+            let link = dir.join("evil.symlink");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = write_node_app_report_file(&link, &report_bytes).unwrap_err();
+            assert!(err.contains("symlink"), "unexpected err: {err}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"do-not-overwrite");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

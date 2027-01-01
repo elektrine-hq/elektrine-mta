@@ -2,13 +2,16 @@
 //!
 //! Never trusts `NODE_SEV_SNP_ATTESTED` environment variables or bare
 //! `Path::new("/dev/sev-guest").exists()` checks. A node is only marked
-//! hardware-attested when an actual `/dev/sev-guest` `SNP_GET_REPORT` ioctl
-//! succeeds and returns a structurally valid, non-debug report bound to the
-//! expected `SHA-512(binding)` `REPORT_DATA`.
+//! hardware-attested when a structurally valid, non-debug report bound to the
+//! expected `SHA-512(binding)` `REPORT_DATA` is verified, either from a
+//! root-staged report file (`NODE_SEV_SNP_REPORT_FILE`, preserving
+//! `PrivateDevices=true` isolation for web apps) or directly from a
+//! `/dev/sev-guest` `SNP_GET_REPORT` ioctl.
 
 use sha2::{Digest, Sha512};
 
 const SEV_SNP_REPORT_LEN: usize = 1184;
+const MAX_STAGED_REPORT_BYTES: u64 = 4096;
 const SEV_SNP_POLICY_DEBUG_BIT: u64 = 1 << 19;
 
 /// Computes the 64-byte `REPORT_DATA` binding `SHA-512(binding)`.
@@ -46,10 +49,38 @@ pub fn validate_sev_snp_report_bytes(
     Ok(())
 }
 
+fn probe_staged_report_file(path: &std::path::Path, binding: &str) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    if meta.len() > MAX_STAGED_REPORT_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let expected_rd = report_data_for_binding(binding);
+    validate_sev_snp_report_bytes(&bytes, &expected_rd).ok()?;
+    Some(bytes)
+}
+
 /// Attempts to obtain a real hardware-signed AMD SEV-SNP attestation report
-/// from `/dev/sev-guest` bound to `SHA-512(binding)`.
-#[cfg(target_os = "linux")]
+/// bound to `SHA-512(binding)`, first checking a root-staged report file at
+/// `NODE_SEV_SNP_REPORT_FILE` (preserving `PrivateDevices=true` isolation) and
+/// falling back to the `/dev/sev-guest` `SNP_GET_REPORT` ioctl on Linux.
 pub fn probe_sev_snp_report(binding: &str) -> Option<Vec<u8>> {
+    if let Ok(raw_path) = std::env::var("NODE_SEV_SNP_REPORT_FILE") {
+        let trimmed = raw_path.trim();
+        if !trimmed.is_empty()
+            && let Some(report) = probe_staged_report_file(std::path::Path::new(trimmed), binding)
+        {
+            return Some(report);
+        }
+    }
+    probe_sev_snp_report_ioctl(binding)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_sev_snp_report_ioctl(binding: &str) -> Option<Vec<u8>> {
     use std::os::unix::io::AsRawFd;
 
     #[repr(C)]
@@ -110,12 +141,13 @@ pub fn probe_sev_snp_report(binding: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn probe_sev_snp_report(_binding: &str) -> Option<Vec<u8>> {
+fn probe_sev_snp_report_ioctl(_binding: &str) -> Option<Vec<u8>> {
     None
 }
 
 /// Returns true ONLY when a real, structurally valid, non-debug AMD SEV-SNP
-/// hardware report was obtained from `/dev/sev-guest` bound to `binding`.
+/// hardware report bound to `binding` was verified from `NODE_SEV_SNP_REPORT_FILE`
+/// or `/dev/sev-guest`.
 pub fn is_sev_snp_hardware_attested(binding: &str) -> bool {
     probe_sev_snp_report(binding).is_some()
 }
@@ -189,11 +221,120 @@ mod tests {
         );
     }
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            // SAFETY: serialized via ENV_LOCK in unit tests.
+            unsafe {
+                std::env::set_var(key, val);
+            }
+            Self { key, prev }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var(key).ok();
+            // SAFETY: serialized via ENV_LOCK in unit tests.
+            unsafe {
+                std::env::remove_var(key);
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized via ENV_LOCK in unit tests.
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
     #[test]
     fn hardware_probe_never_trusts_env_override() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _report_guard = EnvVarGuard::remove("NODE_SEV_SNP_REPORT_FILE");
+        let _attested_guard = EnvVarGuard::set("NODE_SEV_SNP_ATTESTED", "true");
         // Even if NODE_SEV_SNP_ATTESTED is set, non-SEV-SNP hosts must report false.
         assert!(!is_sev_snp_hardware_attested(
             "elektrine-test-v1:node.example"
         ));
+    }
+
+    #[test]
+    fn h10_staged_report_file_accepts_valid_bound_report_and_rejects_bad_reports() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "elektrine-sev-snp-staged-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let binding = "elektrine-arblarg-v1:staged.guild.test";
+        let valid_path = dir.join("valid.report");
+        let valid_report = synthetic_valid_report(binding);
+        std::fs::write(&valid_path, &valid_report).unwrap();
+
+        // 1. Valid bound staged report succeeds for matching binding and fails for mismatched binding.
+        {
+            let _g = EnvVarGuard::set("NODE_SEV_SNP_REPORT_FILE", valid_path.to_str().unwrap());
+            let probed = probe_sev_snp_report(binding).expect("valid staged report must be accepted");
+            assert_eq!(probed, valid_report);
+            assert!(is_sev_snp_hardware_attested(binding));
+            assert!(!is_sev_snp_hardware_attested(
+                "elektrine-arblarg-v1:other.guild.test"
+            ));
+        }
+
+        // 2. Debug-policy report is rejected.
+        let debug_path = dir.join("debug.report");
+        let mut debug_rep = valid_report.clone();
+        let policy =
+            u64::from_le_bytes(debug_rep[8..16].try_into().unwrap()) | SEV_SNP_POLICY_DEBUG_BIT;
+        debug_rep[8..16].copy_from_slice(&policy.to_le_bytes());
+        std::fs::write(&debug_path, &debug_rep).unwrap();
+        {
+            let _g = EnvVarGuard::set("NODE_SEV_SNP_REPORT_FILE", debug_path.to_str().unwrap());
+            assert!(probe_sev_snp_report(binding).is_none());
+            assert!(!is_sev_snp_hardware_attested(binding));
+        }
+
+        // 3. Truncated report is rejected.
+        let trunc_path = dir.join("truncated.report");
+        std::fs::write(&trunc_path, &valid_report[..128]).unwrap();
+        {
+            let _g = EnvVarGuard::set("NODE_SEV_SNP_REPORT_FILE", trunc_path.to_str().unwrap());
+            assert!(probe_sev_snp_report(binding).is_none());
+            assert!(!is_sev_snp_hardware_attested(binding));
+        }
+
+        // 4. Symlinked report file is refused.
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("symlink.report");
+            std::os::unix::fs::symlink(&valid_path, &link_path).unwrap();
+            let _g = EnvVarGuard::set("NODE_SEV_SNP_REPORT_FILE", link_path.to_str().unwrap());
+            assert!(probe_sev_snp_report(binding).is_none());
+            assert!(!is_sev_snp_hardware_attested(binding));
+        }
+
+        // 5. Missing file fails closed.
+        {
+            let missing = dir.join("does-not-exist.report");
+            let _g = EnvVarGuard::set("NODE_SEV_SNP_REPORT_FILE", missing.to_str().unwrap());
+            assert!(probe_sev_snp_report(binding).is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

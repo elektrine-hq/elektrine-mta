@@ -274,7 +274,7 @@ impl SocialPdsRuntime {
         let b64 = if username == self.identity.handle {
             self.identity.rsa_private_pkcs8_b64.clone()
         } else {
-            let st = self.state.read().unwrap();
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             let member = st
                 .members
                 .get(username)
@@ -350,7 +350,7 @@ impl SocialPdsRuntime {
         in_reply_to: Option<String>,
         attachments: Vec<PostAttachment>,
     ) -> Result<SocialPost, String> {
-        let mut st = self.state.write().unwrap();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let trimmed = content.trim();
         let clean_attachments = sanitize_attachments(attachments);
         if trimmed.is_empty() && clean_attachments.is_empty() {
@@ -428,7 +428,7 @@ impl SocialPdsRuntime {
             return Err("invalid_or_reserved_handle".to_string());
         }
         {
-            let st = self.state.read().unwrap();
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = st.members.get(&handle) {
                 return Ok(existing.clone());
             }
@@ -466,7 +466,7 @@ impl SocialPdsRuntime {
             created_at: format_rfc3339(unix_now()),
         };
 
-        let mut st = self.state.write().unwrap();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.members.insert(handle, member.clone());
         let _ = self.store.save_json("state.json", &*st, false);
         Ok(member)
@@ -474,7 +474,7 @@ impl SocialPdsRuntime {
 
     pub fn remove_member(&self, raw_handle: &str) -> Result<(), String> {
         let handle = sanitize_handle(raw_handle);
-        let mut st = self.state.write().unwrap();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         if st.members.remove(&handle).is_none() {
             return Err("member_not_found".to_string());
         }
@@ -573,7 +573,7 @@ impl SocialPdsRuntime {
         p256_b64: &str,
     ) -> Result<CachedRepoHead, String> {
         {
-            let st = self.state.read().unwrap();
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             if let Some(head) = st.repo_heads.get(did) {
                 return Ok(head.clone());
             }
@@ -581,7 +581,7 @@ impl SocialPdsRuntime {
         let p256_pkcs8 = BASE64
             .decode(p256_b64.as_bytes())
             .map_err(|_| "corrupt P-256 signing key".to_string())?;
-        let mut st = self.state.write().unwrap();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         if let Some(head) = st.repo_heads.get(did) {
             return Ok(head.clone());
         }
@@ -615,7 +615,7 @@ impl SocialPdsRuntime {
             .decode(head.commit_cbor_b64.as_bytes())
             .map_err(|_| "corrupt commit cbor".to_string())?;
         let recs = {
-            let st = self.state.read().unwrap();
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             self.collect_repo_records(&st, username)
         };
         let (_mst_root, mst_blocks, record_blocks) = build_mst_tree(&recs);
@@ -634,7 +634,7 @@ impl SocialPdsRuntime {
         let (did, p256_b64) = if username == self.identity.handle {
             (self.identity.did.clone(), self.identity.p256_private_pkcs8_b64.clone())
         } else {
-            let st = self.state.read().unwrap();
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             let Some(m) = st.members.get(username) else {
                 return;
             };
@@ -644,7 +644,7 @@ impl SocialPdsRuntime {
             return;
         };
         let (seq, rev, since, commit_cid_bytes, car_bytes) = {
-            let mut st = self.state.write().unwrap();
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.firehose_seq = st.firehose_seq.saturating_add(1);
             let seq = st.firehose_seq;
             let rev = generate_tid();
@@ -685,7 +685,7 @@ impl SocialPdsRuntime {
             time_rfc3339,
         );
         {
-            let mut ring = self.firehose_ring.write().unwrap();
+            let mut ring = self.firehose_ring.write().unwrap_or_else(|e| e.into_inner());
             ring.push_back((seq, frame.clone()));
             while ring.len() > MAX_FIREHOSE_RING {
                 ring.pop_front();
@@ -700,7 +700,7 @@ impl SocialPdsRuntime {
         content: String,
         attachments: Option<Vec<PostAttachment>>,
     ) -> Result<SocialPost, String> {
-        let mut st = self.state.write().unwrap();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let trimmed = content.trim();
         if trimmed.is_empty() {
             return Err("content cannot be empty".to_string());
@@ -735,7 +735,7 @@ impl SocialPdsRuntime {
     }
 
     pub fn delete_post(&self, rkey_or_id: &str) -> Result<SocialPost, String> {
-        let mut st = self.state.write().unwrap();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let Some(idx) = st
             .posts
             .iter()
@@ -780,7 +780,7 @@ impl SocialPdsRuntime {
 
         if let Some(cursor) = req.query_param("cursor").and_then(|c| c.parse::<u64>().ok()) {
             let backlog: Vec<(u64, Vec<u8>)> = {
-                let ring = self.firehose_ring.read().unwrap();
+                let ring = self.firehose_ring.read().unwrap_or_else(|e| e.into_inner());
                 ring.iter()
                     .filter(|(seq, _)| *seq > cursor)
                     .cloned()
@@ -1120,7 +1120,7 @@ impl SocialPdsRuntime {
         let cached = self
             .state
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .cached_actor_inboxes
             .get(trimmed)
             .cloned();
@@ -1154,7 +1154,7 @@ impl SocialPdsRuntime {
         };
         let (inbox, shared) = Self::extract_validated_actor_inboxes(trimmed, &doc).ok()?;
         {
-            let mut st = self.state.write().unwrap();
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             if st.cached_actor_inboxes.len() < 4096
                 || st.cached_actor_inboxes.contains_key(trimmed)
             {
@@ -1176,7 +1176,7 @@ impl SocialPdsRuntime {
     ) {
         tokio::spawn(async move {
             let (followers, blocked) = {
-                let st = rt.state.read().unwrap();
+                let st = rt.state.read().unwrap_or_else(|e| e.into_inner());
                 let list: Vec<String> = if author_username == rt.identity.handle {
                     st.followers.iter().cloned().collect()
                 } else {
@@ -1234,7 +1234,7 @@ impl SocialPdsRuntime {
             created_at: format_rfc3339(now),
             created_ts: now,
         };
-        let mut st = self.state.write().unwrap();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.notifications.insert(0, notif);
         if st.notifications.len() > MAX_NOTIFICATIONS {
             st.notifications.truncate(MAX_NOTIFICATIONS);
@@ -1420,7 +1420,7 @@ impl SocialPdsRuntime {
         if let Some(cached) = self
             .state
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .cached_actor_keys
             .get(key_id)
             .cloned()
@@ -1519,7 +1519,7 @@ impl SocialPdsRuntime {
         // 4. Enforce defederation blocklist.
         let origin_host = extract_host_from_https(key_id)
             .ok_or_else(|| "keyId must be an https:// actor key URI".to_string())?;
-        if self.state.read().unwrap().blocked_domains.contains(&origin_host) {
+        if self.state.read().unwrap_or_else(|e| e.into_inner()).blocked_domains.contains(&origin_host) {
             return Err("origin domain is defederated".to_string());
         }
 
@@ -1527,7 +1527,7 @@ impl SocialPdsRuntime {
         let rkey = format!("{key_id}|{date_hdr}|{digest_hdr}");
         {
             let now = unix_now();
-            let cache = self.replay_cache.read().unwrap();
+            let cache = self.replay_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(&seen_ts) = cache.get(&rkey)
                 && now.saturating_sub(seen_ts) <= MAX_CLOCK_SKEW_SECS as u64
             {
@@ -1570,14 +1570,14 @@ impl SocialPdsRuntime {
 
         // Cache verified actor key (bounded) and record replay entry ONLY AFTER signature verifies.
         {
-            let mut st = self.state.write().unwrap();
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             if st.cached_actor_keys.len() < 4096 || st.cached_actor_keys.contains_key(key_id) {
                 st.cached_actor_keys.insert(key_id.to_string(), actor_key);
             }
         }
         {
             let now = unix_now();
-            let mut cache = self.replay_cache.write().unwrap();
+            let mut cache = self.replay_cache.write().unwrap_or_else(|e| e.into_inner());
             cache.retain(|_, ts| now.saturating_sub(*ts) <= MAX_CLOCK_SKEW_SECS as u64);
             if cache.contains_key(&rkey) {
                 return Err("replayed ActivityPub delivery".to_string());
@@ -1647,7 +1647,7 @@ impl SocialPdsRuntime {
             return;
         }
         tokio::spawn(async move {
-            let blocked = rt.state.read().unwrap().blocked_domains.clone();
+            let blocked = rt.state.read().unwrap_or_else(|e| e.into_inner()).blocked_domains.clone();
             let Some(host) = extract_host_from_https(&trimmed) else {
                 return;
             };
@@ -1687,7 +1687,7 @@ impl SocialPdsRuntime {
             let body = serde_json::to_vec(&activity).unwrap_or_default();
 
             let (followers, blocked) = {
-                let st = rt.state.read().unwrap();
+                let st = rt.state.read().unwrap_or_else(|e| e.into_inner());
                 let follower_set: Vec<String> = if author == rt.identity.handle {
                     st.followers.iter().cloned().collect()
                 } else {
@@ -1748,7 +1748,7 @@ impl SocialPdsRuntime {
 
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/health") => {
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 HttpResponse::json(
                     200,
                     &serde_json::json!({
@@ -1785,7 +1785,7 @@ impl SocialPdsRuntime {
                 let matched_handle = if user_part == self.identity.handle {
                     Some(self.identity.handle.clone())
                 } else {
-                    let st = self.state.read().unwrap();
+                    let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     if st.members.contains_key(user_part) {
                         Some(user_part.to_string())
                     } else {
@@ -1827,7 +1827,7 @@ impl SocialPdsRuntime {
                 }),
             ),
             ("GET", "/nodeinfo/2.0") => {
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 let total_users = 1 + st.members.len();
                 HttpResponse::json(
                     200,
@@ -1857,7 +1857,7 @@ impl SocialPdsRuntime {
                     return HttpResponse::json(404, &serde_json::json!({"ok": false, "error": "not_found"}));
                 }
                 let is_owner = handle == self.identity.handle;
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 if !is_owner && !st.members.contains_key(handle) {
                     return HttpResponse::json(404, &serde_json::json!({"ok": false, "error": "not_found"}));
                 }
@@ -1927,7 +1927,7 @@ impl SocialPdsRuntime {
                 };
                 let full_id = format!("https://{}{post_path}", self.domain);
                 let slug = post_path.trim_start_matches("/posts/").trim_end_matches('/');
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 let Some(post) = st.posts.iter().find(|post| {
                     post.visibility == "public"
                         && (post.id == full_id
@@ -1954,7 +1954,7 @@ impl SocialPdsRuntime {
             }
             ("GET", p) if p.starts_with("/activities/") => {
                 let slug = p.trim_start_matches("/activities/").trim_end_matches('/');
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 let Some(post) = st.posts.iter().find(|post| {
                     post.visibility == "public"
                         && (post.rkey == slug || post.id.ends_with(&format!("/posts/{slug}")))
@@ -1973,7 +1973,7 @@ impl SocialPdsRuntime {
                         .unwrap_or("");
                     if h == self.identity.handle {
                         self.identity.handle.clone()
-                    } else if self.state.read().unwrap().members.contains_key(h) {
+                    } else if self.state.read().unwrap_or_else(|e| e.into_inner()).members.contains_key(h) {
                         h.to_string()
                     } else {
                         return HttpResponse::json(404, &serde_json::json!({"ok": false, "error": "not_found"}));
@@ -1992,7 +1992,7 @@ impl SocialPdsRuntime {
                                 .map(|s| s.trim_end_matches('/').to_string())
                                 .filter(|h| {
                                     h == &self.identity.handle
-                                        || self.state.read().unwrap().members.contains_key(h)
+                                        || self.state.read().unwrap_or_else(|e| e.into_inner()).members.contains_key(h)
                                 })
                                 .unwrap_or(target_handle)
                         } else {
@@ -2008,7 +2008,7 @@ impl SocialPdsRuntime {
                             && let Some(actor) = activity["actor"].as_str()
                         {
                             let added_or_existing = {
-                                let mut st = self.state.write().unwrap();
+                                let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                                 if resolved_target == self.identity.handle {
                                     if st.followers.contains(actor) || st.followers.len() < 100_000 {
                                         st.followers.insert(actor.to_string());
@@ -2061,7 +2061,7 @@ impl SocialPdsRuntime {
                                 Some("Undo")
                                     if activity["object"]["type"].as_str() == Some("Follow") =>
                                 {
-                                    let mut st = self.state.write().unwrap();
+                                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                                     if resolved_target == self.identity.handle {
                                         st.followers.remove(actor);
                                     } else if let Some(member) = st.members.get_mut(&resolved_target) {
@@ -2123,7 +2123,7 @@ impl SocialPdsRuntime {
                     .strip_suffix(&suffix_a)
                     .or_else(|| handle.strip_suffix(&suffix_b));
                 if let Some(u) = maybe_user {
-                    let st = self.state.read().unwrap();
+                    let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(m) = st.members.get(u).or_else(|| {
                         st.members
                             .values()
@@ -2136,7 +2136,7 @@ impl SocialPdsRuntime {
             }
             ("GET", "/xrpc/com.atproto.repo.describeRepo") => {
                 let repo_param = req.query_param("repo").unwrap_or_default();
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 let Some((target_user, target_did, target_handle_fqdn, _)) =
                     self.resolve_repo_target(&st, &repo_param)
                 else {
@@ -2165,7 +2165,7 @@ impl SocialPdsRuntime {
                 if (!collection.is_empty() && collection != "app.bsky.feed.post") || rkey.is_empty() {
                     return HttpResponse::json(400, &serde_json::json!({"error": "RecordNotFound"}));
                 }
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 let Some((target_user, target_did, _, _)) =
                     self.resolve_repo_target(&st, &repo_param)
                 else {
@@ -2207,7 +2207,7 @@ impl SocialPdsRuntime {
                         .as_str(),
                     "true" | "1"
                 );
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 let Some((target_user, target_did, _, _)) =
                     self.resolve_repo_target(&st, &repo_param)
                 else {
@@ -2264,7 +2264,7 @@ impl SocialPdsRuntime {
             ("GET", "/xrpc/com.atproto.sync.getRepoStatus") => {
                 let did_param = req.query_param("did").unwrap_or_default();
                 let target = {
-                    let st = self.state.read().unwrap();
+                    let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     self.resolve_repo_target(&st, &did_param)
                 };
                 let Some((target_user, target_did, _, p256_b64)) = target else {
@@ -2285,7 +2285,7 @@ impl SocialPdsRuntime {
             ("GET", "/xrpc/com.atproto.sync.getLatestCommit") => {
                 let did_param = req.query_param("did").unwrap_or_default();
                 let target = {
-                    let st = self.state.read().unwrap();
+                    let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     self.resolve_repo_target(&st, &did_param)
                 };
                 let Some((target_user, target_did, _, p256_b64)) = target else {
@@ -2305,7 +2305,7 @@ impl SocialPdsRuntime {
             ("GET", "/xrpc/com.atproto.sync.getRepo") => {
                 let did_param = req.query_param("did").unwrap_or_default();
                 let target = {
-                    let st = self.state.read().unwrap();
+                    let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     self.resolve_repo_target(&st, &did_param)
                 };
                 let Some((target_user, target_did, _, p256_b64)) = target else {
@@ -2342,7 +2342,7 @@ impl SocialPdsRuntime {
                 }
                 let repo_param = parsed["repo"].as_str().unwrap_or("");
                 let target = {
-                    let st = self.state.read().unwrap();
+                    let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     self.resolve_repo_target(&st, repo_param)
                 };
                 let Some((target_user, target_did, _, p256_b64)) = target else {
@@ -2382,7 +2382,7 @@ impl SocialPdsRuntime {
             }
             ("GET", "/xrpc/com.atproto.sync.listRepos") => {
                 let targets: Vec<(String, String, String)> = {
-                    let st = self.state.read().unwrap();
+                    let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     let mut list = vec![(
                         self.identity.handle.clone(),
                         self.identity.did.clone(),
@@ -2430,7 +2430,7 @@ impl SocialPdsRuntime {
                     .to_string();
                 let cid = cid_to_string(&cid_v1_raw(&req.body));
                 let size = req.body.len();
-                let mut blobs = self.blobs.write().unwrap();
+                let mut blobs = self.blobs.write().unwrap_or_else(|e| e.into_inner());
                 let current_total: usize = blobs.values().map(|(_, b)| b.len()).sum();
                 if current_total.saturating_add(size) > MAX_TOTAL_BLOB_BYTES {
                     return HttpResponse::json(
@@ -2457,7 +2457,7 @@ impl SocialPdsRuntime {
             }
             ("GET", "/xrpc/com.atproto.sync.getBlob") => {
                 let cid = req.query_param("cid").unwrap_or_default();
-                let blobs = self.blobs.read().unwrap();
+                let blobs = self.blobs.read().unwrap_or_else(|e| e.into_inner());
                 match blobs.get(&cid) {
                     Some((mime, bytes)) => HttpResponse::text(200, mime, bytes.clone())
                         .with_header("Content-Security-Policy", "default-src 'none'; sandbox")
@@ -2467,7 +2467,7 @@ impl SocialPdsRuntime {
             }
             // -- Mastodon Client API subset ------------------------------------
             ("GET", "/api/v1/instance") => {
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 HttpResponse::json(
                     200,
                     &serde_json::json!({
@@ -2480,7 +2480,7 @@ impl SocialPdsRuntime {
                 )
             }
             ("GET", "/api/v1/timelines/public") | ("GET", "/api/v1/timelines/home") => {
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 let items: Vec<serde_json::Value> = st
                     .posts
                     .iter()
@@ -2593,7 +2593,7 @@ impl SocialPdsRuntime {
                 if !self.is_admin_authorized(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 let members: Vec<serde_json::Value> = st
                     .members
                     .values()
@@ -2638,7 +2638,7 @@ impl SocialPdsRuntime {
                 if !self.is_admin_authorized(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 let posts: Vec<&SocialPost> = st.posts.iter().rev().take(100).collect();
                 HttpResponse::json(200, &serde_json::json!({"ok": true, "posts": posts}))
             }
@@ -2693,7 +2693,7 @@ impl SocialPdsRuntime {
                 if !self.is_admin_authorized(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 HttpResponse::json(
                     200,
                     &serde_json::json!({"ok": true, "notifications": st.notifications}),
@@ -2760,7 +2760,7 @@ impl SocialPdsRuntime {
                 let act_id = format!("https://{}/activities/{}", self.domain, uuid::Uuid::new_v4());
                 let activity = match action {
                     "follow" => {
-                        let mut st = self.state.write().unwrap();
+                        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                         st.following.insert(target.clone());
                         let _ = self.store.save_json("state.json", &*st, false);
                         serde_json::json!({
@@ -2772,7 +2772,7 @@ impl SocialPdsRuntime {
                         })
                     }
                     "unfollow" => {
-                        let mut st = self.state.write().unwrap();
+                        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                         st.following.remove(&target);
                         let _ = self.store.save_json("state.json", &*st, false);
                         serde_json::json!({
@@ -2846,7 +2846,7 @@ impl SocialPdsRuntime {
                 if !self.is_admin_authorized(&req) {
                     return HttpResponse::json(401, &serde_json::json!({"ok": false}));
                 }
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 let members: Vec<serde_json::Value> = st
                     .members
                     .values()
@@ -2878,7 +2878,7 @@ impl SocialPdsRuntime {
                 let raw_val = serde_json::from_slice::<serde_json::Value>(&req.body).ok();
                 match ThemeConfig::from_json_slice(&req.body) {
                     Ok(clean) => {
-                        let mut st = self.state.write().unwrap();
+                        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                         st.theme = clean.clone();
                         if let Some(val) = raw_val {
                             if let Some(av) = val.get("avatar_url") {
@@ -2908,7 +2908,7 @@ impl SocialPdsRuntime {
                     Ok(v) => v,
                     Err(_) => return HttpResponse::json(400, &serde_json::json!({"ok": false})),
                 };
-                let mut st = self.state.write().unwrap();
+                let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(limit) = parsed.get("char_limit").and_then(|v| v.as_u64()) {
                     st.char_limit = (limit as usize).clamp(280, 50_000);
                 }
@@ -2964,7 +2964,7 @@ impl SocialPdsRuntime {
                     Err(_) => return HttpResponse::json(400, &serde_json::json!({"ok": false})),
                 };
                 let passphrase = parsed["passphrase"].as_str().unwrap_or("");
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 // Never exfiltrate raw ActivityPub RSA / ATProto Ed25519 private keys
                 // via the operator-provisioned NODE_API_KEY admin export endpoint; export
                 // only public identity metadata and posts/state.
@@ -3004,7 +3004,7 @@ impl SocialPdsRuntime {
             }
             // -- RSS, CSS, Interactive App JS & Custom-Themed IndieWeb UI ------
             ("GET", "/feed.xml") => {
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 let mut items = String::new();
                 for p in st.posts.iter().rev().filter(|p| p.visibility == "public").take(30) {
                     items.push_str(&format!(
@@ -3026,7 +3026,7 @@ impl SocialPdsRuntime {
                 HttpResponse::text(200, "application/rss+xml; charset=utf-8", xml.into_bytes())
             }
             ("GET", "/theme.css") => {
-                let st = self.state.read().unwrap();
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                 HttpResponse::css(200, st.theme.render_css())
             }
             ("GET", "/timeline") | ("GET", "/timeline/") => {
@@ -3039,7 +3039,7 @@ impl SocialPdsRuntime {
                 if let Some(member_handle) = p.strip_prefix("/@")
                     && member_handle != self.identity.handle
                 {
-                    let st = self.state.read().unwrap();
+                    let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(member) = st.members.get(member_handle) {
                         if wants_ap {
                             return HttpResponse::activity_json(
@@ -3058,7 +3058,7 @@ impl SocialPdsRuntime {
                     );
                 }
                 if wants_ap {
-                    let st = self.state.read().unwrap();
+                    let st = self.state.read().unwrap_or_else(|e| e.into_inner());
                     return HttpResponse::activity_json(200, &self.build_actor_document(&st));
                 }
                 HttpResponse::redirect(302, &self.profile_url)
@@ -3089,3 +3089,48 @@ pub async fn run_server(listen: SocketAddr) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod lock_poison_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn l4_social_pds_recovers_from_poisoned_rwlock_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("social-pds-poison-{}", uuid::Uuid::new_v4()));
+        let store = SealedStoreConfig {
+            retention: RetentionMode::RamOnly,
+            state_root: dir,
+        };
+        let rt = Arc::new(
+            SocialPdsRuntime::new(
+                "social.guild.test".to_string(),
+                "social.guild.test".to_string(),
+                "me".to_string(),
+                "adm-secret-12345".to_string(),
+                5000,
+                true,
+                store,
+                None,
+            )
+            .unwrap(),
+        );
+        let rt_poison = Arc::clone(&rt);
+        let _ = std::thread::spawn(move || {
+            let _guard = rt_poison.state.write().unwrap();
+            panic!("intentional poison for regression test");
+        })
+        .join();
+        assert!(rt.state.read().is_err());
+
+        let resp = rt
+            .handle(HttpRequest {
+                method: "GET".into(),
+                path: "/health".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+            .await;
+        assert_eq!(resp.status, 200);
+    }
+}

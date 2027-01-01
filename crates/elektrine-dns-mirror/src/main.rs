@@ -1219,14 +1219,10 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-async fn serve_udp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Result<(), String> {
-    let sock = Arc::new(
-        UdpSocket::bind(bind_addr)
-            .await
-            .map_err(|e| format!("UDP bind {bind_addr}: {e}"))?,
-    );
-    eprintln!("elektrine-dns-mirror: UDP listening on {bind_addr}");
-
+async fn serve_udp_socket(
+    sock: Arc<UdpSocket>,
+    table: Arc<RwLock<ZoneTable>>,
+) -> Result<(), String> {
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_TASKS));
     let rrl = Arc::new(UdpRrl::new(UDP_RRL_MAX_PER_SEC));
     let mut buf = [0u8; MAX_UDP_PACKET];
@@ -1305,11 +1301,10 @@ impl Drop for TcpIpPermit {
     }
 }
 
-async fn serve_tcp(bind_addr: SocketAddr, table: Arc<RwLock<ZoneTable>>) -> Result<(), String> {
-    let listener = TcpListener::bind(bind_addr)
-        .await
-        .map_err(|e| format!("TCP bind {bind_addr}: {e}"))?;
-    eprintln!("elektrine-dns-mirror: TCP listening on {bind_addr}");
+async fn serve_tcp_listener(
+    listener: TcpListener,
+    table: Arc<RwLock<ZoneTable>>,
+) -> Result<(), String> {
     serve_tcp_listener_with_limits(
         listener,
         table,
@@ -1443,18 +1438,110 @@ fn env_bool(name: &str, default: bool) -> bool {
     }
 }
 
+async fn bind_dns_listeners(
+    addrs: &[SocketAddr],
+) -> Result<Vec<(SocketAddr, Arc<UdpSocket>, TcpListener)>, String> {
+    if addrs.is_empty() {
+        return Err("no DNS listen addresses configured".to_string());
+    }
+    let mut bound = Vec::with_capacity(addrs.len());
+    for &bind_addr in addrs {
+        let udp_sock = Arc::new(
+            UdpSocket::bind(bind_addr)
+                .await
+                .map_err(|e| format!("UDP bind {bind_addr}: {e}"))?,
+        );
+        let tcp_listener = TcpListener::bind(bind_addr)
+            .await
+            .map_err(|e| format!("TCP bind {bind_addr}: {e}"))?;
+        let udp_local = udp_sock.local_addr().unwrap_or(bind_addr);
+        let tcp_local = tcp_listener.local_addr().unwrap_or(bind_addr);
+        eprintln!("elektrine-dns-mirror: UDP listening on {udp_local}");
+        eprintln!("elektrine-dns-mirror: TCP listening on {tcp_local}");
+        bound.push((bind_addr, udp_sock, tcp_listener));
+    }
+    Ok(bound)
+}
+
+async fn run_listeners_until_shutdown<F>(
+    listeners: Vec<(SocketAddr, Arc<UdpSocket>, TcpListener)>,
+    table: Arc<RwLock<ZoneTable>>,
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()>,
+{
+    if listeners.is_empty() {
+        return Err("no DNS listeners bound".to_string());
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (bind_addr, udp_sock, tcp_listener) in listeners {
+        let t1 = Arc::clone(&table);
+        set.spawn(async move {
+            serve_udp_socket(udp_sock, t1)
+                .await
+                .map_err(|err| format!("UDP server on {bind_addr} failed: {err}"))
+        });
+        let t2 = Arc::clone(&table);
+        set.spawn(async move {
+            serve_tcp_listener(tcp_listener, t2)
+                .await
+                .map_err(|err| format!("TCP server on {bind_addr} failed: {err}"))
+        });
+    }
+
+    tokio::select! {
+        _ = shutdown => {
+            set.abort_all();
+            Ok(())
+        }
+        res = set.join_next() => {
+            set.abort_all();
+            match res {
+                Some(Ok(Err(err))) => Err(err),
+                Some(Ok(Ok(()))) => Err("DNS listener task exited unexpectedly".to_string()),
+                Some(Err(join_err)) => Err(format!("DNS listener task panicked: {join_err}")),
+                None => Err("no DNS listener tasks running".to_string()),
+            }
+        }
+    }
+}
+
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), String> {
     if let Err(err) = harden_ram_only() {
         eprintln!("elektrine-dns-mirror: FATAL RAM hardening failed: {err}");
-        std::process::exit(1);
+        return Err(format!("RAM hardening failed: {err}"));
     }
 
     let cfg = match Config::from_env() {
         Ok(c) => Arc::new(c),
         Err(err) => {
             eprintln!("elektrine-dns-mirror: FATAL config error: {err}");
-            std::process::exit(1);
+            return Err(format!("config error: {err}"));
+        }
+    };
+
+    let mut bind_addrs = Vec::new();
+    for raw_addr in [cfg.listen_v4.as_ref(), cfg.listen_v6.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let bind_addr: SocketAddr = match raw_addr.parse() {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("elektrine-dns-mirror: FATAL invalid listen addr {raw_addr}: {err}");
+                return Err(format!("invalid listen addr {raw_addr}: {err}"));
+            }
+        };
+        bind_addrs.push(bind_addr);
+    }
+
+    let listeners = match bind_dns_listeners(&bind_addrs).await {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("elektrine-dns-mirror: FATAL bind error: {err}");
+            return Err(err);
         }
     };
 
@@ -1463,7 +1550,7 @@ async fn main() {
 
     let cfg_sync = Arc::clone(&cfg);
     let table_sync = Arc::clone(&table);
-    tokio::spawn(async move {
+    let sync_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(cfg_sync.poll_interval_secs));
         loop {
             ticker.tick().await;
@@ -1490,36 +1577,15 @@ async fn main() {
         }
     });
 
-    let mut handles = Vec::new();
-    for raw_addr in [cfg.listen_v4.as_ref(), cfg.listen_v6.as_ref()]
-        .into_iter()
-        .flatten()
-    {
-        let bind_addr: SocketAddr = match raw_addr.parse() {
-            Ok(a) => a,
-            Err(err) => {
-                eprintln!("elektrine-dns-mirror: FATAL invalid listen addr {raw_addr}: {err}");
-                std::process::exit(1);
-            }
-        };
-        let t1 = Arc::clone(&table);
-        handles.push(tokio::spawn(async move {
-            if let Err(err) = serve_udp(bind_addr, t1).await {
-                eprintln!("elektrine-dns-mirror: UDP error: {err}");
-            }
-        }));
-        let t2 = Arc::clone(&table);
-        handles.push(tokio::spawn(async move {
-            if let Err(err) = serve_tcp(bind_addr, t2).await {
-                eprintln!("elektrine-dns-mirror: TCP error: {err}");
-            }
-        }));
+    let serve_res = run_listeners_until_shutdown(listeners, table, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await;
+    sync_handle.abort();
+    if let Err(ref err) = serve_res {
+        eprintln!("elektrine-dns-mirror: FATAL listener error: {err}");
     }
-
-    let _ = tokio::signal::ctrl_c().await;
-    for h in handles {
-        h.abort();
-    }
+    serve_res
 }
 
 #[cfg(test)]
@@ -2071,5 +2137,53 @@ mod tests {
         q_ds.add_query(Query::query(Name::from_ascii("sub.example.test.").unwrap(), RecordType::DS));
         let r_ds = table.answer_query(&q_ds);
         assert!(r_ds.metadata.authoritative, "DS at zone cut must be authoritative");
+    }
+
+    #[tokio::test]
+    async fn m9_bind_dns_listeners_fails_fast_when_udp_or_tcp_port_in_use() {
+        // 1. UDP port already bound -> bind_dns_listeners returns Err immediately.
+        let occupied_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = occupied_udp.local_addr().unwrap();
+        let udp_err = bind_dns_listeners(&[udp_addr]).await.unwrap_err();
+        assert!(
+            udp_err.contains("UDP bind"),
+            "expected UDP bind error, got: {udp_err}"
+        );
+        drop(occupied_udp);
+
+        // 2. TCP port already bound -> bind_dns_listeners returns Err immediately.
+        let occupied_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = occupied_tcp.local_addr().unwrap();
+        let tcp_err = bind_dns_listeners(&[tcp_addr]).await.unwrap_err();
+        assert!(
+            tcp_err.contains("TCP bind"),
+            "expected TCP bind error, got: {tcp_err}"
+        );
+        drop(occupied_tcp);
+
+        // 3. Empty listen list fails closed.
+        assert!(bind_dns_listeners(&[]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn m9_bind_and_run_listeners_exits_cleanly_on_shutdown() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listeners = bind_dns_listeners(&[addr]).await.unwrap();
+        assert_eq!(listeners.len(), 1);
+        let table = Arc::new(RwLock::new(ZoneTable::default()));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            run_listeners_until_shutdown(listeners, table, async {
+                let _ = rx.await;
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("listener task must shut down promptly")
+            .unwrap();
+        assert!(res.is_ok());
     }
 }
