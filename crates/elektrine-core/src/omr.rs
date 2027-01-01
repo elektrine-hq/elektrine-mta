@@ -1,5 +1,12 @@
-//! Single-Server RLWE Oblivious Message Retrieval (`elektrine-omr-rlwe-v1`)
+//! EXPERIMENTAL v1 Single-Server RLWE Oblivious Message Retrieval (`elektrine-omr-rlwe-v1`)
 //! for the Elektrine Monarch Ghost Pool (Liu-Tromer EUROCRYPT 2022 architecture).
+//!
+//! SECURITY WARNING (CRIT-03): The v1 parameter set (`N = 256, log2(Q) ~= 200` BFV and
+//! `n = 64, m = 128, q = 257` PVW LWE with ternary noise) provides <40-bit lattice security
+//! and MUST NOT be enabled in production without explicit experimental opt-in
+//! (`MONARCH_OMR_ALLOW_EXPERIMENTAL_PARAMS=true`). Use `crate::omr_v2` (`N = 8192`,
+//! `log2(Q) = 200 <= 218`, `t = 65537`, `n = 512, m = 1024, q = 65537, sigma = 3.24 >= 3.2`)
+//! for >=128-bit lattice-secure production deployments.
 //!
 //! Eliminates `mailbox_id` and `user_id` columns from PostgreSQL completely:
 //! all messages live in a single shared pool with PVW LWE clues and fixed
@@ -37,6 +44,21 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 use zeroize::Zeroize;
 
 use crate::{CoreError, fill_random, hmac_sha256_slices};
+
+/// Runtime marker indicating that `omr` v1 parameters (`N=256`, `n=64, q=257`) are
+/// experimental and below 128-bit lattice security. Production callers must migrate
+/// to `crate::omr_v2` (`N=8192`, `n=512, m=1024, q=65537, sigma >= 3.2`).
+pub const OMR_V1_IS_EXPERIMENTAL_INSECURE: bool = true;
+
+/// Fail-closed runtime guard for callers gating experimental OMR v1 operations
+/// behind `MONARCH_OMR_ALLOW_EXPERIMENTAL_PARAMS=true`.
+pub fn omr_v1_assert_experimental_opt_in(allow_experimental: bool) -> Result<(), CoreError> {
+    if allow_experimental {
+        Ok(())
+    } else {
+        Err(CoreError::UnsupportedSuite(1))
+    }
+}
 
 pub const OMR_N: usize = 256;
 pub const OMR_T: u64 = 257;

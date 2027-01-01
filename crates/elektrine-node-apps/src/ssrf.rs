@@ -482,10 +482,18 @@ async fn read_http1_response<R: tokio::io::AsyncRead + Unpin>(
         }
     };
 
+    let head_slice = &raw[..header_end];
+    for (i, &b) in head_slice.iter().enumerate() {
+        if (b == b'\r' && head_slice.get(i + 1) != Some(&b'\n'))
+            || (b == b'\n' && (i == 0 || head_slice[i - 1] != b'\r'))
+        {
+            return Err("bare CR/LF in upstream HTTP response head".to_string());
+        }
+    }
     let mut resp_headers = [httparse::EMPTY_HEADER; 64];
     let mut resp = httparse::Response::new(&mut resp_headers);
-    match resp.parse(&raw[..header_end]) {
-        Ok(httparse::Status::Complete(_)) => {}
+    match resp.parse(head_slice) {
+        Ok(httparse::Status::Complete(parsed_len)) if parsed_len == header_end => {}
         _ => return Err("failed parsing upstream HTTP response".to_string()),
     }
     let status = resp.code.unwrap_or(502);

@@ -1190,17 +1190,19 @@ impl SocialPdsRuntime {
             let body = serde_json::to_vec(&activity).unwrap_or_default();
             let mut delivered_inboxes: BTreeSet<String> = BTreeSet::new();
             for follower_actor in followers {
-                if let Some(actor_host) = extract_host_from_https(&follower_actor)
-                    && blocked.contains(&actor_host)
-                {
+                let Some(actor_host) = extract_host_from_https(&follower_actor) else {
+                    continue;
+                };
+                if blocked.contains(&actor_host) {
                     continue;
                 }
                 let Some(inbox) = rt.resolve_remote_actor_inbox(&follower_actor, true).await else {
                     continue;
                 };
-                if let Some(inbox_host) = extract_host_from_https(&inbox)
-                    && blocked.contains(&inbox_host)
-                {
+                let Some(inbox_host) = extract_host_from_https(&inbox) else {
+                    continue;
+                };
+                if blocked.contains(&inbox_host) {
                     continue;
                 }
                 if !delivered_inboxes.insert(inbox.clone()) {
@@ -1646,17 +1648,19 @@ impl SocialPdsRuntime {
         }
         tokio::spawn(async move {
             let blocked = rt.state.read().unwrap().blocked_domains.clone();
-            if let Some(host) = extract_host_from_https(&trimmed)
-                && blocked.contains(&host)
-            {
+            let Some(host) = extract_host_from_https(&trimmed) else {
+                return;
+            };
+            if blocked.contains(&host) {
                 return;
             }
             let Some(inbox) = rt.resolve_remote_actor_inbox(&trimmed, false).await else {
                 return;
             };
-            if let Some(host) = extract_host_from_https(&inbox)
-                && blocked.contains(&host)
-            {
+            let Some(host) = extract_host_from_https(&inbox) else {
+                return;
+            };
+            if blocked.contains(&host) {
                 return;
             }
             let accept = rt.build_accept_activity_as(&username, &follow_activity);
@@ -1697,17 +1701,19 @@ impl SocialPdsRuntime {
 
             let mut delivered_inboxes: BTreeSet<String> = BTreeSet::new();
             for follower_actor in followers {
-                if let Some(host) = extract_host_from_https(&follower_actor)
-                    && blocked.contains(&host)
-                {
+                let Some(host) = extract_host_from_https(&follower_actor) else {
+                    continue;
+                };
+                if blocked.contains(&host) {
                     continue;
                 }
                 let Some(inbox) = rt.resolve_remote_actor_inbox(&follower_actor, true).await else {
                     continue;
                 };
-                if let Some(host) = extract_host_from_https(&inbox)
-                    && blocked.contains(&host)
-                {
+                let Some(host) = extract_host_from_https(&inbox) else {
+                    continue;
+                };
+                if blocked.contains(&host) {
                     continue;
                 }
                 if !delivered_inboxes.insert(inbox.clone()) {

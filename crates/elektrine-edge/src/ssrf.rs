@@ -58,10 +58,48 @@ pub fn is_forbidden_hostname(host: &str) -> bool {
         .any(|suffix| norm.ends_with(suffix))
 }
 
+/// Canonicalizes IPv4-mapped (`::ffff:a.b.c.d`) and deprecated IPv4-compatible
+/// (`::a.b.c.d`) IPv6 addresses into `IpAddr::V4` so SSRF and `blocked_ips`
+/// checks cannot be bypassed via IPv6 address syntax differentials.
+pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            let [a, b, c, d, e, f, g, h] = v6.segments();
+            if a == 0
+                && b == 0
+                && c == 0
+                && d == 0
+                && e == 0
+                && f == 0
+                && !(g == 0 && (h == 0 || h == 1))
+            {
+                return IpAddr::V4(Ipv4Addr::new(
+                    (g >> 8) as u8,
+                    g as u8,
+                    (h >> 8) as u8,
+                    h as u8,
+                ));
+            }
+            IpAddr::V6(v6)
+        }
+        other => other,
+    }
+}
+
+/// Returns true if `ip` (after IPv4-mapped IPv6 canonicalization) matches any
+/// entry in `blocked_ips`.
+pub fn is_ip_blocked(ip: IpAddr, blocked_ips: &[IpAddr]) -> bool {
+    let canon = canonicalize_ip(ip);
+    blocked_ips.iter().any(|&b| canonicalize_ip(b) == canon)
+}
+
 /// Returns true if the IP address is loopback, private, CGNAT, link-local,
 /// multicast, documentation, tunneling, or otherwise reserved.
 pub fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
+    match canonicalize_ip(ip) {
         IpAddr::V4(v4) => is_forbidden_ipv4(v4),
         IpAddr::V6(v6) => is_forbidden_ipv6(v6),
     }
@@ -169,10 +207,11 @@ pub async fn resolve_safe_public_addrs(
     }
 
     if let Ok(ip) = norm.parse::<IpAddr>() {
-        if is_forbidden_ip(ip) || blocked_ips.contains(&ip) {
+        let canon = canonicalize_ip(ip);
+        if is_forbidden_ip(canon) || is_ip_blocked(canon, blocked_ips) {
             return Err(SsrfError::ForbiddenIp);
         }
-        return Ok(vec![SocketAddr::new(ip, port)]);
+        return Ok(vec![SocketAddr::new(canon, port)]);
     }
 
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((norm.as_str(), port))
@@ -184,19 +223,22 @@ pub async fn resolve_safe_public_addrs(
         return Err(SsrfError::ResolutionFailed);
     }
 
+    let mut canonical_addrs = Vec::with_capacity(addrs.len());
     for addr in &addrs {
-        if is_forbidden_ip(addr.ip()) || blocked_ips.contains(&addr.ip()) {
+        let canon = canonicalize_ip(addr.ip());
+        if is_forbidden_ip(canon) || is_ip_blocked(canon, blocked_ips) {
             return Err(SsrfError::ForbiddenIp);
         }
+        canonical_addrs.push(SocketAddr::new(canon, addr.port()));
     }
 
-    let mut ordered = Vec::with_capacity(addrs.len());
-    for addr in addrs.iter().copied().filter(|a| a.is_ipv4()) {
+    let mut ordered = Vec::with_capacity(canonical_addrs.len());
+    for addr in canonical_addrs.iter().copied().filter(|a| a.is_ipv4()) {
         if !ordered.contains(&addr) {
             ordered.push(addr);
         }
     }
-    for addr in addrs.iter().copied().filter(|a| a.is_ipv6()) {
+    for addr in canonical_addrs.iter().copied().filter(|a| a.is_ipv6()) {
         if !ordered.contains(&addr) {
             ordered.push(addr);
         }
@@ -311,6 +353,20 @@ mod tests {
         );
         assert_eq!(
             resolve_safe_public_addr("198.51.100.50", 443, &[edge_ip]).await,
+            Err(SsrfError::ForbiddenIp)
+        );
+        // MED-15: IPv4-mapped and IPv4-compatible IPv6 representations of a blocked
+        // IPv4 edge IP must also be rejected!
+        assert_eq!(
+            resolve_safe_public_addr("::ffff:198.51.100.50", 443, &[edge_ip]).await,
+            Err(SsrfError::ForbiddenIp)
+        );
+        assert_eq!(
+            resolve_safe_public_addr("[::ffff:198.51.100.50]", 443, &[edge_ip]).await,
+            Err(SsrfError::ForbiddenIp)
+        );
+        assert_eq!(
+            resolve_safe_public_addr("::198.51.100.50", 443, &[edge_ip]).await,
             Err(SsrfError::ForbiddenIp)
         );
         assert_eq!(

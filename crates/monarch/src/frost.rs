@@ -373,8 +373,12 @@ fn parse_kt_witness_primary_log_pubkey_env() -> Option<[u8; 32]> {
 fn load_authenticated_kt_witness_states(
     path: &PathBuf,
     hmac_key: Option<&[u8; 32]>,
+    require_existing: bool,
 ) -> Result<(BTreeMap<String, KtMonotonicState>, u64), &'static str> {
     if !path.exists() {
+        if require_existing {
+            return Err("kt_witness_state_file_missing_require_existing");
+        }
         return Ok((BTreeMap::new(), 0));
     }
     let Some(key) = hmac_key else {
@@ -476,8 +480,12 @@ fn parse_edge_cp_state_hmac_key_env() -> Option<Zeroizing<[u8; 32]>> {
 fn load_authenticated_edge_cp_states(
     path: &PathBuf,
     hmac_key: Option<&[u8; 32]>,
+    require_existing: bool,
 ) -> Result<(BTreeMap<u64, EdgeCpMonotonicState>, u64), &'static str> {
     if !path.exists() {
+        if require_existing {
+            return Err("edge_cp_state_file_missing_require_existing");
+        }
         return Ok((BTreeMap::new(), 0));
     }
     let Some(key) = hmac_key else {
@@ -638,16 +646,23 @@ pub fn canonical_dkg_transport_attestation_payload(
     )
 }
 
+/// Unified mutex-protected state for `kt_log` tree-head and SMT-root monotonic
+/// watermarks and bounded committed histories. Holding all four fields under a
+/// single mutex makes lock-order inversion (AB-BA deadlock) structurally impossible.
+struct KtLogGuardState {
+    kt_state: Option<KtMonotonicState>,
+    smt_state: Option<KtMonotonicState>,
+    kt_history: BTreeMap<u64, [u8; 32]>,
+    smt_history: BTreeMap<u64, [u8; 32]>,
+}
+
 pub struct MonarchFrostState {
     keys: RwLock<BTreeMap<String, Arc<FrostKeyShare>>>,
     nonces: Mutex<HashMap<[u8; 16], EphemeralFrostNonce>>,
     dkg_sessions: Mutex<HashMap<[u8; 16], EphemeralDkgSession>>,
     dkg_identity_kp: Ed25519KeyPair,
     dkg_peer_identities: RwLock<BTreeMap<u16, [u8; 32]>>,
-    kt_state: Mutex<Option<KtMonotonicState>>,
-    smt_state: Mutex<Option<KtMonotonicState>>,
-    kt_history: Mutex<BTreeMap<u64, [u8; 32]>>,
-    smt_history: Mutex<BTreeMap<u64, [u8; 32]>>,
+    kt_log_state: Mutex<KtLogGuardState>,
     kt_witness_state: Mutex<BTreeMap<String, KtMonotonicState>>,
     kt_witness_state_seq: Mutex<u64>,
     kt_witness_state_file: Option<PathBuf>,
@@ -725,6 +740,10 @@ fn parse_allow_volatile_edge_cp_state_env() -> bool {
     parse_bool_flag_env("MONARCH_FROST_ALLOW_VOLATILE_EDGE_CP_STATE")
 }
 
+fn parse_require_existing_state_env() -> bool {
+    parse_bool_flag_env("MONARCH_FROST_REQUIRE_EXISTING_STATE")
+}
+
 type LoadedKtStateTuple = (
     Option<KtMonotonicState>,
     Option<KtMonotonicState>,
@@ -736,8 +755,12 @@ type LoadedKtStateTuple = (
 fn load_authenticated_kt_states(
     path: &PathBuf,
     hmac_key: Option<&[u8; 32]>,
+    require_existing: bool,
 ) -> Result<LoadedKtStateTuple, &'static str> {
     if !path.exists() {
+        if require_existing {
+            return Err("kt_state_file_missing_require_existing");
+        }
         return Ok((None, None, BTreeMap::new(), BTreeMap::new(), 0));
     }
     let Some(key) = hmac_key else {
@@ -817,6 +840,7 @@ impl MonarchFrostState {
             .map(PathBuf::from);
         let edge_cp_state_hmac_key = parse_edge_cp_state_hmac_key_env();
         let allow_volatile_edge_cp_state = parse_allow_volatile_edge_cp_state_env();
+        let require_existing_state = parse_require_existing_state_env();
         let env_allowed = parse_allowed_oracle_keys_env();
         let (allowed_oracle_keys, explicit_oracle_allowlist) = match env_allowed {
             Some(set) => (set, true),
@@ -827,14 +851,15 @@ impl MonarchFrostState {
             burst,
             kt_state_file,
             kt_state_hmac_key,
-            allow_volatile_kt_state,
+            allow_volatile_kt_state && !require_existing_state,
             kt_witness_state_file,
             kt_witness_state_hmac_key,
-            allow_volatile_kt_witness_state,
+            allow_volatile_kt_witness_state && !require_existing_state,
             parse_kt_witness_primary_log_pubkey_env(),
             edge_cp_state_file,
             edge_cp_state_hmac_key,
-            allow_volatile_edge_cp_state,
+            allow_volatile_edge_cp_state && !require_existing_state,
+            require_existing_state,
             allowed_oracle_keys,
             explicit_oracle_allowlist,
             parse_domain_csv_env("MONARCH_FROST_DNSSEC_ALLOWED_DOMAINS"),
@@ -860,6 +885,7 @@ impl MonarchFrostState {
             None,
             None,
             None,
+            false,
             false,
             BTreeSet::new(),
             false,
@@ -888,6 +914,7 @@ impl MonarchFrostState {
             None,
             None,
             false,
+            false,
             BTreeSet::new(),
             false,
             BTreeSet::new(),
@@ -914,6 +941,7 @@ impl MonarchFrostState {
             Some(edge_cp_state_file),
             Some(hmac_key),
             false,
+            false,
             BTreeSet::new(),
             false,
             BTreeSet::new(),
@@ -935,6 +963,7 @@ impl MonarchFrostState {
         edge_cp_state_file: Option<PathBuf>,
         edge_cp_state_hmac_key: Option<Zeroizing<[u8; 32]>>,
         allow_volatile_edge_cp_state: bool,
+        require_existing_state: bool,
         allowed_oracle_keys: BTreeSet<String>,
         explicit_oracle_allowlist: bool,
         allowed_dnssec_domains: BTreeSet<String>,
@@ -942,9 +971,20 @@ impl MonarchFrostState {
     ) -> Self {
         let (kt_loaded, smt_loaded, kt_hist_loaded, smt_hist_loaded, seq_loaded, corrupted) =
             match kt_state_file.as_ref() {
-                Some(path) => match load_authenticated_kt_states(path, kt_state_hmac_key.as_deref()) {
+                Some(path) => match load_authenticated_kt_states(
+                    path,
+                    kt_state_hmac_key.as_deref(),
+                    require_existing_state,
+                ) {
                     Ok((kt, smt, kh, sh, seq)) => (kt, smt, kh, sh, seq, false),
-                    Err(_) => (None, None, BTreeMap::new(), BTreeMap::new(), 0, true),
+                    Err(reason) => {
+                        if require_existing_state {
+                            eprintln!(
+                                "WARN: monarch frost kt_state failed closed ({reason}) under MONARCH_FROST_REQUIRE_EXISTING_STATE=1"
+                            );
+                        }
+                        (None, None, BTreeMap::new(), BTreeMap::new(), 0, true)
+                    }
                 },
                 None => (None, None, BTreeMap::new(), BTreeMap::new(), 0, false),
             };
@@ -953,21 +993,38 @@ impl MonarchFrostState {
                 Some(path) => match load_authenticated_kt_witness_states(
                     path,
                     kt_witness_state_hmac_key.as_deref(),
+                    require_existing_state,
                 ) {
                     Ok((origins, seq)) => (origins, seq, false),
-                    Err(_) => (BTreeMap::new(), 0, true),
+                    Err(reason) => {
+                        if require_existing_state {
+                            eprintln!(
+                                "WARN: monarch frost kt_witness_state failed closed ({reason}) under MONARCH_FROST_REQUIRE_EXISTING_STATE=1"
+                            );
+                        }
+                        (BTreeMap::new(), 0, true)
+                    }
                 },
                 None => (BTreeMap::new(), 0, false),
             };
         let (edge_cp_loaded, edge_cp_seq_loaded, edge_cp_corrupted) = match edge_cp_state_file
             .as_ref()
         {
-            Some(path) => {
-                match load_authenticated_edge_cp_states(path, edge_cp_state_hmac_key.as_deref()) {
-                    Ok((sites, seq)) => (sites, seq, false),
-                    Err(_) => (BTreeMap::new(), 0, true),
+            Some(path) => match load_authenticated_edge_cp_states(
+                path,
+                edge_cp_state_hmac_key.as_deref(),
+                require_existing_state,
+            ) {
+                Ok((sites, seq)) => (sites, seq, false),
+                Err(reason) => {
+                    if require_existing_state {
+                        eprintln!(
+                            "WARN: monarch frost edge_cp_state failed closed ({reason}) under MONARCH_FROST_REQUIRE_EXISTING_STATE=1"
+                        );
+                    }
+                    (BTreeMap::new(), 0, true)
                 }
-            }
+            },
             None => (BTreeMap::new(), 0, false),
         };
         Self {
@@ -976,10 +1033,12 @@ impl MonarchFrostState {
             dkg_sessions: Mutex::new(HashMap::new()),
             dkg_identity_kp: load_or_generate_dkg_identity_keypair(),
             dkg_peer_identities: RwLock::new(parse_dkg_peer_identities_env()),
-            kt_state: Mutex::new(kt_loaded),
-            smt_state: Mutex::new(smt_loaded),
-            kt_history: Mutex::new(kt_hist_loaded),
-            smt_history: Mutex::new(smt_hist_loaded),
+            kt_log_state: Mutex::new(KtLogGuardState {
+                kt_state: kt_loaded,
+                smt_state: smt_loaded,
+                kt_history: kt_hist_loaded,
+                smt_history: smt_hist_loaded,
+            }),
             kt_witness_state: Mutex::new(kt_witness_loaded),
             kt_witness_state_seq: Mutex::new(kt_witness_seq_loaded),
             kt_witness_state_file,
@@ -1418,9 +1477,10 @@ impl MonarchFrostState {
         let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
         let key_ids: Vec<String> = keys.keys().cloned().collect();
         let kt_hwm = self
-            .kt_state
+            .kt_log_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .kt_state
             .map(|s| s.last_tree_size);
         if let Some(map) = status_obj.as_object_mut() {
             map.insert("frost_keys_loaded".to_string(), json!(key_ids.len()));
@@ -2808,12 +2868,14 @@ impl MonarchFrostState {
                 return err_resp;
             }
             if let Some((tree_size, root_hash)) = extract_kt_tree_state(&message) {
-                let mut guard = self.kt_state.lock().unwrap_or_else(|e| e.into_inner());
-                let mut hist_guard = self.kt_history.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self
+                    .kt_log_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let mut is_historical_exact_match = false;
-                if let Some(prev) = *guard {
+                if let Some(prev) = guard.kt_state {
                     if tree_size < prev.last_tree_size {
-                        match hist_guard.get(&tree_size) {
+                        match guard.kt_history.get(&tree_size) {
                             Some(committed_root) if *committed_root == root_hash => {
                                 is_historical_exact_match = true;
                             }
@@ -2858,29 +2920,23 @@ impl MonarchFrostState {
                         last_tree_size: tree_size,
                         last_root_hash: root_hash,
                     });
-                    if *guard != new_state {
-                        let mut updated_hist = hist_guard.clone();
+                    if guard.kt_state != new_state {
+                        let mut updated_hist = guard.kt_history.clone();
                         updated_hist.insert(tree_size, root_hash);
                         while updated_hist.len() > MAX_KT_COMMITTED_HISTORY {
                             let oldest_key = *updated_hist.keys().next().unwrap();
                             updated_hist.remove(&oldest_key);
                         }
-                        let smt_copy = *self.smt_state.lock().unwrap_or_else(|e| e.into_inner());
-                        let smt_hist_copy = self
-                            .smt_history
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
                         if let Err(msg) = self.persist_kt_states(
                             new_state,
-                            smt_copy,
+                            guard.smt_state,
                             &updated_hist,
-                            &smt_hist_copy,
+                            &guard.smt_history,
                         ) {
                             return (500, json!({ "error": msg }));
                         }
-                        *guard = new_state;
-                        *hist_guard = updated_hist;
+                        guard.kt_state = new_state;
+                        guard.kt_history = updated_hist;
                     }
                 }
                 return (
@@ -2894,12 +2950,14 @@ impl MonarchFrostState {
                     }),
                 );
             } else if let Some((smt_size, smt_root)) = extract_kt_smt_state(&message) {
-                let mut guard = self.smt_state.lock().unwrap_or_else(|e| e.into_inner());
-                let mut hist_guard = self.smt_history.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = self
+                    .kt_log_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let mut is_historical_exact_match = false;
-                if let Some(prev) = *guard {
+                if let Some(prev) = guard.smt_state {
                     if smt_size < prev.last_tree_size {
-                        match hist_guard.get(&smt_size) {
+                        match guard.smt_history.get(&smt_size) {
                             Some(committed_root) if *committed_root == smt_root => {
                                 is_historical_exact_match = true;
                             }
@@ -2944,29 +3002,23 @@ impl MonarchFrostState {
                         last_tree_size: smt_size,
                         last_root_hash: smt_root,
                     });
-                    if *guard != new_smt {
-                        let mut updated_hist = hist_guard.clone();
+                    if guard.smt_state != new_smt {
+                        let mut updated_hist = guard.smt_history.clone();
                         updated_hist.insert(smt_size, smt_root);
                         while updated_hist.len() > MAX_KT_COMMITTED_HISTORY {
                             let oldest_key = *updated_hist.keys().next().unwrap();
                             updated_hist.remove(&oldest_key);
                         }
-                        let kt_copy = *self.kt_state.lock().unwrap_or_else(|e| e.into_inner());
-                        let kt_hist_copy = self
-                            .kt_history
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
                         if let Err(msg) = self.persist_kt_states(
-                            kt_copy,
+                            guard.kt_state,
                             new_smt,
-                            &kt_hist_copy,
+                            &guard.kt_history,
                             &updated_hist,
                         ) {
                             return (500, json!({ "error": msg }));
                         }
-                        *guard = new_smt;
-                        *hist_guard = updated_hist;
+                        guard.smt_state = new_smt;
+                        guard.smt_history = updated_hist;
                     }
                 }
                 return (
@@ -5530,5 +5582,177 @@ mod tests {
         assert_eq!(sign_witness(&n1_tampered, cosig_4.as_bytes(), Some(sig_4), None), 500);
 
         let _ = fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn kt_log_concurrent_tree_head_and_smt_root_signing_never_deadlocks() {
+        let ceremony = generate_frost_ceremony("kt_log", 2, 3).unwrap();
+        let state_path = temp_kt_state_path("concurrent-kt-smt-node1");
+        let state_path_2 = temp_kt_state_path("concurrent-kt-smt-node2");
+        let hmac_key = Zeroizing::new([0x33u8; 32]);
+        let node1 = Arc::new(MonarchFrostState::new_with_kt_state_persistence(
+            10_000.0,
+            10_000.0,
+            state_path.clone(),
+            hmac_key.clone(),
+        ));
+        let node2 = Arc::new(MonarchFrostState::new_with_kt_state_persistence(
+            10_000.0,
+            10_000.0,
+            state_path_2.clone(),
+            hmac_key,
+        ));
+        let mut b1 = serde_json::to_vec(&json!({ "token": ceremony.node_tokens[0].1.as_str() })).unwrap();
+        assert_eq!(node1.handle_unseal(&mut b1, true).0, 200);
+        let mut b2 = serde_json::to_vec(&json!({ "token": ceremony.node_tokens[1].1.as_str() })).unwrap();
+        assert_eq!(node2.handle_unseal(&mut b2, true).0, 200);
+
+        let sign_on_node1 = |n1: &MonarchFrostState, n2: &MonarchFrostState, msg: Vec<u8>| -> u16 {
+            let mut c1_req = serde_json::to_vec(&json!({ "key_id": "kt_log" })).unwrap();
+            let (s1, c1) = n1.handle_commit(&mut c1_req, true);
+            assert_eq!(s1, 200);
+            let mut c2_req = serde_json::to_vec(&json!({ "key_id": "kt_log" })).unwrap();
+            let (s2, c2) = n2.handle_commit(&mut c2_req, true);
+            assert_eq!(s2, 200);
+            let mut sign_req = serde_json::to_vec(&json!({
+                "key_id": "kt_log",
+                "nonce_id": c1["nonce_id"],
+                "message_b64": BASE64.encode(&msg),
+                "commitments": [
+                    {
+                        "node_id": c1["node_id"],
+                        "hiding_hex": c1["hiding_hex"],
+                        "binding_hex": c1["binding_hex"],
+                    },
+                    {
+                        "node_id": c2["node_id"],
+                        "hiding_hex": c2["hiding_hex"],
+                        "binding_hex": c2["binding_hex"],
+                    }
+                ]
+            }))
+            .unwrap();
+            n1.handle_sign(&mut sign_req, true).0
+        };
+
+        let n1_tree = Arc::clone(&node1);
+        let n2_tree = Arc::clone(&node2);
+        let t_tree = std::thread::spawn(move || {
+            for sz in 1u64..=20 {
+                let root: [u8; 32] = Sha256::digest(format!("tree-{sz}").as_bytes()).into();
+                let mut msg = Vec::with_capacity(68);
+                msg.extend_from_slice(b"elektrine-kt-head-v1");
+                msg.extend_from_slice(&sz.to_be_bytes());
+                msg.extend_from_slice(&root);
+                msg.extend_from_slice(&(1_767_225_600u64 + sz).to_be_bytes());
+                assert_eq!(sign_on_node1(&n1_tree, &n2_tree, msg), 200);
+            }
+        });
+
+        let n1_smt = Arc::clone(&node1);
+        let n2_smt = Arc::clone(&node2);
+        let t_smt = std::thread::spawn(move || {
+            for sz in 1u64..=20 {
+                let root: [u8; 32] = Sha256::digest(format!("smt-{sz}").as_bytes()).into();
+                let mut msg = Vec::with_capacity(65);
+                msg.extend_from_slice(b"elektrine-kt-smt-root-v1:");
+                msg.extend_from_slice(&sz.to_be_bytes());
+                msg.extend_from_slice(&root);
+                assert_eq!(sign_on_node1(&n1_smt, &n2_smt, msg), 200);
+            }
+        });
+
+        t_tree.join().expect("tree-head signing thread completed without deadlock");
+        t_smt.join().expect("smt-root signing thread completed without deadlock");
+        let _ = fs::remove_file(&state_path);
+        let _ = fs::remove_file(&state_path_2);
+    }
+
+    #[test]
+    fn require_existing_state_fails_closed_when_state_files_are_missing() {
+        let missing_kt = temp_kt_state_path("missing-require-existing-kt");
+        let missing_witness = temp_kt_state_path("missing-require-existing-witness");
+        let missing_edge_cp = temp_kt_state_path("missing-require-existing-edge-cp");
+        let _ = fs::remove_file(&missing_kt);
+        let _ = fs::remove_file(&missing_witness);
+        let _ = fs::remove_file(&missing_edge_cp);
+
+        let key = Zeroizing::new([0x77u8; 32]);
+
+        // With require_existing = false, missing files initialize empty state.
+        assert!(load_authenticated_kt_states(&missing_kt, Some(&key), false).is_ok());
+        assert!(load_authenticated_kt_witness_states(&missing_witness, Some(&key), false).is_ok());
+        assert!(load_authenticated_edge_cp_states(&missing_edge_cp, Some(&key), false).is_ok());
+
+        // With require_existing = true, missing files MUST fail closed!
+        assert_eq!(
+            load_authenticated_kt_states(&missing_kt, Some(&key), true).unwrap_err(),
+            "kt_state_file_missing_require_existing"
+        );
+        assert_eq!(
+            load_authenticated_kt_witness_states(&missing_witness, Some(&key), true).unwrap_err(),
+            "kt_witness_state_file_missing_require_existing"
+        );
+        assert_eq!(
+            load_authenticated_edge_cp_states(&missing_edge_cp, Some(&key), true).unwrap_err(),
+            "edge_cp_state_file_missing_require_existing"
+        );
+
+        // MonarchFrostState constructed with require_existing_state=true marks all 3 states corrupted
+        // and rejects kt_log signing fail-closed with 500!
+        let strict_state = MonarchFrostState::new_with_config(
+            100.0,
+            100.0,
+            Some(missing_kt.clone()),
+            Some(key.clone()),
+            false,
+            Some(missing_witness.clone()),
+            Some(key.clone()),
+            false,
+            None,
+            Some(missing_edge_cp.clone()),
+            Some(key.clone()),
+            false,
+            true,
+            BTreeSet::new(),
+            false,
+            BTreeSet::new(),
+            BTreeSet::new(),
+        );
+        assert!(strict_state.kt_state_corrupted);
+        assert!(strict_state.kt_witness_state_corrupted);
+        assert!(strict_state.edge_cp_state_corrupted);
+        assert_eq!(strict_state.ensure_kt_persistence_ready().unwrap_err().0, 500);
+        assert_eq!(
+            strict_state.ensure_kt_witness_persistence_ready().unwrap_err().0,
+            500
+        );
+        assert_eq!(
+            strict_state.ensure_edge_cp_persistence_ready().unwrap_err().0,
+            500
+        );
+
+        // Once a valid authenticated KT state file exists on disk, require_existing_state=true loads cleanly!
+        let bootstrap = MonarchFrostState::new_with_kt_state_persistence(
+            100.0,
+            100.0,
+            missing_kt.clone(),
+            key.clone(),
+        );
+        let init_state = Some(KtMonotonicState {
+            last_tree_size: 5,
+            last_root_hash: [0xAAu8; 32],
+        });
+        let mut init_hist = BTreeMap::new();
+        init_hist.insert(5, [0xAAu8; 32]);
+        bootstrap
+            .persist_kt_states(init_state, None, &init_hist, &BTreeMap::new())
+            .unwrap();
+        let (loaded_kt, _, _, _, loaded_seq) =
+            load_authenticated_kt_states(&missing_kt, Some(&key), true).unwrap();
+        assert_eq!(loaded_kt, init_state);
+        assert_eq!(loaded_seq, 1);
+
+        let _ = fs::remove_file(&missing_kt);
     }
 }

@@ -1444,3 +1444,61 @@ async fn social_pds_admin_config_reports_reboot_required_for_handle_changes_and_
     assert_eq!(pds2.handle_domain, "newalice.org");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn low08_defederation_extract_host_matches_canonical_url_parser_with_query_and_fragment() {
+    // Query-string and fragment URIs without a trailing slash must extract the exact
+    // canonical host (matching crate::ssrf::parse_https_url), never "blocked.example?q=1".
+    assert_eq!(
+        extract_host_from_https("https://blocked.example?foo=bar").as_deref(),
+        Some("blocked.example")
+    );
+    assert_eq!(
+        extract_host_from_https("https://Blocked.Example:8443?foo=bar#main-key").as_deref(),
+        Some("blocked.example")
+    );
+    assert_eq!(
+        extract_host_from_https("https://blocked.example#main-key").as_deref(),
+        Some("blocked.example")
+    );
+    // Forbidden hosts / non-HTTPS / userinfo URLs must be rejected (None).
+    assert_eq!(extract_host_from_https("http://blocked.example/actor"), None);
+    assert_eq!(extract_host_from_https("https://user@blocked.example/actor"), None);
+    assert_eq!(extract_host_from_https("https://localhost/actor"), None);
+
+    // End-to-end inbox defederation check rejects a blocked domain even with `?bypass=1#main-key`.
+    let pds = test_pds();
+    pds.state
+        .write()
+        .unwrap()
+        .blocked_domains
+        .insert("blocked.example".to_string());
+
+    let body = br#"{"type":"Follow","actor":"https://blocked.example?x=1"}"#;
+    let digest = format!("SHA-256={}", BASE64.encode(&Sha256::digest(body)));
+    let date = format_http_date(unix_now());
+    let mut headers = HashMap::new();
+    headers.insert("host".to_string(), pds.domain.clone());
+    headers.insert("date".to_string(), date);
+    headers.insert("digest".to_string(), digest);
+    headers.insert(
+        "signature".to_string(),
+        r#"keyId="https://blocked.example?bypass=1#main-key",algorithm="rsa-sha256",headers="(request-target) host date digest",signature="AAAA""#.to_string(),
+    );
+    let req = HttpRequest {
+        method: "POST".to_string(),
+        path: "/inbox".to_string(),
+        query: String::new(),
+        headers,
+        body: body.to_vec(),
+    };
+    let err = pds
+        .verify_inbound_activity(&req)
+        .await
+        .err()
+        .expect("query-string keyId on defederated domain must be rejected");
+    assert!(
+        err.contains("defederated"),
+        "expected defederated error, got: {err}"
+    );
+}

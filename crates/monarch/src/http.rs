@@ -34,8 +34,9 @@ pub const HTTP_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;
 pub const MAX_HTTP_HEADERS: usize = 64;
 pub const MAX_ORACLE_HTTP_BODY_BYTES: usize = 64 * 1024;
-pub const MAX_P256_DKLS_HTTP_BODY_BYTES: usize = 512 * 1024;
-pub const MAX_FROST_SIGN_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_P256_IKNP_HTTP_BODY_BYTES: usize = 128 * 1024;
+pub const MAX_P256_DKLS_HTTP_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_FROST_SIGN_HTTP_BODY_BYTES: usize = 128 * 1024;
 pub const HTTP_BODY_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_LEADING_EMPTY_LINES: usize = 1;
 pub const HTTP_HMAC_MAX_SKEW_SECS: i64 = 60;
@@ -159,6 +160,11 @@ impl HmacNonceCache {
         }
     }
 
+    fn is_replayed(&mut self, nonce: &str, now_secs: i64) -> bool {
+        self.prune_expired(now_secs);
+        self.seen.contains_key(nonce)
+    }
+
     fn check_and_insert(&mut self, nonce: &str, ts: i64, now_secs: i64) -> NonceInsertOutcome {
         self.prune_expired(now_secs);
         if self.seen.contains_key(nonce) {
@@ -178,7 +184,7 @@ impl HmacNonceCache {
 pub struct HmacReplayVerifier {
     secret: Zeroizing<Vec<u8>>,
     require_hmac: bool,
-    nonce_cache: Mutex<HmacNonceCache>,
+    nonce_cache: Arc<Mutex<HmacNonceCache>>,
 }
 
 struct ParsedHmacHeaders<'a> {
@@ -202,11 +208,23 @@ impl HmacReplayVerifier {
     }
 
     pub fn new(secret: Zeroizing<Vec<u8>>, require_hmac: bool) -> Self {
+        Self::new_with_shared_cache(secret, require_hmac, Arc::new(Mutex::new(HmacNonceCache::new())))
+    }
+
+    fn new_with_shared_cache(
+        secret: Zeroizing<Vec<u8>>,
+        require_hmac: bool,
+        nonce_cache: Arc<Mutex<HmacNonceCache>>,
+    ) -> Self {
         Self {
             secret,
             require_hmac,
-            nonce_cache: Mutex::new(HmacNonceCache::new()),
+            nonce_cache,
         }
+    }
+
+    fn shared_cache(&self) -> Arc<Mutex<HmacNonceCache>> {
+        Arc::clone(&self.nonce_cache)
     }
 
     pub fn is_hmac_required(&self) -> bool {
@@ -284,7 +302,16 @@ impl HmacReplayVerifier {
     }
 
     pub fn preflight_headers(&self, head: &ParsedHttpHead) -> Result<(), &'static str> {
-        let _ = self.parse_and_validate_headers(head)?;
+        if let Some(parsed) = self.parse_and_validate_headers(head)? {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let mut cache = self.nonce_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.is_replayed(parsed.nonce, now_secs) {
+                return Err("replayed X-Elektrine-Nonce");
+            }
+        }
         Ok(())
     }
 
@@ -921,10 +948,14 @@ impl MonarchServer {
         allow_wg_mesh_admin: bool,
     ) -> Arc<Self> {
         let api_key_sha256: [u8; 32] = Sha256::digest(api_key.trim().as_bytes()).into();
-        // FROST and P-256 signing paths ALWAYS enforce mandatory HMAC-SHA256 + replay protection.
-        let oracle_signing_hmac_verifier = HmacReplayVerifier::new(
+        let hmac_secret_sha256: [u8; 32] = Sha256::digest(hmac_verifier.secret.as_slice()).into();
+        // FROST and P-256 signing paths ALWAYS enforce mandatory HMAC-SHA256 + replay protection,
+        // and MUST share the exact same Arc<Mutex<HmacNonceCache>> with `hmac_verifier` so a
+        // nonce cannot be replayed once across X-API-Key vs X-Elektrine-Key-Id.
+        let oracle_signing_hmac_verifier = HmacReplayVerifier::new_with_shared_cache(
             Zeroizing::new(hmac_verifier.secret.as_slice().to_vec()),
             true,
+            hmac_verifier.shared_cache(),
         );
         let (
             admin_api_key_sha256,
@@ -935,11 +966,24 @@ impl MonarchServer {
             Some(ak) if !ak.trim().is_empty() => {
                 let hash: [u8; 32] = Sha256::digest(ak.trim().as_bytes()).into();
                 let distinct = !bool::from(hash.ct_eq(&api_key_sha256));
-                // Admin control and signing ALWAYS enforce mandatory HMAC-SHA256 + replay protection.
-                let verifier =
-                    HmacReplayVerifier::new(Zeroizing::new(ak.trim().as_bytes().to_vec()), true);
-                let mesh_verifier =
-                    HmacReplayVerifier::new(Zeroizing::new(ak.trim().as_bytes().to_vec()), true);
+                let same_hmac_secret = bool::from(hash.ct_eq(&hmac_secret_sha256));
+                let shared_admin_cache = if same_hmac_secret {
+                    hmac_verifier.shared_cache()
+                } else {
+                    Arc::new(Mutex::new(HmacNonceCache::new()))
+                };
+                // Admin control and mesh admin verifiers share ONE Arc<Mutex<HmacNonceCache>>
+                // so a captured admin nonce cannot be replayed across loopback vs mesh.
+                let verifier = HmacReplayVerifier::new_with_shared_cache(
+                    Zeroizing::new(ak.trim().as_bytes().to_vec()),
+                    true,
+                    Arc::clone(&shared_admin_cache),
+                );
+                let mesh_verifier = HmacReplayVerifier::new_with_shared_cache(
+                    Zeroizing::new(ak.trim().as_bytes().to_vec()),
+                    true,
+                    shared_admin_cache,
+                );
                 (Some(hash), Some(verifier), Some(mesh_verifier), distinct)
             }
             _ => (None, None, None, false),
@@ -1552,13 +1596,12 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         let max_body_bytes = match (head.method.as_str(), path) {
             ("GET" | "DELETE" | "HEAD", _) => 0,
             ("POST", "/api/v1/frost/sign") => MAX_FROST_SIGN_HTTP_BODY_BYTES,
-            (
-                "POST",
-                "/api/v1/p256/sign/r4"
-                | "/api/v1/p256/sign/r5"
-                | "/api/v1/p256/presign/r4"
-                | "/api/v1/p256/presign/r5",
-            ) => MAX_P256_DKLS_HTTP_BODY_BYTES,
+            ("POST", "/api/v1/p256/sign/r4" | "/api/v1/p256/presign/r4") => {
+                MAX_P256_IKNP_HTTP_BODY_BYTES
+            }
+            ("POST", "/api/v1/p256/sign/r5" | "/api/v1/p256/presign/r5") => {
+                MAX_P256_DKLS_HTTP_BODY_BYTES
+            }
             _ => MAX_ORACLE_HTTP_BODY_BYTES,
         };
 
@@ -1573,10 +1616,15 @@ async fn handle_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(());
         }
 
+        let body_read_timeout = if head.api_key_hdr.is_none() && !conn_authenticated {
+            HTTP_PRE_AUTH_HEAD_TIMEOUT
+        } else {
+            HTTP_REQUEST_READ_TIMEOUT
+        };
         let mut body = match read_bounded_http_body(
             &mut reader,
             head.content_length,
-            HTTP_REQUEST_READ_TIMEOUT,
+            body_read_timeout,
         )
         .await?
         {
@@ -3239,5 +3287,109 @@ mod tests {
              Connection: close\r\n\r\n"
         );
         assert_eq!(send_req(Arc::clone(&srv), signed).await, 200);
+
+        // MED-12: Replaying the exact same nonce via X-API-Key MUST be rejected (401)
+        // because hmac_verifier and oracle_signing_hmac_verifier share ONE nonce cache!
+        let replayed_via_api_key = format!(
+            "GET /api/v1/p256/pss/transport-pubkey HTTP/1.1\r\nHost: localhost\r\n\
+             X-API-Key: {oracle_key}\r\nX-Elektrine-Timestamp: {ts}\r\n\
+             X-Elektrine-Nonce: {nonce}\r\nX-Elektrine-Signature: {sig}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        assert_eq!(send_req(Arc::clone(&srv), replayed_via_api_key).await, 401);
+    }
+
+    #[tokio::test]
+    async fn shared_admin_hmac_nonce_cache_blocks_loopback_to_mesh_replay_and_caps_pre_auth_body() {
+        let oracle_key = "oracle-shared-cache-secret";
+        let admin_key = "admin-shared-cache-secret";
+        let srv = MonarchServer::new_with_full_options(
+            Zeroizing::new(oracle_key.to_string()),
+            MonarchBlindOracleConfig::default(),
+            HmacReplayVerifier::new(Zeroizing::new(oracle_key.as_bytes().to_vec()), true),
+            Some(Zeroizing::new(admin_key.to_string())),
+            false,
+            true,
+        );
+
+        let send_with_peer = |srv: Arc<MonarchServer>, peer: ControlPeerKind, raw: String| async move {
+            let (mut client, server) = tokio::io::duplex(16 * 1024);
+            let h = tokio::spawn(async move {
+                let _ = handle_http_stream(server, peer, srv).await;
+            });
+            client.write_all(raw.as_bytes()).await.unwrap();
+            let _ = client.shutdown().await;
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let _ = h.await;
+            String::from_utf8_lossy(&resp)
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap()
+        };
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let admin_nonce = "admin-mesh-shared-0001";
+        let admin_sig = compute_http_hmac_sha256_hex(
+            admin_key.as_bytes(),
+            "GET",
+            "/api/v1/p256/keys",
+            &ts,
+            admin_nonce,
+            b"",
+        );
+        let admin_req = format!(
+            "GET /api/v1/p256/keys HTTP/1.1\r\nHost: localhost\r\n\
+             X-Elektrine-Key-Id: admin\r\nX-Elektrine-Timestamp: {ts}\r\n\
+             X-Elektrine-Nonce: {admin_nonce}\r\nX-Elektrine-Signature: {admin_sig}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        // First request on loopback succeeds (200).
+        assert_eq!(
+            send_with_peer(
+                Arc::clone(&srv),
+                ControlPeerKind::LoopbackOrUnix,
+                admin_req.clone()
+            )
+            .await,
+            200
+        );
+        // Replaying the exact same request on NetbirdMesh MUST be rejected (401)!
+        assert_eq!(
+            send_with_peer(Arc::clone(&srv), ControlPeerKind::NetbirdMesh, admin_req).await,
+            401
+        );
+
+        // Tight pre-auth body caps: >128 KiB on /api/v1/frost/sign or /api/v1/p256/sign/r4
+        // MUST return 413 before reading body bytes (no 2 MiB pre-auth buffering).
+        assert_eq!(MAX_FROST_SIGN_HTTP_BODY_BYTES, 128 * 1024);
+        assert_eq!(MAX_P256_IKNP_HTTP_BODY_BYTES, 128 * 1024);
+        assert_eq!(MAX_P256_DKLS_HTTP_BODY_BYTES, 256 * 1024);
+        let oversized_pre_auth = format!(
+            "POST /api/v1/frost/sign HTTP/1.1\r\nHost: localhost\r\n\
+             X-Elektrine-Key-Id: oracle\r\nX-Elektrine-Timestamp: {ts}\r\n\
+             X-Elektrine-Nonce: preauth-cap-0001\r\nX-Elektrine-Signature: {}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            "0".repeat(64),
+            MAX_FROST_SIGN_HTTP_BODY_BYTES + 1
+        );
+        assert_eq!(
+            send_with_peer(
+                Arc::clone(&srv),
+                ControlPeerKind::Remote,
+                oversized_pre_auth
+            )
+            .await,
+            413
+        );
     }
 }

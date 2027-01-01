@@ -131,15 +131,7 @@ pub(super) fn parse_remote_actor_document_key(
 }
 
 pub(super) fn extract_host_from_https(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("https://")?;
-    let host_port = rest.split('/').next()?;
-    let host = host_port
-        .split(':')
-        .next()?
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host.is_empty() { None } else { Some(host) }
+    crate::ssrf::parse_https_url(uri).ok().map(|p| p.host)
 }
 
 pub(super) fn sanitize_handle(raw: &str) -> String {

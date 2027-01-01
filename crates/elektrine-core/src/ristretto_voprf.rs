@@ -30,6 +30,8 @@ pub struct RistrettoOracleNodeKey {
     #[zeroize(skip)]
     node_id: u16,
     #[zeroize(skip)]
+    threshold: u16,
+    #[zeroize(skip)]
     public_key_bytes: [u8; R255_ELEMENT_LEN],
     #[zeroize(skip)]
     canary_hex: String,
@@ -39,6 +41,7 @@ impl fmt::Debug for RistrettoOracleNodeKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RistrettoOracleNodeKey")
             .field("node_id", &self.node_id)
+            .field("threshold", &self.threshold)
             .field("canary_hex", &self.canary_hex)
             .field("scalar_k", &"[REDACTED-R255]")
             .finish()
@@ -148,31 +151,55 @@ impl RistrettoOracleNodeKey {
         let info = format!("elektrine-monarch-r255-scalar-v2:{node_id}");
         let scalar_k =
             r255_scalar_from_hkdf(b"elektrine-monarch-r255-salt-v2", seed, info.as_bytes());
-        Self::from_validated_scalar(scalar_k, node_id)
+        Self::from_validated_scalar(scalar_k, node_id, 2)
     }
 
     pub fn from_raw_scalar_le(
         scalar_le: &[u8; R255_SCALAR_LEN],
         node_id: u16,
     ) -> Result<Self, CoreError> {
-        let scalar_k = parse_r255_scalar_le(scalar_le)?;
-        Ok(Self::from_validated_scalar(scalar_k, node_id))
+        Self::from_raw_scalar_le_with_threshold(scalar_le, node_id, 2)
     }
 
-    fn from_validated_scalar(scalar_k: Scalar, node_id: u16) -> Self {
+    pub fn from_raw_scalar_le_with_threshold(
+        scalar_le: &[u8; R255_SCALAR_LEN],
+        node_id: u16,
+        threshold: u16,
+    ) -> Result<Self, CoreError> {
+        if !(2..=16).contains(&threshold) {
+            return Err(CoreError::ShamirSplitError);
+        }
+        let scalar_k = parse_r255_scalar_le(scalar_le)?;
+        Ok(Self::from_validated_scalar(scalar_k, node_id, threshold))
+    }
+
+    fn from_validated_scalar(scalar_k: Scalar, node_id: u16, threshold: u16) -> Self {
         let pk = RISTRETTO_BASEPOINT_POINT * scalar_k;
         let public_key_bytes = pk.compress().to_bytes();
         let canary_hex = compute_r255_pubkey_canary_hex(&public_key_bytes);
         Self {
             scalar_k,
             node_id,
+            threshold: threshold.clamp(2, 16),
             public_key_bytes,
             canary_hex,
         }
     }
 
+    pub fn with_threshold(mut self, threshold: u16) -> Result<Self, CoreError> {
+        if !(2..=16).contains(&threshold) {
+            return Err(CoreError::ShamirSplitError);
+        }
+        self.threshold = threshold;
+        Ok(self)
+    }
+
     pub fn node_id(&self) -> u16 {
         self.node_id
+    }
+
+    pub fn threshold(&self) -> u16 {
+        self.threshold
     }
 
     pub fn public_key_bytes(&self) -> &[u8; R255_ELEMENT_LEN] {
@@ -189,16 +216,35 @@ impl RistrettoOracleNodeKey {
 
     /// Applies verified Feldman VSS zero-constant PSS delta shares to refresh this
     /// node's Shamir share in RAM without changing the threshold group secret `K`.
+    /// Strictly enforces polynomial degree `commitments.len() == self.threshold - 1`.
     pub fn apply_pss_deltas(
         &self,
         contributions: &[([u8; R255_SCALAR_LEN], Vec<[u8; R255_ELEMENT_LEN]>)],
     ) -> Result<Self, CoreError> {
+        self.apply_pss_deltas_for_threshold(self.threshold, contributions)
+    }
+
+    /// Applies verified Feldman VSS zero-constant PSS delta shares after verifying
+    /// `expected_threshold == self.threshold` and `commitments.len() == expected_threshold - 1`.
+    pub fn apply_pss_deltas_for_threshold(
+        &self,
+        expected_threshold: u16,
+        contributions: &[([u8; R255_SCALAR_LEN], Vec<[u8; R255_ELEMENT_LEN]>)],
+    ) -> Result<Self, CoreError> {
+        if !(2..=16).contains(&expected_threshold) || expected_threshold != self.threshold {
+            return Err(CoreError::ShamirSplitError);
+        }
         if contributions.is_empty() || contributions.len() > 16 {
             return Err(CoreError::InvalidVoprfScalar);
         }
         let mut total_delta = Scalar::ZERO;
         for (delta_le, commitments) in contributions {
-            r255_verify_pss_delta(self.node_id, delta_le, commitments)?;
+            r255_verify_pss_delta_for_threshold(
+                self.node_id,
+                expected_threshold,
+                delta_le,
+                commitments,
+            )?;
             let d = parse_r255_scalar_le_allow_zero(delta_le)?;
             total_delta += d;
         }
@@ -207,7 +253,11 @@ impl RistrettoOracleNodeKey {
         if new_scalar == Scalar::ZERO {
             return Err(CoreError::InvalidVoprfScalar);
         }
-        Ok(Self::from_validated_scalar(new_scalar, self.node_id))
+        Ok(Self::from_validated_scalar(
+            new_scalar,
+            self.node_id,
+            self.threshold,
+        ))
     }
 
     pub fn evaluate(
@@ -631,6 +681,26 @@ pub fn r255_pss_generate_contribution(
     })
 }
 
+/// Verifies that `delta_le * G == sum_{m=1}^{t-1} (receiver_node_id^m * commitments[m-1])`
+/// AND strictly enforces `commitments.len() == (expected_threshold as usize) - 1`,
+/// preventing a malicious sender from inflating polynomial degree and bricking a
+/// lower-threshold quorum.
+pub fn r255_verify_pss_delta_for_threshold(
+    receiver_node_id: u16,
+    expected_threshold: u16,
+    delta_le: &[u8; R255_SCALAR_LEN],
+    commitments: &[[u8; R255_ELEMENT_LEN]],
+) -> Result<(), CoreError> {
+    if !(2..=16).contains(&expected_threshold) {
+        return Err(CoreError::ShamirSplitError);
+    }
+    let expected_degree = (expected_threshold as usize) - 1;
+    if commitments.len() != expected_degree {
+        return Err(CoreError::InvalidVoprfElement);
+    }
+    r255_verify_pss_delta(receiver_node_id, delta_le, commitments)
+}
+
 /// Verifies that `delta_le * G == sum_{m=1}^{t-1} (receiver_node_id^m * commitments[m-1])`,
 /// cryptographically guaranteeing the sender's polynomial has constant term `g(0) = 0`.
 pub fn r255_verify_pss_delta(
@@ -869,6 +939,50 @@ mod tests {
         assert!(
             nodes[0]
                 .apply_pss_deltas(&[(bad_delta, contribs[0].commitments.clone())])
+                .is_err()
+        );
+
+        // MED-13: Higher-degree polynomial (threshold 3 -> degree 2) MUST be rejected on
+        // a threshold-2 share so a malicious coordinator cannot raise the quorum threshold.
+        let inflated = r255_pss_generate_contribution(1, 3, 3).unwrap();
+        assert_eq!(inflated.commitments.len(), 2);
+        let inflated_delta = *inflated
+            .deltas
+            .iter()
+            .find(|(recv, _)| *recv == nodes[0].node_id())
+            .unwrap()
+            .1;
+        assert!(
+            r255_verify_pss_delta_for_threshold(
+                nodes[0].node_id(),
+                2,
+                &inflated_delta,
+                &inflated.commitments,
+            )
+            .is_err()
+        );
+        assert!(
+            nodes[0]
+                .apply_pss_deltas(&[(inflated_delta, inflated.commitments.clone())])
+                .is_err()
+        );
+
+        // Conversely, a threshold-3 share accepts degree-2 contributions and rejects degree-1.
+        let shares_t3 = r255_shamir_split_scalar(&master, 3, &[1, 2, 3, 4]).unwrap();
+        let node_t3 =
+            RistrettoOracleNodeKey::from_raw_scalar_le_with_threshold(&shares_t3[0].1, 1, 3)
+                .unwrap();
+        assert_eq!(node_t3.threshold(), 3);
+        let contrib_t3 = r255_pss_generate_contribution(2, 3, 4).unwrap();
+        let d_t3 = *contrib_t3.deltas[0].1;
+        let updated_t3 = node_t3
+            .apply_pss_deltas(&[(d_t3, contrib_t3.commitments.clone())])
+            .unwrap();
+        assert_eq!(updated_t3.threshold(), 3);
+        let d_t2 = *contribs[0].deltas[0].1;
+        assert!(
+            node_t3
+                .apply_pss_deltas(&[(d_t2, contribs[0].commitments.clone())])
                 .is_err()
         );
     }

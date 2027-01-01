@@ -299,6 +299,14 @@ impl OriginEntry {
         self.origin_type.trim().eq_ignore_ascii_case("platform") || is_platform_host(&self.host)
     }
 
+    /// Returns true ONLY when the origin's explicit type is `"platform"`.
+    /// Used as defense-in-depth before emitting privileged trust headers like
+    /// `X-Elektrine-Edge-Source` so external `public` or `tunnel` origins
+    /// (even on subdomains of `*.elektrine.com`) can never receive them.
+    pub fn is_platform_origin_type(&self) -> bool {
+        self.origin_type.trim().eq_ignore_ascii_case("platform")
+    }
+
     /// Enforces hardcoded, non-downgradeable platform invariants.
     ///
     /// Platform origins ALWAYS use `confidential_l7` (except pinned NetBird gRPC
@@ -523,10 +531,11 @@ impl OriginTable {
     ) -> Self {
         let mut blocked_edge_ips = Vec::new();
         for raw in bundle.edge_ips.ipv4.iter().chain(bundle.edge_ips.ipv6.iter()) {
-            if let Ok(ip) = raw.trim().parse::<IpAddr>()
-                && !blocked_edge_ips.contains(&ip)
-            {
-                blocked_edge_ips.push(ip);
+            if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+                let canon = crate::ssrf::canonicalize_ip(ip);
+                if !blocked_edge_ips.contains(&canon) {
+                    blocked_edge_ips.push(canon);
+                }
             }
         }
         let mut origins_work = bundle.origins.clone();
@@ -550,6 +559,8 @@ impl OriginTable {
                 // and split_edge_auth_key so platform origins authenticate split requests.
                 sanitized.enforce_platform_invariants();
             } else {
+                sanitized.origin_host_header =
+                    sanitize_origin_host_header(sanitized.origin_host_header.as_deref());
                 sanitized.origin_tls_spki_sha256 = sanitized
                     .origin_tls_spki_sha256
                     .as_deref()
@@ -717,6 +728,14 @@ impl OriginTable {
         matches!(self.lookup(host), Some(entry) if entry.mode != "blind_l4")
     }
 
+    pub fn is_blind_l4_host(&self, host: &str) -> bool {
+        matches!(self.lookup(host), Some(entry) if entry.mode == "blind_l4")
+    }
+
+    pub fn has_blind_l4_origins(&self) -> bool {
+        self.by_host.values().any(|entry| entry.mode == "blind_l4")
+    }
+
     pub fn insert_for_test(&mut self, entry: OriginEntry) {
         self.by_host.insert(entry.host.to_ascii_lowercase(), entry);
     }
@@ -728,7 +747,80 @@ fn parse_secret_32(raw: &str) -> Option<Zeroizing<[u8; 32]>> {
     Some(Zeroizing::new(arr))
 }
 
-fn normalize_host_header(host_header: &str) -> String {
+/// Validates an RFC 9110 section 7.2 `Host` header value (`host[:port]`),
+/// rejecting CR, LF, ASCII control characters, whitespace, wildcards, path
+/// delimiters, and malformed host/port syntax.
+pub fn is_valid_rfc9110_host_header(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 259 {
+        return false;
+    }
+    if raw
+        .bytes()
+        .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b'*'))
+    {
+        return false;
+    }
+    if let Some(after_open) = raw.strip_prefix('[') {
+        let Some((ipv6_str, rest)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6_str.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return match rest {
+            "" => true,
+            _ => rest
+                .strip_prefix(':')
+                .is_some_and(is_valid_nonzero_port_str),
+        };
+    }
+    let (host_part, port_opt) = match raw.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (raw, None),
+    };
+    if let Some(port_str) = port_opt
+        && !is_valid_nonzero_port_str(port_str)
+    {
+        return false;
+    }
+    if host_part.is_empty()
+        || host_part.len() > 253
+        || host_part.starts_with('.')
+        || host_part.ends_with('.')
+        || host_part.contains("..")
+    {
+        return false;
+    }
+    host_part
+        .split('.')
+        .all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn is_valid_nonzero_port_str(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.len() <= 5
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+pub fn sanitize_origin_host_header(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if is_valid_rfc9110_host_header(trimmed) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn normalize_host_header(host_header: &str) -> String {
     let trimmed = host_header.trim();
     if trimmed.is_empty()
         || trimmed
@@ -2168,6 +2260,72 @@ mod tests {
                 &tracker,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn low09_validates_rfc9110_origin_host_header_and_strips_crlf_injections() {
+        assert!(is_valid_rfc9110_host_header("origin.example.com"));
+        assert!(is_valid_rfc9110_host_header("origin.example.com:8443"));
+        assert!(is_valid_rfc9110_host_header("198.51.100.10:443"));
+        assert!(is_valid_rfc9110_host_header("[2001:db8::1]:8443"));
+        assert!(is_valid_rfc9110_host_header("[2001:db8::1]"));
+
+        for bad in [
+            "",
+            "origin.example.com\r\nX-Injected: evil",
+            "origin.example.com\nX-Injected: evil",
+            "origin.example.com\rX-Injected: evil",
+            "origin.example.com evil",
+            "origin.example.com\t",
+            "*.example.com",
+            "origin.example.com:0",
+            "origin.example.com:99999",
+            "origin.example.com:abc",
+            "origin.example.com/path",
+            "user@origin.example.com",
+            "origin..example.com",
+            "-bad.example.com",
+            "origin.example.com\x00",
+        ] {
+            assert!(
+                !is_valid_rfc9110_host_header(bad),
+                "expected invalid host header to be rejected: {bad:?}"
+            );
+        }
+
+        let bundle = ConfigBundle {
+            origins: vec![
+                OriginEntry {
+                    host: "app.example.com".to_string(),
+                    origin_type: "public".to_string(),
+                    origin_host: Some("origin.example.com".to_string()),
+                    origin_host_header: Some("evil.example\r\nX-Smuggled: 1".to_string()),
+                    ..OriginEntry::default()
+                },
+                OriginEntry {
+                    host: "good.example.com".to_string(),
+                    origin_type: "public".to_string(),
+                    origin_host: Some("origin.example.com".to_string()),
+                    origin_host_header: Some("backend.example.com:8443".to_string()),
+                    ..OriginEntry::default()
+                },
+            ],
+            ..ConfigBundle::default()
+        };
+        let table = OriginTable::from_bundle(&bundle);
+        assert_eq!(
+            table.lookup("app.example.com").unwrap().origin_host_header,
+            None,
+            "CRLF-tainted origin_host_header must be stripped on bundle load"
+        );
+        assert_eq!(
+            table
+                .lookup("good.example.com")
+                .unwrap()
+                .origin_host_header
+                .as_deref(),
+            Some("backend.example.com:8443")
         );
     }
 }

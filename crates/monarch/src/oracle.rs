@@ -97,6 +97,134 @@ fn capture_monarch_sev_snp_report_for_key(
     capture_sev_snp_report(&report_data)
 }
 
+fn parse_pinned_tdx_mrtds_from_str(raw: &str) -> Vec<[u8; 48]> {
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let trimmed = tok.trim();
+        if trimmed.len() == 96
+            && let Ok(bytes) = HEXLOWER_PERMISSIVE.decode(trimmed.as_bytes())
+            && bytes.len() == 48
+        {
+            let mut arr = [0u8; 48];
+            arr.copy_from_slice(&bytes);
+            out.push(arr);
+        }
+    }
+    out
+}
+
+fn parse_pinned_tdx_mrtds_env() -> Vec<[u8; 48]> {
+    for var in ["MONARCH_TDX_PINNED_MRTDS", "ELEKTRINE_TDX_PINNED_MRTDS"] {
+        if let Ok(raw) = std::env::var(var) {
+            let parsed = parse_pinned_tdx_mrtds_from_str(&raw);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Cryptographically verifies a base64-encoded Intel TDX DCAP v4 quote bound to
+/// `monarch_sev_snp_report_data(r255_pubkey_hex)` against non-empty `pinned_mrtds`
+/// and the pinned Intel SGX Root CA (or `custom_root_ca_der` in tests).
+pub fn verify_monarch_tdx_quote_b64(
+    quote_b64: &str,
+    r255_pubkey_hex: &str,
+    pinned_mrtds: &[[u8; 48]],
+    now_unix: Option<u64>,
+    custom_root_ca_der: Option<&[u8]>,
+) -> Result<ParsedTdxQuoteV4, String> {
+    if pinned_mrtds.is_empty() {
+        return Err("MONARCH_TDX_PINNED_MRTDS must be configured to verify TDX quotes".to_string());
+    }
+    let raw = BASE64
+        .decode(quote_b64.trim().as_bytes())
+        .map_err(|_| "invalid base64 in Intel TDX quote".to_string())?;
+    let expected_rd = monarch_sev_snp_report_data(r255_pubkey_hex);
+    let opts = TdxVerifyOptions {
+        pinned_mrtds,
+        now_unix,
+        custom_root_ca_der,
+    };
+    verify_tdx_quote_v4_full(&raw, &expected_rd, &opts)
+        .map_err(|e| format!("Intel TDX DCAP v4 verification failed: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn capture_live_tdx_quote_tsm(report_data: &[u8; 64]) -> Option<Vec<u8>> {
+    let tsm_root = std::path::Path::new("/sys/kernel/config/tsm/report");
+    if !tsm_root.is_dir() {
+        return None;
+    }
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).ok()?;
+    let dir_name = format!(
+        "monarch-tdx-{}-{}",
+        std::process::id(),
+        HEXLOWER.encode(&nonce)
+    );
+    let report_dir = tsm_root.join(dir_name);
+    fs::create_dir(&report_dir).ok()?;
+
+    let res = (|| -> Option<Vec<u8>> {
+        let provider = fs::read_to_string(report_dir.join("provider")).ok()?;
+        if !provider.trim().eq_ignore_ascii_case("tdx_guest") {
+            return None;
+        }
+        fs::write(report_dir.join("inblob"), report_data).ok()?;
+        let out = fs::read(report_dir.join("outblob")).ok()?;
+        if out.len() < TDX_MIN_QUOTE_LEN {
+            return None;
+        }
+        Some(out)
+    })();
+    let _ = fs::remove_dir(&report_dir);
+    res
+}
+
+#[cfg(not(target_os = "linux"))]
+fn capture_live_tdx_quote_tsm(_report_data: &[u8; 64]) -> Option<Vec<u8>> {
+    None
+}
+
+fn capture_verified_monarch_tdx_quote_for_key(
+    r255_key: Option<&Arc<RistrettoOracleNodeKey>>,
+) -> Option<String> {
+    let rk = r255_key?;
+    let pubkey_hex = HEXLOWER.encode(rk.public_key_bytes());
+    let pinned_mrtds = parse_pinned_tdx_mrtds_env();
+    if pinned_mrtds.is_empty() {
+        return None;
+    }
+    let now = Some(unix_now_secs());
+    let expected_rd = monarch_sev_snp_report_data(&pubkey_hex);
+    if let Some(raw_live) = capture_live_tdx_quote_tsm(&expected_rd) {
+        let opts = TdxVerifyOptions {
+            pinned_mrtds: &pinned_mrtds,
+            now_unix: now,
+            custom_root_ca_der: None,
+        };
+        if verify_tdx_quote_v4_full(&raw_live, &expected_rd, &opts).is_ok() {
+            return Some(BASE64.encode(&raw_live));
+        }
+        return None;
+    }
+    // Fail closed on static ELEKTRINE_TDX_QUOTE_B64 unless it passes full DCAP v4
+    // verification (PCK chain -> Intel SGX Root CA, QE report binding, MRTD pin,
+    // and live report_data match for this node's r255_pubkey_hex).
+    let env_b64 = std::env::var("ELEKTRINE_TDX_QUOTE_B64").ok()?;
+    let trimmed = env_b64.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if verify_monarch_tdx_quote_b64(trimmed, &pubkey_hex, &pinned_mrtds, now, None).is_ok() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 #[derive(Debug)]
 pub enum MonarchError {
     Io(io::Error),
@@ -1419,6 +1547,7 @@ struct MonarchRuntimeKeys {
     r255_pss_epoch: u64,
     siv_key: Option<Arc<Zeroizing<[u8; 64]>>>,
     sev_snp_report: Option<String>,
+    tdx_quote: Option<String>,
     previous_oracle_key: Option<Arc<MonarchOracleNodeKey>>,
     previous_r255_key: Option<Arc<RistrettoOracleNodeKey>>,
     previous_siv_key: Option<Arc<Zeroizing<[u8; 64]>>>,
@@ -1494,16 +1623,46 @@ pub struct MonarchOracleState {
 
 impl MonarchOracleState {
     pub fn new(cfg: &MonarchBlindOracleConfig) -> Self {
-        let sev_snp_report = capture_monarch_sev_snp_report_for_key(cfg.r255_key.as_ref());
+        let effective_threshold = if cfg.r255_threshold != 2 {
+            cfg.r255_threshold.clamp(2, 16)
+        } else {
+            cfg.r255_key
+                .as_ref()
+                .map(|k| k.threshold())
+                .unwrap_or(2)
+                .clamp(2, 16)
+        };
+        let r255_key = cfg.r255_key.as_ref().map(|k| {
+            if k.threshold() == effective_threshold {
+                Arc::clone(k)
+            } else {
+                let raw = k.to_scalar_le_zeroizing();
+                match RistrettoOracleNodeKey::from_raw_scalar_le_with_threshold(
+                    &raw,
+                    k.node_id(),
+                    effective_threshold,
+                ) {
+                    Ok(updated) => Arc::new(updated),
+                    Err(_) => Arc::clone(k),
+                }
+            }
+        });
+        let sev_snp_report = capture_monarch_sev_snp_report_for_key(r255_key.as_ref());
+        let tdx_quote = if sev_snp_report.is_none() {
+            capture_verified_monarch_tdx_quote_for_key(r255_key.as_ref())
+        } else {
+            None
+        };
         let initially_unsealed =
-            cfg.oracle_key.is_some() || cfg.r255_key.is_some() || cfg.alias_siv_key.is_some();
+            cfg.oracle_key.is_some() || r255_key.is_some() || cfg.alias_siv_key.is_some();
         Self {
             keys: RwLock::new(MonarchRuntimeKeys {
                 oracle_key: cfg.oracle_key.clone(),
-                r255_key: cfg.r255_key.clone(),
+                r255_key,
                 r255_pss_epoch: 1,
                 siv_key: cfg.alias_siv_key.clone(),
                 sev_snp_report,
+                tdx_quote,
                 previous_oracle_key: None,
                 previous_r255_key: None,
                 previous_siv_key: None,
@@ -1526,9 +1685,15 @@ impl MonarchOracleState {
             ),
             rate_limited_total: AtomicU64::new(0),
             auto_seals_total: AtomicU64::new(0),
-            r255_threshold: cfg.r255_threshold,
-            r255_max_signers: cfg.r255_max_signers,
+            r255_threshold: effective_threshold,
+            r255_max_signers: cfg.r255_max_signers.clamp(effective_threshold, 16),
             ephemeral_r255_locked: cfg.ephemeral_r255_locked,
+        }
+    }
+
+    pub fn set_pss_peer_identities(&self, peers: BTreeMap<u16, [u8; 32]>) {
+        if let Ok(mut guard) = self.pss_peer_identities.write() {
+            *guard = peers;
         }
     }
 
@@ -1573,7 +1738,10 @@ impl MonarchOracleState {
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             if guard.is_empty() {
-                return Ok(());
+                return Err(
+                    "MONARCH_PSS_PEER_IDENTITIES must be configured for R255 PSS peer transport key verification"
+                        .to_string(),
+                );
             }
             guard.get(&peer_node_id).copied()
         };
@@ -1643,6 +1811,7 @@ impl MonarchOracleState {
         guard.r255_key = None;
         guard.siv_key = None;
         guard.sev_snp_report = None;
+        guard.tdx_quote = None;
         guard.previous_oracle_key = None;
         guard.previous_r255_key = None;
         guard.previous_siv_key = None;
@@ -1795,6 +1964,11 @@ impl MonarchOracleState {
         guard.sev_snp_report.clone()
     }
 
+    pub fn tdx_quote_b64(&self) -> Option<String> {
+        let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        guard.tdx_quote.clone()
+    }
+
     pub fn previous_canary_hex(&self) -> Option<String> {
         let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
         if let Some(ref ok) = guard.previous_oracle_key {
@@ -1837,10 +2011,11 @@ impl MonarchOracleState {
         if let Some(report) = self.sev_snp_report_b64() {
             status_obj["sev_snp_report"] = json!(report);
             status_obj["tee_vendor"] = json!("amd_sev_snp");
-        } else if let Ok(tdx_b64) = std::env::var("ELEKTRINE_TDX_QUOTE_B64")
-            && !tdx_b64.trim().is_empty()
-        {
-            status_obj["tdx_quote"] = json!(tdx_b64.trim());
+        } else if let Some(tdx_q) = self.tdx_quote_b64().or_else(|| {
+            let r255_arc = self.r255_key_arc();
+            capture_verified_monarch_tdx_quote_for_key(r255_arc.as_ref())
+        }) {
+            status_obj["tdx_quote"] = json!(tdx_q);
             status_obj["tee_vendor"] = json!("intel_tdx");
         } else {
             status_obj["tee_vendor"] = json!("none");
@@ -2571,9 +2746,25 @@ impl MonarchOracleState {
                             guard.previous_siv_key = guard.siv_key.take();
                         }
                         guard.oracle_key = parsed.oracle_key;
+                        let r255_with_threshold = parsed.r255_key.map(|k| {
+                            let raw = k.to_scalar_le_zeroizing();
+                            match RistrettoOracleNodeKey::from_raw_scalar_le_with_threshold(
+                                &raw,
+                                k.node_id(),
+                                self.r255_threshold,
+                            ) {
+                                Ok(updated) => Arc::new(updated),
+                                Err(_) => k,
+                            }
+                        });
                         guard.sev_snp_report =
-                            capture_monarch_sev_snp_report_for_key(parsed.r255_key.as_ref());
-                        guard.r255_key = parsed.r255_key;
+                            capture_monarch_sev_snp_report_for_key(r255_with_threshold.as_ref());
+                        guard.tdx_quote = if guard.sev_snp_report.is_none() {
+                            capture_verified_monarch_tdx_quote_for_key(r255_with_threshold.as_ref())
+                        } else {
+                            None
+                        };
+                        guard.r255_key = r255_with_threshold;
                         guard.r255_pss_epoch = 1;
                         guard.siv_key = parsed.alias_siv_key;
                         guard.auto_seal_reason = None;
@@ -2659,6 +2850,7 @@ impl MonarchOracleState {
         guard.r255_key = None;
         guard.siv_key = None;
         guard.sev_snp_report = None;
+        guard.tdx_quote = None;
         guard.previous_oracle_key = None;
         guard.previous_r255_key = None;
         guard.previous_siv_key = None;
@@ -2753,14 +2945,26 @@ impl MonarchOracleState {
                 );
             }
         };
-        let (node_id, epoch) = {
+        let (node_id, expected_threshold, epoch) = {
             let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
             let Some(ref rk) = guard.r255_key else {
                 return (503, json!({"error": "monarch_oracle_sealed"}));
             };
-            (rk.node_id(), guard.r255_pss_epoch)
+            (rk.node_id(), rk.threshold().max(2), guard.r255_pss_epoch)
         };
-        let threshold = req.threshold.unwrap_or(self.r255_threshold);
+        if let Some(req_t) = req.threshold
+            && req_t != expected_threshold
+        {
+            return (
+                400,
+                json!({
+                    "error": format!(
+                        "r255 pss/propose threshold mismatch: expected {expected_threshold}"
+                    )
+                }),
+            );
+        }
+        let threshold = expected_threshold;
         let max_signers = req.max_signers.unwrap_or(self.r255_max_signers);
         let target_epoch = epoch.saturating_add(1);
 
@@ -2902,12 +3106,15 @@ impl MonarchOracleState {
         }
         let target_epoch = guard.r255_pss_epoch.saturating_add(1);
         let cur_node_id = cur_key.node_id();
+        let expected_threshold = cur_key.threshold().max(2);
+        let expected_degree = (expected_threshold as usize) - 1;
 
         let mut seen_senders = BTreeSet::new();
         let mut decoded: Vec<([u8; R255_SCALAR_LEN], Vec<[u8; R255_ELEMENT_LEN]>)> =
             Vec::with_capacity(req.contributions.len());
         for item in &req.contributions {
             if item.sender_node_id == 0
+                || item.sender_node_id > self.r255_max_signers
                 || item.sender_node_id > 16
                 || !seen_senders.insert(item.sender_node_id)
             {
@@ -2953,10 +3160,14 @@ impl MonarchOracleState {
                     );
                 }
             };
-            if item.commitments_hex.is_empty() || item.commitments_hex.len() > 15 {
+            if item.commitments_hex.len() != expected_degree {
                 return (
                     400,
-                    json!({"error": "commitments_hex must contain 1..=15 entries"}),
+                    json!({
+                        "error": format!(
+                            "commitments_hex must contain exactly {expected_degree} entries for threshold {expected_threshold}"
+                        )
+                    }),
                 );
             }
             let mut comms = Vec::with_capacity(item.commitments_hex.len());
@@ -2973,7 +3184,7 @@ impl MonarchOracleState {
             decoded.push((delta, comms));
         }
 
-        let rotated = match cur_key.apply_pss_deltas(&decoded) {
+        let rotated = match cur_key.apply_pss_deltas_for_threshold(expected_threshold, &decoded) {
             Ok(k) => Arc::new(k),
             Err(e) => return (400, json!({"error": e.to_string()})),
         };
@@ -2982,6 +3193,11 @@ impl MonarchOracleState {
         let pubkey_hex = HEXLOWER.encode(rotated.public_key_bytes());
         let canary = rotated.canary_hex().to_string();
         guard.sev_snp_report = capture_monarch_sev_snp_report_for_key(Some(&rotated));
+        guard.tdx_quote = if guard.sev_snp_report.is_none() {
+            capture_verified_monarch_tdx_quote_for_key(Some(&rotated))
+        } else {
+            None
+        };
         guard.r255_key = Some(rotated);
         guard.r255_pss_epoch = new_epoch;
         drop(guard);
@@ -3192,11 +3408,57 @@ mod status_tests {
         let gpk_before = r255_interpolate_group_pubkey(&pks_before[..2]).unwrap();
 
         let mut peer_pks = serde_json::Map::new();
+        let mut peer_sigs = serde_json::Map::new();
+        let mut peer_identities: BTreeMap<u16, [u8; 32]> = BTreeMap::new();
         for (idx, s) in states.iter().enumerate() {
             let (st, tp) = s.handle_r255_pss_transport_pubkey();
             assert_eq!(st, 200);
             peer_pks.insert((idx + 1).to_string(), tp["transport_pubkey_hex"].clone());
+            peer_sigs.insert((idx + 1).to_string(), tp["transport_pubkey_sig_hex"].clone());
+            let id_bytes: [u8; 32] = HEXLOWER_PERMISSIVE
+                .decode(tp["identity_pubkey_hex"].as_str().unwrap().as_bytes())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            peer_identities.insert((idx + 1) as u16, id_bytes);
         }
+
+        // CRIT-02: Fail closed (403) when MONARCH_PSS_PEER_IDENTITIES is empty!
+        let (unpinned_code, _) = states[0].handle_r255_pss_propose(
+            Zeroizing::new(
+                json!({
+                    "threshold": 2,
+                    "max_signers": 3,
+                    "peer_transport_pubkeys": peer_pks,
+                    "peer_transport_pubkey_sigs": peer_sigs,
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            true,
+        );
+        assert_eq!(unpinned_code, 403);
+
+        // Pin real Ed25519 peer identities on all 3 nodes.
+        for s in &states {
+            s.set_pss_peer_identities(peer_identities.clone());
+        }
+
+        // MED-13: Proposing with mismatched threshold (3 instead of 2) MUST fail (400).
+        let (bad_t_code, _) = states[0].handle_r255_pss_propose(
+            Zeroizing::new(
+                json!({
+                    "threshold": 3,
+                    "max_signers": 3,
+                    "peer_transport_pubkeys": peer_pks,
+                    "peer_transport_pubkey_sigs": peer_sigs,
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            true,
+        );
+        assert_eq!(bad_t_code, 400);
 
         let proposals: Vec<JsonValue> = states
             .iter()
@@ -3207,6 +3469,7 @@ mod status_tests {
                             "threshold": 2,
                             "max_signers": 3,
                             "peer_transport_pubkeys": peer_pks,
+                            "peer_transport_pubkey_sigs": peer_sigs,
                         })
                         .to_string()
                         .into_bytes(),
@@ -3220,6 +3483,46 @@ mod status_tests {
             })
             .collect();
 
+        // MED-13: Applying a degree-2 (threshold-3) contribution to a threshold-2 node MUST fail (400).
+        {
+            let inflated = r255_pss_generate_contribution(1, 3, 3).unwrap();
+            let recv_pk: [u8; 32] = HEXLOWER
+                .decode(states[0].r255_pss_transport_pubkey_hex().as_bytes())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let sealed_inflated = pss_seal_scalar(
+                &states[0].pss_transport_kp,
+                &recv_pk,
+                "r255_pss",
+                "r255_oprf",
+                2,
+                1,
+                1,
+                &inflated.deltas[0].1,
+            )
+            .unwrap();
+            let inflated_comms: Vec<String> = inflated
+                .commitments
+                .iter()
+                .map(|c| HEXLOWER.encode(c))
+                .collect();
+            let bad_apply = json!({
+                "expected_epoch": 1,
+                "contributions": [{
+                    "sender_node_id": 1,
+                    "sender_transport_pubkey_hex": states[0].r255_pss_transport_pubkey_hex(),
+                    "sender_transport_pubkey_sig_hex": states[0].r255_pss_transport_pubkey_sig_hex(),
+                    "sealed_delta_b64": BASE64.encode(&sealed_inflated),
+                    "commitments_hex": inflated_comms,
+                }]
+            })
+            .to_string();
+            let (bad_deg_code, _) =
+                states[0].handle_r255_pss_apply(Zeroizing::new(bad_apply.into_bytes()), true);
+            assert_eq!(bad_deg_code, 400);
+        }
+
         let mut pks_after = Vec::new();
         for (idx, s) in states.iter().enumerate() {
             let nid = (idx + 1) as u16;
@@ -3229,6 +3532,7 @@ mod status_tests {
                     json!({
                         "sender_node_id": p["sender_node_id"],
                         "sender_transport_pubkey_hex": p["sender_transport_pubkey_hex"],
+                        "sender_transport_pubkey_sig_hex": p["sender_transport_pubkey_sig_hex"],
                         "sealed_delta_b64": p["sealed_deltas"][nid.to_string()].as_str().unwrap(),
                         "commitments_hex": p["commitments_hex"],
                     })
@@ -3260,5 +3564,29 @@ mod status_tests {
             r255_interpolate_group_pubkey(&[pks_after[1], pks_after[2]]).unwrap(),
             gpk_before
         );
+    }
+
+    #[test]
+    fn tdx_quote_verification_fails_closed_on_unverified_or_unpinned_static_quotes() {
+        let pub_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mrtd = [0xABu8; 48];
+        // Build a minimal structurally valid v4 quote WITHOUT real PCK chain / signatures.
+        let mut fake = vec![0u8; TDX_MIN_QUOTE_LEN + 8];
+        fake[0..2].copy_from_slice(&TDX_QUOTE_VERSION_V4.to_le_bytes());
+        fake[2..4].copy_from_slice(&TDX_ATT_KEY_ECDSA_P256.to_le_bytes());
+        fake[4..8].copy_from_slice(&TDX_TEE_TYPE.to_le_bytes());
+        fake[12..28].copy_from_slice(&INTEL_QE_VENDOR_ID);
+        fake[TDX_HEADER_LEN + 136..TDX_HEADER_LEN + 184].copy_from_slice(&mrtd);
+        fake[TDX_HEADER_LEN + 520..TDX_HEADER_LEN + 584]
+            .copy_from_slice(&monarch_sev_snp_report_data(pub_hex));
+        fake[632..636].copy_from_slice(&((128 + 8) as u32).to_le_bytes());
+        let fake_b64 = BASE64.encode(&fake);
+
+        // Fails closed on empty MRTD pins.
+        assert!(verify_monarch_tdx_quote_b64(&fake_b64, pub_hex, &[], None, None).is_err());
+        // Fails closed even with matching MRTD pin because QE cert data & PCK chain are forged.
+        assert!(verify_monarch_tdx_quote_b64(&fake_b64, pub_hex, &[mrtd], None, None).is_err());
+        // Also fails closed on invalid base64.
+        assert!(verify_monarch_tdx_quote_b64("!!!not-b64!!!", pub_hex, &[mrtd], None, None).is_err());
     }
 }

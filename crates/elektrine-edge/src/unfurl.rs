@@ -694,6 +694,62 @@ struct SingleFetchResponse {
     body: Vec<u8>,
 }
 
+fn has_bare_cr_or_lf(buf: &[u8]) -> bool {
+    for (i, &b) in buf.iter().enumerate() {
+        if b == b'\r' && buf.get(i + 1) != Some(&b'\n') {
+            return true;
+        }
+        if b == b'\n' && (i == 0 || buf[i - 1] != b'\r') {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_strict_unfurl_response_head(
+    head_bytes: &[u8],
+) -> Result<(u16, bool, Option<usize>, Vec<(String, String)>), UnfurlError> {
+    if has_bare_cr_or_lf(head_bytes) {
+        return Err(UnfurlError::UpstreamFailed(
+            "bare CR/LF in response head",
+        ));
+    }
+    let mut hdr_slots = [httparse::EMPTY_HEADER; 64];
+    let mut parsed_resp = httparse::Response::new(&mut hdr_slots);
+    let httparse::Status::Complete(parsed_len) = parsed_resp
+        .parse(head_bytes)
+        .map_err(|_| UnfurlError::UpstreamFailed("malformed response head"))?
+    else {
+        return Err(UnfurlError::UpstreamFailed("incomplete response head"));
+    };
+    if parsed_len != head_bytes.len() {
+        return Err(UnfurlError::UpstreamFailed(
+            "response head framing length mismatch",
+        ));
+    }
+    let status = parsed_resp.code.unwrap_or(502);
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    let headers: Vec<(String, String)> = parsed_resp
+        .headers
+        .iter()
+        .map(|h| {
+            let name = h.name.to_ascii_lowercase();
+            let val = String::from_utf8_lossy(h.value).trim().to_string();
+            if name == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+            if name == "content-length"
+                && let Ok(len) = val.parse::<usize>()
+            {
+                content_length = Some(len);
+            }
+            (name, val)
+        })
+        .collect();
+    Ok((status, is_chunked, content_length, headers))
+}
+
 async fn fetch_single_hop(
     parsed: &ParsedUrl,
     tls_connector: &TlsConnector,
@@ -729,35 +785,8 @@ async fn fetch_single_hop(
         head_buf.extend_from_slice(&tmp[..n]);
     };
 
-    let mut hdr_slots = [httparse::EMPTY_HEADER; 64];
-    let mut parsed_resp = httparse::Response::new(&mut hdr_slots);
-    let httparse::Status::Complete(_) = parsed_resp
-        .parse(&head_buf[..header_end])
-        .map_err(|_| UnfurlError::UpstreamFailed("malformed response head"))?
-    else {
-        return Err(UnfurlError::UpstreamFailed("incomplete response head"));
-    };
-
-    let status = parsed_resp.code.unwrap_or(502);
-    let mut is_chunked = false;
-    let mut content_length: Option<usize> = None;
-    let headers: Vec<(String, String)> = parsed_resp
-        .headers
-        .iter()
-        .map(|h| {
-            let name = h.name.to_ascii_lowercase();
-            let val = String::from_utf8_lossy(h.value).trim().to_string();
-            if name == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
-            }
-            if name == "content-length"
-                && let Ok(len) = val.parse::<usize>()
-            {
-                content_length = Some(len);
-            }
-            (name, val)
-        })
-        .collect();
+    let (status, is_chunked, content_length, headers) =
+        parse_strict_unfurl_response_head(&head_buf[..header_end])?;
 
     // Redirects do not need body reads.
     if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -1990,5 +2019,26 @@ mod tests {
         assert!(!head_only.contains("javascript:alert(1)"));
         assert!(!head_only.contains("alert(\"xss\")"));
         assert!(!head_only.contains("app.css"));
+    }
+
+    #[test]
+    fn high13_unfurl_response_head_rejects_bare_lf_bare_cr_and_framing_desync() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\n";
+        let (status, chunked, cl, _) = parse_strict_unfurl_response_head(ok).unwrap();
+        assert_eq!(status, 200);
+        assert!(!chunked);
+        assert_eq!(cl, Some(5));
+
+        let lf_lf_desync = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\n\nX-Smuggled: 1\r\n\r\n";
+        assert!(parse_strict_unfurl_response_head(lf_lf_desync).is_err());
+
+        let bare_lf = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\nContent-Length: 5\r\n\r\n";
+        assert!(parse_strict_unfurl_response_head(bare_lf).is_err());
+
+        let bare_cr = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\rContent-Length: 5\r\n\r\n";
+        assert!(parse_strict_unfurl_response_head(bare_cr).is_err());
+
+        let trailing = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nTRAILING";
+        assert!(parse_strict_unfurl_response_head(trailing).is_err());
     }
 }

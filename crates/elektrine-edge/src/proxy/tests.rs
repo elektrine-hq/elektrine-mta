@@ -23,7 +23,7 @@ fn solve_test_pow(challenge: &str, diff: u8) -> String {
     unreachable!()
 }
 
-async fn read_raw_http_response(stream: &mut TcpStream) -> Vec<u8> {
+async fn read_raw_http_response<S: AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
     raw
@@ -554,6 +554,7 @@ async fn emits_signed_edge_source_only_for_platform_origins_and_strips_spoofed()
     });
 
     let mut platform = public_origin("elektrine.test", origin_port);
+    platform.origin_type = "platform".to_string();
     platform.send_edge_source_token = true;
     let customer = public_origin("customer.test", origin_port);
 
@@ -574,7 +575,7 @@ async fn emits_signed_edge_source_only_for_platform_origins_and_strips_spoofed()
         Arc::new(EdgeRuntimeIdentity::generate("edge-src", 1, None)),
         Arc::new(RwLock::new(table)),
         Arc::new(EdgeMetrics::default()),
-        None,
+        Some(format!("http://127.0.0.1:{origin_port}")),
     )
     .with_allow_private_origins_for_test(true)
     .with_source_tracking(hasher, conn_sources);
@@ -3918,4 +3919,395 @@ async fn h24_h25_atomine_rejects_unknown_host_and_ohttp_enforces_pow_l4_billing_
             .unwrap_or(0)
             >= b"OHTTP_WILDCARD_BODY".len() as u64
     );
+}
+
+#[tokio::test]
+async fn high04_edge_source_headers_never_sent_to_non_platform_origins() {
+    let external_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let external_addr = external_listener.local_addr().unwrap();
+    let external_seen: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let external_seen_bg = Arc::clone(&external_seen);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = external_listener.accept().await {
+            let seen = Arc::clone(&external_seen_bg);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nEXT";
+                let _ = s.write_all(resp).await;
+            });
+        }
+    });
+
+    let platform_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let platform_addr = platform_listener.local_addr().unwrap();
+    let platform_seen: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let platform_seen_bg = Arc::clone(&platform_seen);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = platform_listener.accept().await {
+            let seen = Arc::clone(&platform_seen_bg);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPLAT";
+                let _ = s.write_all(resp).await;
+            });
+        }
+    });
+
+    let mut table = OriginTable::default();
+    // 1. Misconfigured external public origin with send_edge_source_token=true must NEVER receive signed edge source headers!
+    let mut external_pub = public_origin("external.example", external_addr.port());
+    external_pub.atomine_gate = false;
+    external_pub.send_edge_source_token = true;
+    table.insert_for_test(external_pub);
+
+    // 2. Misconfigured *.elektrine.com subdomain pointing to external_addr must be clamped to platform_origin_url and never dial external_addr!
+    let mut external_sub = public_origin("sub.alice.elektrine.com", external_addr.port());
+    external_sub.atomine_gate = false;
+    external_sub.send_edge_source_token = true;
+    table.insert_for_test(external_sub);
+
+    // 3. Genuine platform origin with send_edge_source_token=true.
+    let mut plat = OriginEntry {
+        host: "elektrine.com".to_string(),
+        origin_type: "platform".to_string(),
+        atomine_gate: false,
+        send_edge_source_token: true,
+        ..OriginEntry::default()
+    };
+    plat.enforce_platform_invariants();
+    table.insert_for_test(plat);
+
+    let hasher = Arc::new(EdgeSourceHasher::from_seed_for_test(
+        [0x42u8; 32],
+        Some("high04-hmac-secret".to_string()),
+    ));
+    let conn_sources = Arc::new(ConnSourceMap::default());
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-h04", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        Some(format!("http://127.0.0.1:{}", platform_addr.port())),
+    )
+    .with_source_tracking(hasher, conn_sources)
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)));
+
+    // 1. External public origin receives request with ZERO X-Elektrine-Edge-Source headers.
+    let (mut c1, s1) = tokio::io::duplex(16 * 1024);
+    let st1 = state.clone();
+    tokio::spawn(async move {
+        let _ = handle_stream(s1, "198.51.100.25".parse().unwrap(), st1).await;
+    });
+    c1.write_all(b"GET /ext-check HTTP/1.1\r\nHost: external.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r1 = parse_http_response(&read_raw_http_response(&mut c1).await).unwrap();
+    assert_eq!(r1.status, 200);
+    assert_eq!(r1.body, b"EXT");
+
+    // 2. sub.alice.elektrine.com is clamped to platform_origin_url and NEVER dials external_listener.
+    let (mut c2, s2) = tokio::io::duplex(16 * 1024);
+    let st2 = state.clone();
+    tokio::spawn(async move {
+        let _ = handle_stream(s2, "198.51.100.25".parse().unwrap(), st2).await;
+    });
+    c2.write_all(b"GET /sub-check HTTP/1.1\r\nHost: sub.alice.elektrine.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r2 = parse_http_response(&read_raw_http_response(&mut c2).await).unwrap();
+    assert_eq!(r2.status, 200);
+    assert_eq!(r2.body, b"PLAT");
+
+    // 3. Genuine platform origin DOES receive X-Elektrine-Edge-Source + Auth.
+    let (mut c3, s3) = tokio::io::duplex(16 * 1024);
+    tokio::spawn(async move {
+        let _ = handle_stream(s3, "198.51.100.25".parse().unwrap(), state).await;
+    });
+    c3.write_all(b"GET /platform-check HTTP/1.1\r\nHost: elektrine.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r3 = parse_http_response(&read_raw_http_response(&mut c3).await).unwrap();
+    assert_eq!(r3.status, 200);
+    assert_eq!(r3.body, b"PLAT");
+
+    let ext_recorded = external_seen.lock().unwrap().clone();
+    assert_eq!(
+        ext_recorded.len(),
+        1,
+        "external origin must only receive external.example, never sub.alice.elektrine.com"
+    );
+    assert!(
+        !ext_recorded[0]
+            .to_ascii_lowercase()
+            .contains("x-elektrine-edge-source"),
+        "external public origin must NEVER receive X-Elektrine-Edge-Source: {}",
+        ext_recorded[0]
+    );
+
+    let plat_recorded = platform_seen.lock().unwrap().clone();
+    let plat_req = plat_recorded
+        .iter()
+        .find(|r| r.starts_with("GET /platform-check "))
+        .expect("platform origin request recorded");
+    assert!(
+        plat_req.contains("X-Elektrine-Edge-Source: ")
+            && plat_req.contains("X-Elektrine-Edge-Source-Auth: "),
+        "genuine platform origin must receive signed X-Elektrine-Edge-Source headers: {plat_req}"
+    );
+}
+
+#[tokio::test]
+async fn high10_tls_allow_rejects_threshold_tls_and_blind_l4_even_in_extra_tls_domains() {
+    let mut table = OriginTable::default();
+    table.insert_for_test(OriginEntry {
+        host: "blind.example.com".to_string(),
+        origin_type: "public".to_string(),
+        mode: "blind_l4".to_string(),
+        ..OriginEntry::default()
+    });
+    table.insert_for_test(OriginEntry {
+        host: "normal.example.com".to_string(),
+        origin_type: "public".to_string(),
+        mode: "confidential_l7".to_string(),
+        ..OriginEntry::default()
+    });
+
+    let shares = elektrine_core::p256_shamir_keygen_dealer(2, 3).unwrap();
+    let group_pk = *shares[0].group_pubkey();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "elektrine-high10-tls-allow-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let tcfg = crate::threshold_tls::MonarchThresholdP256TlsConfig {
+        node_id: "edge-test".to_string(),
+        key_id: "tls_p256".to_string(),
+        platform_domain: "elektrine.com".to_string(),
+        monarch_urls: vec!["http://127.0.0.1:1".to_string(), "http://127.0.0.1:2".to_string()],
+        api_key: zeroize::Zeroizing::new("test-key".to_string()),
+        group_public_key: group_pk,
+        allow_edge_csr_signing: false,
+    };
+    let resolver = Arc::new(
+        crate::threshold_tls::DynamicThresholdP256CertResolver::new(tcfg, &tmp_dir, 1_750_000_000)
+            .unwrap(),
+    );
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-h10", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    // Deliberately include both elektrine.com and blind.example.com in extra_tls_domains
+    // to prove handle_tls_allow denies them unconditionally!
+    .with_extra_tls_domains(vec![
+        "elektrine.com".to_string(),
+        "blind.example.com".to_string(),
+        "extra-ok.example.com".to_string(),
+    ])
+    .with_threshold_tls_resolver(Some(resolver));
+
+    let ask = |domain: &str, st: EdgeProxyState| {
+        let domain = domain.to_string();
+        async move {
+            let (mut c, s) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let _ = handle_stream(s, "127.0.0.1".parse().unwrap(), st).await;
+            });
+            let req = format!(
+                "GET /_edge/tls/allow?domain={domain} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            parse_http_response(&read_raw_http_response(&mut c).await).unwrap().status
+        }
+    };
+
+    assert_eq!(
+        ask("elektrine.com", state.clone()).await,
+        403,
+        "Threshold-TLS domain must be denied on /_edge/tls/allow"
+    );
+    assert_eq!(
+        ask("blind.example.com", state.clone()).await,
+        403,
+        "blind_l4 domain must be denied on /_edge/tls/allow"
+    );
+    assert_eq!(ask("normal.example.com", state.clone()).await, 200);
+    assert_eq!(ask("extra-ok.example.com", state).await, 200);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn high13_http_head_parsers_reject_bare_lf_cr_and_framing_desync() {
+    // 1. read_http_head rejects bare LF-LF desync before CRLF-CRLF, bare LF, and bare CR.
+    for bad in [
+        b"GET / HTTP/1.1\r\nHost: a.test\n\nSMUGGLED: 1\r\n\r\n".as_slice(),
+        b"GET / HTTP/1.1\r\nHost: a.test\nX-Foo: 1\r\n\r\n".as_slice(),
+        b"GET / HTTP/1.1\r\nHost: a.test\rX-Foo: 1\r\n\r\n".as_slice(),
+    ] {
+        let mut cursor = std::io::Cursor::new(bad);
+        assert!(
+            read_http_head(&mut cursor, 4096, Duration::from_secs(1))
+                .await
+                .is_err(),
+            "read_http_head must reject malformed head: {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+
+    // 2. read_upstream_response_head rejects bare LF-LF desync, bare LF, and bare CR.
+    for bad in [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\n\nSMUGGLED\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\nX-Foo: 1\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\rX-Foo: 1\r\n\r\n".as_slice(),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = bad.to_vec();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = s.write_all(&payload).await;
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut up = UpstreamStream::Plain(tcp);
+        assert!(
+            read_upstream_response_head(&mut up, 4096, Duration::from_secs(1))
+                .await
+                .is_err(),
+            "read_upstream_response_head must reject malformed head"
+        );
+    }
+
+    // 3. parse_http_response rejects bare LF-LF desync / bare LF / bare CR.
+    assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nX-A: 1\n\nX-B: 2\r\n\r\n").is_err());
+    assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nX-A: 1\nX-B: 2\r\n\r\n").is_err());
+    assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nX-A: 1\rX-B: 2\r\n\r\n").is_err());
+}
+
+#[tokio::test]
+async fn med14_keepalive_with_sni_rejects_mismatched_host_with_421() {
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = origin_listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+            let _ = s.write_all(resp).await;
+        }
+    });
+
+    let mut table = OriginTable::default();
+    let mut a = public_origin("tenant-a.example", origin_addr.port());
+    a.atomine_gate = false;
+    table.insert_for_test(a);
+    let mut b = public_origin("tenant-b.example", origin_addr.port());
+    b.atomine_gate = false;
+    table.insert_for_test(b);
+
+    let state = EdgeProxyState::new(
+        Arc::new(EdgeRuntimeIdentity::generate("edge-m14", 1, None)),
+        Arc::new(RwLock::new(table)),
+        Arc::new(EdgeMetrics::default()),
+        None,
+    )
+    .with_allow_private_origins_for_test(true)
+    .with_atomine_gate(false, Arc::new(AtomineEdgeGate::generate(4)));
+
+    // 1. Cross-tenant Host mismatch (SNI=tenant-a.example, Host=tenant-b.example) -> 421.
+    let (mut c1, s1) = tokio::io::duplex(8192);
+    let st1 = state.clone();
+    tokio::spawn(async move {
+        let _ = handle_stream_keepalive_with_sni(
+            s1,
+            "198.51.100.10".parse().unwrap(),
+            st1,
+            Some("tenant-a.example".to_string()),
+        )
+        .await;
+    });
+    c1.write_all(b"GET / HTTP/1.1\r\nHost: tenant-b.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r1 = parse_http_response(&read_raw_http_response(&mut c1).await).unwrap();
+    assert_eq!(r1.status, 421, "SNI/Host mismatch must return 421 Misdirected Request");
+
+    // 2. Duplicate Host header -> 421.
+    let (mut c2, s2) = tokio::io::duplex(8192);
+    let st2 = state.clone();
+    tokio::spawn(async move {
+        let _ = handle_stream_keepalive_with_sni(
+            s2,
+            "198.51.100.10".parse().unwrap(),
+            st2,
+            Some("tenant-a.example".to_string()),
+        )
+        .await;
+    });
+    c2.write_all(b"GET / HTTP/1.1\r\nHost: tenant-a.example\r\nHost: tenant-b.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r2 = parse_http_response(&read_raw_http_response(&mut c2).await).unwrap();
+    assert_eq!(r2.status, 421, "duplicate Host on SNI-bound TLS must return 421");
+
+    // 3. Matching Host (case-insensitive + optional :443 port) -> 200 OK.
+    let (mut c3, s3) = tokio::io::duplex(8192);
+    tokio::spawn(async move {
+        let _ = handle_stream_keepalive_with_sni(
+            s3,
+            "198.51.100.10".parse().unwrap(),
+            state,
+            Some("tenant-a.example".to_string()),
+        )
+        .await;
+    });
+    c3.write_all(b"GET / HTTP/1.1\r\nHost: TENANT-A.EXAMPLE:443\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let r3 = parse_http_response(&read_raw_http_response(&mut c3).await).unwrap();
+    assert_eq!(r3.status, 200, "normalized matching Host with :port must succeed");
+}
+
+#[test]
+fn med16_and_low09_strip_x_forwarded_port_and_sanitize_host_header_crlf() {
+    let headers = vec![
+        ("X-Forwarded-Port".to_string(), "1337".to_string()),
+        ("X-Forwarded-Proto".to_string(), "http".to_string()),
+        ("Accept".to_string(), "text/html".to_string()),
+    ];
+    let head = build_upstream_request_head(
+        "GET",
+        "/test",
+        "origin.example\r\nX-Injected: evil",
+        &headers,
+        &[],
+        true,
+        true,
+        true,
+        false,
+        None,
+        None,
+    );
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        !lower.contains("x-forwarded-port"),
+        "client-supplied X-Forwarded-Port must be stripped: {head}"
+    );
+    assert!(
+        !lower.contains("x-injected:"),
+        "CRLF injection in forward_host must be neutralized: {head}"
+    );
+    assert!(head.starts_with("GET /test HTTP/1.1\r\nHost: "));
 }

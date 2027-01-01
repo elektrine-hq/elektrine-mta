@@ -167,6 +167,7 @@ const UNTRUSTED_ROUTING_HEADERS: &[&str] = &[
     "x-host",
     "x-forwarded-server",
     "x-forwarded-scheme",
+    "x-forwarded-port",
     "x-elektrine-circuit-id",
     "x-elektrine-circuit-auth",
     "x-elektrine-tls-fingerprint",
@@ -815,7 +816,7 @@ pub async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
         .await
     {
         Ok((head, leftover)) => {
-            handle_single_request(&mut stream, peer_ip, &state, &head, leftover, false)
+            handle_single_request(&mut stream, peer_ip, &state, &head, leftover, false, None)
                 .await
                 .map(|_| ())
         }
@@ -829,9 +830,22 @@ pub async fn handle_stream<S: AsyncRead + AsyncWrite + Unpin>(
 /// Monarch Threshold-TLS on port 443), avoiding a new TLS handshake per asset.
 #[allow(clippy::result_unit_err)]
 pub async fn handle_stream_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    peer_ip: IpAddr,
+    state: EdgeProxyState,
+) -> Result<(), ()> {
+    handle_stream_keepalive_with_sni(stream, peer_ip, state, None).await
+}
+
+/// Persistent HTTP/1.1 keep-alive handler that binds every request's HTTP `Host`
+/// header to `negotiated_sni` (when present) and fails closed with HTTP `421
+/// Misdirected Request` on any cross-tenant SNI/Host mismatch (MED-14).
+#[allow(clippy::result_unit_err)]
+pub async fn handle_stream_keepalive_with_sni<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     peer_ip: IpAddr,
     state: EdgeProxyState,
+    negotiated_sni: Option<String>,
 ) -> Result<(), ()> {
     let mut res = Ok(());
     for req_idx in 0..MAX_KEEPALIVE_REQUESTS {
@@ -853,7 +867,17 @@ pub async fn handle_stream_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
             };
         let allow_ka =
             req_idx + 1 < MAX_KEEPALIVE_REQUESTS && client_wants_keep_alive(&head.headers);
-        match handle_single_request(&mut stream, peer_ip, &state, &head, leftover, allow_ka).await {
+        match handle_single_request(
+            &mut stream,
+            peer_ip,
+            &state,
+            &head,
+            leftover,
+            allow_ka,
+            negotiated_sni.as_deref(),
+        )
+        .await
+        {
             Ok(true) => continue,
             Ok(false) => break,
             Err(()) => {
@@ -866,6 +890,26 @@ pub async fn handle_stream_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
     res
 }
 
+fn host_matches_negotiated_sni(headers: &[(String, String)], negotiated_sni: &str) -> bool {
+    let sni_norm = crate::config_sync::normalize_host_header(negotiated_sni);
+    if sni_norm.is_empty() {
+        return false;
+    }
+    let mut host_iter = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.as_str());
+    let Some(first_host) = host_iter.next() else {
+        return false;
+    };
+    if host_iter.next().is_some() {
+        // Multiple Host headers are forbidden on SNI-bound TLS connections.
+        return false;
+    }
+    let host_norm = crate::config_sync::normalize_host_header(first_host);
+    !host_norm.is_empty() && host_norm == sni_norm
+}
+
 async fn handle_single_request<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     peer_ip: IpAddr,
@@ -873,7 +917,16 @@ async fn handle_single_request<S: AsyncRead + AsyncWrite + Unpin>(
     head: &ParsedHttpHead,
     leftover: Vec<u8>,
     allow_keep_alive: bool,
+    negotiated_sni: Option<&str>,
 ) -> Result<bool, ()> {
+    if let Some(sni) = negotiated_sni
+        && !host_matches_negotiated_sni(&head.headers, sni)
+    {
+        state.metrics.record_response(421, 20);
+        return write_http_response(stream, 421, "text/plain", b"Misdirected Request\n")
+            .await
+            .map(|_| false);
+    }
     let bare_path = head.path.split('?').next().unwrap_or(head.path.as_str());
 
     match (head.method.as_str(), bare_path) {
@@ -1193,7 +1246,19 @@ async fn handle_tls_allow<S: AsyncRead + AsyncWrite + Unpin>(
 
     let raw_domain = extract_query_param(&head.path, "domain").unwrap_or_default();
     let domain = ssrf::normalize_host(&raw_domain);
-    let allowed = !domain.is_empty()
+    // HIGH-10: Never approve Caddy on-demand single-node TLS issuance for any
+    // Threshold-TLS SNI or blind_l4 passthrough origin (even if listed in extra_tls_domains).
+    let blocked_for_caddy = domain.is_empty()
+        || state
+            .threshold_tls_resolver
+            .as_ref()
+            .is_some_and(|resolver| resolver.matches_sni(&domain))
+        || state
+            .origins
+            .read()
+            .ok()
+            .is_some_and(|table| table.is_blind_l4_host(&domain));
+    let allowed = !blocked_for_caddy
         && (state.extra_tls_domains.iter().any(|d| d == &domain)
             || state
                 .origins
@@ -2309,20 +2374,21 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         origin
             .origin_host_header
             .as_deref()
-            .filter(|h| !h.starts_with("*."))
+            .filter(|h| !h.starts_with("*.") && crate::config_sync::is_valid_rfc9110_host_header(h))
             .unwrap_or(host)
     } else {
         host
     };
 
-    let edge_source_auth = if origin.send_edge_source_token && per_visitor_source {
-        state
-            .source_hasher
-            .sign_source_token(&source_token)
-            .map(|sig| (source_token.as_str(), sig))
-    } else {
-        None
-    };
+    let edge_source_auth =
+        if origin.is_platform_origin_type() && origin.send_edge_source_token && per_visitor_source {
+            state
+                .source_hasher
+                .sign_source_token(&source_token)
+                .map(|sig| (source_token.as_str(), sig))
+        } else {
+            None
+        };
 
     let origin_auth_header = origin
         .origin_auth_secret

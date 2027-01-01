@@ -226,12 +226,20 @@ pub fn validate_decrypted_origin_secrets(
             "decrypted origin_host {origin_host} rejected by SSRF filter"
         ));
     }
-    if let Ok(ip) = origin_host.parse::<IpAddr>()
-        && (ssrf::is_forbidden_ip(ip) || blocked_edge_ips.contains(&ip))
-    {
-        return Err(format!(
-            "decrypted origin_host IP {ip} rejected by SSRF filter"
-        ));
+    let norm_origin = ssrf::normalize_host(origin_host);
+    if let Ok(ip) = norm_origin.parse::<IpAddr>() {
+        let canon = ssrf::canonicalize_ip(ip);
+        if ssrf::is_forbidden_ip(canon) || ssrf::is_ip_blocked(canon, blocked_edge_ips) {
+            return Err(format!(
+                "decrypted origin_host IP {ip} rejected by SSRF filter"
+            ));
+        }
+    }
+    if let Some(ref hh) = secrets.origin_host_header {
+        let trimmed_hh = hh.trim();
+        if !trimmed_hh.is_empty() && !crate::config_sync::is_valid_rfc9110_host_header(trimmed_hh) {
+            return Err("invalid decrypted origin_host_header".to_string());
+        }
     }
     if let Some(ref scheme) = secrets.origin_scheme
         && !matches!(scheme.trim().to_ascii_lowercase().as_str(), "http" | "https")
@@ -257,10 +265,12 @@ pub fn validate_decrypted_origin_secrets(
         if host_part.is_empty() || ssrf::is_forbidden_hostname(host_part) {
             return Err("decrypted backup_origin_url rejected by SSRF filter".to_string());
         }
-        if let Ok(ip) = host_part.parse::<IpAddr>()
-            && (ssrf::is_forbidden_ip(ip) || blocked_edge_ips.contains(&ip))
-        {
-            return Err("decrypted backup_origin_url IP rejected by SSRF filter".to_string());
+        let norm_backup = ssrf::normalize_host(host_part);
+        if let Ok(ip) = norm_backup.parse::<IpAddr>() {
+            let canon = ssrf::canonicalize_ip(ip);
+            if ssrf::is_forbidden_ip(canon) || ssrf::is_ip_blocked(canon, blocked_edge_ips) {
+                return Err("decrypted backup_origin_url IP rejected by SSRF filter".to_string());
+            }
         }
     }
     Ok(())
@@ -274,11 +284,10 @@ pub fn apply_decrypted_secrets_to_entry(entry: &mut OriginEntry, secrets: Decryp
     if let Some(port) = secrets.origin_port {
         entry.origin_port = Some(port);
     }
-    if let Some(hh) = secrets.origin_host_header {
-        let trimmed = hh.trim();
-        if !trimmed.is_empty() {
-            entry.origin_host_header = Some(trimmed.to_string());
-        }
+    if let Some(hh) = crate::config_sync::sanitize_origin_host_header(
+        secrets.origin_host_header.as_deref(),
+    ) {
+        entry.origin_host_header = Some(hh);
     }
     if let Some(auth) = secrets.origin_auth_secret {
         let trimmed = auth.trim();
@@ -413,6 +422,9 @@ mod tests {
             "100.127.250.1",
             "169.254.169.254",
             "40.160.159.164",
+            "::ffff:40.160.159.164",
+            "[::ffff:40.160.159.164]",
+            "::40.160.159.164",
             "localhost",
             "origin.internal",
         ] {
@@ -423,5 +435,15 @@ mod tests {
                 "expected SSRF rejection for {evil}"
             );
         }
+
+        // MED-15: backup_origin_urls must also reject IPv4-mapped IPv6 blocked edge IPs.
+        let mut bad_backup = ok.clone();
+        bad_backup.backup_origin_urls = vec!["https://[::ffff:40.160.159.164]:443".to_string()];
+        assert!(validate_decrypted_origin_secrets(&bad_backup, &blocked).is_err());
+
+        // LOW-09: decrypted origin_host_header with CRLF must be rejected.
+        let mut bad_hh = ok;
+        bad_hh.origin_host_header = Some("evil.example\r\nX-Injected: 1".to_string());
+        assert!(validate_decrypted_origin_secrets(&bad_hh, &blocked).is_err());
     }
 }

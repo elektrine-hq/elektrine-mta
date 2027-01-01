@@ -1981,9 +1981,20 @@ fn derive_pss_transport_aead_key_and_aad(
     to_node_id: u16,
     sender_pk: &[u8; 32],
     recipient_pk: &[u8; 32],
+    session_id: Option<&str>,
 ) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), CoreError> {
-    let mut info = Vec::with_capacity(112 + domain.len() + key_id.len());
-    info.extend_from_slice(b"elektrine-pss-transport-key-v1\0");
+    if let Some(sid) = session_id {
+        if sid.is_empty() || sid.len() > 128 || sid.as_bytes().contains(&0) {
+            return Err(CoreError::FrostError("invalid PSS transport session_id"));
+        }
+    }
+    let sid_extra = session_id.map_or(0, |s| s.len() + 5);
+    let mut info = Vec::with_capacity(112 + domain.len() + key_id.len() + sid_extra);
+    if session_id.is_some() {
+        info.extend_from_slice(b"elektrine-pss-transport-key-v2\0");
+    } else {
+        info.extend_from_slice(b"elektrine-pss-transport-key-v1\0");
+    }
     info.extend_from_slice(domain.as_bytes());
     info.push(0);
     info.extend_from_slice(key_id.as_bytes());
@@ -1993,14 +2004,27 @@ fn derive_pss_transport_aead_key_and_aad(
     info.extend_from_slice(&to_node_id.to_be_bytes());
     info.extend_from_slice(sender_pk);
     info.extend_from_slice(recipient_pk);
+    if let Some(sid) = session_id {
+        info.extend_from_slice(&(sid.len() as u32).to_be_bytes());
+        info.extend_from_slice(sid.as_bytes());
+    }
 
-    let hk = Hkdf::<Sha256>::new(Some(b"elektrine-pss-transport-v1"), shared_secret);
+    let salt: &[u8] = if session_id.is_some() {
+        b"elektrine-pss-transport-v2"
+    } else {
+        b"elektrine-pss-transport-v1"
+    };
+    let hk = Hkdf::<Sha256>::new(Some(salt), shared_secret);
     let mut aead_key = Zeroizing::new([0u8; 32]);
     hk.expand(&info, &mut *aead_key)
         .map_err(|_| CoreError::FrostError("PSS transport HKDF expand failed"))?;
 
-    let mut aad = Vec::with_capacity(112 + domain.len() + key_id.len());
-    aad.extend_from_slice(b"elektrine-pss-transport-aad-v1\0");
+    let mut aad = Vec::with_capacity(112 + domain.len() + key_id.len() + sid_extra);
+    if session_id.is_some() {
+        aad.extend_from_slice(b"elektrine-pss-transport-aad-v2\0");
+    } else {
+        aad.extend_from_slice(b"elektrine-pss-transport-aad-v1\0");
+    }
     aad.extend_from_slice(domain.as_bytes());
     aad.push(0);
     aad.extend_from_slice(key_id.as_bytes());
@@ -2010,15 +2034,16 @@ fn derive_pss_transport_aead_key_and_aad(
     aad.extend_from_slice(&to_node_id.to_be_bytes());
     aad.extend_from_slice(sender_pk);
     aad.extend_from_slice(recipient_pk);
+    if let Some(sid) = session_id {
+        aad.extend_from_slice(&(sid.len() as u32).to_be_bytes());
+        aad.extend_from_slice(sid.as_bytes());
+    }
 
     Ok((aead_key, aad))
 }
 
-/// Seals a 32-byte PSS scalar (refresh delta or recovery partial) end-to-end using
-/// X25519 + HKDF-SHA256 + XChaCha20-Poly1305 with domain-separated AAD binding
-/// `(domain, key_id, epoch, from_node_id, to_node_id, sender_pk, recipient_pk)`.
 #[allow(clippy::too_many_arguments)]
-pub fn pss_seal_scalar(
+fn pss_seal_scalar_inner(
     sender_kp: &PssTransportKeypair,
     recipient_pk: &[u8; PSS_TRANSPORT_PK_LEN],
     domain: &str,
@@ -2026,6 +2051,7 @@ pub fn pss_seal_scalar(
     epoch: u64,
     from_node_id: u16,
     to_node_id: u16,
+    session_id: Option<&str>,
     scalar_bytes: &[u8; 32],
 ) -> Result<[u8; PSS_SEALED_SCALAR_LEN], CoreError> {
     let shared = sender_kp.diffie_hellman_nonzero(recipient_pk)?;
@@ -2038,6 +2064,7 @@ pub fn pss_seal_scalar(
         to_node_id,
         &sender_kp.public,
         recipient_pk,
+        session_id,
     )?;
 
     let mut nonce = [0u8; 24];
@@ -2061,9 +2088,8 @@ pub fn pss_seal_scalar(
     Ok(out)
 }
 
-/// Decrypts a 32-byte PSS scalar sealed with `pss_seal_scalar`.
 #[allow(clippy::too_many_arguments)]
-pub fn pss_open_scalar(
+fn pss_open_scalar_inner(
     recipient_kp: &PssTransportKeypair,
     sender_pk: &[u8; PSS_TRANSPORT_PK_LEN],
     domain: &str,
@@ -2071,6 +2097,7 @@ pub fn pss_open_scalar(
     epoch: u64,
     from_node_id: u16,
     to_node_id: u16,
+    session_id: Option<&str>,
     sealed: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, CoreError> {
     if sealed.len() != PSS_SEALED_SCALAR_LEN {
@@ -2086,6 +2113,7 @@ pub fn pss_open_scalar(
         to_node_id,
         sender_pk,
         &recipient_kp.public,
+        session_id,
     )?;
 
     let mut nonce = [0u8; 24];
@@ -2108,6 +2136,112 @@ pub fn pss_open_scalar(
     let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&plain);
     Ok(out)
+}
+
+/// Seals a 32-byte PSS scalar (refresh delta or recovery partial) end-to-end using
+/// X25519 + HKDF-SHA256 + XChaCha20-Poly1305 with domain-separated AAD binding
+/// `(domain, key_id, epoch, from_node_id, to_node_id, sender_pk, recipient_pk)`.
+#[allow(clippy::too_many_arguments)]
+pub fn pss_seal_scalar(
+    sender_kp: &PssTransportKeypair,
+    recipient_pk: &[u8; PSS_TRANSPORT_PK_LEN],
+    domain: &str,
+    key_id: &str,
+    epoch: u64,
+    from_node_id: u16,
+    to_node_id: u16,
+    scalar_bytes: &[u8; 32],
+) -> Result<[u8; PSS_SEALED_SCALAR_LEN], CoreError> {
+    pss_seal_scalar_inner(
+        sender_kp,
+        recipient_pk,
+        domain,
+        key_id,
+        epoch,
+        from_node_id,
+        to_node_id,
+        None,
+        scalar_bytes,
+    )
+}
+
+/// Decrypts a 32-byte PSS scalar sealed with `pss_seal_scalar`.
+#[allow(clippy::too_many_arguments)]
+pub fn pss_open_scalar(
+    recipient_kp: &PssTransportKeypair,
+    sender_pk: &[u8; PSS_TRANSPORT_PK_LEN],
+    domain: &str,
+    key_id: &str,
+    epoch: u64,
+    from_node_id: u16,
+    to_node_id: u16,
+    sealed: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+    pss_open_scalar_inner(
+        recipient_kp,
+        sender_pk,
+        domain,
+        key_id,
+        epoch,
+        from_node_id,
+        to_node_id,
+        None,
+        sealed,
+    )
+}
+
+/// Seals a 32-byte PSS scalar bound to an explicit single-use `session_id` (such as
+/// `recovery_id`) in both HKDF key derivation info and XChaCha20-Poly1305 AEAD AAD so
+/// ciphertexts from distinct recovery sessions in the same epoch cannot be mixed or replayed.
+#[allow(clippy::too_many_arguments)]
+pub fn pss_seal_scalar_with_session(
+    sender_kp: &PssTransportKeypair,
+    recipient_pk: &[u8; PSS_TRANSPORT_PK_LEN],
+    domain: &str,
+    key_id: &str,
+    epoch: u64,
+    from_node_id: u16,
+    to_node_id: u16,
+    session_id: &str,
+    scalar_bytes: &[u8; 32],
+) -> Result<[u8; PSS_SEALED_SCALAR_LEN], CoreError> {
+    pss_seal_scalar_inner(
+        sender_kp,
+        recipient_pk,
+        domain,
+        key_id,
+        epoch,
+        from_node_id,
+        to_node_id,
+        Some(session_id),
+        scalar_bytes,
+    )
+}
+
+/// Decrypts a 32-byte PSS scalar sealed with `pss_seal_scalar_with_session`.
+#[allow(clippy::too_many_arguments)]
+pub fn pss_open_scalar_with_session(
+    recipient_kp: &PssTransportKeypair,
+    sender_pk: &[u8; PSS_TRANSPORT_PK_LEN],
+    domain: &str,
+    key_id: &str,
+    epoch: u64,
+    from_node_id: u16,
+    to_node_id: u16,
+    session_id: &str,
+    sealed: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+    pss_open_scalar_inner(
+        recipient_kp,
+        sender_pk,
+        domain,
+        key_id,
+        epoch,
+        from_node_id,
+        to_node_id,
+        Some(session_id),
+        sealed,
+    )
 }
 
 /// Derives a symmetric pairwise recovery blinding scalar between two live Monarch
@@ -2837,5 +2971,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&*rec3.signing_share_bytes(), &*shares[2].signing_share_bytes());
+
+        // Session-bound sealing binds recovery_id into both HKDF key and AEAD AAD.
+        let s1_bound = pss_seal_scalar_with_session(
+            &kp1,
+            &kp3.public_key_bytes(),
+            "p256_pss_recover",
+            "tls_p256",
+            1,
+            1,
+            3,
+            "rec-session-a",
+            &p1,
+        )
+        .unwrap();
+        // Mismatched session_id or opening via sessionless API MUST fail closed.
+        assert!(
+            pss_open_scalar_with_session(
+                &kp3,
+                &kp1.public_key_bytes(),
+                "p256_pss_recover",
+                "tls_p256",
+                1,
+                1,
+                3,
+                "rec-session-b",
+                &s1_bound,
+            )
+            .is_err()
+        );
+        assert!(
+            pss_open_scalar(
+                &kp3,
+                &kp1.public_key_bytes(),
+                "p256_pss_recover",
+                "tls_p256",
+                1,
+                1,
+                3,
+                &s1_bound,
+            )
+            .is_err()
+        );
+        let o1_bound = pss_open_scalar_with_session(
+            &kp3,
+            &kp1.public_key_bytes(),
+            "p256_pss_recover",
+            "tls_p256",
+            1,
+            1,
+            3,
+            "rec-session-a",
+            &s1_bound,
+        )
+        .unwrap();
+        assert_eq!(&*o1_bound, &*p1);
     }
 }

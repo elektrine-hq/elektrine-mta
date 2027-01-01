@@ -2996,3 +2996,162 @@ async fn inbound_hybrid_v4_emits_verified_ctx_tag_and_ghost_pool_routes_without_
     assert!(opened_json.get("delivery_token").is_none());
     assert!(opened_json.get("rcpt_to").is_none());
 }
+
+#[tokio::test]
+async fn high14_monarch_blind_route_404_fails_closed_without_plaintext_lookup() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reqs_srv = Arc::clone(&requests);
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let reqs = Arc::clone(&reqs_srv);
+            tokio::spawn(async move {
+                let (rh, mut wh) = sock.split();
+                let mut reader = BufReader::new(rh);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut content_len = 0usize;
+                let mut hdr_line = String::new();
+                loop {
+                    hdr_line.clear();
+                    let n = reader.read_line(&mut hdr_line).await.unwrap_or(0);
+                    if n == 0 || hdr_line == "\r\n" || hdr_line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr_line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body).await;
+                }
+                reqs.lock()
+                    .unwrap()
+                    .push((req_line.clone(), String::from_utf8_lossy(&body).to_string()));
+
+                if req_line.starts_with("POST /api/mta/blind-route ") {
+                    let resp = b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"error\":\"not_found\"}  ";
+                    let _ = wh.write_all(resp).await;
+                } else {
+                    let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"exists\":true}";
+                    let _ = wh.write_all(resp).await;
+                }
+            });
+        }
+    });
+
+    let cfg = PhoenixBridgeConfig::new(
+        "mx.elektrine.com".into(),
+        format!("http://127.0.0.1:{}", addr.port()),
+        "test-key".into(),
+        None,
+        None,
+        false,
+        HashSet::from(["elektrine.com".to_string()]),
+    )
+    .unwrap();
+
+    // 1. blind_monarch_route_tokens must return Err on HTTP 404 (never Ok(None)).
+    let tok_res = cfg
+        .blind_monarch_route_tokens("secret-alice@monarch.elektrine.com")
+        .await;
+    assert!(
+        tok_res.is_err(),
+        "blind_monarch_route_tokens must fail closed on HTTP 404"
+    );
+
+    // 2. verify_recipient_with_seal must fail closed and NEVER fall back to
+    // sending plaintext Monarch recipient addresses to /api/mta/verify-recipient.
+    let ver_res = cfg
+        .verify_recipient_with_seal("secret-alice@monarch.elektrine.com")
+        .await;
+    assert!(
+        ver_res.is_err(),
+        "verify_recipient_with_seal must fail closed when blind-route returns HTTP 404"
+    );
+
+    let recorded = requests.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    for (req_line, body) in &recorded {
+        assert!(
+            req_line.starts_with("POST /api/mta/blind-route "),
+            "must never call /api/mta/verify-recipient on blind-route 404, saw {req_line}"
+        );
+        assert!(
+            !body.contains("secret-alice@monarch.elektrine.com"),
+            "plaintext Monarch recipient address must never be transmitted"
+        );
+    }
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn crit03_experimental_v1_omr_clue_generation_gated_off_in_prod_by_default() {
+    use elektrine_core::omr;
+
+    // Production default (is_test_cfg = false): disabled unless explicitly opted in.
+    assert!(!omr_experimental_v1_allowed_from_env(None, false));
+    assert!(!omr_experimental_v1_allowed_from_env(Some(""), false));
+    assert!(!omr_experimental_v1_allowed_from_env(Some("0"), false));
+    assert!(!omr_experimental_v1_allowed_from_env(Some("false"), false));
+    assert!(!omr_experimental_v1_allowed_from_env(Some("no"), false));
+    assert!(omr_experimental_v1_allowed_from_env(Some("1"), false));
+    assert!(omr_experimental_v1_allowed_from_env(Some("true"), false));
+    assert!(omr_experimental_v1_allowed_from_env(Some("YES"), false));
+
+    // In test cfg, default allows existing test fixtures when env var is unset,
+    // while explicit false/0 still disables it.
+    assert!(omr_experimental_v1_allowed_from_env(None, true));
+    assert!(!omr_experimental_v1_allowed_from_env(Some("0"), true));
+    assert!(!omr_experimental_v1_allowed_from_env(Some("false"), true));
+
+    // When gated off, maybe_deliver_via_monarch_ghost_pool_with_gate returns Ok(None)
+    // without generating a weak N=256 clue or touching the network.
+    let (_omr_sk, omr_pk, _omr_det) = omr::omr_keygen().unwrap();
+    let ver = RecipientVerification {
+        exists: true,
+        edge_seal: None,
+        delivery_token: None,
+        monarch: true,
+        private_storage: true,
+        edge_seal_required: true,
+        top_level_kt_proof: None,
+        kt_non_membership_proof: None,
+        timestamp_bucket_secs: 0,
+        omr_clue_public_key: Some(omr_pk.to_bytes()),
+    };
+    let cfg = PhoenixBridgeConfig::new(
+        "mx.elektrine.com".into(),
+        "http://127.0.0.1:1".into(),
+        "test-key".into(),
+        None,
+        None,
+        false,
+        HashSet::from(["elektrine.com".to_string()]),
+    )
+    .unwrap();
+    let mut sealed_payload = JsonMap::new();
+    sealed_payload.insert("mta_edge_sealed".into(), json!(true));
+    let outcome = maybe_deliver_via_monarch_ghost_pool_with_gate(
+        &cfg,
+        Some(&ver),
+        &sealed_payload,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome, None,
+        "experimental v1 OMR clue generation must return Ok(None) when gated off"
+    );
+}

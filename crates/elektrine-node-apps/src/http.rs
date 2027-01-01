@@ -312,13 +312,28 @@ const SINGLETON_SECURITY_HEADERS: &[&str] = &[
     "x-arblarg-signature",
 ];
 
+fn has_bare_cr_or_lf(buf: &[u8]) -> bool {
+    for (i, &b) in buf.iter().enumerate() {
+        if b == b'\r' && buf.get(i + 1) != Some(&b'\n') {
+            return true;
+        }
+        if b == b'\n' && (i == 0 || buf[i - 1] != b'\r') {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_http_request_head(
     head_bytes: &[u8],
 ) -> Result<(String, String, String, HashMap<String, String>), u16> {
+    if has_bare_cr_or_lf(head_bytes) {
+        return Err(400);
+    }
     let mut raw_headers = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Request::new(&mut raw_headers);
     match parsed.parse(head_bytes) {
-        Ok(httparse::Status::Complete(_)) => {}
+        Ok(httparse::Status::Complete(parsed_len)) if parsed_len == head_bytes.len() => {}
         _ => return Err(400),
     }
 
@@ -845,5 +860,24 @@ mod tests {
             Some("application/activity+json, application/json")
         );
         assert_eq!(hdrs.get("cookie").map(String::as_str), Some("a=1; b=2"));
+    }
+
+    #[test]
+    fn high13_rejects_bare_lf_bare_cr_and_head_framing_desync() {
+        // Bare LF-LF terminator before CRLF-CRLF causes httparse to stop early (parsed_len < header_end).
+        let desync = b"GET / HTTP/1.1\r\nHost: pds.example\n\nSMUGGLED: yes\r\n\r\n";
+        assert_eq!(parse_http_request_head(desync), Err(400));
+
+        // Bare LF inside header section violates RFC 9112 section 2.2.
+        let bare_lf = b"GET / HTTP/1.1\r\nHost: pds.example\nX-Test: 1\r\n\r\n";
+        assert_eq!(parse_http_request_head(bare_lf), Err(400));
+
+        // Bare CR inside header section violates RFC 9112 section 2.2.
+        let bare_cr = b"GET / HTTP/1.1\r\nHost: pds.example\rX-Test: 1\r\n\r\n";
+        assert_eq!(parse_http_request_head(bare_cr), Err(400));
+
+        // Trailing bytes after CRLF-CRLF inside head_bytes slice must fail parsed_len == head_bytes.len().
+        let trailing = b"GET / HTTP/1.1\r\nHost: pds.example\r\n\r\nEXTRA";
+        assert_eq!(parse_http_request_head(trailing), Err(400));
     }
 }

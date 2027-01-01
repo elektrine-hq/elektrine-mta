@@ -361,19 +361,20 @@ pub(super) async fn handle_link_preview_bot_request<S: AsyncRead + AsyncWrite + 
         origin
             .origin_host_header
             .as_deref()
-            .filter(|h| !h.starts_with("*."))
+            .filter(|h| !h.starts_with("*.") && crate::config_sync::is_valid_rfc9110_host_header(h))
             .unwrap_or(host)
     } else {
         host
     };
-    let edge_source_auth = if origin.send_edge_source_token && per_visitor_source {
-        state
-            .source_hasher
-            .sign_source_token(source_token)
-            .map(|sig| (source_token, sig))
-    } else {
-        None
-    };
+    let edge_source_auth =
+        if origin.is_platform_origin_type() && origin.send_edge_source_token && per_visitor_source {
+            state
+                .source_hasher
+                .sign_source_token(source_token)
+                .map(|sig| (source_token, sig))
+        } else {
+            None
+        };
     let origin_auth_header = origin
         .origin_auth_secret
         .as_deref()

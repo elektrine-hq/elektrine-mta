@@ -13,7 +13,8 @@
 //!   `CertificateVerify` messages or PKCS#10 `CertificationRequestInfo` payloads
 //!   embedding this exact key's P-256 group public key.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -28,11 +29,13 @@ use elektrine_core::{
     is_valid_tls13_server_cert_verify_preimage, normalize_and_validate_tweak_domain,
     p256_pss_combine_recovery_partials, p256_pss_generate_contribution,
     p256_pss_verify_recovered_share, p256_shamir_keygen_dealer, pss_derive_pairwise_recovery_blind,
-    pss_open_scalar, pss_seal_scalar, tweak_p256_pubkey_uncompressed, zeroize_with_fence,
+    pss_open_scalar, pss_open_scalar_with_session, pss_seal_scalar, pss_seal_scalar_with_session,
+    tweak_p256_pubkey_uncompressed, zeroize_with_fence,
 };
 use elektrine_ra_peer::handshake::VerifiedPeerIdentity;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -51,6 +54,41 @@ const P256_MTA_TOTAL_OTS: usize = 2 * DKLS_MTA_GADGET_BITS;
 const P256_PRESIG_MTA_TOTAL_OTS: usize = 3 * DKLS_MTA_GADGET_BITS;
 const MAX_TRACKED_PEER_LIMITERS: usize = 256;
 const PEER_QUARANTINE_DURATION: Duration = Duration::from_secs(60);
+const MAX_CONSUMED_RECOVERY_SESSIONS: usize = 4_096;
+
+struct ConsumedRecoverySessions {
+    seen: HashSet<(String, String)>,
+    order: VecDeque<(String, String)>,
+}
+
+impl ConsumedRecoverySessions {
+    fn new() -> Self {
+        Self {
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn contains(&self, key_id: &str, recovery_id: &str) -> bool {
+        self.seen
+            .contains(&(key_id.to_string(), recovery_id.to_string()))
+    }
+
+    fn try_consume(&mut self, key_id: &str, recovery_id: &str) -> bool {
+        let entry = (key_id.to_string(), recovery_id.to_string());
+        if self.seen.contains(&entry) {
+            return false;
+        }
+        if self.seen.len() >= MAX_CONSUMED_RECOVERY_SESSIONS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.seen.insert(entry.clone());
+        self.order.push_back(entry);
+        true
+    }
+}
 
 pub struct ParsedP256Token {
     pub key_id: String,
@@ -390,6 +428,7 @@ pub struct MonarchP256State {
     pss_transport_kp: PssTransportKeypair,
     pss_identity_kp: Ed25519KeyPair,
     pss_peer_identities: RwLock<BTreeMap<u16, [u8; 32]>>,
+    consumed_recovery_sessions: Mutex<ConsumedRecoverySessions>,
     r1_b: Mutex<HashMap<[u8; 16], PendingR1B>>,
     r2_a: Mutex<HashMap<[u8; 16], PendingR2A>>,
     r3_b: Mutex<HashMap<[u8; 16], PendingR3B>>,
@@ -419,6 +458,7 @@ impl MonarchP256State {
                 .expect("OS CSPRNG unavailable for P-256 PSS transport key"),
             pss_identity_kp: load_or_generate_pss_identity_keypair(),
             pss_peer_identities: RwLock::new(parse_pss_peer_identities_env()),
+            consumed_recovery_sessions: Mutex::new(ConsumedRecoverySessions::new()),
             r1_b: Mutex::new(HashMap::new()),
             r2_a: Mutex::new(HashMap::new()),
             r3_b: Mutex::new(HashMap::new()),
@@ -484,7 +524,10 @@ impl MonarchP256State {
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             if guard.is_empty() {
-                return Ok(());
+                return Err(
+                    "MONARCH_PSS_PEER_IDENTITIES must be configured for P-256 PSS peer transport key verification"
+                        .to_string(),
+                );
             }
             guard.get(&peer_node_id).copied()
         };
@@ -2629,7 +2672,10 @@ impl MonarchP256State {
         };
         let key_id = req.key_id.trim();
         let recovery_id = req.recovery_id.trim();
-        if recovery_id.is_empty() || recovery_id.len() > 128 {
+        if recovery_id.is_empty()
+            || recovery_id.len() > 128
+            || recovery_id.as_bytes().contains(&0)
+        {
             return (400, json!({ "error": "invalid recovery_id" }));
         }
         if let Err(e) = self.verify_peer_pss_transport_sig(
@@ -2661,6 +2707,30 @@ impl MonarchP256State {
         let Some(key) = key else {
             return (404, json!({ "error": "unknown or sealed p256 key_id" }));
         };
+        if req.other_live_id == 0
+            || req.other_live_id > key.max_signers
+            || req.target_node_id == 0
+            || req.target_node_id > key.max_signers
+            || req.other_live_id == key.node_id
+            || req.target_node_id == key.node_id
+            || req.other_live_id == req.target_node_id
+        {
+            return (
+                400,
+                json!({ "error": "invalid helper/target node_id combination for pss recovery" }),
+            );
+        }
+        if self
+            .consumed_recovery_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key_id, recovery_id)
+        {
+            return (
+                409,
+                json!({ "error": "recovery_id already consumed for this key_id" }),
+            );
+        }
         let epoch = self
             .key_epochs
             .read()
@@ -2691,7 +2761,7 @@ impl MonarchP256State {
             Ok(p) => p,
             Err(e) => return (400, json!({ "error": e.to_string() })),
         };
-        let sealed_partial = match pss_seal_scalar(
+        let sealed_partial = match pss_seal_scalar_with_session(
             &self.pss_transport_kp,
             &target_pk,
             "p256_pss_recover",
@@ -2699,6 +2769,7 @@ impl MonarchP256State {
             epoch,
             key.node_id,
             req.target_node_id,
+            recovery_id,
             &partial,
         ) {
             Ok(s) => s,
@@ -2708,6 +2779,17 @@ impl MonarchP256State {
             Ok(vs) => vs,
             Err(e) => return (500, json!({ "error": e.to_string() })),
         };
+        if !self
+            .consumed_recovery_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_consume(key_id, recovery_id)
+        {
+            return (
+                409,
+                json!({ "error": "recovery_id already consumed for this key_id" }),
+            );
+        }
         (
             200,
             json!({
@@ -2731,7 +2813,9 @@ impl MonarchP256State {
 
     /// Decrypts two end-to-end sealed recovery partials with this node's private
     /// X25519 key, verifies Feldman/Lagrange consistency of `s_new * G` against
-    /// both live helpers' verifying shares and `group_pubkey`, installs the share
+    /// both live helpers' verifying shares and `group_pubkey`, enforces existing-key
+    /// anti-rollback (`install_epoch > cur_epoch`, matching `group_pubkey` and `node_id`)
+    /// plus single-use `(key_id, recovery_id)` replay protection, installs the share
     /// into RAM, and atomically flushes ALL in-flight P-256 state for `key_id`.
     pub fn handle_pss_recover_install(
         &self,
@@ -2754,6 +2838,7 @@ impl MonarchP256State {
             threshold: u16,
             max_signers: u16,
             pss_epoch: u64,
+            recovery_id: String,
             group_pubkey_hex: String,
             partials: Vec<SealedPartialItem>,
         }
@@ -2779,10 +2864,32 @@ impl MonarchP256State {
         if !valid_frost_key_id(key_id) {
             return (400, json!({ "error": "invalid p256 key_id" }));
         }
+        let recovery_id = req.recovery_id.trim();
+        if recovery_id.is_empty()
+            || recovery_id.len() > 128
+            || recovery_id.as_bytes().contains(&0)
+        {
+            return (400, json!({ "error": "invalid recovery_id" }));
+        }
         if req.partials.len() != 2 {
             return (
                 400,
                 json!({ "error": "p256 pss/recover-install requires exactly 2 sealed partials" }),
+            );
+        }
+        if req.node_id == 0
+            || req.node_id > req.max_signers
+            || req.partials[0].sender_node_id == req.partials[1].sender_node_id
+            || req.partials[0].sender_node_id == 0
+            || req.partials[0].sender_node_id > req.max_signers
+            || req.partials[1].sender_node_id == 0
+            || req.partials[1].sender_node_id > req.max_signers
+            || req.partials[0].sender_node_id == req.node_id
+            || req.partials[1].sender_node_id == req.node_id
+        {
+            return (
+                400,
+                json!({ "error": "invalid or duplicate sender_node_id in pss/recover-install" }),
             );
         }
         let pk_vec = match HEXLOWER_PERMISSIVE.decode(req.group_pubkey_hex.trim().as_bytes()) {
@@ -2792,6 +2899,60 @@ impl MonarchP256State {
         let mut pk_arr = [0u8; 65];
         pk_arr.copy_from_slice(&pk_vec);
         let install_epoch = req.pss_epoch.max(1);
+
+        // Pre-flight check existing key & replay invariants before crypto work.
+        {
+            let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            let epochs = self.key_epochs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = keys.get(key_id) {
+                let cur_epoch = epochs.get(key_id).copied().unwrap_or(1);
+                if install_epoch <= cur_epoch {
+                    return (
+                        409,
+                        json!({
+                            "error": "pss recovery install_epoch must strictly exceed existing key epoch",
+                            "current_epoch": cur_epoch,
+                        }),
+                    );
+                }
+                if pk_arr != *existing.group_pubkey() {
+                    return (
+                        409,
+                        json!({ "error": "pss recovery group_pubkey mismatch with existing key" }),
+                    );
+                }
+                if req.node_id != existing.node_id
+                    || req.threshold != existing.threshold
+                    || req.max_signers != existing.max_signers
+                {
+                    return (
+                        409,
+                        json!({ "error": "pss recovery node_id/threshold/max_signers mismatch with existing key" }),
+                    );
+                }
+            } else if let Some(&prev_epoch) = epochs.get(key_id)
+                && install_epoch < prev_epoch
+            {
+                return (
+                    409,
+                    json!({
+                        "error": "pss recovery install_epoch cannot roll back below previously seen epoch",
+                        "previous_epoch": prev_epoch,
+                    }),
+                );
+            }
+        }
+        if self
+            .consumed_recovery_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key_id, recovery_id)
+        {
+            return (
+                409,
+                json!({ "error": "recovery_id already consumed for this key_id" }),
+            );
+        }
 
         let mut opened_partials: Vec<(u16, Zeroizing<[u8; 32]>, [u8; 65])> = Vec::with_capacity(2);
         for item in &req.partials {
@@ -2810,7 +2971,7 @@ impl MonarchP256State {
                 Ok(v) if v.len() == PSS_SEALED_SCALAR_LEN => v,
                 _ => return (400, json!({ "error": "invalid sealed_partial_b64 length" })),
             };
-            let partial = match pss_open_scalar(
+            let partial = match pss_open_scalar_with_session(
                 &self.pss_transport_kp,
                 &sender_pk,
                 "p256_pss_recover",
@@ -2818,6 +2979,7 @@ impl MonarchP256State {
                 install_epoch,
                 item.sender_node_id,
                 req.node_id,
+                recovery_id,
                 &sealed_raw,
             ) {
                 Ok(p) => p,
@@ -2858,12 +3020,63 @@ impl MonarchP256State {
             return (400, json!({ "error": e.to_string() }));
         }
 
+        // Re-check all anti-rollback & single-use invariants atomically under write locks.
         let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
-        if !keys.contains_key(key_id) && keys.len() >= MAX_P256_KEYS {
-            return (400, json!({ "error": "maximum P-256 key slots reached" }));
+        let mut epochs = self.key_epochs.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = keys.get(key_id) {
+            let cur_epoch = epochs.get(key_id).copied().unwrap_or(1);
+            if install_epoch <= cur_epoch {
+                return (
+                    409,
+                    json!({
+                        "error": "pss recovery install_epoch must strictly exceed existing key epoch",
+                        "current_epoch": cur_epoch,
+                    }),
+                );
+            }
+            if pk_arr != *existing.group_pubkey() {
+                return (
+                    409,
+                    json!({ "error": "pss recovery group_pubkey mismatch with existing key" }),
+                );
+            }
+            if req.node_id != existing.node_id
+                || req.threshold != existing.threshold
+                || req.max_signers != existing.max_signers
+            {
+                return (
+                    409,
+                    json!({ "error": "pss recovery node_id/threshold/max_signers mismatch with existing key" }),
+                );
+            }
+        } else {
+            if let Some(&prev_epoch) = epochs.get(key_id)
+                && install_epoch < prev_epoch
+            {
+                return (
+                    409,
+                    json!({
+                        "error": "pss recovery install_epoch cannot roll back below previously seen epoch",
+                        "previous_epoch": prev_epoch,
+                    }),
+                );
+            }
+            if keys.len() >= MAX_P256_KEYS {
+                return (400, json!({ "error": "maximum P-256 key slots reached" }));
+            }
+        }
+        if !self
+            .consumed_recovery_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_consume(key_id, recovery_id)
+        {
+            return (
+                409,
+                json!({ "error": "recovery_id already consumed for this key_id" }),
+            );
         }
         keys.insert(key_id.to_string(), Arc::new(recovered));
-        let mut epochs = self.key_epochs.write().unwrap_or_else(|e| e.into_inner());
         epochs.insert(key_id.to_string(), install_epoch);
         drop(epochs);
         drop(keys);
@@ -2877,6 +3090,7 @@ impl MonarchP256State {
                 "key_id": key_id,
                 "node_id": req.node_id,
                 "pss_epoch": install_epoch,
+                "recovery_id": recovery_id,
                 "group_pubkey_hex": HEXLOWER.encode(&pk_arr),
             }),
         )
@@ -2996,17 +3210,188 @@ fn parse_acme_allowed_tls_spkis_env() -> BTreeSet<[u8; 32]> {
     set
 }
 
+/// Strict JSON value AST rejecting duplicate OR case-colliding object keys
+/// at every nesting level (defeats Go `encoding/json` case-folding differentials).
+enum StrictJsonValue {
+    Null,
+    Bool,
+    Number,
+    String(String),
+    Array,
+    Object(BTreeMap<String, StrictJsonValue>),
+}
+
+impl StrictJsonValue {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_object(&self) -> Option<&BTreeMap<String, StrictJsonValue>> {
+        match self {
+            Self::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("valid JSON value with unique case-insensitive object keys")
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::Bool)
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::Number)
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::Number)
+            }
+
+            fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::Number)
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::String(v.to_string()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::String(v))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::Null)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::Null)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<StrictJsonValue>()?.is_some() {}
+                Ok(StrictJsonValue::Array)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen_lower = BTreeSet::new();
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry::<String, StrictJsonValue>()? {
+                    let lower = k.to_ascii_lowercase();
+                    if !seen_lower.insert(lower) {
+                        return Err(de::Error::custom(
+                            "duplicate or case-colliding JSON object key",
+                        ));
+                    }
+                    out.insert(k, v);
+                }
+                Ok(StrictJsonValue::Object(out))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+fn percent_decode_strict_ascii(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn is_blocked_acme_keychange_url(url: &str) -> bool {
+    let raw_lower = url.to_ascii_lowercase();
+    if raw_lower.contains("key-change")
+        || raw_lower.contains("keychange")
+        || raw_lower.contains("key_change")
+    {
+        return true;
+    }
+    let Some(decoded) = percent_decode_strict_ascii(url) else {
+        // Malformed percent-encoding in ACME URL fails closed.
+        return true;
+    };
+    let dec_lower = decoded.to_ascii_lowercase();
+    dec_lower.contains("key-change")
+        || dec_lower.contains("keychange")
+        || dec_lower.contains("key_change")
+}
+
 /// Validates an RFC 8555 ACME JWS signing input (`<b64url_protected>.<b64url_payload>`):
-/// - Protected header must parse as JSON with `"alg": "ES256"` and `"url"` starting with `"https://"`.
-/// - When the payload is a finalize order containing `"csr"`, validates that the embedded
-///   PKCS#10 CSR has valid DER structure and fails closed unless `allowed_tls_spkis` or
-///   `extra_allowed_spki_hashes` (pinned SHA-256 digests from `MONARCH_P256_ACME_ALLOWED_TLS_SPKIS`)
-///   contains the CSR's exact SubjectPublicKeyInfo.
+/// - Protected header must be a strict JSON object with no duplicate or case-colliding keys,
+///   exact-case allowlisted RFC 8555 header keys (`alg`, `nonce`, `url`, `jwk`, `kid`),
+///   `"alg": "ES256"`, and an `"https://"` `"url"` that does not target RFC 8555 `keyChange`.
+/// - Non-empty payload must be a strict JSON object with no duplicate or case-colliding keys,
+///   only exact-case allowlisted RFC 8555 payload keys (explicitly blocking `"CSR"`/`"Csr"`,
+///   `"oldKey"`, `"account"`, nested JWS keys `"protected"`/`"payload"`/`"signature"`).
+/// - When `"csr"` is present (checked case-insensitively as defense-in-depth), validates that
+///   the embedded PKCS#10 CSR has valid DER structure and fails closed unless `allowed_tls_spkis`
+///   or `extra_allowed_spki_hashes` contains the CSR's exact SubjectPublicKeyInfo.
 fn validate_acme_jws_preimage(
     message: &[u8],
     allowed_tls_spkis: &[Vec<u8>],
     extra_allowed_spki_hashes: &BTreeSet<[u8; 32]>,
 ) -> Result<(), (u16, String)> {
+    const ALLOWED_PROTECTED_KEYS: &[&str] = &["alg", "nonce", "url", "jwk", "kid"];
+    const ALLOWED_PAYLOAD_KEYS: &[&str] = &[
+        "identifiers",
+        "notBefore",
+        "notAfter",
+        "csr",
+        "termsOfServiceAgreed",
+        "contact",
+        "status",
+        "onlyReturnExisting",
+        "certificate",
+        "reason",
+    ];
+    const BLOCKED_KEYCHANGE_OR_JWS_KEYS: &[&str] = &[
+        "oldkey",
+        "account",
+        "protected",
+        "payload",
+        "signature",
+        "signatures",
+        "header",
+        "externalaccountbinding",
+    ];
+
     let text = std::str::from_utf8(message)
         .map_err(|_| (400, "acme_jws preimage must be UTF-8".to_string()))?;
     let Some((prot_b64, payload_b64)) = text.split_once('.') else {
@@ -3018,25 +3403,98 @@ fn validate_acme_jws_preimage(
     let prot_bytes = BASE64URL_NOPAD
         .decode(prot_b64.as_bytes())
         .map_err(|_| (400, "invalid base64url in acme_jws protected header".to_string()))?;
-    let prot_json: JsonValue = serde_json::from_slice(&prot_bytes)
-        .map_err(|_| (400, "invalid JSON in acme_jws protected header".to_string()))?;
-    if prot_json.get("alg").and_then(|v| v.as_str()) != Some("ES256") {
+    let prot_val: StrictJsonValue = serde_json::from_slice(&prot_bytes).map_err(|_| {
+        (
+            400,
+            "invalid JSON or duplicate/case-colliding keys in acme_jws protected header"
+                .to_string(),
+        )
+    })?;
+    let Some(prot_obj) = prot_val.as_object() else {
+        return Err((
+            400,
+            "acme_jws protected header must be a JSON object".to_string(),
+        ));
+    };
+    for key in prot_obj.keys() {
+        if !ALLOWED_PROTECTED_KEYS.contains(&key.as_str()) {
+            return Err((
+                403,
+                format!("disallowed key in acme_jws protected header: {key}"),
+            ));
+        }
+    }
+    if prot_obj.contains_key("jwk") && prot_obj.contains_key("kid") {
+        return Err((
+            400,
+            "acme_jws protected header must not contain both jwk and kid".to_string(),
+        ));
+    }
+    if prot_obj.get("alg").and_then(StrictJsonValue::as_str) != Some("ES256") {
         return Err((400, "acme_jws protected header must specify alg=ES256".to_string()));
     }
-    let url = prot_json
+    let url = prot_obj
         .get("url")
-        .and_then(|v| v.as_str())
+        .and_then(StrictJsonValue::as_str)
         .unwrap_or("");
-    if !url.starts_with("https://") {
+    if !url.starts_with("https://")
+        || url.len() <= "https://".len()
+        || url.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'#')
+    {
         return Err((400, "acme_jws protected header must contain an https:// url".to_string()));
     }
+    if is_blocked_acme_keychange_url(url) {
+        return Err((
+            403,
+            "acme_jws policy blocks RFC 8555 keyChange requests".to_string(),
+        ));
+    }
+
     if !payload_b64.is_empty() {
         let payload_bytes = BASE64URL_NOPAD
             .decode(payload_b64.as_bytes())
             .map_err(|_| (400, "invalid base64url in acme_jws payload".to_string()))?;
-        let payload_json: JsonValue = serde_json::from_slice(&payload_bytes)
-            .map_err(|_| (400, "invalid JSON in acme_jws payload".to_string()))?;
-        if let Some(csr_b64) = payload_json.get("csr").and_then(|v| v.as_str()) {
+        let payload_val: StrictJsonValue = serde_json::from_slice(&payload_bytes).map_err(|_| {
+            (
+                400,
+                "invalid JSON or duplicate/case-colliding keys in acme_jws payload".to_string(),
+            )
+        })?;
+        let Some(payload_obj) = payload_val.as_object() else {
+            return Err((400, "acme_jws payload must be a JSON object".to_string()));
+        };
+        for key in payload_obj.keys() {
+            let lower = key.to_ascii_lowercase();
+            if BLOCKED_KEYCHANGE_OR_JWS_KEYS.contains(&lower.as_str()) {
+                return Err((
+                    403,
+                    format!("acme_jws policy blocks keyChange/nested JWS payload key: {key}"),
+                ));
+            }
+            if !ALLOWED_PAYLOAD_KEYS.contains(&key.as_str()) {
+                return Err((
+                    403,
+                    format!("disallowed key in acme_jws payload: {key}"),
+                ));
+            }
+        }
+        // Defense-in-depth case-insensitive lookup of `csr` (in addition to strict allowlist).
+        if let Some((csr_key, csr_val)) = payload_obj
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("csr"))
+        {
+            if csr_key != "csr" {
+                return Err((
+                    403,
+                    "acme_jws payload must use exact lowercase key 'csr'".to_string(),
+                ));
+            }
+            let Some(csr_b64) = csr_val.as_str() else {
+                return Err((
+                    400,
+                    "acme_jws payload 'csr' field must be a base64url string".to_string(),
+                ));
+            };
             let csr_der = BASE64URL_NOPAD
                 .decode(csr_b64.as_bytes())
                 .map_err(|_| (400, "invalid base64url csr in acme_jws finalize payload".to_string()))?;
@@ -4070,18 +4528,50 @@ mod tests {
         let (s5, _) = nodes[1].handle_sign_r5(&mut b5, false, None);
         assert_eq!(s5, 400);
 
-        // 3. End-to-end encrypted PSS refresh + encrypted pairwise-blinded recovery (C-6)
+        // 3. End-to-end encrypted PSS refresh + encrypted pairwise-blinded recovery (C-6 / CRIT-02)
+        // First verify fail-closed behavior when MONARCH_PSS_PEER_IDENTITIES is empty!
         let mut peer_pks = serde_json::Map::new();
+        let mut peer_sigs = serde_json::Map::new();
+        let mut peer_identities: BTreeMap<u16, [u8; 32]> = BTreeMap::new();
         for (i, node) in nodes.iter().enumerate() {
             let (st, tp) = node.handle_pss_transport_pubkey();
             assert_eq!(st, 200);
             peer_pks.insert((i + 1).to_string(), tp["transport_pubkey_hex"].clone());
+            peer_sigs.insert((i + 1).to_string(), tp["transport_pubkey_sig_hex"].clone());
+            let id_bytes: [u8; 32] = HEXLOWER_PERMISSIVE
+                .decode(tp["identity_pubkey_hex"].as_str().unwrap().as_bytes())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            peer_identities.insert((i + 1) as u16, id_bytes);
         }
+        let mut unpinned_propose = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "peer_transport_pubkeys": peer_pks,
+            "peer_transport_pubkey_sigs": peer_sigs,
+        }))
+        .unwrap();
+        assert_eq!(nodes[0].handle_pss_propose(&mut unpinned_propose, true).0, 403);
+
+        // Pin real Ed25519 peer identities on all 3 nodes.
+        for node in &nodes {
+            node.set_pss_peer_identities(peer_identities.clone());
+        }
+
+        // Missing transport sigs MUST still fail closed (403).
+        let mut unsigned_propose = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "peer_transport_pubkeys": peer_pks,
+        }))
+        .unwrap();
+        assert_eq!(nodes[0].handle_pss_propose(&mut unsigned_propose, true).0, 403);
+
         let mut proposals = Vec::new();
         for node in &nodes {
             let mut body = serde_json::to_vec(&json!({
                 "key_id": "tls_p256",
                 "peer_transport_pubkeys": peer_pks,
+                "peer_transport_pubkey_sigs": peer_sigs,
             }))
             .unwrap();
             let (st, prop) = node.handle_pss_propose(&mut body, true);
@@ -4098,6 +4588,7 @@ mod tests {
                     json!({
                         "sender_node_id": p["sender_node_id"],
                         "sender_transport_pubkey_hex": p["sender_transport_pubkey_hex"],
+                        "sender_transport_pubkey_sig_hex": p["sender_transport_pubkey_sig_hex"],
                         "sealed_delta_b64": p["sealed_deltas"][&node_id_str],
                         "commitment_hex": p["commitment_hex"],
                     })
@@ -4117,15 +4608,20 @@ mod tests {
         // Wipe node 3 and recover via encrypted pairwise-blinded partials from nodes 1 & 2.
         nodes[2].seal_all();
         let pk1 = nodes[0].pss_transport_pubkey_hex();
+        let sig1 = nodes[0].pss_transport_pubkey_sig_hex();
         let pk2 = nodes[1].pss_transport_pubkey_hex();
+        let sig2 = nodes[1].pss_transport_pubkey_sig_hex();
         let pk3 = nodes[2].pss_transport_pubkey_hex();
+        let sig3 = nodes[2].pss_transport_pubkey_sig_hex();
 
         let mut rp1_body = serde_json::to_vec(&json!({
             "key_id": "tls_p256",
             "other_live_id": 2,
             "other_live_transport_pubkey_hex": pk2,
+            "other_live_transport_pubkey_sig_hex": sig2,
             "target_node_id": 3,
             "target_transport_pubkey_hex": pk3,
+            "target_transport_pubkey_sig_hex": sig3,
             "recovery_id": "rec-test-1",
         }))
         .unwrap();
@@ -4134,12 +4630,28 @@ mod tests {
         assert!(rp1.get("partial_hex").is_none());
         assert!(rp1.get("sealed_partial_b64").is_some());
 
+        // Single-use recovery_id: replaying recover-partial with same recovery_id MUST fail (409).
+        let mut rp1_replay = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "other_live_id": 2,
+            "other_live_transport_pubkey_hex": pk2,
+            "other_live_transport_pubkey_sig_hex": sig2,
+            "target_node_id": 3,
+            "target_transport_pubkey_hex": pk3,
+            "target_transport_pubkey_sig_hex": sig3,
+            "recovery_id": "rec-test-1",
+        }))
+        .unwrap();
+        assert_eq!(nodes[0].handle_pss_recover_partial(&mut rp1_replay, true).0, 409);
+
         let mut rp2_body = serde_json::to_vec(&json!({
             "key_id": "tls_p256",
             "other_live_id": 1,
             "other_live_transport_pubkey_hex": pk1,
+            "other_live_transport_pubkey_sig_hex": sig1,
             "target_node_id": 3,
             "target_transport_pubkey_hex": pk3,
+            "target_transport_pubkey_sig_hex": sig3,
             "recovery_id": "rec-test-1",
         }))
         .unwrap();
@@ -4147,32 +4659,164 @@ mod tests {
         assert_eq!(st2, 200);
         assert!(rp2.get("partial_hex").is_none());
 
-        let mut inst_body = serde_json::to_vec(&json!({
+        // Cross-session recovery_id mismatch MUST fail AEAD decryption (400).
+        let mut wrong_rec_id_body = serde_json::to_vec(&json!({
             "key_id": "tls_p256",
             "node_id": 3,
             "threshold": 2,
             "max_signers": 3,
             "pss_epoch": 2,
+            "recovery_id": "rec-test-OTHER",
             "group_pubkey_hex": rp1["group_pubkey_hex"],
             "partials": [
                 {
                     "sender_node_id": rp1["sender_node_id"],
                     "sender_transport_pubkey_hex": rp1["sender_transport_pubkey_hex"],
+                    "sender_transport_pubkey_sig_hex": rp1["sender_transport_pubkey_sig_hex"],
                     "verifying_share_hex": rp1["verifying_share_hex"],
                     "sealed_partial_b64": rp1["sealed_partial_b64"],
                 },
                 {
                     "sender_node_id": rp2["sender_node_id"],
                     "sender_transport_pubkey_hex": rp2["sender_transport_pubkey_hex"],
+                    "sender_transport_pubkey_sig_hex": rp2["sender_transport_pubkey_sig_hex"],
                     "verifying_share_hex": rp2["verifying_share_hex"],
                     "sealed_partial_b64": rp2["sealed_partial_b64"],
                 }
             ]
         }))
         .unwrap();
+        assert_eq!(nodes[2].handle_pss_recover_install(&mut wrong_rec_id_body, true).0, 400);
+
+        let inst_payload = json!({
+            "key_id": "tls_p256",
+            "node_id": 3,
+            "threshold": 2,
+            "max_signers": 3,
+            "pss_epoch": 2,
+            "recovery_id": "rec-test-1",
+            "group_pubkey_hex": rp1["group_pubkey_hex"],
+            "partials": [
+                {
+                    "sender_node_id": rp1["sender_node_id"],
+                    "sender_transport_pubkey_hex": rp1["sender_transport_pubkey_hex"],
+                    "sender_transport_pubkey_sig_hex": rp1["sender_transport_pubkey_sig_hex"],
+                    "verifying_share_hex": rp1["verifying_share_hex"],
+                    "sealed_partial_b64": rp1["sealed_partial_b64"],
+                },
+                {
+                    "sender_node_id": rp2["sender_node_id"],
+                    "sender_transport_pubkey_hex": rp2["sender_transport_pubkey_hex"],
+                    "sender_transport_pubkey_sig_hex": rp2["sender_transport_pubkey_sig_hex"],
+                    "verifying_share_hex": rp2["verifying_share_hex"],
+                    "sealed_partial_b64": rp2["sealed_partial_b64"],
+                }
+            ]
+        });
+        let mut inst_body = serde_json::to_vec(&inst_payload).unwrap();
         let (sti, installed) = nodes[2].handle_pss_recover_install(&mut inst_body, true);
         assert_eq!(sti, 200);
         assert_eq!(installed["pss_epoch"], 2);
+
+        // Replaying recover-install on an existing key at same/older epoch MUST fail (409).
+        let mut replay_inst = serde_json::to_vec(&inst_payload).unwrap();
+        assert_eq!(nodes[2].handle_pss_recover_install(&mut replay_inst, true).0, 409);
+
+        // Existing key with mismatched node_id or group_pubkey at higher epoch MUST fail (409).
+        let mut mismatch_node = inst_payload.clone();
+        mismatch_node["pss_epoch"] = json!(3);
+        mismatch_node["recovery_id"] = json!("rec-test-mismatch");
+        mismatch_node["node_id"] = json!(1);
+        mismatch_node["partials"][0]["sender_node_id"] = json!(3);
+        let mut mismatch_node_body = serde_json::to_vec(&mismatch_node).unwrap();
+        assert_eq!(
+            nodes[2].handle_pss_recover_install(&mut mismatch_node_body, true).0,
+            409
+        );
+
+        let mut mismatch_pk = inst_payload.clone();
+        mismatch_pk["pss_epoch"] = json!(3);
+        mismatch_pk["recovery_id"] = json!("rec-test-mismatch-pk");
+        mismatch_pk["group_pubkey_hex"] = json!(dnssec.group_pubkey_hex);
+        let mut mismatch_pk_body = serde_json::to_vec(&mismatch_pk).unwrap();
+        assert_eq!(
+            nodes[2].handle_pss_recover_install(&mut mismatch_pk_body, true).0,
+            409
+        );
+
+        // Lag-recovery on a live lagging node (epoch 1 -> epoch 2) MUST succeed with valid
+        // recovery_id, higher epoch, matching group_pubkey, and matching node_id!
+        let lagging_node3 = MonarchP256State::default();
+        lagging_node3.unseal_token(&tls.node_tokens[2].1).unwrap(); // epoch 1
+        let mut lag_identities = peer_identities.clone();
+        let (_, tp_lag3) = lagging_node3.handle_pss_transport_pubkey();
+        let lag3_id_bytes: [u8; 32] = HEXLOWER_PERMISSIVE
+            .decode(tp_lag3["identity_pubkey_hex"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        lag_identities.insert(3, lag3_id_bytes);
+        nodes[0].set_pss_peer_identities(lag_identities.clone());
+        nodes[1].set_pss_peer_identities(lag_identities.clone());
+        lagging_node3.set_pss_peer_identities(lag_identities);
+        let pk_lag3 = lagging_node3.pss_transport_pubkey_hex();
+        let sig_lag3 = lagging_node3.pss_transport_pubkey_sig_hex();
+
+        let mut lrp1_body = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "other_live_id": 2,
+            "other_live_transport_pubkey_hex": pk2,
+            "other_live_transport_pubkey_sig_hex": sig2,
+            "target_node_id": 3,
+            "target_transport_pubkey_hex": pk_lag3,
+            "target_transport_pubkey_sig_hex": sig_lag3,
+            "recovery_id": "rec-lag-upgrade-1",
+        }))
+        .unwrap();
+        let (lst1, lrp1) = nodes[0].handle_pss_recover_partial(&mut lrp1_body, true);
+        assert_eq!(lst1, 200);
+        let mut lrp2_body = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "other_live_id": 1,
+            "other_live_transport_pubkey_hex": pk1,
+            "other_live_transport_pubkey_sig_hex": sig1,
+            "target_node_id": 3,
+            "target_transport_pubkey_hex": pk_lag3,
+            "target_transport_pubkey_sig_hex": sig_lag3,
+            "recovery_id": "rec-lag-upgrade-1",
+        }))
+        .unwrap();
+        let (lst2, lrp2) = nodes[1].handle_pss_recover_partial(&mut lrp2_body, true);
+        assert_eq!(lst2, 200);
+        let mut lag_inst = serde_json::to_vec(&json!({
+            "key_id": "tls_p256",
+            "node_id": 3,
+            "threshold": 2,
+            "max_signers": 3,
+            "pss_epoch": 2,
+            "recovery_id": "rec-lag-upgrade-1",
+            "group_pubkey_hex": lrp1["group_pubkey_hex"],
+            "partials": [
+                {
+                    "sender_node_id": lrp1["sender_node_id"],
+                    "sender_transport_pubkey_hex": lrp1["sender_transport_pubkey_hex"],
+                    "sender_transport_pubkey_sig_hex": lrp1["sender_transport_pubkey_sig_hex"],
+                    "verifying_share_hex": lrp1["verifying_share_hex"],
+                    "sealed_partial_b64": lrp1["sealed_partial_b64"],
+                },
+                {
+                    "sender_node_id": lrp2["sender_node_id"],
+                    "sender_transport_pubkey_hex": lrp2["sender_transport_pubkey_hex"],
+                    "sender_transport_pubkey_sig_hex": lrp2["sender_transport_pubkey_sig_hex"],
+                    "verifying_share_hex": lrp2["verifying_share_hex"],
+                    "sealed_partial_b64": lrp2["sealed_partial_b64"],
+                }
+            ]
+        }))
+        .unwrap();
+        let (lsti, lag_installed) = lagging_node3.handle_pss_recover_install(&mut lag_inst, true);
+        assert_eq!(lsti, 200);
+        assert_eq!(lag_installed["pss_epoch"], 2);
     }
 
     #[test]
@@ -4211,6 +4855,131 @@ mod tests {
         pinned.insert(spki_hash);
         assert!(
             validate_acme_jws_preimage(signing_input.as_bytes(), &[], &pinned).is_ok()
+        );
+    }
+
+    #[test]
+    fn acme_jws_blocks_case_folded_csr_duplicate_keys_non_objects_and_keychange() {
+        let allowed_shares = p256_shamir_keygen_dealer(2, 3).unwrap();
+        let rogue_shares = p256_shamir_keygen_dealer(2, 3).unwrap();
+        let allowed_spki = build_p256_spki_der(allowed_shares[0].group_pubkey());
+        let rogue_spki = build_p256_spki_der(rogue_shares[0].group_pubkey());
+
+        let make_csr = |spki: &[u8]| -> Vec<u8> {
+            let mut cri_body = vec![0x02, 0x01, 0x00, 0x30, 0x00];
+            cri_body.extend_from_slice(spki);
+            let mut cri = vec![0x30, cri_body.len() as u8];
+            cri.extend_from_slice(&cri_body);
+            let mut csr_body = cri;
+            csr_body.extend_from_slice(&[0x30, 0x00, 0x03, 0x01, 0x00]);
+            let mut csr = vec![0x30, csr_body.len() as u8];
+            csr.extend_from_slice(&csr_body);
+            csr
+        };
+
+        let allowed_csr_b64 = BASE64URL_NOPAD.encode(&make_csr(&allowed_spki));
+        let rogue_csr_b64 = BASE64URL_NOPAD.encode(&make_csr(&rogue_spki));
+        let prot_ok =
+            BASE64URL_NOPAD.encode(br#"{"alg":"ES256","url":"https://acme.example/finalize"}"#);
+
+        // 1. Case-folded "CSR" / "Csr" MUST be rejected fail-closed!
+        for key in ["CSR", "Csr", "cSr"] {
+            let raw_payload = format!(r#"{{"{key}":"{rogue_csr_b64}"}}"#);
+            let jws = format!("{prot_ok}.{}", BASE64URL_NOPAD.encode(raw_payload.as_bytes()));
+            assert!(
+                validate_acme_jws_preimage(jws.as_bytes(), &[allowed_spki.clone()], &BTreeSet::new())
+                    .is_err(),
+                "expected rejection for case-folded key {key}"
+            );
+        }
+
+        // 2. Duplicate "csr" or case-colliding ("csr" + "CSR") keys MUST be rejected!
+        let dup_same = format!(r#"{{"csr":"{allowed_csr_b64}","csr":"{rogue_csr_b64}"}}"#);
+        let dup_jws = format!("{prot_ok}.{}", BASE64URL_NOPAD.encode(dup_same.as_bytes()));
+        assert!(
+            validate_acme_jws_preimage(dup_jws.as_bytes(), &[allowed_spki.clone()], &BTreeSet::new())
+                .is_err()
+        );
+        let dup_case = format!(r#"{{"csr":"{allowed_csr_b64}","CSR":"{rogue_csr_b64}"}}"#);
+        let dup_case_jws = format!("{prot_ok}.{}", BASE64URL_NOPAD.encode(dup_case.as_bytes()));
+        assert!(
+            validate_acme_jws_preimage(
+                dup_case_jws.as_bytes(),
+                &[allowed_spki.clone()],
+                &BTreeSet::new()
+            )
+            .is_err()
+        );
+
+        // 3. Non-object payloads and non-string csr values MUST be rejected!
+        for bad_pay in [r#"[]"#, r#""string""#, r#"123"#, r#"true"#, r#"{"csr":null}"#, r#"{"csr":123}"#] {
+            let jws = format!("{prot_ok}.{}", BASE64URL_NOPAD.encode(bad_pay.as_bytes()));
+            assert!(
+                validate_acme_jws_preimage(jws.as_bytes(), &[allowed_spki.clone()], &BTreeSet::new())
+                    .is_err()
+            );
+        }
+
+        // 4. RFC 8555 keyChange URLs (raw, mixed-case, percent-encoded) MUST be rejected!
+        for url in [
+            "https://acme-v02.api.letsencrypt.org/acme/key-change",
+            "https://acme.example/acme/Key-Change",
+            "https://acme.example/acme/keyChange",
+            "https://acme.example/acme/key%2dchange",
+            "https://acme.example/acme/key%43hange",
+        ] {
+            let prot = BASE64URL_NOPAD
+                .encode(format!(r#"{{"alg":"ES256","url":"{url}"}}"#).as_bytes());
+            let jws = format!("{prot}.");
+            assert!(
+                validate_acme_jws_preimage(jws.as_bytes(), &[allowed_spki.clone()], &BTreeSet::new())
+                    .is_err(),
+                "expected keyChange URL block for {url}"
+            );
+        }
+
+        // 5. keyChange & nested JWS payload keys MUST be rejected even on benign URLs!
+        for bad_pay in [
+            r#"{"account":"https://acme.example/acct/1","oldKey":{"kty":"EC"}}"#,
+            r#"{"protected":"abc","payload":"def","signature":"ghi"}"#,
+            r#"{"externalAccountBinding":{"protected":"a"}}"#,
+            r#"{"unknownField":"value"}"#,
+        ] {
+            let jws = format!("{prot_ok}.{}", BASE64URL_NOPAD.encode(bad_pay.as_bytes()));
+            assert!(
+                validate_acme_jws_preimage(jws.as_bytes(), &[allowed_spki.clone()], &BTreeSet::new())
+                    .is_err()
+            );
+        }
+
+        // 6. Legitimate POST-as-GET (empty payload), newOrder, newAccount, and allowed finalize CSR succeed.
+        let post_as_get = format!("{prot_ok}.");
+        assert!(
+            validate_acme_jws_preimage(
+                post_as_get.as_bytes(),
+                &[allowed_spki.clone()],
+                &BTreeSet::new()
+            )
+            .is_ok()
+        );
+        let new_order_pay = BASE64URL_NOPAD
+            .encode(br#"{"identifiers":[{"type":"dns","value":"elektrine.com"}]}"#);
+        let new_order = format!("{prot_ok}.{new_order_pay}");
+        assert!(
+            validate_acme_jws_preimage(
+                new_order.as_bytes(),
+                &[allowed_spki.clone()],
+                &BTreeSet::new()
+            )
+            .is_ok()
+        );
+        let good_finalize = format!(
+            "{prot_ok}.{}",
+            BASE64URL_NOPAD.encode(format!(r#"{{"csr":"{allowed_csr_b64}"}}"#).as_bytes())
+        );
+        assert!(
+            validate_acme_jws_preimage(good_finalize.as_bytes(), &[allowed_spki], &BTreeSet::new())
+                .is_ok()
         );
     }
 }

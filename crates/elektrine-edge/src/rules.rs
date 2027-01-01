@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -133,6 +134,59 @@ const PROTECTED_REWRITE_HEADERS: &[&str] = &[
 type RateLimitKey = (u64, String, [u8; 16], u64);
 
 const RATE_LIMIT_SALT_ROTATE_SECS: u64 = 86_400;
+pub const MAX_RATE_LIMIT_BUCKETS: usize = 65_536;
+
+fn canonicalize_rate_limit_source_key(source_key: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = source_key.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let Ok(ip) = bare.parse::<IpAddr>() else {
+        return std::borrow::Cow::Borrowed(source_key);
+    };
+    match ip {
+        IpAddr::V4(v4) => std::borrow::Cow::Owned(v4.to_string()),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                std::borrow::Cow::Owned(v4.to_string())
+            } else {
+                let segs = v6.segments();
+                let prefix64 = Ipv6Addr::new(segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0);
+                std::borrow::Cow::Owned(format!("{prefix64}/64"))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RateLimitBucketStore {
+    entries: HashMap<RateLimitKey, u64>,
+    order: VecDeque<RateLimitKey>,
+    max_entries: usize,
+}
+
+impl Default for RateLimitBucketStore {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: MAX_RATE_LIMIT_BUCKETS,
+        }
+    }
+}
+
+impl RateLimitBucketStore {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn prune_expired(&mut self, bucket_idx: u64) {
+        self.entries.retain(|k, _| k.3 + 2 >= bucket_idx);
+        self.order.retain(|k| self.entries.contains_key(k));
+    }
+}
 
 fn fresh_rate_limit_salt() -> [u8; 32] {
     let mut salt = [0u8; 32];
@@ -169,11 +223,28 @@ impl Drop for DailySaltState {
 
 #[derive(Debug, Default)]
 pub struct EdgeRateLimiter {
-    buckets: Mutex<HashMap<RateLimitKey, u64>>,
+    buckets: Mutex<RateLimitBucketStore>,
     daily_salt: Mutex<DailySaltState>,
 }
 
 impl EdgeRateLimiter {
+    #[cfg(test)]
+    pub(crate) fn with_max_buckets_for_test(max_entries: usize) -> Self {
+        Self {
+            buckets: Mutex::new(RateLimitBucketStore {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                max_entries: max_entries.max(1),
+            }),
+            daily_salt: Mutex::new(DailySaltState::default()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bucket_count_for_test(&self) -> usize {
+        self.buckets.lock().map(|b| b.entries.len()).unwrap_or(0)
+    }
+
     fn current_salt(&self, now_secs: u64) -> [u8; 32] {
         let day_epoch = now_secs / RATE_LIMIT_SALT_ROTATE_SECS;
         if let Ok(mut state) = self.daily_salt.lock() {
@@ -181,8 +252,8 @@ impl EdgeRateLimiter {
                 state.salt.zeroize();
                 state.salt = fresh_rate_limit_salt();
                 state.epoch = day_epoch;
-                if let Ok(mut map) = self.buckets.lock() {
-                    map.clear();
+                if let Ok(mut store) = self.buckets.lock() {
+                    store.clear();
                 }
             }
             state.salt
@@ -193,11 +264,12 @@ impl EdgeRateLimiter {
 
     pub fn salted_source_tag(&self, source_key: &str, now_secs: u64) -> [u8; 16] {
         let salt = self.current_salt(now_secs);
+        let canonical_key = canonicalize_rate_limit_source_key(source_key);
         let mut hasher = Sha256::new();
         hasher.update(b"elektrine-edge-rl-v1\0");
         hasher.update(salt);
         hasher.update(b"\0");
-        hasher.update(source_key.as_bytes());
+        hasher.update(canonical_key.as_bytes());
         let digest = hasher.finalize();
         let mut source_tag = [0u8; 16];
         source_tag.copy_from_slice(&digest[..16]);
@@ -218,15 +290,30 @@ impl EdgeRateLimiter {
         let source_tag = self.salted_source_tag(source_key, now_secs);
         let key = (rule_id, host.to_ascii_lowercase(), source_tag, bucket_idx);
 
-        let Ok(mut map) = self.buckets.lock() else {
+        let Ok(mut store) = self.buckets.lock() else {
             return true;
         };
-        if map.len() > 8192 {
-            map.retain(|k, _| k.3 + 2 >= bucket_idx);
+        if store.entries.len() > 8192 {
+            store.prune_expired(bucket_idx);
         }
-        let count = map.entry(key).or_insert(0);
-        *count = count.saturating_add(1);
-        *count <= limit
+        if let Some(count) = store.entries.get_mut(&key) {
+            *count = count.saturating_add(1);
+            return *count <= limit;
+        }
+        if store.entries.len() >= store.max_entries {
+            store.prune_expired(bucket_idx);
+            while store.entries.len() >= store.max_entries {
+                if let Some(oldest) = store.order.pop_front() {
+                    store.entries.remove(&oldest);
+                } else {
+                    store.entries.clear();
+                    break;
+                }
+            }
+        }
+        store.order.push_back(key.clone());
+        store.entries.insert(key, 1);
+        1 <= limit
     }
 }
 
@@ -1221,6 +1308,49 @@ mod tests {
                 assert_eq!(rewrites.request, vec![("x-safe".to_string(), "ok".to_string())]);
             }
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn low09_rate_limiter_buckets_ipv6_by_slash64_and_enforces_hard_cap() {
+        let rl = EdgeRateLimiter::with_max_buckets_for_test(4);
+
+        // Two distinct IPv6 host addresses inside the same /64 must share one bucket!
+        assert!(rl.check_and_increment(1, "example.com", "2001:db8:abcd:1234::1", 1_000, 60, 2));
+        assert!(rl.check_and_increment(
+            1,
+            "example.com",
+            "2001:db8:abcd:1234:ffff:eeee:dddd:cccc",
+            1_000,
+            60,
+            2
+        ));
+        assert!(
+            !rl.check_and_increment(
+                1,
+                "example.com",
+                "[2001:db8:abcd:1234:1111::99]",
+                1_000,
+                60,
+                2
+            ),
+            "3rd request in same /64 must hit rate limit"
+        );
+        assert_eq!(rl.bucket_count_for_test(), 1);
+
+        // IPv4-mapped IPv6 shares the IPv4 bucket.
+        assert!(rl.check_and_increment(1, "example.com", "198.51.100.7", 1_000, 60, 1));
+        assert!(!rl.check_and_increment(1, "example.com", "::ffff:198.51.100.7", 1_000, 60, 1));
+        assert_eq!(rl.bucket_count_for_test(), 2);
+
+        // Rotating across many distinct /64 prefixes never exceeds hard max_entries cap (4).
+        for prefix in 0u16..32 {
+            let ip = format!("2001:db8:abcd:{prefix:04x}::1");
+            let _ = rl.check_and_increment(1, "example.com", &ip, 1_000, 60, 10);
+            assert!(
+                rl.bucket_count_for_test() <= 4,
+                "rate limiter bucket count must stay bounded by hard cap"
+            );
         }
     }
 }

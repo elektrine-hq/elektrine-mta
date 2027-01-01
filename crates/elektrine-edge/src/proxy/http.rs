@@ -23,6 +23,7 @@ pub(super) fn scrub_upstream_request_headers(
             || lower == "connection"
             || lower == "expect"
             || lower == "x-forwarded-proto"
+            || lower == "x-forwarded-port"
             || lower == "x-elektrine-edge-proxy"
             || lower == "x-elektrine-origin-auth"
             || lower == EDGE_SPLIT_TAG_HEADER
@@ -111,7 +112,22 @@ pub(super) fn build_upstream_request_head_with_ka(
     edge_source: Option<(&str, &str)>,
     origin_auth: Option<&str>,
 ) -> String {
-    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {forward_host}\r\n");
+    let safe_forward_host: std::borrow::Cow<'_, str> =
+        if crate::config_sync::is_valid_rfc9110_host_header(forward_host) {
+            std::borrow::Cow::Borrowed(forward_host)
+        } else {
+            // Defense-in-depth against CRLF/control-char injection into Host line:
+            // truncate at the first control/whitespace/delimiter byte.
+            let cleaned: String = forward_host
+                .bytes()
+                .take_while(|&b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+                })
+                .map(|b| b as char)
+                .collect();
+            std::borrow::Cow::Owned(cleaned)
+        };
+    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {safe_forward_host}\r\n");
 
     if is_ws_upgrade {
         out.push_str("Connection: Upgrade\r\n");
@@ -317,12 +333,34 @@ pub async fn forward_http_with_timeouts(
     parse_http_response(&raw_resp).map_err(|()| EdgeProxyError)
 }
 
+pub(super) fn has_bare_cr_or_lf(buf: &[u8]) -> bool {
+    for (i, &b) in buf.iter().enumerate() {
+        if b == b'\r' && buf.get(i + 1) != Some(&b'\n') {
+            return true;
+        }
+        if b == b'\n' && (i == 0 || buf[i - 1] != b'\r') {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn parse_http_response(raw: &[u8]) -> Result<BhttpResponse, ()> {
-    let mut headers_buf = [httparse::EMPTY_HEADER; 64];
-    let mut resp = httparse::Response::new(&mut headers_buf);
-    let httparse::Status::Complete(header_len) = resp.parse(raw).map_err(|_| ())? else {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err(());
     };
+    let header_end = split + 4;
+    if has_bare_cr_or_lf(&raw[..header_end]) {
+        return Err(());
+    }
+    let mut headers_buf = [httparse::EMPTY_HEADER; 64];
+    let mut resp = httparse::Response::new(&mut headers_buf);
+    let httparse::Status::Complete(header_len) = resp.parse(&raw[..header_end]).map_err(|_| ())? else {
+        return Err(());
+    };
+    if header_len != header_end {
+        return Err(());
+    }
     let status = resp.code.unwrap_or(502);
     let mut is_chunked = false;
     let headers: Vec<(String, String)> = resp
@@ -409,12 +447,19 @@ pub(super) async fn read_http_head<S: AsyncRead + Unpin>(
     loop {
         if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let header_end = split + 4;
+            if has_bare_cr_or_lf(&buf[..header_end]) {
+                return Err(());
+            }
             let mut hdrs = [httparse::EMPTY_HEADER; 100];
             let mut req = httparse::Request::new(&mut hdrs);
-            let httparse::Status::Complete(_) = req.parse(&buf[..header_end]).map_err(|_| ())?
+            let httparse::Status::Complete(parsed_len) =
+                req.parse(&buf[..header_end]).map_err(|_| ())?
             else {
                 return Err(());
             };
+            if parsed_len != header_end {
+                return Err(());
+            }
             let method = req.method.ok_or(())?.to_ascii_uppercase();
             let path = req.path.ok_or(())?.to_string();
             let headers = req
@@ -461,12 +506,19 @@ pub(super) async fn read_upstream_response_head(
     loop {
         if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let header_end = split + 4;
+            if has_bare_cr_or_lf(&buf[..header_end]) {
+                return Err(());
+            }
             let mut hdrs = [httparse::EMPTY_HEADER; 100];
             let mut resp = httparse::Response::new(&mut hdrs);
-            let httparse::Status::Complete(_) = resp.parse(&buf[..header_end]).map_err(|_| ())?
+            let httparse::Status::Complete(parsed_len) =
+                resp.parse(&buf[..header_end]).map_err(|_| ())?
             else {
                 return Err(());
             };
+            if parsed_len != header_end {
+                return Err(());
+            }
             let status = resp.code.unwrap_or(502);
             let reason = resp.reason.unwrap_or(default_reason(status)).to_string();
             let headers = resp

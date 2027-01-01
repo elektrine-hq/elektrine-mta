@@ -288,6 +288,251 @@ pub fn is_valid_quic_initial_packet(pkt: &[u8]) -> bool {
     true
 }
 
+const QUIC_V1_VERSION: u32 = 0x0000_0001;
+const QUIC_V2_VERSION: u32 = 0x6B33_43CF;
+
+/// RFC 9001 Section 5.2 QUIC v1 Initial Salt.
+const QUIC_V1_INITIAL_SALT: [u8; 20] = [
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c,
+    0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+];
+
+/// RFC 9369 Section 5.2 QUIC v2 Initial Salt.
+const QUIC_V2_INITIAL_SALT: [u8; 20] = [
+    0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d,
+    0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
+];
+
+struct QuicHkdfLen(usize);
+
+impl ring::hkdf::KeyType for QuicHkdfLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+fn quic_hkdf_expand_label(prk: &ring::hkdf::Prk, label: &[u8], out: &mut [u8]) -> Option<()> {
+    let full_label_len = 6usize.checked_add(label.len())?;
+    if full_label_len > 255 || out.len() > u16::MAX as usize {
+        return None;
+    }
+    let mut info = Vec::with_capacity(2 + 1 + full_label_len + 1);
+    info.extend_from_slice(&(out.len() as u16).to_be_bytes());
+    info.push(full_label_len as u8);
+    info.extend_from_slice(b"tls13 ");
+    info.extend_from_slice(label);
+    info.push(0u8);
+    prk.expand(&[info.as_slice()], QuicHkdfLen(out.len()))
+        .ok()?
+        .fill(out)
+        .ok()
+}
+
+fn read_quic_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let first = *buf.get(*pos)?;
+    let prefix = first >> 6;
+    let len = 1usize << prefix;
+    if buf.len().saturating_sub(*pos) < len {
+        return None;
+    }
+    let mut val = (first & 0x3f) as u64;
+    for i in 1..len {
+        val = (val << 8) | (buf[*pos + i] as u64);
+    }
+    *pos += len;
+    Some(val)
+}
+
+/// Decrypts an RFC 9001 (QUIC v1) or RFC 9369 (QUIC v2) Client Initial packet
+/// using the well-known Initial salt + DCID, reassembles its CRYPTO frame(s),
+/// and extracts the TLS 1.3 ClientHello SNI hostname (extension `0x0000`).
+pub fn extract_quic_initial_sni(pkt: &[u8]) -> Option<String> {
+    if !is_valid_quic_initial_packet(pkt) {
+        return None;
+    }
+    let first = pkt[0];
+    let version = u32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
+    let (salt, key_label, iv_label, hp_label) = match version {
+        QUIC_V1_VERSION => (
+            &QUIC_V1_INITIAL_SALT,
+            b"quic key".as_slice(),
+            b"quic iv".as_slice(),
+            b"quic hp".as_slice(),
+        ),
+        QUIC_V2_VERSION => (
+            &QUIC_V2_INITIAL_SALT,
+            b"quicv2 key".as_slice(),
+            b"quicv2 iv".as_slice(),
+            b"quicv2 hp".as_slice(),
+        ),
+        _ => return None,
+    };
+
+    let dcid_len = pkt[5] as usize;
+    let dcid = pkt.get(6..6 + dcid_len)?;
+    let mut pos = 6 + dcid_len;
+    let scid_len = *pkt.get(pos)? as usize;
+    pos = pos.checked_add(1)?.checked_add(scid_len)?;
+    let token_len = usize::try_from(read_quic_varint(pkt, &mut pos)?).ok()?;
+    pos = pos.checked_add(token_len)?;
+    let payload_len = usize::try_from(read_quic_varint(pkt, &mut pos)?).ok()?;
+
+    let pn_offset = pos;
+    let pkt_end = pn_offset.checked_add(payload_len)?;
+    if pkt_end > pkt.len() || payload_len < 4 + 16 {
+        return None;
+    }
+
+    let sample_start = pn_offset.checked_add(4)?;
+    let sample = pkt.get(sample_start..sample_start + 16)?;
+
+    // Derive RFC 9001 / RFC 9369 client Initial keys from salt + DCID.
+    let initial_prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, salt).extract(dcid);
+    let mut client_initial_secret = [0u8; 32];
+    quic_hkdf_expand_label(&initial_prk, b"client in", &mut client_initial_secret)?;
+    let client_prk =
+        ring::hkdf::Prk::new_less_safe(ring::hkdf::HKDF_SHA256, &client_initial_secret);
+
+    let mut quic_key = [0u8; 16];
+    let mut quic_iv = [0u8; 12];
+    let mut quic_hp = [0u8; 16];
+    quic_hkdf_expand_label(&client_prk, key_label, &mut quic_key)?;
+    quic_hkdf_expand_label(&client_prk, iv_label, &mut quic_iv)?;
+    quic_hkdf_expand_label(&client_prk, hp_label, &mut quic_hp)?;
+
+    // Remove AES-128-ECB header protection.
+    let hp_key =
+        ring::aead::quic::HeaderProtectionKey::new(&ring::aead::quic::AES_128, &quic_hp).ok()?;
+    let mask = hp_key.new_mask(sample).ok()?;
+    let unmasked_first = first ^ (mask[0] & 0x0f);
+    let pn_len = ((unmasked_first & 0x03) as usize) + 1;
+    if payload_len < pn_len + 16 {
+        return None;
+    }
+
+    let mut pn_bytes = [0u8; 4];
+    let mut pn: u64 = 0;
+    for i in 0..pn_len {
+        let b = pkt[pn_offset + i] ^ mask[1 + i];
+        pn_bytes[i] = b;
+        pn = (pn << 8) | (b as u64);
+    }
+
+    // Reconstruct unprotected header AAD.
+    let mut aad = pkt[..pn_offset + pn_len].to_vec();
+    aad[0] = unmasked_first;
+    aad[pn_offset..pn_offset + pn_len].copy_from_slice(&pn_bytes[..pn_len]);
+
+    let mut nonce = quic_iv;
+    let pn_be = pn.to_be_bytes();
+    for i in 0..8 {
+        nonce[4 + i] ^= pn_be[i];
+    }
+
+    let aead_key = ring::aead::LessSafeKey::new(
+        ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, &quic_key).ok()?,
+    );
+    let mut payload = pkt[pn_offset + pn_len..pkt_end].to_vec();
+    let plaintext = aead_key
+        .open_in_place(
+            ring::aead::Nonce::assume_unique_for_key(nonce),
+            ring::aead::Aad::from(aad.as_slice()),
+            &mut payload,
+        )
+        .ok()?;
+
+    // Extract and reassemble CRYPTO frames (type 0x06) starting at offset 0.
+    let mut crypto_segments: Vec<(usize, &[u8])> = Vec::new();
+    let mut fpos = 0usize;
+    let mut total_crypto_bytes = 0usize;
+    while fpos < plaintext.len() {
+        let ftype = read_quic_varint(plaintext, &mut fpos)?;
+        match ftype {
+            0x00 | 0x01 => {
+                // PADDING / PING
+            }
+            0x02 | 0x03 => {
+                // ACK / ACK_ECN
+                let _largest = read_quic_varint(plaintext, &mut fpos)?;
+                let _delay = read_quic_varint(plaintext, &mut fpos)?;
+                let range_count = read_quic_varint(plaintext, &mut fpos)?;
+                let _first_range = read_quic_varint(plaintext, &mut fpos)?;
+                if range_count > 64 {
+                    break;
+                }
+                for _ in 0..range_count {
+                    let _gap = read_quic_varint(plaintext, &mut fpos)?;
+                    let _ack_range = read_quic_varint(plaintext, &mut fpos)?;
+                }
+                if ftype == 0x03 {
+                    let _ect0 = read_quic_varint(plaintext, &mut fpos)?;
+                    let _ect1 = read_quic_varint(plaintext, &mut fpos)?;
+                    let _ce = read_quic_varint(plaintext, &mut fpos)?;
+                }
+            }
+            0x06 => {
+                // CRYPTO frame
+                let off = usize::try_from(read_quic_varint(plaintext, &mut fpos)?).ok()?;
+                let len = usize::try_from(read_quic_varint(plaintext, &mut fpos)?).ok()?;
+                let end = fpos.checked_add(len)?;
+                if end > plaintext.len() {
+                    return None;
+                }
+                total_crypto_bytes = total_crypto_bytes.saturating_add(len);
+                if total_crypto_bytes > MAX_CLIENT_HELLO_BUF {
+                    return None;
+                }
+                crypto_segments.push((off, &plaintext[fpos..end]));
+                fpos = end;
+            }
+            _ => break,
+        }
+    }
+
+    if crypto_segments.is_empty() {
+        return None;
+    }
+    crypto_segments.sort_by_key(|(off, _)| *off);
+    let mut crypto_buf = Vec::with_capacity(total_crypto_bytes);
+    for (off, seg) in crypto_segments {
+        if off > crypto_buf.len() {
+            break;
+        }
+        let overlap = crypto_buf.len() - off;
+        if overlap < seg.len() {
+            crypto_buf.extend_from_slice(&seg[overlap..]);
+        }
+    }
+
+    parse_tls_client_hello_handshake_info(&crypto_buf, true).sni
+}
+
+/// Returns `true` when an incoming QUIC Initial packet MUST be dropped before
+/// reaching Caddy because its SNI matches Threshold-TLS or `blind_l4` (or
+/// cannot be decrypted/parsed while Threshold-TLS or `blind_l4` is active).
+fn should_drop_quic_initial_packet(pkt: &[u8], state: &SniRouterState) -> bool {
+    let threshold_active = state.threshold_tls.is_some();
+    let blind_l4_active = state
+        .origins
+        .read()
+        .ok()
+        .is_some_and(|table| table.has_blind_l4_origins());
+    if let Some(sni) = extract_quic_initial_sni(pkt) {
+        let matches_threshold = state
+            .threshold_tls
+            .as_ref()
+            .is_some_and(|t| t.resolver.matches_sni(&sni));
+        let matches_blind_l4 = state
+            .origins
+            .read()
+            .ok()
+            .is_some_and(|table| table.is_blind_l4_host(&sni));
+        matches_threshold || matches_blind_l4
+    } else {
+        threshold_active || blind_l4_active
+    }
+}
+
 /// Forwards HTTP/3 (QUIC) UDP datagrams on port 443 to the local L7 TLS/QUIC backend
 /// (Caddy on `127.0.0.1:18443`) while preserving rotating `ConnSourceMap` tokens per
 /// `(ConnProto::Udp, ephemeral_port)` and bounding concurrent and per-IP UDP sessions.
@@ -346,11 +591,25 @@ pub async fn serve_quic_udp_router(
         };
 
         let upstream = if let Some(sock) = existing_upstream {
+            // HIGH-10: Also inspect any QUIC Initial arriving on an existing
+            // UDP 4-tuple so a peer cannot piggyback a Threshold-TLS or
+            // blind_l4 Initial onto an already-admitted L7 UDP session.
+            if is_valid_quic_initial_packet(&recv_buf[..n])
+                && should_drop_quic_initial_packet(&recv_buf[..n], &state)
+            {
+                continue;
+            }
             sock
         } else {
             // Drop any unsolicited non-Initial or undersized UDP packet before allocating
             // sockets, tasks, or session slots.
             if !is_valid_quic_initial_packet(&recv_buf[..n]) {
+                continue;
+            }
+            // HIGH-10: Drop QUIC Initial packets targeting Threshold-TLS or
+            // blind_l4 domains (and fail closed on undecryptable Initials when
+            // either mode is active) before creating a Caddy UDP session.
+            if should_drop_quic_initial_packet(&recv_buf[..n], &state) {
                 continue;
             }
             let peer_ip = peer_addr.ip();
@@ -745,7 +1004,21 @@ async fn handle_sni_connection(
         if decision.pow_gate_only {
             pstate = pstate.with_pow_gate_only(true);
         }
-        return crate::proxy::handle_stream_keepalive(tls_stream, peer_ip, pstate).await;
+        // MED-14: Bind HTTP/1.1 Host headers strictly to the negotiated TLS SNI
+        // so cross-tenant domain fronting returns HTTP 421 Misdirected Request.
+        let negotiated_sni = tls_stream
+            .get_ref()
+            .1
+            .server_name()
+            .map(str::to_string)
+            .or_else(|| Some(host.to_string()));
+        return crate::proxy::handle_stream_keepalive_with_sni(
+            tls_stream,
+            peer_ip,
+            pstate,
+            negotiated_sni,
+        )
+        .await;
     }
 
     let mut _source_guard = None;
@@ -1088,11 +1361,20 @@ pub fn parse_tls_client_hello_sni(buf: &[u8]) -> Option<String> {
 /// Parses SNI (extension `0x0000`) and strict RFC 8737 `acme-tls/1` ALPN
 /// (extension `0x0010`) from a TLS ClientHello without terminating TLS.
 pub fn parse_tls_client_hello_info(buf: &[u8]) -> ClientHelloInfo {
-    let mut info = ClientHelloInfo::default();
     let hs = match reassemble_client_hello_handshake(buf) {
         ClientHelloScan::Complete(hs) => hs,
-        _ => return info,
+        _ => return ClientHelloInfo::default(),
     };
+    parse_tls_client_hello_handshake_info(&hs, false)
+}
+
+/// Parses SNI and ALPN from a raw TLS 1.3 ClientHello handshake message
+/// (`0x01 || u24_len || ClientHelloBody`), used both for reassembled TCP
+/// handshake records (`allow_prefix = false`) and QUIC Initial CRYPTO frames
+/// (`allow_prefix = true`, allowing SNI extraction even when a large PQ
+/// `key_share` extension spans multiple QUIC Initial packets).
+fn parse_tls_client_hello_handshake_info(hs: &[u8], allow_prefix: bool) -> ClientHelloInfo {
+    let mut info = ClientHelloInfo::default();
     if hs.len() < 4 || hs[0] != 0x01 {
         return info;
     }
@@ -1138,20 +1420,25 @@ pub fn parse_tls_client_hello_info(buf: &[u8]) -> ClientHelloInfo {
     let Some(ext_end) = ext_start.checked_add(ext_total_len) else {
         return info;
     };
-    if body.len() < ext_end {
-        return info;
-    }
+    let scan_end = if allow_prefix {
+        ext_end.min(body.len())
+    } else {
+        if body.len() < ext_end {
+            return info;
+        }
+        ext_end
+    };
 
     let mut ext_pos = ext_start;
-    while ext_pos + 4 <= ext_end {
+    while ext_pos + 4 <= scan_end {
         let ext_type = u16::from_be_bytes([body[ext_pos], body[ext_pos + 1]]);
         let ext_len = u16::from_be_bytes([body[ext_pos + 2], body[ext_pos + 3]]) as usize;
         ext_pos += 4;
         let Some(data_end) = ext_pos.checked_add(ext_len) else {
-            return ClientHelloInfo::default();
+            return if allow_prefix { info } else { ClientHelloInfo::default() };
         };
-        if data_end > ext_end {
-            return ClientHelloInfo::default();
+        if data_end > scan_end {
+            return if allow_prefix { info } else { ClientHelloInfo::default() };
         }
         match ext_type {
             0x0000 => {
@@ -2356,5 +2643,240 @@ mod tests {
         assert!(snap_after["forwarded_bytes_total"].as_u64().unwrap_or(0) >= fwd);
         assert!(snap_after["per_host"].get("paused-l4.example").is_none());
         assert!(snap_after["per_host"].get("paused-pow.example").is_none());
+    }
+
+    fn encode_quic_varint(val: u64, out: &mut Vec<u8>) {
+        if val < (1 << 6) {
+            out.push(val as u8);
+        } else if val < (1 << 14) {
+            let v = (val as u16) | 0x4000;
+            out.extend_from_slice(&v.to_be_bytes());
+        } else if val < (1 << 30) {
+            let v = (val as u32) | 0x8000_0000;
+            out.extend_from_slice(&v.to_be_bytes());
+        } else {
+            let v = val | 0xC000_0000_0000_0000;
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+
+    fn build_real_encrypted_quic_initial(version: u32, sni: &str, dcid: &[u8]) -> Vec<u8> {
+        // Build TLS ClientHello handshake message (without the 5-byte TLS record header).
+        let ch_record = build_synthetic_client_hello(sni);
+        let ch_hs = &ch_record[5..];
+
+        // Wrap ClientHello in a QUIC CRYPTO frame (type 0x06, offset 0, len) + PADDING to >= 1200 bytes.
+        let mut plaintext = Vec::new();
+        plaintext.push(0x06); // CRYPTO
+        encode_quic_varint(0, &mut plaintext);
+        encode_quic_varint(ch_hs.len() as u64, &mut plaintext);
+        plaintext.extend_from_slice(ch_hs);
+        while plaintext.len() < 1200 {
+            plaintext.push(0x00); // PADDING so UDP datagram >= 1200 bytes (RFC 9000 section 14.1)
+        }
+
+        let (first_unmasked, salt, key_label, iv_label, hp_label) = match version {
+            QUIC_V1_VERSION => (
+                0xC1u8, // Long header + Fixed bit + Initial (00) + 2-byte PN (01)
+                &QUIC_V1_INITIAL_SALT,
+                b"quic key".as_slice(),
+                b"quic iv".as_slice(),
+                b"quic hp".as_slice(),
+            ),
+            QUIC_V2_VERSION => (
+                0xD1u8, // Long header + Fixed bit + Initial v2 (01) + 2-byte PN (01)
+                &QUIC_V2_INITIAL_SALT,
+                b"quicv2 key".as_slice(),
+                b"quicv2 iv".as_slice(),
+                b"quicv2 hp".as_slice(),
+            ),
+            _ => panic!("unsupported test QUIC version"),
+        };
+
+        let pn: u64 = 1;
+        let pn_bytes = (pn as u16).to_be_bytes();
+        let payload_len = (pn_bytes.len() + plaintext.len() + 16) as u64;
+
+        let mut header = Vec::new();
+        header.push(first_unmasked);
+        header.extend_from_slice(&version.to_be_bytes());
+        header.push(dcid.len() as u8);
+        header.extend_from_slice(dcid);
+        header.push(0); // scid_len = 0
+        encode_quic_varint(0, &mut header); // token_len = 0
+        encode_quic_varint(payload_len, &mut header);
+        let pn_offset = header.len();
+        header.extend_from_slice(&pn_bytes);
+
+        let initial_prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, salt).extract(dcid);
+        let mut client_initial_secret = [0u8; 32];
+        quic_hkdf_expand_label(&initial_prk, b"client in", &mut client_initial_secret).unwrap();
+        let client_prk =
+            ring::hkdf::Prk::new_less_safe(ring::hkdf::HKDF_SHA256, &client_initial_secret);
+        let mut quic_key = [0u8; 16];
+        let mut quic_iv = [0u8; 12];
+        let mut quic_hp = [0u8; 16];
+        quic_hkdf_expand_label(&client_prk, key_label, &mut quic_key).unwrap();
+        quic_hkdf_expand_label(&client_prk, iv_label, &mut quic_iv).unwrap();
+        quic_hkdf_expand_label(&client_prk, hp_label, &mut quic_hp).unwrap();
+
+        let mut nonce = quic_iv;
+        let pn_be = pn.to_be_bytes();
+        for i in 0..8 {
+            nonce[4 + i] ^= pn_be[i];
+        }
+        let aead_key = ring::aead::LessSafeKey::new(
+            ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, &quic_key).unwrap(),
+        );
+        aead_key
+            .seal_in_place_append_tag(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(header.as_slice()),
+                &mut plaintext,
+            )
+            .unwrap();
+
+        let mut pkt = header;
+        pkt.extend_from_slice(&plaintext);
+
+        // Apply RFC 9001 header protection.
+        let sample = pkt[pn_offset + 4..pn_offset + 20].to_vec();
+        let hp_key =
+            ring::aead::quic::HeaderProtectionKey::new(&ring::aead::quic::AES_128, &quic_hp)
+                .unwrap();
+        let mask = hp_key.new_mask(&sample).unwrap();
+        pkt[0] ^= mask[0] & 0x0f;
+        pkt[pn_offset] ^= mask[1];
+        pkt[pn_offset + 1] ^= mask[2];
+        pkt
+    }
+
+    #[tokio::test]
+    async fn high10_quic_initial_extracts_v1_and_v2_sni_and_drops_threshold_tls_and_blind_l4() {
+        let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        let v1_threshold = build_real_encrypted_quic_initial(QUIC_V1_VERSION, "elektrine.com", &dcid);
+        let v2_blind =
+            build_real_encrypted_quic_initial(QUIC_V2_VERSION, "blind.example.com", &dcid);
+        let v1_allowed = build_real_encrypted_quic_initial(QUIC_V1_VERSION, "l7.example.com", &dcid);
+
+        assert_eq!(
+            extract_quic_initial_sni(&v1_threshold).as_deref(),
+            Some("elektrine.com")
+        );
+        assert_eq!(
+            extract_quic_initial_sni(&v2_blind).as_deref(),
+            Some("blind.example.com")
+        );
+        assert_eq!(
+            extract_quic_initial_sni(&v1_allowed).as_deref(),
+            Some("l7.example.com")
+        );
+
+        // Tampering with ciphertext tag causes extraction to fail closed (None).
+        let mut tampered = v1_allowed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert_eq!(extract_quic_initial_sni(&tampered), None);
+
+        // Spin up QUIC router with Threshold-TLS for elektrine.com + blind_l4 for blind.example.com.
+        let mut table = OriginTable::default();
+        table.insert_for_test(OriginEntry {
+            host: "blind.example.com".to_string(),
+            origin_type: "public".to_string(),
+            mode: "blind_l4".to_string(),
+            ..OriginEntry::default()
+        });
+        table.insert_for_test(OriginEntry {
+            host: "l7.example.com".to_string(),
+            origin_type: "public".to_string(),
+            mode: "confidential_l7".to_string(),
+            ..OriginEntry::default()
+        });
+        let origins = Arc::new(RwLock::new(table));
+        let metrics = Arc::new(EdgeMetrics::default());
+
+        let shares = elektrine_core::p256_shamir_keygen_dealer(2, 3).unwrap();
+        let group_pk = *shares[0].group_pubkey();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "elektrine-high10-quic-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let tcfg = crate::threshold_tls::MonarchThresholdP256TlsConfig {
+            node_id: "edge-test".to_string(),
+            key_id: "tls_p256".to_string(),
+            platform_domain: "elektrine.com".to_string(),
+            monarch_urls: vec!["http://127.0.0.1:1".to_string(), "http://127.0.0.1:2".to_string()],
+            api_key: zeroize::Zeroizing::new("test-key".to_string()),
+            group_public_key: group_pk,
+            allow_edge_csr_signing: false,
+        };
+        let resolver = Arc::new(
+            DynamicThresholdP256CertResolver::new(tcfg, &tmp_dir, 1_750_000_000).unwrap(),
+        );
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn rustls::server::ResolvesServerCert>);
+        let proxy_state = EdgeProxyState::new(
+            Arc::new(crate::attest::EdgeRuntimeIdentity::generate("edge-quic", 1, None)),
+            Arc::clone(&origins),
+            Arc::clone(&metrics),
+            None,
+        );
+        let threshold_router = ThresholdTlsRouter {
+            resolver: Arc::clone(&resolver),
+            acceptor: TlsAcceptor::from(Arc::new(tls_cfg)),
+            proxy_state,
+        };
+
+        let backend_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_udp.local_addr().unwrap();
+        let front_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front_udp.local_addr().unwrap();
+
+        let state = SniRouterState::new(origins, metrics, backend_addr.to_string())
+            .with_threshold_tls(threshold_router);
+        tokio::spawn(async move {
+            let _ = serve_quic_udp_router(front_udp, state).await;
+        });
+
+        let mut buf = [0u8; 2048];
+        let c_blocked = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // 1. Threshold-TLS QUIC Initial must be dropped before reaching Caddy.
+        c_blocked.send_to(&v1_threshold, front_addr).await.unwrap();
+        // 2. blind_l4 QUIC v2 Initial must be dropped before reaching Caddy.
+        c_blocked.send_to(&v2_blind, front_addr).await.unwrap();
+        // 3. Undecryptable Initial must fail closed while Threshold-TLS/blind_l4 is active.
+        c_blocked.send_to(&tampered, front_addr).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(80), backend_udp.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "Threshold-TLS, blind_l4, and undecryptable QUIC Initials must never reach Caddy"
+        );
+
+        // 4. Allowed L7 QUIC Initial is forwarded to Caddy.
+        let c_ok = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c_ok.send_to(&v1_allowed, front_addr).await.unwrap();
+        let (n, _) = timeout(Duration::from_secs(1), backend_udp.recv_from(&mut buf))
+            .await
+            .expect("allowed L7 QUIC Initial must reach Caddy")
+            .unwrap();
+        assert_eq!(&buf[..n], v1_allowed.as_slice());
+
+        // 5. Piggybacking a Threshold-TLS Initial on the already-established L7 UDP 4-tuple must ALSO be dropped!
+        c_ok.send_to(&v1_threshold, front_addr).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(80), backend_udp.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "piggybacked Threshold-TLS QUIC Initial on existing UDP session must be dropped"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

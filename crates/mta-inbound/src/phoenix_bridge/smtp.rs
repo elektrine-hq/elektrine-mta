@@ -2712,17 +2712,56 @@ pub(crate) async fn ingest_and_forward_to_phoenix<R: AsyncRead + Unpin>(
     Ok(overall)
 }
 
+pub(crate) fn omr_experimental_v1_allowed_from_env(raw: Option<&str>, is_test_cfg: bool) -> bool {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        None => is_test_cfg,
+    }
+}
+
+pub(crate) fn omr_experimental_v1_allowed() -> bool {
+    omr_experimental_v1_allowed_from_env(
+        std::env::var("MONARCH_OMR_ALLOW_EXPERIMENTAL_PARAMS")
+            .ok()
+            .as_deref(),
+        cfg!(test),
+    )
+}
+
 /// When the recipient opted into Monarch Ghost Pool OMR inbound delivery,
 /// outer-seals the already-edge-sealed envelope into a blind CTX-AES-256-GCM
 /// CAS blob in SEV-SNP RAM, generates a fresh IND-CPA PVW LWE clue, and
 /// delivers to `/api/mta/monarch-ghost-deliver` with ZERO `delivery_token`,
 /// ZERO `mailbox_id`, and ZERO recipient address.
+///
+/// Experimental `N=256` OMRv1 clues are disabled in production unless
+/// `MONARCH_OMR_ALLOW_EXPERIMENTAL_PARAMS` is explicitly enabled (`1`/`true`/`yes`).
 pub(crate) async fn maybe_deliver_via_monarch_ghost_pool(
     cfg: &PhoenixBridgeConfig,
     ver: Option<&RecipientVerification>,
     sealed_payload: &JsonMap<String, JsonValue>,
     split_mx_2pc: bool,
 ) -> Result<Option<WebhookDeliveryOutcome>, AirlockError> {
+    maybe_deliver_via_monarch_ghost_pool_with_gate(
+        cfg,
+        ver,
+        sealed_payload,
+        split_mx_2pc,
+        omr_experimental_v1_allowed(),
+    )
+    .await
+}
+
+pub(crate) async fn maybe_deliver_via_monarch_ghost_pool_with_gate(
+    cfg: &PhoenixBridgeConfig,
+    ver: Option<&RecipientVerification>,
+    sealed_payload: &JsonMap<String, JsonValue>,
+    split_mx_2pc: bool,
+    allow_experimental_v1: bool,
+) -> Result<Option<WebhookDeliveryOutcome>, AirlockError> {
+    if !allow_experimental_v1 {
+        return Ok(None);
+    }
     let Some(clue_pk_bytes) = ver.and_then(|v| v.omr_clue_public_key.as_deref()) else {
         return Ok(None);
     };

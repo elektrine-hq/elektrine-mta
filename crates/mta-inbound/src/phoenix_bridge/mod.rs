@@ -2114,6 +2114,14 @@ impl PhoenixBridgeConfig {
         is_v1 || is_v2
     }
 
+    pub(crate) fn is_candidate_stateless_burner_email(&self, email: &str) -> bool {
+        let canonical = canonicalize_kt_non_burner_email(email);
+        canonical
+            .split_once('@')
+            .map(|(local, _)| Self::is_candidate_stateless_burner_local(local))
+            .unwrap_or(false)
+    }
+
     /// Blindly evaluates `email` against Phoenix `/api/mta/blind-route` using a
     /// fresh random Ristretto255 blinding scalar and returns the deterministic
     /// unblinded lookup token(s) plus the `"monarch-blind-route:<hex>"` KT VRF
@@ -2157,10 +2165,8 @@ impl PhoenixBridgeConfig {
         )
         .await?;
 
-        // Backward-compatible fallback if Phoenix hasn't rolled `/api/mta/blind-route` yet.
-        if blind_status == 404 {
-            return Ok(None);
-        }
+        // Fail closed on HTTP 404 and any non-200 response: never silently
+        // downgrade blind-routed Monarch recipients to plaintext lookups.
         if blind_status == 503 {
             return Err(AirlockError::Io(io::Error::other(
                 "monarch blind-route oracle temporarily unavailable (503)",
@@ -2262,6 +2268,13 @@ impl PhoenixBridgeConfig {
             if let Some((blind_ver, kt_target)) = self.try_blind_verify_monarch_recipient(email).await? {
                 (blind_ver, kt_target)
             } else {
+                if self.is_monarch_email_domain(email)
+                    && !self.is_candidate_stateless_burner_email(email)
+                {
+                    return Err(AirlockError::Io(io::Error::other(
+                        "plaintext verify-recipient refused for blind-routed Monarch domain",
+                    )));
+                }
                 let body = serde_json::to_vec(&json!({ "email": email }))
                     .map_err(|e| AirlockError::Io(io::Error::other(e.to_string())))?;
                 let (status, resp) = http_json_request(
