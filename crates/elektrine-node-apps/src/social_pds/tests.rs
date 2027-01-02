@@ -1495,8 +1495,7 @@ async fn low08_defederation_extract_host_matches_canonical_url_parser_with_query
     let err = pds
         .verify_inbound_activity(&req)
         .await
-        .err()
-        .expect("query-string keyId on defederated domain must be rejected");
+        .expect_err("query-string keyId on defederated domain must be rejected");
     assert!(
         err.contains("defederated"),
         "expected defederated error, got: {err}"

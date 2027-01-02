@@ -431,12 +431,12 @@ impl MonarchConnPool {
             return Ok(None);
         };
 
-        let (hs_state, c_hello) = id.begin_client_handshake(EDGE_MONARCH_RA_CONTEXT)?;
+        let (mut hs_state, c_hello) = id.begin_client_handshake(EDGE_MONARCH_RA_CONTEXT)?;
         let hs_body = serde_json::to_vec(&c_hello)
             .map_err(|e| format!("serialize Monarch RA handshake failed: {e}"))?;
         let mut conn = self.checkout(base_url)?;
         let hs_res = conn.post_json("/api/v1/ra/handshake", api_key, &hs_body, true, None);
-        let (status, resp_json) = match hs_res {
+        let (mut status, mut resp_json) = match hs_res {
             Ok(pair) => {
                 if pair.0 == 200 {
                     self.checkin(base_url, conn);
@@ -448,6 +448,38 @@ impl MonarchConnPool {
                 return Err(format!("Monarch RA handshake transport failed: {e}"));
             }
         };
+
+        // Rolling UKI upgrade compatibility: if Monarch is still running a pre-v2 UKI that
+        // rejects RA client hello v2, retry once with legacy v1 when allowed by policy.
+        if status == 403
+            && self.ra_cfg.policy.allow_legacy_v1_hello
+            && resp_json
+                .get("error")
+                .and_then(|v| v.as_str())
+                .is_some_and(|e| e.contains("unsupported RA client hello version 2"))
+        {
+            let (v1_state, v1_hello) = id.begin_client_handshake_v1(EDGE_MONARCH_RA_CONTEXT)?;
+            let v1_body = serde_json::to_vec(&v1_hello)
+                .map_err(|e| format!("serialize Monarch RA v1 handshake failed: {e}"))?;
+            let mut retry_conn = self.checkout(base_url)?;
+            let retry_res =
+                retry_conn.post_json("/api/v1/ra/handshake", api_key, &v1_body, true, None);
+            let retry_pair = match retry_res {
+                Ok(pair) => {
+                    if pair.0 == 200 {
+                        self.checkin(base_url, retry_conn);
+                    }
+                    pair
+                }
+                Err(e) => {
+                    self.mark_unhealthy(base_url);
+                    return Err(format!("Monarch RA v1 handshake transport failed: {e}"));
+                }
+            };
+            hs_state = v1_state;
+            status = retry_pair.0;
+            resp_json = retry_pair.1;
+        }
 
         if status == 404 || status == 503 {
             if self.ra_cfg.mode == RaPeerMode::Auto {

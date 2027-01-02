@@ -39,6 +39,35 @@ pub const INTEL_QE_VENDOR_ID: [u8; 16] = [
     0x07,
 ];
 
+/// Official Intel TDX Quoting Enclave (TD_QE) MRSIGNER SHA-256 measurement:
+/// `8c4f5775d796503e96137f77c68a829a0056ac8ded70140b081b094490c57bff`.
+pub const INTEL_TDQE_MRSIGNER: [u8; 32] = [
+    0x8c, 0x4f, 0x57, 0x75, 0xd7, 0x96, 0x50, 0x3e, 0x96, 0x13, 0x7f, 0x77, 0xc6, 0x8a, 0x82,
+    0x9a, 0x00, 0x56, 0xac, 0x8d, 0xed, 0x70, 0x14, 0x0b, 0x08, 0x1b, 0x09, 0x44, 0x90, 0xc5,
+    0x7b, 0xff,
+];
+
+/// Official Intel TDX Quoting Enclave ISV Product ID (`TD_QE` = 2).
+pub const INTEL_TDQE_ISVPRODID: u16 = 2;
+
+/// Minimum accepted Intel TD_QE ISVSVN by default.
+pub const DEFAULT_MIN_TDQE_ISVSVN: u16 = 1;
+
+// Intel TDX tdattributes forbidden flags:
+// bit 0 = DEBUG, bit 29 = MIGRATABLE, bit 63 = PERFMON.
+pub const TD_ATTR_DEBUG: u64 = 1u64 << 0;
+pub const TD_ATTR_MIGRATABLE: u64 = 1u64 << 29;
+pub const TD_ATTR_PERFMON: u64 = 1u64 << 63;
+
+// Intel SGX sgx_report_body_t field offsets (384 bytes total).
+const QE_MISCSELECT_OFFSET: usize = 16;
+const QE_ATTRIBUTES_OFFSET: usize = 48;
+const QE_RESERVED2_OFFSET: usize = 96;
+const QE_MRSIGNER_OFFSET: usize = 128;
+const QE_ISVPRODID_OFFSET: usize = 256;
+const QE_ISVSVN_OFFSET: usize = 258;
+const SGX_ATTR_FLAG_DEBUG: u64 = 0x02;
+
 /// SHA-256 fingerprint (lowercase hex) of Intel's official SGX/TDX Provisioning
 /// Certification Root CA DER certificate (`CN=Intel SGX Root CA`, valid 2018-2049).
 pub const INTEL_SGX_ROOT_CA_SHA256_HEX: &str =
@@ -81,6 +110,7 @@ pub struct ParsedTdxQuoteV4 {
     pub qe_vendor_id: [u8; 16],
     pub tee_tcb_svn: [u8; 16],
     pub mrseam: [u8; 48],
+    pub mrsignerseam: [u8; 48],
     pub tdattributes: u64,
     pub debug_enabled: bool,
     pub mrtd: [u8; 48],
@@ -105,6 +135,17 @@ pub struct ParsedTdxQeCertData {
     pub pck_cert_chain_der: Vec<Vec<u8>>,
 }
 
+/// Parsed SGX Quoting Enclave identity fields from `qe_report_body`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedTdxQeIdentity {
+    pub miscselect: u32,
+    pub attributes_flags: u64,
+    pub attributes_xfrm: u64,
+    pub mrsigner: [u8; 32],
+    pub isvprodid: u16,
+    pub isvsvn: u16,
+}
+
 /// Options for full cryptographic Intel TDX DCAP v4 verification.
 #[derive(Clone, Debug)]
 pub struct TdxVerifyOptions<'a> {
@@ -115,6 +156,10 @@ pub struct TdxVerifyOptions<'a> {
     /// Optional override root CA DER certificate (used for synthetic PKI tests).
     /// When `None`, verifies against the pinned official `INTEL_SGX_ROOT_CA_PEM`.
     pub custom_root_ca_der: Option<&'a [u8]>,
+    /// Optional expected 32-byte TDQE `MRSIGNER`. Defaults to `INTEL_TDQE_MRSIGNER` when `None`.
+    pub expected_qe_mrsigner: Option<&'a [u8; 32]>,
+    /// Minimum required TDQE `ISVSVN` (values < 1 default to `DEFAULT_MIN_TDQE_ISVSVN`).
+    pub min_tdqe_isvsvn: u16,
 }
 
 /// Parses and structurally validates an Intel TDX DCAP v4 quote.
@@ -150,9 +195,18 @@ pub fn parse_tdx_quote_v4(raw: &[u8]) -> Result<ParsedTdxQuoteV4, CoreError> {
     let mut mrseam = [0u8; 48];
     mrseam.copy_from_slice(&body[16..64]);
 
+    let mut mrsignerseam = [0u8; 48];
+    mrsignerseam.copy_from_slice(&body[64..112]);
+    if !bool::from(mrsignerseam.ct_eq(&[0u8; 48])) {
+        return Err(CoreError::PrivacyPassVerificationFailed);
+    }
+
     let tdattributes = u64::from_le_bytes(body[120..128].try_into().unwrap());
-    let debug_enabled = (tdattributes & 0x01) != 0;
-    if debug_enabled {
+    let debug_enabled = (tdattributes & TD_ATTR_DEBUG) != 0;
+    if debug_enabled
+        || (tdattributes & TD_ATTR_MIGRATABLE) != 0
+        || (tdattributes & TD_ATTR_PERFMON) != 0
+    {
         return Err(CoreError::PrivacyPassVerificationFailed);
     }
 
@@ -190,6 +244,7 @@ pub fn parse_tdx_quote_v4(raw: &[u8]) -> Result<ParsedTdxQuoteV4, CoreError> {
         qe_vendor_id,
         tee_tcb_svn,
         mrseam,
+        mrsignerseam,
         tdattributes,
         debug_enabled,
         mrtd,
@@ -301,6 +356,81 @@ pub fn verify_qe_binding(
     }
 }
 
+/// Parses and strictly validates the SGX Quoting Enclave identity embedded in
+/// the 384-byte `qe_report_body`:
+/// - `miscselect` (`[16..20]`) == 0 and `reserved2[96..100]` == 0
+/// - `attributes.flags` (`[48..56]`): `DEBUG` bit (`0x02`) == 0
+/// - `mrsigner` (`[128..160]`): constant-time exact match against `expected_mrsigner`
+/// - `isvprodid` (`[256..258]`): exact match against `INTEL_TDQE_ISVPRODID` (2)
+/// - `isvsvn` (`[258..260]`): `>= max(min_isvsvn, 1)`
+pub fn verify_qe_identity(
+    qe_report_body: &[u8; TDX_QE_REPORT_BODY_LEN],
+    expected_mrsigner: &[u8; 32],
+    min_isvsvn: u16,
+) -> Result<ParsedTdxQeIdentity, CoreError> {
+    let miscselect = u32::from_le_bytes(
+        qe_report_body[QE_MISCSELECT_OFFSET..QE_MISCSELECT_OFFSET + 4]
+            .try_into()
+            .unwrap(),
+    );
+    let reserved2_head = u32::from_le_bytes(
+        qe_report_body[QE_RESERVED2_OFFSET..QE_RESERVED2_OFFSET + 4]
+            .try_into()
+            .unwrap(),
+    );
+    if miscselect != 0 || reserved2_head != 0 {
+        return Err(CoreError::PrivacyPassVerificationFailed);
+    }
+
+    let attributes_flags = u64::from_le_bytes(
+        qe_report_body[QE_ATTRIBUTES_OFFSET..QE_ATTRIBUTES_OFFSET + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let attributes_xfrm = u64::from_le_bytes(
+        qe_report_body[QE_ATTRIBUTES_OFFSET + 8..QE_ATTRIBUTES_OFFSET + 16]
+            .try_into()
+            .unwrap(),
+    );
+    if (attributes_flags & SGX_ATTR_FLAG_DEBUG) != 0 {
+        return Err(CoreError::PrivacyPassVerificationFailed);
+    }
+
+    let mut mrsigner = [0u8; 32];
+    mrsigner.copy_from_slice(&qe_report_body[QE_MRSIGNER_OFFSET..QE_MRSIGNER_OFFSET + 32]);
+    if !bool::from(mrsigner.ct_eq(expected_mrsigner)) {
+        return Err(CoreError::PrivacyPassVerificationFailed);
+    }
+
+    let isvprodid = u16::from_le_bytes(
+        qe_report_body[QE_ISVPRODID_OFFSET..QE_ISVPRODID_OFFSET + 2]
+            .try_into()
+            .unwrap(),
+    );
+    if isvprodid != INTEL_TDQE_ISVPRODID {
+        return Err(CoreError::PrivacyPassVerificationFailed);
+    }
+
+    let isvsvn = u16::from_le_bytes(
+        qe_report_body[QE_ISVSVN_OFFSET..QE_ISVSVN_OFFSET + 2]
+            .try_into()
+            .unwrap(),
+    );
+    let effective_min_svn = min_isvsvn.max(DEFAULT_MIN_TDQE_ISVSVN);
+    if isvsvn < effective_min_svn {
+        return Err(CoreError::PrivacyPassVerificationFailed);
+    }
+
+    Ok(ParsedTdxQeIdentity {
+        miscselect,
+        attributes_flags,
+        attributes_xfrm,
+        mrsigner,
+        isvprodid,
+        isvsvn,
+    })
+}
+
 /// Verifies `report_data` in constant time against expected 64-byte SHA-512 binding.
 pub fn verify_tdx_report_data(
     quote: &ParsedTdxQuoteV4,
@@ -346,6 +476,12 @@ pub fn verify_tdx_quote_v4_full(
     }
 
     let qe_cert = parse_tdx_qe_cert_data(&parsed.qe_cert_data)?;
+    let expected_qe_mrsigner = opts.expected_qe_mrsigner.unwrap_or(&INTEL_TDQE_MRSIGNER);
+    verify_qe_identity(
+        &qe_cert.qe_report_body,
+        expected_qe_mrsigner,
+        opts.min_tdqe_isvsvn,
+    )?;
     verify_qe_binding(&parsed.ecdsa_attestation_key, &qe_cert)?;
 
     // Verify P-256 quote signature over the 632-byte signed prefix using att_pubkey.
@@ -370,7 +506,7 @@ pub fn verify_tdx_quote_v4_full(
         verify_pck_cert_chain(&qe_cert.pck_cert_chain_der, root_ca_der, opts.now_unix)?;
 
     // Verify P-256 QE Report signature over the 384-byte qe_report_body using leaf PCK key.
-    let qe_report_hash: [u8; 32] = Sha256::digest(&qe_cert.qe_report_body).into();
+    let qe_report_hash: [u8; 32] = Sha256::digest(qe_cert.qe_report_body).into();
     let qe_r: [u8; 32] = qe_cert.qe_report_sig[..32].try_into().unwrap();
     let qe_s: [u8; 32] = qe_cert.qe_report_sig[32..64].try_into().unwrap();
     verify_p256_ecdsa_hash(&leaf_pck_pubkey, &qe_report_hash, &qe_r, &qe_s)?;
@@ -876,10 +1012,10 @@ fn parse_x509_p256_cert(der: &[u8]) -> Result<ParsedX509P256Cert<'_>, CoreError>
 }
 
 fn check_cert_validity(cert: &ParsedX509P256Cert<'_>, now_unix: Option<u64>) -> Result<(), CoreError> {
-    if let Some(now) = now_unix {
-        if now < cert.not_before_unix || now > cert.not_after_unix {
-            return Err(CoreError::PrivacyPassVerificationFailed);
-        }
+    if let Some(now) = now_unix
+        && (now < cert.not_before_unix || now > cert.not_after_unix)
+    {
+        return Err(CoreError::PrivacyPassVerificationFailed);
     }
     Ok(())
 }
@@ -999,6 +1135,7 @@ mod tests {
         (r.to_be_bytes(), s.to_be_bytes())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_synthetic_x509_p256_cert(
         subject_cn: &str,
         issuer_cn: &str,
@@ -1062,12 +1199,41 @@ mod tests {
         out
     }
 
-    fn build_full_synthetic_tdx_quote_v4(
-        report_data: [u8; 64],
-        mrtd: [u8; 48],
-        debug_bit: bool,
+    #[derive(Clone, Copy)]
+    struct SyntheticQuoteParams {
+        tdattributes: u64,
+        mrsignerseam: [u8; 48],
+        qe_miscselect: u32,
+        qe_reserved2_head: u32,
+        qe_attr_flags: u64,
+        qe_mrsigner: [u8; 32],
+        qe_isvprodid: u16,
+        qe_isvsvn: u16,
         leaf_is_ca: bool,
         inter_is_ca: bool,
+    }
+
+    impl Default for SyntheticQuoteParams {
+        fn default() -> Self {
+            Self {
+                tdattributes: 0,
+                mrsignerseam: [0u8; 48],
+                qe_miscselect: 0,
+                qe_reserved2_head: 0,
+                qe_attr_flags: 0x11, // INIT | PROVISIONKEY (DEBUG=0)
+                qe_mrsigner: INTEL_TDQE_MRSIGNER,
+                qe_isvprodid: INTEL_TDQE_ISVPRODID,
+                qe_isvsvn: 2,
+                leaf_is_ca: false,
+                inter_is_ca: true,
+            }
+        }
+    }
+
+    fn build_full_synthetic_tdx_quote_v4_with_params(
+        report_data: [u8; 64],
+        mrtd: [u8; 48],
+        params: SyntheticQuoteParams,
     ) -> (Vec<u8>, Vec<u8>) {
         let root_priv = P256Scalar::from_u64(0x1111_2222_3333_4444);
         let inter_priv = P256Scalar::from_u64(0x2222_3333_4444_5555);
@@ -1096,7 +1262,7 @@ mod tests {
             "Test Intel SGX Root CA",
             &inter_pub,
             root_priv,
-            inter_is_ca,
+            params.inter_is_ca,
             0x06,
             b"240101000000Z",
             b"351231235959Z",
@@ -1106,7 +1272,7 @@ mod tests {
             "Test Intel SGX PCK Platform CA",
             &leaf_pub,
             inter_priv,
-            leaf_is_ca,
+            params.leaf_is_ca,
             0x80, // digitalSignature
             b"240101000000Z",
             b"351231235959Z",
@@ -1119,6 +1285,18 @@ mod tests {
 
         let qe_auth_data = b"elektrine-test-qe-auth-data".to_vec();
         let mut qe_report_body = [0u8; TDX_QE_REPORT_BODY_LEN];
+        qe_report_body[QE_MISCSELECT_OFFSET..QE_MISCSELECT_OFFSET + 4]
+            .copy_from_slice(&params.qe_miscselect.to_le_bytes());
+        qe_report_body[QE_ATTRIBUTES_OFFSET..QE_ATTRIBUTES_OFFSET + 8]
+            .copy_from_slice(&params.qe_attr_flags.to_le_bytes());
+        qe_report_body[QE_RESERVED2_OFFSET..QE_RESERVED2_OFFSET + 4]
+            .copy_from_slice(&params.qe_reserved2_head.to_le_bytes());
+        qe_report_body[QE_MRSIGNER_OFFSET..QE_MRSIGNER_OFFSET + 32]
+            .copy_from_slice(&params.qe_mrsigner);
+        qe_report_body[QE_ISVPRODID_OFFSET..QE_ISVPRODID_OFFSET + 2]
+            .copy_from_slice(&params.qe_isvprodid.to_le_bytes());
+        qe_report_body[QE_ISVSVN_OFFSET..QE_ISVSVN_OFFSET + 2]
+            .copy_from_slice(&params.qe_isvsvn.to_le_bytes());
         let mut binding_hasher = Sha256::new();
         binding_hasher.update(att_pub_64);
         binding_hasher.update(&qe_auth_data);
@@ -1152,10 +1330,9 @@ mod tests {
         prefix[2..4].copy_from_slice(&TDX_ATT_KEY_ECDSA_P256.to_le_bytes());
         prefix[4..8].copy_from_slice(&TDX_TEE_TYPE.to_le_bytes());
         prefix[12..28].copy_from_slice(&INTEL_QE_VENDOR_ID);
-        if debug_bit {
-            prefix[TDX_HEADER_LEN + 120..TDX_HEADER_LEN + 128]
-                .copy_from_slice(&1u64.to_le_bytes());
-        }
+        prefix[TDX_HEADER_LEN + 64..TDX_HEADER_LEN + 112].copy_from_slice(&params.mrsignerseam);
+        prefix[TDX_HEADER_LEN + 120..TDX_HEADER_LEN + 128]
+            .copy_from_slice(&params.tdattributes.to_le_bytes());
         prefix[TDX_HEADER_LEN + 136..TDX_HEADER_LEN + 184].copy_from_slice(&mrtd);
         prefix[TDX_HEADER_LEN + 520..TDX_HEADER_LEN + 584].copy_from_slice(&report_data);
 
@@ -1171,6 +1348,25 @@ mod tests {
         quote.extend_from_slice(&qe_cert_data);
 
         (quote, root_der)
+    }
+
+    fn build_full_synthetic_tdx_quote_v4(
+        report_data: [u8; 64],
+        mrtd: [u8; 48],
+        debug_bit: bool,
+        leaf_is_ca: bool,
+        inter_is_ca: bool,
+    ) -> (Vec<u8>, Vec<u8>) {
+        build_full_synthetic_tdx_quote_v4_with_params(
+            report_data,
+            mrtd,
+            SyntheticQuoteParams {
+                tdattributes: if debug_bit { TD_ATTR_DEBUG } else { 0 },
+                leaf_is_ca,
+                inter_is_ca,
+                ..SyntheticQuoteParams::default()
+            },
+        )
     }
 
     fn build_test_tdx_quote(debug_bit: bool, report_data: [u8; 64]) -> Vec<u8> {
@@ -1239,6 +1435,8 @@ mod tests {
             pinned_mrtds: &[mrtd],
             now_unix: Some(now_2026),
             custom_root_ca_der: Some(&root_der),
+            expected_qe_mrsigner: None,
+            min_tdqe_isvsvn: DEFAULT_MIN_TDQE_ISVSVN,
         };
         let verified = verify_tdx_quote_v4_full(&valid_quote, &rd, &opts).unwrap();
         assert_eq!(verified.mrtd, mrtd);
@@ -1249,6 +1447,8 @@ mod tests {
             pinned_mrtds: &[],
             now_unix: Some(now_2026),
             custom_root_ca_der: Some(&root_der),
+            expected_qe_mrsigner: None,
+            min_tdqe_isvsvn: DEFAULT_MIN_TDQE_ISVSVN,
         };
         assert!(verify_tdx_quote_v4_full(&valid_quote, &rd, &empty_pins).is_err());
 
@@ -1258,6 +1458,8 @@ mod tests {
             pinned_mrtds: &[wrong_mrtd],
             now_unix: Some(now_2026),
             custom_root_ca_der: Some(&root_der),
+            expected_qe_mrsigner: None,
+            min_tdqe_isvsvn: DEFAULT_MIN_TDQE_ISVSVN,
         };
         assert!(verify_tdx_quote_v4_full(&valid_quote, &rd, &wrong_pins).is_err());
 
@@ -1269,6 +1471,8 @@ mod tests {
             pinned_mrtds: &[mrtd],
             now_unix: Some(now_2026),
             custom_root_ca_der: None,
+            expected_qe_mrsigner: None,
+            min_tdqe_isvsvn: DEFAULT_MIN_TDQE_ISVSVN,
         };
         assert!(verify_tdx_quote_v4_full(&valid_quote, &rd, &intel_root_opts).is_err());
 
@@ -1298,6 +1502,8 @@ mod tests {
             pinned_mrtds: &[mrtd],
             now_unix: Some(2_500_000_000),
             custom_root_ca_der: Some(&root_der),
+            expected_qe_mrsigner: None,
+            min_tdqe_isvsvn: DEFAULT_MIN_TDQE_ISVSVN,
         };
         assert!(verify_tdx_quote_v4_full(&valid_quote, &rd, &expired_opts).is_err());
 
@@ -1308,6 +1514,8 @@ mod tests {
             pinned_mrtds: &[mrtd],
             now_unix: Some(now_2026),
             custom_root_ca_der: Some(&ca_leaf_root),
+            expected_qe_mrsigner: None,
+            min_tdqe_isvsvn: DEFAULT_MIN_TDQE_ISVSVN,
         };
         assert!(verify_tdx_quote_v4_full(&ca_leaf_quote, &rd, &ca_leaf_opts).is_err());
 
@@ -1318,6 +1526,8 @@ mod tests {
             pinned_mrtds: &[mrtd],
             now_unix: Some(now_2026),
             custom_root_ca_der: Some(&non_ca_inter_root),
+            expected_qe_mrsigner: None,
+            min_tdqe_isvsvn: DEFAULT_MIN_TDQE_ISVSVN,
         };
         assert!(verify_tdx_quote_v4_full(&non_ca_inter_quote, &rd, &non_ca_inter_opts).is_err());
 
@@ -1328,7 +1538,131 @@ mod tests {
             pinned_mrtds: &[mrtd],
             now_unix: Some(now_2026),
             custom_root_ca_der: Some(&debug_root),
+            expected_qe_mrsigner: None,
+            min_tdqe_isvsvn: DEFAULT_MIN_TDQE_ISVSVN,
         };
         assert!(verify_tdx_quote_v4_full(&debug_quote, &rd, &debug_opts).is_err());
+    }
+
+    #[test]
+    fn crit02_rejects_rogue_qe_identity_debug_qe_and_forbidden_td_attributes() {
+        let rd = [0x77u8; 64];
+        let mrtd = [0x99u8; 48];
+        let now_2026 = 1_767_225_600u64;
+
+        let check_rejected = |params: SyntheticQuoteParams, min_svn: u16| {
+            let (q, root_der) = build_full_synthetic_tdx_quote_v4_with_params(rd, mrtd, params);
+            let opts = TdxVerifyOptions {
+                pinned_mrtds: &[mrtd],
+                now_unix: Some(now_2026),
+                custom_root_ca_der: Some(&root_der),
+                expected_qe_mrsigner: None,
+                min_tdqe_isvsvn: min_svn,
+            };
+            assert!(verify_tdx_quote_v4_full(&q, &rd, &opts).is_err());
+        };
+
+        // 1. Custom/attacker SGX QE with different MRSIGNER MUST be rejected.
+        check_rejected(
+            SyntheticQuoteParams {
+                qe_mrsigner: [0x11u8; 32],
+                ..SyntheticQuoteParams::default()
+            },
+            1,
+        );
+
+        // 2. SGX QE with DEBUG bit (0x02) set MUST be rejected.
+        check_rejected(
+            SyntheticQuoteParams {
+                qe_attr_flags: 0x11 | SGX_ATTR_FLAG_DEBUG,
+                ..SyntheticQuoteParams::default()
+            },
+            1,
+        );
+
+        // 3. SGX QE with wrong ISVPRODID (e.g. SGX QE3 = 1 instead of TDQE = 2) MUST be rejected.
+        check_rejected(
+            SyntheticQuoteParams {
+                qe_isvprodid: 1,
+                ..SyntheticQuoteParams::default()
+            },
+            1,
+        );
+
+        // 4. SGX QE with ISVSVN below floor (0 < 1 or 1 < 2) MUST be rejected.
+        check_rejected(
+            SyntheticQuoteParams {
+                qe_isvsvn: 0,
+                ..SyntheticQuoteParams::default()
+            },
+            1,
+        );
+        check_rejected(
+            SyntheticQuoteParams {
+                qe_isvsvn: 1,
+                ..SyntheticQuoteParams::default()
+            },
+            2,
+        );
+
+        // 5. SGX QE with non-zero miscselect or reserved2 MUST be rejected.
+        check_rejected(
+            SyntheticQuoteParams {
+                qe_miscselect: 1,
+                ..SyntheticQuoteParams::default()
+            },
+            1,
+        );
+        check_rejected(
+            SyntheticQuoteParams {
+                qe_reserved2_head: 1,
+                ..SyntheticQuoteParams::default()
+            },
+            1,
+        );
+
+        // 6. TDX quote with MIGRATABLE (bit 29) or PERFMON (bit 63) set MUST be rejected.
+        check_rejected(
+            SyntheticQuoteParams {
+                tdattributes: TD_ATTR_MIGRATABLE,
+                ..SyntheticQuoteParams::default()
+            },
+            1,
+        );
+        check_rejected(
+            SyntheticQuoteParams {
+                tdattributes: TD_ATTR_PERFMON,
+                ..SyntheticQuoteParams::default()
+            },
+            1,
+        );
+
+        // 7. Non-zero MRSIGNERSEAM (non-Intel TDX module) MUST be rejected.
+        check_rejected(
+            SyntheticQuoteParams {
+                mrsignerseam: [0x22u8; 48],
+                ..SyntheticQuoteParams::default()
+            },
+            1,
+        );
+
+        // 8. Explicit expected_qe_mrsigner override works when provided and rejects mismatch.
+        let custom_signer = [0x44u8; 32];
+        let (custom_q, custom_root) = build_full_synthetic_tdx_quote_v4_with_params(
+            rd,
+            mrtd,
+            SyntheticQuoteParams {
+                qe_mrsigner: custom_signer,
+                ..SyntheticQuoteParams::default()
+            },
+        );
+        let override_opts = TdxVerifyOptions {
+            pinned_mrtds: &[mrtd],
+            now_unix: Some(now_2026),
+            custom_root_ca_der: Some(&custom_root),
+            expected_qe_mrsigner: Some(&custom_signer),
+            min_tdqe_isvsvn: 1,
+        };
+        assert!(verify_tdx_quote_v4_full(&custom_q, &rd, &override_opts).is_ok());
     }
 }

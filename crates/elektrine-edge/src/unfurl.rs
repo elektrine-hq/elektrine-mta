@@ -706,9 +706,9 @@ fn has_bare_cr_or_lf(buf: &[u8]) -> bool {
     false
 }
 
-fn parse_strict_unfurl_response_head(
-    head_bytes: &[u8],
-) -> Result<(u16, bool, Option<usize>, Vec<(String, String)>), UnfurlError> {
+type ParsedUnfurlHead = (u16, bool, Option<usize>, Vec<(String, String)>);
+
+fn parse_strict_unfurl_response_head(head_bytes: &[u8]) -> Result<ParsedUnfurlHead, UnfurlError> {
     if has_bare_cr_or_lf(head_bytes) {
         return Err(UnfurlError::UpstreamFailed(
             "bare CR/LF in response head",

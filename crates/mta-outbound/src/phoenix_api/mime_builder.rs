@@ -386,6 +386,8 @@ pub(crate) fn build_structured_mime_with_date_override(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing From address".to_string())?;
+    let parsed_from_email = parse_strict_single_mailbox(from_hdr)
+        .map_err(|e| format!("invalid From header: {e}"))?;
 
     let to_hdr = req
         .header_to
@@ -400,8 +402,8 @@ pub(crate) fn build_structured_mime_with_date_override(
         .map(|c| c.into_vec().join(", "))
         .unwrap_or_default();
 
-    let from_domain = extract_email_domain(&extract_angle_or_bare_email(from_hdr))
-        .unwrap_or_else(|| fallback_domain.to_string());
+    let from_domain =
+        extract_email_domain(&parsed_from_email).unwrap_or_else(|| fallback_domain.to_string());
 
     let message_id = match req
         .message_id
@@ -437,7 +439,16 @@ pub(crate) fn build_structured_mime_with_date_override(
         .filter(|s| !s.is_empty());
 
     let mut headers_buf = Zeroizing::new(String::with_capacity(1024));
-    headers_buf.push_str(&format!("From: {}\r\n", encode_address_header(from_hdr)));
+    let encoded_from_hdr = encode_address_header(from_hdr);
+    let unfolded_encoded_from = encoded_from_hdr
+        .replace("\r\n\t", " ")
+        .replace("\r\n ", " ");
+    let emitted_from_email = parse_strict_single_mailbox(&unfolded_encoded_from)
+        .map_err(|e| format!("emitted From header failed single-mailbox validation: {e}"))?;
+    if !emitted_from_email.eq_ignore_ascii_case(&parsed_from_email) {
+        return Err("emitted From header address does not match parsed From address".to_string());
+    }
+    headers_buf.push_str(&format!("From: {encoded_from_hdr}\r\n"));
     if !to_hdr.is_empty() {
         headers_buf.push_str(&format!("To: {}\r\n", encode_address_header(&to_hdr)));
     }
@@ -845,6 +856,228 @@ pub(crate) fn encode_address_header(raw: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn decode_rfc2047_q_word(payload: &str) -> Result<Vec<u8>, String> {
+    let bytes = payload.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'_' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'=' => {
+                if i + 2 >= bytes.len() {
+                    return Err("truncated RFC 2047 Q-encoding escape".to_string());
+                }
+                let hi = (bytes[i + 1] as char)
+                    .to_digit(16)
+                    .ok_or_else(|| "invalid RFC 2047 Q-encoding hex digit".to_string())?;
+                let lo = (bytes[i + 2] as char)
+                    .to_digit(16)
+                    .ok_or_else(|| "invalid RFC 2047 Q-encoding hex digit".to_string())?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn validate_rfc2047_display_name(display: &str) -> Result<(), String> {
+    let mut rest = display;
+    let mut combined_decoded = Vec::new();
+    while let Some(start) = rest.find("=?") {
+        let after_start = &rest[start + 2..];
+        let Some(end_rel) = after_start.find("?=") else {
+            return Err("unterminated RFC 2047 encoded-word in display name".to_string());
+        };
+        let token = &after_start[..end_rel];
+        let mut parts = token.splitn(3, '?');
+        let charset = parts.next().unwrap_or("");
+        let encoding = parts.next().unwrap_or("");
+        let payload = parts.next().ok_or_else(|| {
+            "malformed RFC 2047 encoded-word in display name".to_string()
+        })?;
+        if charset.is_empty() {
+            return Err("empty charset in RFC 2047 encoded-word".to_string());
+        }
+        let decoded = if encoding.eq_ignore_ascii_case("b") {
+            let mut padded = payload.to_string();
+            while padded.len() % 4 != 0 {
+                padded.push('=');
+            }
+            BASE64
+                .decode(padded.as_bytes())
+                .map_err(|_| "invalid base64 in RFC 2047 encoded-word".to_string())?
+        } else if encoding.eq_ignore_ascii_case("q") {
+            decode_rfc2047_q_word(payload)?
+        } else {
+            return Err("unsupported encoding in RFC 2047 encoded-word".to_string());
+        };
+        if decoded
+            .iter()
+            .any(|&b| matches!(b, b'<' | b'>' | b'@' | b'\r' | b'\n' | b'\0'))
+        {
+            return Err(
+                "RFC 2047 display name decodes to forbidden address syntax characters".to_string(),
+            );
+        }
+        combined_decoded.extend_from_slice(&decoded);
+        rest = &after_start[end_rel + 2..];
+    }
+    if combined_decoded
+        .iter()
+        .any(|&b| matches!(b, b'<' | b'>' | b'@' | b'\r' | b'\n' | b'\0'))
+    {
+        return Err(
+            "RFC 2047 display name decodes to forbidden address syntax characters".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Strictly parses a single RFC 5322 mailbox (`addr-spec` or `display-name <addr-spec>`).
+/// Fails closed on multi-address lists, group syntax, comments outside quotes,
+/// multiple or unbalanced angle brackets, trailing text after `>`, unquoted `@`
+/// in display names, and RFC 2047 display names decoding to `<`, `>`, or `@`.
+pub(crate) fn parse_strict_single_mailbox(raw: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err("mailbox contains forbidden control characters".to_string());
+    }
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty mailbox address".to_string());
+    }
+
+    let total_lt = s.matches('<').count();
+    let total_gt = s.matches('>').count();
+    if total_lt > 1 || total_gt > 1 || total_lt != total_gt {
+        return Err("mailbox contains multiple or unbalanced angle brackets".to_string());
+    }
+
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut lt_pos: Option<usize> = None;
+    let mut gt_pos: Option<usize> = None;
+    let mut saw_quote = false;
+
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quotes = true;
+                saw_quote = true;
+            }
+            ',' | ';' => {
+                return Err("mailbox contains multiple addresses or group separator".to_string());
+            }
+            '(' | ')' => {
+                return Err("mailbox contains forbidden RFC 5322 comment".to_string());
+            }
+            '<' => {
+                lt_pos = Some(idx);
+            }
+            '>' => {
+                gt_pos = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    if in_quotes || escaped {
+        return Err("mailbox contains unclosed quoted string".to_string());
+    }
+
+    let addr = match (total_lt, lt_pos, gt_pos) {
+        (1, Some(lt), Some(gt)) if lt < gt => {
+            if !s[gt + 1..].trim().is_empty() {
+                return Err("mailbox contains trailing text after closing angle bracket".to_string());
+            }
+            let display = s[..lt].trim();
+            // Reject unquoted `@` in display name.
+            let mut disp_in_quotes = false;
+            let mut disp_escaped = false;
+            for ch in display.chars() {
+                if disp_escaped {
+                    disp_escaped = false;
+                    continue;
+                }
+                if disp_in_quotes {
+                    match ch {
+                        '\\' => disp_escaped = true,
+                        '"' => disp_in_quotes = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                match ch {
+                    '"' => disp_in_quotes = true,
+                    '@' => {
+                        return Err(
+                            "mailbox display name contains unquoted '@' character".to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            validate_rfc2047_display_name(display)?;
+            s[lt + 1..gt].trim()
+        }
+        (0, None, None) => {
+            if saw_quote || s.chars().any(char::is_whitespace) {
+                return Err("bare mailbox contains quotes or whitespace".to_string());
+            }
+            s
+        }
+        _ => {
+            return Err("mailbox contains malformed angle brackets".to_string());
+        }
+    };
+
+    if addr.is_empty()
+        || addr.len() > 320
+        || addr.bytes().any(|b| {
+            b <= 0x20
+                || b >= 0x7f
+                || matches!(b, b'<' | b'>' | b'"' | b'\\' | b';' | b',' | b'(' | b')')
+        })
+    {
+        return Err("mailbox address contains invalid characters".to_string());
+    }
+    let Some((local, domain)) = addr.split_once('@') else {
+        return Err("mailbox address missing '@'".to_string());
+    };
+    if domain.contains('@') || local.is_empty() || local.len() > 64 {
+        return Err("mailbox address has invalid local-part or multiple '@'".to_string());
+    }
+    let clean_dom = domain.trim_end_matches('.');
+    if clean_dom.is_empty()
+        || clean_dom.starts_with('.')
+        || clean_dom.contains("..")
+        || !clean_dom
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return Err("mailbox address has invalid domain".to_string());
+    }
+    Ok(addr.to_string())
 }
 
 pub(crate) fn extract_angle_or_bare_email(raw: &str) -> String {

@@ -146,6 +146,8 @@ pub fn verify_monarch_tdx_quote_b64(
         pinned_mrtds,
         now_unix,
         custom_root_ca_der,
+        expected_qe_mrsigner: None,
+        min_tdqe_isvsvn: DEFAULT_MIN_TDQE_ISVSVN,
     };
     verify_tdx_quote_v4_full(&raw, &expected_rd, &opts)
         .map_err(|e| format!("Intel TDX DCAP v4 verification failed: {e}"))
@@ -204,6 +206,8 @@ fn capture_verified_monarch_tdx_quote_for_key(
             pinned_mrtds: &pinned_mrtds,
             now_unix: now,
             custom_root_ca_der: None,
+            expected_qe_mrsigner: None,
+            min_tdqe_isvsvn: DEFAULT_MIN_TDQE_ISVSVN,
         };
         if verify_tdx_quote_v4_full(&raw_live, &expected_rd, &opts).is_ok() {
             return Some(BASE64.encode(&raw_live));
@@ -1541,10 +1545,21 @@ impl MonarchBlindOracleConfig {
     }
 }
 
+struct CachedR255PssProposal {
+    target_epoch: u64,
+    sender_node_id: u16,
+    threshold: u16,
+    max_signers: u16,
+    peer_pks: BTreeMap<u16, [u8; PSS_TRANSPORT_PK_LEN]>,
+    commitments: Vec<[u8; R255_ELEMENT_LEN]>,
+    sealed_deltas: serde_json::Map<String, JsonValue>,
+}
+
 struct MonarchRuntimeKeys {
     oracle_key: Option<Arc<MonarchOracleNodeKey>>,
     r255_key: Option<Arc<RistrettoOracleNodeKey>>,
     r255_pss_epoch: u64,
+    pending_r255_pss_proposal: Option<CachedR255PssProposal>,
     siv_key: Option<Arc<Zeroizing<[u8; 64]>>>,
     sev_snp_report: Option<String>,
     tdx_quote: Option<String>,
@@ -1660,6 +1675,7 @@ impl MonarchOracleState {
                 oracle_key: cfg.oracle_key.clone(),
                 r255_key,
                 r255_pss_epoch: 1,
+                pending_r255_pss_proposal: None,
                 siv_key: cfg.alias_siv_key.clone(),
                 sev_snp_report,
                 tdx_quote,
@@ -1809,6 +1825,7 @@ impl MonarchOracleState {
             || guard.previous_siv_key.is_some();
         guard.oracle_key = None;
         guard.r255_key = None;
+        guard.pending_r255_pss_proposal = None;
         guard.siv_key = None;
         guard.sev_snp_report = None;
         guard.tdx_quote = None;
@@ -2766,6 +2783,7 @@ impl MonarchOracleState {
                         };
                         guard.r255_key = r255_with_threshold;
                         guard.r255_pss_epoch = 1;
+                        guard.pending_r255_pss_proposal = None;
                         guard.siv_key = parsed.alias_siv_key;
                         guard.auto_seal_reason = None;
                         guard.auto_sealed_at_unix = None;
@@ -2848,6 +2866,7 @@ impl MonarchOracleState {
         let mut guard = self.keys.write().unwrap_or_else(|e| e.into_inner());
         guard.oracle_key = None;
         guard.r255_key = None;
+        guard.pending_r255_pss_proposal = None;
         guard.siv_key = None;
         guard.sev_snp_report = None;
         guard.tdx_quote = None;
@@ -2945,13 +2964,13 @@ impl MonarchOracleState {
                 );
             }
         };
-        let (node_id, expected_threshold, epoch) = {
-            let guard = self.keys.read().unwrap_or_else(|e| e.into_inner());
-            let Some(ref rk) = guard.r255_key else {
-                return (503, json!({"error": "monarch_oracle_sealed"}));
-            };
-            (rk.node_id(), rk.threshold().max(2), guard.r255_pss_epoch)
+        let mut guard = self.keys.write().unwrap_or_else(|e| e.into_inner());
+        let Some(ref rk) = guard.r255_key else {
+            return (503, json!({"error": "monarch_oracle_sealed"}));
         };
+        let node_id = rk.node_id();
+        let expected_threshold = rk.threshold().max(2);
+        let epoch = guard.r255_pss_epoch;
         if let Some(req_t) = req.threshold
             && req_t != expected_threshold
         {
@@ -2995,6 +3014,44 @@ impl MonarchOracleState {
             peer_pks.insert(recv_id, pk_bytes);
         }
 
+        if let Some(ref cached) = guard.pending_r255_pss_proposal
+            && cached.target_epoch == target_epoch
+        {
+            if cached.sender_node_id != node_id
+                || cached.threshold != threshold
+                || cached.max_signers != max_signers
+                || cached.peer_pks != peer_pks
+            {
+                return (
+                    409,
+                    json!({"error": "cached r255 pss proposal parameters mismatch for target_epoch"}),
+                );
+            }
+            let commitments_hex: Vec<String> = cached
+                .commitments
+                .iter()
+                .map(|c| HEXLOWER.encode(c))
+                .collect();
+            let sealed_deltas = cached.sealed_deltas.clone();
+            drop(guard);
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "sender_node_id": node_id,
+                    "sender_transport_pubkey_hex": self.r255_pss_transport_pubkey_hex(),
+                    "sender_identity_pubkey_hex": self.r255_pss_identity_pubkey_hex(),
+                    "sender_transport_pubkey_sig_hex": self.r255_pss_transport_pubkey_sig_hex(),
+                    "threshold": threshold,
+                    "max_signers": max_signers,
+                    "current_epoch": epoch,
+                    "target_epoch": target_epoch,
+                    "commitments_hex": commitments_hex,
+                    "sealed_deltas": sealed_deltas,
+                }),
+            );
+        }
+
         match r255_pss_generate_contribution(node_id, threshold, max_signers) {
             Ok(contrib) => {
                 let mut sealed_deltas = serde_json::Map::new();
@@ -3025,6 +3082,16 @@ impl MonarchOracleState {
                     .iter()
                     .map(|c| HEXLOWER.encode(c))
                     .collect();
+                guard.pending_r255_pss_proposal = Some(CachedR255PssProposal {
+                    target_epoch,
+                    sender_node_id: contrib.sender_node_id,
+                    threshold,
+                    max_signers,
+                    peer_pks,
+                    commitments: contrib.commitments.clone(),
+                    sealed_deltas: sealed_deltas.clone(),
+                });
+                drop(guard);
                 (
                     200,
                     json!({
@@ -3112,6 +3179,7 @@ impl MonarchOracleState {
         let mut seen_senders = BTreeSet::new();
         let mut decoded: Vec<([u8; R255_SCALAR_LEN], Vec<[u8; R255_ELEMENT_LEN]>)> =
             Vec::with_capacity(req.contributions.len());
+        let mut self_commitments: Option<Vec<[u8; R255_ELEMENT_LEN]>> = None;
         for item in &req.contributions {
             if item.sender_node_id == 0
                 || item.sender_node_id > self.r255_max_signers
@@ -3181,7 +3249,44 @@ impl MonarchOracleState {
                     Err(msg) => return (400, json!({"error": msg})),
                 }
             }
+            if item.sender_node_id == cur_node_id {
+                self_commitments = Some(comms.clone());
+            }
             decoded.push((delta, comms));
+        }
+
+        if seen_senders.len() < expected_threshold as usize {
+            return (
+                400,
+                json!({
+                    "error": format!(
+                        "insufficient r255 pss contributions: got {}, require at least threshold {}",
+                        seen_senders.len(),
+                        expected_threshold
+                    )
+                }),
+            );
+        }
+        if !seen_senders.contains(&cur_node_id) {
+            return (
+                400,
+                json!({"error": "r255 pss/apply requires this node's own contribution"}),
+            );
+        }
+        let Some(ref cached) = guard.pending_r255_pss_proposal else {
+            return (
+                400,
+                json!({"error": "no cached r255 pss proposal for target_epoch; call pss/propose first"}),
+            );
+        };
+        if cached.target_epoch != target_epoch
+            || cached.sender_node_id != cur_node_id
+            || self_commitments.as_ref() != Some(&cached.commitments)
+        {
+            return (
+                400,
+                json!({"error": "local node r255 pss contribution does not match cached proposal commitment"}),
+            );
         }
 
         let rotated = match cur_key.apply_pss_deltas_for_threshold(expected_threshold, &decoded) {
@@ -3200,6 +3305,7 @@ impl MonarchOracleState {
         };
         guard.r255_key = Some(rotated);
         guard.r255_pss_epoch = new_epoch;
+        guard.pending_r255_pss_proposal = None;
         drop(guard);
 
         (
@@ -3588,5 +3694,158 @@ mod status_tests {
         assert!(verify_monarch_tdx_quote_b64(&fake_b64, pub_hex, &[mrtd], None, None).is_err());
         // Also fails closed on invalid base64.
         assert!(verify_monarch_tdx_quote_b64("!!!not-b64!!!", pub_hex, &[mrtd], None, None).is_err());
+    }
+
+    #[test]
+    fn h12_r255_pss_enforces_quorum_self_contribution_and_stateful_propose() {
+        let ceremony = generate_monarch_r255_ceremony(3, 2).expect("ceremony");
+        let states: Vec<MonarchOracleState> = ceremony
+            .node_tokens
+            .iter()
+            .map(|(_, tok)| {
+                let parsed = parse_monarch_share_token(tok).expect("parse token");
+                let cfg = MonarchBlindOracleConfig {
+                    r255_key: parsed.r255_key,
+                    alias_siv_key: parsed.alias_siv_key,
+                    r255_threshold: 2,
+                    r255_max_signers: 3,
+                    ..Default::default()
+                };
+                MonarchOracleState::new(&cfg)
+            })
+            .collect();
+
+        let mut peer_pks = serde_json::Map::new();
+        let mut peer_sigs = serde_json::Map::new();
+        let mut peer_identities: BTreeMap<u16, [u8; 32]> = BTreeMap::new();
+        for (idx, s) in states.iter().enumerate() {
+            let (_, tp) = s.handle_r255_pss_transport_pubkey();
+            peer_pks.insert((idx + 1).to_string(), tp["transport_pubkey_hex"].clone());
+            peer_sigs.insert((idx + 1).to_string(), tp["transport_pubkey_sig_hex"].clone());
+            let id_bytes: [u8; 32] = HEXLOWER_PERMISSIVE
+                .decode(tp["identity_pubkey_hex"].as_str().unwrap().as_bytes())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            peer_identities.insert((idx + 1) as u16, id_bytes);
+        }
+        for s in &states {
+            s.set_pss_peer_identities(peer_identities.clone());
+        }
+
+        let propose_one = |s: &MonarchOracleState| {
+            let req = json!({
+                "threshold": 2,
+                "max_signers": 3,
+                "peer_transport_pubkeys": peer_pks,
+                "peer_transport_pubkey_sigs": peer_sigs,
+            })
+            .to_string();
+            s.handle_r255_pss_propose(Zeroizing::new(req.into_bytes()), true)
+        };
+
+        let (c1, p1_a) = propose_one(&states[0]);
+        assert_eq!(c1, 200);
+        // Retrying propose for same target_epoch returns identical commitment & sealed_deltas.
+        let (c1_retry, p1_b) = propose_one(&states[0]);
+        assert_eq!(c1_retry, 200);
+        assert_eq!(p1_a["commitments_hex"], p1_b["commitments_hex"]);
+        assert_eq!(p1_a["sealed_deltas"], p1_b["sealed_deltas"]);
+
+        let (c2, p2) = propose_one(&states[1]);
+        assert_eq!(c2, 200);
+
+        let make_contrib = |p: &JsonValue, recv_id: &str| {
+            json!({
+                "sender_node_id": p["sender_node_id"],
+                "sender_transport_pubkey_hex": p["sender_transport_pubkey_hex"],
+                "sender_transport_pubkey_sig_hex": p["sender_transport_pubkey_sig_hex"],
+                "sealed_delta_b64": p["sealed_deltas"][recv_id],
+                "commitments_hex": p["commitments_hex"],
+            })
+        };
+
+        // 1. Fewer than threshold (< 2) contributions MUST fail (400).
+        let under_quorum = json!({
+            "expected_epoch": 1,
+            "contributions": [make_contrib(&p1_a, "1")],
+        })
+        .to_string();
+        assert_eq!(
+            states[0]
+                .handle_r255_pss_apply(Zeroizing::new(under_quorum.into_bytes()), true)
+                .0,
+            400
+        );
+
+        // 2. Missing self-contribution (nodes 1 & 2 applied on node 3) MUST fail (400).
+        let missing_self = json!({
+            "expected_epoch": 1,
+            "contributions": [make_contrib(&p1_a, "3"), make_contrib(&p2, "3")],
+        })
+        .to_string();
+        assert_eq!(
+            states[2]
+                .handle_r255_pss_apply(Zeroizing::new(missing_self.into_bytes()), true)
+                .0,
+            400
+        );
+
+        // 3. Forged self-contribution (different commitment than cached proposal) MUST fail (400).
+        let rogue = r255_pss_generate_contribution(1, 2, 3).unwrap();
+        let recv_pk: [u8; 32] = HEXLOWER
+            .decode(states[0].r255_pss_transport_pubkey_hex().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let rogue_sealed = pss_seal_scalar(
+            &states[0].pss_transport_kp,
+            &recv_pk,
+            "r255_pss",
+            "r255_oprf",
+            2,
+            1,
+            1,
+            &rogue.deltas[0].1,
+        )
+        .unwrap();
+        let rogue_comms: Vec<String> = rogue.commitments.iter().map(|c| HEXLOWER.encode(c)).collect();
+        let forged_self = json!({
+            "expected_epoch": 1,
+            "contributions": [
+                {
+                    "sender_node_id": 1,
+                    "sender_transport_pubkey_hex": states[0].r255_pss_transport_pubkey_hex(),
+                    "sender_transport_pubkey_sig_hex": states[0].r255_pss_transport_pubkey_sig_hex(),
+                    "sealed_delta_b64": BASE64.encode(&rogue_sealed),
+                    "commitments_hex": rogue_comms,
+                },
+                make_contrib(&p2, "1"),
+            ],
+        })
+        .to_string();
+        assert_eq!(
+            states[0]
+                .handle_r255_pss_apply(Zeroizing::new(forged_self.into_bytes()), true)
+                .0,
+            400
+        );
+
+        // 4. Valid apply with >= threshold including matching self-contribution succeeds.
+        let valid_apply = json!({
+            "expected_epoch": 1,
+            "contributions": [make_contrib(&p1_a, "1"), make_contrib(&p2, "1")],
+        })
+        .to_string();
+        let (ok_code, ok_resp) =
+            states[0].handle_r255_pss_apply(Zeroizing::new(valid_apply.into_bytes()), true);
+        assert_eq!(ok_code, 200);
+        assert_eq!(ok_resp["pss_epoch"], 2);
+
+        // 5. After epoch advances, calling propose generates a new proposal for target_epoch=3.
+        let (c_next, p1_next) = propose_one(&states[0]);
+        assert_eq!(c_next, 200);
+        assert_eq!(p1_next["target_epoch"], 3);
+        assert_ne!(p1_next["commitments_hex"], p1_a["commitments_hex"]);
     }
 }

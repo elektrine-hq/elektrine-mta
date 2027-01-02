@@ -168,16 +168,27 @@ fn is_public_unicast_v6(v6: Ipv6Addr) -> bool {
     if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
         return false;
     }
-    let seg0 = v6.segments()[0];
-    // Unique local (fc00::/7), link-local (fe80::/10), documentation (2001:db8::/32)
-    if (seg0 & 0xfe00) == 0xfc00
-        || (seg0 & 0xffc0) == 0xfe80
-        || (seg0 == 0x2001 && v6.segments()[1] == 0x0db8)
+    let [a, b, c, d, e, f, _g, _h] = v6.segments();
+    // ::ffff:0:0:0/96 (RFC 2765 SIIT IPv4-translated)
+    if a == 0 && b == 0 && c == 0 && d == 0 && e == 0xffff && f == 0 {
+        return false;
+    }
+    // Unique local (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10)
+    if (a & 0xfe00) == 0xfc00 || (a & 0xffc0) == 0xfe80 || (a & 0xffc0) == 0xfec0 {
+        return false;
+    }
+    // 6to4 (2002::/16), Teredo (2001::/32), documentation (2001:db8::/32)
+    if a == 0x2002 || (a == 0x2001 && (b == 0x0000 || b == 0x0db8)) {
+        return false;
+    }
+    // Discard-only (100::/64) and NAT64 (64:ff9b::/96, 64:ff9b:1::/48)
+    if (a == 0x0100 && b == 0 && c == 0 && d == 0)
+        || (a == 0x0064 && b == 0xff9b && (c == 0 || c == 1))
     {
         return false;
     }
     // Only allow global unicast (2000::/3)
-    (seg0 & 0xe000) == 0x2000
+    (a & 0xe000) == 0x2000
 }
 
 pub async fn resolve_and_validate_host(host: &str) -> Result<Vec<IpAddr>, String> {
@@ -609,7 +620,18 @@ mod tests {
         assert!(!is_public_unicast_ip("::1".parse().unwrap()));
         assert!(!is_public_unicast_ip("fc00::1".parse().unwrap()));
         assert!(!is_public_unicast_ip("fe80::1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("fec0::1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("2002::1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("2001::1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("2001:db8::1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("64:ff9b::1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("64:ff9b:1::1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("100::1".parse().unwrap()));
         assert!(!is_public_unicast_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("::ffff:0:127.0.0.1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("192.0.0.1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("198.18.0.1".parse().unwrap()));
+        assert!(!is_public_unicast_ip("240.0.0.1".parse().unwrap()));
         assert!(is_public_unicast_ip("1.1.1.1".parse().unwrap()));
         assert!(is_public_unicast_ip("2606:4700:4700::1111".parse().unwrap()));
     }

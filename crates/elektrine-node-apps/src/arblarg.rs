@@ -404,6 +404,15 @@ impl ArblargRuntime {
         if st.blocked_domains.contains(&norm_peer) {
             return Err((403, "blocked_domain"));
         }
+        if st.invite_only {
+            let explicitly_peered = st
+                .peers
+                .get(&norm_peer)
+                .is_some_and(|rec| rec.state != PeerTrustState::QuarantinedReplaced);
+            if !explicitly_peered {
+                return Err((403, "invite_only_peer_required"));
+            }
+        }
         if st.banned_users.contains(&norm_actor) {
             return Err((403, "actor_banned"));
         }
@@ -556,7 +565,11 @@ impl ArblargRuntime {
         domain: &str,
         key_id: &str,
     ) -> Result<(VerifyingKey, Option<BTreeMap<String, String>>), String> {
-        if let Some(rec) = self.state.read().unwrap_or_else(|e| e.into_inner()).peers.get(domain).cloned() {
+        let (existing_peer, invite_only) = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            (st.peers.get(domain).cloned(), st.invite_only)
+        };
+        if let Some(rec) = existing_peer {
             if rec.state == PeerTrustState::QuarantinedReplaced {
                 return Err("peer is quarantined".to_string());
             }
@@ -566,6 +579,8 @@ impl ArblargRuntime {
             // Unknown key_id for a known trusted/rotated peer: fall through to
             // re-fetch discovery so overlapping key rotations succeed while
             // zero-overlap replacements are quarantined by apply_peer_discovery_keys.
+        } else if invite_only {
+            return Err("invite_only: unknown peer domain rejected".to_string());
         }
 
         let url = format!("https://{domain}/.well-known/_arblarg/1.0");
@@ -666,6 +681,19 @@ impl ArblargRuntime {
             }
         }
 
+        {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if st.invite_only {
+                let explicitly_peered = st
+                    .peers
+                    .get(&domain)
+                    .is_some_and(|rec| rec.state != PeerTrustState::QuarantinedReplaced);
+                if !explicitly_peered {
+                    return Err("invite_only: unknown peer domain rejected".to_string());
+                }
+            }
+        }
+
         let (vk, discovered_keys) = self.resolve_peer_key(&domain, key_id).await?;
         let sig_bytes = BASE64URL_NOPAD
             .decode(sig_b64.as_bytes())
@@ -687,8 +715,14 @@ impl ArblargRuntime {
 
         // Persist newly discovered peer and record replay ID ONLY AFTER signature verifies.
         if let Some(keys) = discovered_keys {
-            let can_add = self.state.read().unwrap_or_else(|e| e.into_inner()).peers.len() < 4096;
-            if can_add {
+            let (invite_only, already_peered, peer_count) = {
+                let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+                (st.invite_only, st.peers.contains_key(&domain), st.peers.len())
+            };
+            if invite_only && !already_peered {
+                return Err("invite_only: automatic TOFU peering disabled".to_string());
+            }
+            if already_peered || peer_count < 4096 {
                 self.apply_peer_discovery_keys(&domain, keys)?;
             }
         }
@@ -4249,5 +4283,124 @@ mod tests {
             .await;
         assert_eq!(resp.status, 200);
         assert!(!rt.is_actor_banned("alice@example.test"));
+    }
+
+    #[tokio::test]
+    async fn m03_invite_only_disables_tofu_and_requires_explicit_peering() {
+        let rt = test_runtime(RetentionMode::RamOnly);
+        {
+            let mut st = rt.state.write().unwrap();
+            st.invite_only = true;
+        }
+
+        // 1. Unknown domain cannot resolve via TOFU when invite_only is enabled.
+        let resolve_err = rt.resolve_peer_key("stranger.example", "k1").await.unwrap_err();
+        assert!(
+            resolve_err.contains("invite_only"),
+            "expected invite_only rejection on resolve_peer_key, got: {resolve_err}"
+        );
+
+        // 2. Unknown domain is rejected by authorize_federated_event.
+        assert_eq!(
+            rt.authorize_federated_event("stranger.example", "general", "@mallory@stranger.example"),
+            Err((403, "invite_only_peer_required"))
+        );
+
+        // 3. Unknown domain federation request fails closed without inserting into st.peers.
+        let stranger_sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let body = br#"{"room_id":"general","actor":"@mallory@stranger.example","body":"hi"}"#.to_vec();
+        let ts = unix_now().to_string();
+        let digest = BASE64URL_NOPAD.encode(&Sha256::digest(&body));
+        let req_id = "req-m03-stranger-1";
+        let target = normalize_target_domain(&rt.domain);
+        let canonical = canonical_request_string_with_target(
+            "stranger.example",
+            "POST",
+            "/_arblarg/events",
+            "",
+            &ts,
+            &digest,
+            req_id,
+            &target,
+        );
+        let sig = BASE64URL_NOPAD.encode(&stranger_sk.sign(canonical.as_bytes()).to_bytes());
+        let mut hdrs = HashMap::new();
+        hdrs.insert("host".into(), rt.domain.clone());
+        hdrs.insert("x-arblarg-domain".into(), "stranger.example".into());
+        hdrs.insert("x-arblarg-key-id".into(), "k1".into());
+        hdrs.insert("x-arblarg-timestamp".into(), ts.clone());
+        hdrs.insert("x-arblarg-content-digest".into(), digest.clone());
+        hdrs.insert("x-arblarg-request-id".into(), req_id.into());
+        hdrs.insert("x-arblarg-signature".into(), sig);
+
+        let verify_err = rt
+            .verify_federation_request(&HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/events".into(),
+                query: String::new(),
+                headers: hdrs,
+                body: body.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            verify_err.contains("invite_only"),
+            "expected invite_only rejection on verify_federation_request, got: {verify_err}"
+        );
+        assert!(
+            !rt.state.read().unwrap().peers.contains_key("stranger.example"),
+            "unknown domain must never be auto-inserted into peers under invite_only"
+        );
+
+        // 4. Explicitly peered domain succeeds on verify_federation_request and authorize_federated_event.
+        let friend_sk = SigningKey::from_bytes(&[0x44u8; 32]);
+        let mut friend_keys = BTreeMap::new();
+        friend_keys.insert(
+            "k-friend".to_string(),
+            BASE64URL_NOPAD.encode(friend_sk.verifying_key().as_bytes()),
+        );
+        rt.apply_peer_discovery_keys("friend.example", friend_keys)
+            .unwrap();
+
+        let friend_body =
+            br#"{"room_id":"general","actor":"@alice@friend.example","body":"hello"}"#.to_vec();
+        let friend_digest = BASE64URL_NOPAD.encode(&Sha256::digest(&friend_body));
+        let friend_req_id = "req-m03-friend-1";
+        let friend_canonical = canonical_request_string_with_target(
+            "friend.example",
+            "POST",
+            "/_arblarg/events",
+            "",
+            &ts,
+            &friend_digest,
+            friend_req_id,
+            &target,
+        );
+        let friend_sig =
+            BASE64URL_NOPAD.encode(&friend_sk.sign(friend_canonical.as_bytes()).to_bytes());
+        let mut friend_hdrs = HashMap::new();
+        friend_hdrs.insert("host".into(), rt.domain.clone());
+        friend_hdrs.insert("x-arblarg-domain".into(), "friend.example".into());
+        friend_hdrs.insert("x-arblarg-key-id".into(), "k-friend".into());
+        friend_hdrs.insert("x-arblarg-timestamp".into(), ts);
+        friend_hdrs.insert("x-arblarg-content-digest".into(), friend_digest);
+        friend_hdrs.insert("x-arblarg-request-id".into(), friend_req_id.into());
+        friend_hdrs.insert("x-arblarg-signature".into(), friend_sig);
+
+        let verified = rt
+            .verify_federation_request(&HttpRequest {
+                method: "POST".into(),
+                path: "/_arblarg/events".into(),
+                query: String::new(),
+                headers: friend_hdrs,
+                body: friend_body,
+            })
+            .await
+            .unwrap();
+        assert_eq!(verified, "friend.example");
+        assert_eq!(
+            rt.authorize_federated_event("friend.example", "general", "@alice@friend.example"),
+            Ok(())
+        );
     }
 }

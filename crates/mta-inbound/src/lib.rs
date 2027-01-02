@@ -8,5 +8,4 @@ pub mod pq_tls;
 pub mod secret_ram;
 pub mod smtp_guard;
 pub mod split_mx;
-pub(crate) mod split_mx_gc_auth;
 pub mod split_mx_tls13;

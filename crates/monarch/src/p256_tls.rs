@@ -422,9 +422,17 @@ fn build_dkls_presign_session_ctx(
     h.finalize().into()
 }
 
+struct CachedP256PssProposal {
+    sender_node_id: u16,
+    peer_pks: BTreeMap<u16, [u8; PSS_TRANSPORT_PK_LEN]>,
+    commitment: [u8; 65],
+    sealed_deltas: serde_json::Map<String, JsonValue>,
+}
+
 pub struct MonarchP256State {
     keys: RwLock<HashMap<String, Arc<P256ShamirKeyShare>>>,
     key_epochs: RwLock<HashMap<String, u64>>,
+    pss_proposals: Mutex<HashMap<(String, u64), CachedP256PssProposal>>,
     pss_transport_kp: PssTransportKeypair,
     pss_identity_kp: Ed25519KeyPair,
     pss_peer_identities: RwLock<BTreeMap<u16, [u8; 32]>>,
@@ -454,6 +462,7 @@ impl MonarchP256State {
         Self {
             keys: RwLock::new(HashMap::new()),
             key_epochs: RwLock::new(HashMap::new()),
+            pss_proposals: Mutex::new(HashMap::new()),
             pss_transport_kp: PssTransportKeypair::generate()
                 .expect("OS CSPRNG unavailable for P-256 PSS transport key"),
             pss_identity_kp: load_or_generate_pss_identity_keypair(),
@@ -745,6 +754,10 @@ impl MonarchP256State {
         keys.insert(parsed.key_id.clone(), Arc::new(parsed.key_share));
         let mut epochs = self.key_epochs.write().unwrap_or_else(|e| e.into_inner());
         epochs.entry(parsed.key_id.clone()).or_insert(1);
+        self.pss_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(k, _), _| k != &parsed.key_id);
         Ok((parsed.key_id, node_id, threshold, max_signers, group_pk_hex))
     }
 
@@ -876,6 +889,10 @@ impl MonarchP256State {
     /// Immediately wipes all loaded P-256 shares and presignature sessions from RAM.
     pub fn seal_all(&self) {
         self.keys.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pss_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.r1_b.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.r2_a.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.r3_b.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -2459,6 +2476,34 @@ impl MonarchP256State {
             peer_pks.insert(recv_id, pk_bytes);
         }
 
+        let cache_key = (key_id.to_string(), target_epoch);
+        {
+            let proposals = self.pss_proposals.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = proposals.get(&cache_key) {
+                if cached.sender_node_id != key.node_id || cached.peer_pks != peer_pks {
+                    return (
+                        409,
+                        json!({ "error": "cached p256 pss proposal peer_transport_pubkeys mismatch for target_epoch" }),
+                    );
+                }
+                return (
+                    200,
+                    json!({
+                        "ok": true,
+                        "key_id": key_id,
+                        "sender_node_id": cached.sender_node_id,
+                        "sender_transport_pubkey_hex": self.pss_transport_pubkey_hex(),
+                        "sender_identity_pubkey_hex": self.pss_identity_pubkey_hex(),
+                        "sender_transport_pubkey_sig_hex": self.pss_transport_pubkey_sig_hex(),
+                        "current_epoch": epoch,
+                        "target_epoch": target_epoch,
+                        "commitment_hex": HEXLOWER.encode(&cached.commitment),
+                        "sealed_deltas": cached.sealed_deltas,
+                    }),
+                );
+            }
+        }
+
         match p256_pss_generate_contribution(key.node_id, key.max_signers) {
             Ok(contrib) => {
                 let mut sealed_deltas = serde_json::Map::new();
@@ -2484,6 +2529,31 @@ impl MonarchP256State {
                         JsonValue::String(BASE64.encode(&sealed)),
                     );
                 }
+                let (ret_commitment, ret_sealed_deltas) = {
+                    let mut proposals =
+                        self.pss_proposals.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(existing) = proposals.get(&cache_key) {
+                        if existing.sender_node_id != key.node_id || existing.peer_pks != peer_pks {
+                            return (
+                                409,
+                                json!({ "error": "cached p256 pss proposal peer_transport_pubkeys mismatch for target_epoch" }),
+                            );
+                        }
+                        (existing.commitment, existing.sealed_deltas.clone())
+                    } else {
+                        proposals.retain(|(k, _), _| k != key_id);
+                        proposals.insert(
+                            cache_key,
+                            CachedP256PssProposal {
+                                sender_node_id: contrib.sender_node_id,
+                                peer_pks,
+                                commitment: contrib.commitment,
+                                sealed_deltas: sealed_deltas.clone(),
+                            },
+                        );
+                        (contrib.commitment, sealed_deltas)
+                    }
+                };
                 (
                     200,
                     json!({
@@ -2495,8 +2565,8 @@ impl MonarchP256State {
                         "sender_transport_pubkey_sig_hex": self.pss_transport_pubkey_sig_hex(),
                         "current_epoch": epoch,
                         "target_epoch": target_epoch,
-                        "commitment_hex": HEXLOWER.encode(&contrib.commitment),
-                        "sealed_deltas": sealed_deltas,
+                        "commitment_hex": HEXLOWER.encode(&ret_commitment),
+                        "sealed_deltas": ret_sealed_deltas,
                     }),
                 )
             }
@@ -2554,6 +2624,7 @@ impl MonarchP256State {
 
         let mut seen_senders = BTreeSet::new();
         let mut decoded = Vec::with_capacity(req.contributions.len());
+        let mut self_commitment: Option<[u8; 65]> = None;
         for item in &req.contributions {
             if item.sender_node_id < 1
                 || item.sender_node_id > cur_key.max_signers
@@ -2603,7 +2674,46 @@ impl MonarchP256State {
             };
             let mut c_arr = [0u8; 65];
             c_arr.copy_from_slice(&c_vec);
+            if item.sender_node_id == cur_key.node_id {
+                self_commitment = Some(c_arr);
+            }
             decoded.push((*delta, c_arr));
+        }
+
+        if seen_senders.len() < cur_key.threshold as usize {
+            return (
+                400,
+                json!({
+                    "error": format!(
+                        "insufficient p256 pss contributions: got {}, require at least threshold {}",
+                        seen_senders.len(),
+                        cur_key.threshold
+                    )
+                }),
+            );
+        }
+        if !seen_senders.contains(&cur_key.node_id) {
+            return (
+                400,
+                json!({ "error": "p256 pss/apply requires this node's own contribution" }),
+            );
+        }
+        {
+            let proposals = self.pss_proposals.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(cached) = proposals.get(&(key_id.to_string(), target_epoch)) else {
+                return (
+                    400,
+                    json!({ "error": "no cached p256 pss proposal for target_epoch; call pss/propose first" }),
+                );
+            };
+            if cached.sender_node_id != cur_key.node_id
+                || self_commitment != Some(cached.commitment)
+            {
+                return (
+                    400,
+                    json!({ "error": "local node p256 pss contribution does not match cached proposal commitment" }),
+                );
+            }
         }
 
         let rotated = match cur_key.apply_pss_deltas(&decoded) {
@@ -2614,6 +2724,10 @@ impl MonarchP256State {
         let node_id = rotated.node_id;
         keys.insert(key_id.to_string(), Arc::new(rotated));
         epochs.insert(key_id.to_string(), target_epoch);
+        self.pss_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(k, _), _| k != key_id);
         drop(epochs);
         drop(keys);
 
@@ -4887,7 +5001,7 @@ mod tests {
             let raw_payload = format!(r#"{{"{key}":"{rogue_csr_b64}"}}"#);
             let jws = format!("{prot_ok}.{}", BASE64URL_NOPAD.encode(raw_payload.as_bytes()));
             assert!(
-                validate_acme_jws_preimage(jws.as_bytes(), &[allowed_spki.clone()], &BTreeSet::new())
+                validate_acme_jws_preimage(jws.as_bytes(), std::slice::from_ref(&allowed_spki), &BTreeSet::new())
                     .is_err(),
                 "expected rejection for case-folded key {key}"
             );
@@ -4897,7 +5011,7 @@ mod tests {
         let dup_same = format!(r#"{{"csr":"{allowed_csr_b64}","csr":"{rogue_csr_b64}"}}"#);
         let dup_jws = format!("{prot_ok}.{}", BASE64URL_NOPAD.encode(dup_same.as_bytes()));
         assert!(
-            validate_acme_jws_preimage(dup_jws.as_bytes(), &[allowed_spki.clone()], &BTreeSet::new())
+            validate_acme_jws_preimage(dup_jws.as_bytes(), std::slice::from_ref(&allowed_spki), &BTreeSet::new())
                 .is_err()
         );
         let dup_case = format!(r#"{{"csr":"{allowed_csr_b64}","CSR":"{rogue_csr_b64}"}}"#);
@@ -4905,7 +5019,7 @@ mod tests {
         assert!(
             validate_acme_jws_preimage(
                 dup_case_jws.as_bytes(),
-                &[allowed_spki.clone()],
+                std::slice::from_ref(&allowed_spki),
                 &BTreeSet::new()
             )
             .is_err()
@@ -4915,7 +5029,7 @@ mod tests {
         for bad_pay in [r#"[]"#, r#""string""#, r#"123"#, r#"true"#, r#"{"csr":null}"#, r#"{"csr":123}"#] {
             let jws = format!("{prot_ok}.{}", BASE64URL_NOPAD.encode(bad_pay.as_bytes()));
             assert!(
-                validate_acme_jws_preimage(jws.as_bytes(), &[allowed_spki.clone()], &BTreeSet::new())
+                validate_acme_jws_preimage(jws.as_bytes(), std::slice::from_ref(&allowed_spki), &BTreeSet::new())
                     .is_err()
             );
         }
@@ -4932,7 +5046,7 @@ mod tests {
                 .encode(format!(r#"{{"alg":"ES256","url":"{url}"}}"#).as_bytes());
             let jws = format!("{prot}.");
             assert!(
-                validate_acme_jws_preimage(jws.as_bytes(), &[allowed_spki.clone()], &BTreeSet::new())
+                validate_acme_jws_preimage(jws.as_bytes(), std::slice::from_ref(&allowed_spki), &BTreeSet::new())
                     .is_err(),
                 "expected keyChange URL block for {url}"
             );
@@ -4947,7 +5061,7 @@ mod tests {
         ] {
             let jws = format!("{prot_ok}.{}", BASE64URL_NOPAD.encode(bad_pay.as_bytes()));
             assert!(
-                validate_acme_jws_preimage(jws.as_bytes(), &[allowed_spki.clone()], &BTreeSet::new())
+                validate_acme_jws_preimage(jws.as_bytes(), std::slice::from_ref(&allowed_spki), &BTreeSet::new())
                     .is_err()
             );
         }
@@ -4957,7 +5071,7 @@ mod tests {
         assert!(
             validate_acme_jws_preimage(
                 post_as_get.as_bytes(),
-                &[allowed_spki.clone()],
+                std::slice::from_ref(&allowed_spki),
                 &BTreeSet::new()
             )
             .is_ok()
@@ -4968,7 +5082,7 @@ mod tests {
         assert!(
             validate_acme_jws_preimage(
                 new_order.as_bytes(),
-                &[allowed_spki.clone()],
+                std::slice::from_ref(&allowed_spki),
                 &BTreeSet::new()
             )
             .is_ok()
@@ -4981,5 +5095,139 @@ mod tests {
             validate_acme_jws_preimage(good_finalize.as_bytes(), &[allowed_spki], &BTreeSet::new())
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn h12_p256_pss_enforces_quorum_self_contribution_and_stateful_idempotent_propose() {
+        let ceremony = generate_p256_ceremony("tls_p256_h12", 2, 3).unwrap();
+        let nodes: Vec<MonarchP256State> = ceremony
+            .node_tokens
+            .iter()
+            .map(|(_, tok)| {
+                let s = MonarchP256State::default();
+                s.unseal_token(tok).unwrap();
+                s
+            })
+            .collect();
+
+        let mut peer_pks = serde_json::Map::new();
+        let mut peer_sigs = serde_json::Map::new();
+        let mut peer_identities: BTreeMap<u16, [u8; 32]> = BTreeMap::new();
+        for (i, node) in nodes.iter().enumerate() {
+            let (_, tp) = node.handle_pss_transport_pubkey();
+            peer_pks.insert((i + 1).to_string(), tp["transport_pubkey_hex"].clone());
+            peer_sigs.insert((i + 1).to_string(), tp["transport_pubkey_sig_hex"].clone());
+            let id_bytes: [u8; 32] = HEXLOWER_PERMISSIVE
+                .decode(tp["identity_pubkey_hex"].as_str().unwrap().as_bytes())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            peer_identities.insert((i + 1) as u16, id_bytes);
+        }
+        for node in &nodes {
+            node.set_pss_peer_identities(peer_identities.clone());
+        }
+
+        // Propose on nodes 1 and 2 (NOT node 3 yet).
+        let propose_one = |node: &MonarchP256State| {
+            let mut body = serde_json::to_vec(&json!({
+                "key_id": "tls_p256_h12",
+                "peer_transport_pubkeys": peer_pks,
+                "peer_transport_pubkey_sigs": peer_sigs,
+            }))
+            .unwrap();
+            node.handle_pss_propose(&mut body, true)
+        };
+
+        let (st1, p1_a) = propose_one(&nodes[0]);
+        assert_eq!(st1, 200);
+        // Idempotent retry for same (key_id, target_epoch=2) returns identical commitment & sealed_deltas.
+        let (st1_retry, p1_b) = propose_one(&nodes[0]);
+        assert_eq!(st1_retry, 200);
+        assert_eq!(p1_a["commitment_hex"], p1_b["commitment_hex"]);
+        assert_eq!(p1_a["sealed_deltas"], p1_b["sealed_deltas"]);
+
+        let (st2, p2) = propose_one(&nodes[1]);
+        assert_eq!(st2, 200);
+
+        let make_contrib = |p: &JsonValue, recv_id: &str| {
+            json!({
+                "sender_node_id": p["sender_node_id"],
+                "sender_transport_pubkey_hex": p["sender_transport_pubkey_hex"],
+                "sender_transport_pubkey_sig_hex": p["sender_transport_pubkey_sig_hex"],
+                "sealed_delta_b64": p["sealed_deltas"][recv_id],
+                "commitment_hex": p["commitment_hex"],
+            })
+        };
+
+        // 1. Fewer than threshold (< 2) contributions MUST be rejected (400).
+        let mut under_quorum = serde_json::to_vec(&json!({
+            "key_id": "tls_p256_h12",
+            "expected_epoch": 1,
+            "contributions": [make_contrib(&p1_a, "1")],
+        }))
+        .unwrap();
+        assert_eq!(nodes[0].handle_pss_apply(&mut under_quorum, true).0, 400);
+
+        // 2. Missing self-contribution (nodes 1 & 2 applied on node 3) MUST be rejected (400).
+        let mut missing_self = serde_json::to_vec(&json!({
+            "key_id": "tls_p256_h12",
+            "expected_epoch": 1,
+            "contributions": [make_contrib(&p1_a, "3"), make_contrib(&p2, "3")],
+        }))
+        .unwrap();
+        assert_eq!(nodes[2].handle_pss_apply(&mut missing_self, true).0, 400);
+
+        // 3. Forged self-contribution (fresh random contribution not matching cached proposal) MUST be rejected (400).
+        let rogue_self = p256_pss_generate_contribution(1, 3).unwrap();
+        let pk1_bytes: [u8; 32] = HEXLOWER
+            .decode(nodes[0].pss_transport_pubkey_hex().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let rogue_sealed = pss_seal_scalar(
+            &nodes[0].pss_transport_kp,
+            &pk1_bytes,
+            "p256_pss",
+            "tls_p256_h12",
+            2,
+            1,
+            1,
+            &rogue_self.deltas[0].1,
+        )
+        .unwrap();
+        let mut forged_self = serde_json::to_vec(&json!({
+            "key_id": "tls_p256_h12",
+            "expected_epoch": 1,
+            "contributions": [
+                {
+                    "sender_node_id": 1,
+                    "sender_transport_pubkey_hex": nodes[0].pss_transport_pubkey_hex(),
+                    "sender_transport_pubkey_sig_hex": nodes[0].pss_transport_pubkey_sig_hex(),
+                    "sealed_delta_b64": BASE64.encode(&rogue_sealed),
+                    "commitment_hex": HEXLOWER.encode(&rogue_self.commitment),
+                },
+                make_contrib(&p2, "1"),
+            ],
+        }))
+        .unwrap();
+        assert_eq!(nodes[0].handle_pss_apply(&mut forged_self, true).0, 400);
+
+        // 4. Valid apply with >= threshold including matching self-contribution succeeds and clears cache.
+        let mut valid_apply = serde_json::to_vec(&json!({
+            "key_id": "tls_p256_h12",
+            "expected_epoch": 1,
+            "contributions": [make_contrib(&p1_a, "1"), make_contrib(&p2, "1")],
+        }))
+        .unwrap();
+        let (st_ok, resp_ok) = nodes[0].handle_pss_apply(&mut valid_apply, true);
+        assert_eq!(st_ok, 200);
+        assert_eq!(resp_ok["pss_epoch"], 2);
+
+        // 5. After epoch advances to 2, calling propose generates a brand-new proposal for target_epoch=3.
+        let (st_next, p1_next) = propose_one(&nodes[0]);
+        assert_eq!(st_next, 200);
+        assert_eq!(p1_next["target_epoch"], 3);
+        assert_ne!(p1_next["commitment_hex"], p1_a["commitment_hex"]);
     }
 }

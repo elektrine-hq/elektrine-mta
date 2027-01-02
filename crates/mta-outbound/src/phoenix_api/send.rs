@@ -17,10 +17,10 @@ use super::{
     DEFAULT_STEALTH_WINDOW_MS, DOMAIN_DELIVERY_DEADLINE, DeferredItemMeta, EncryptedDeferredMime,
     HttpRamDeferralRing, MAX_RECIPIENTS_PER_REQUEST, PhoenixOutboundServer, SendApiRequest,
     build_structured_mime_with_date_override, collect_unique_recipients,
-    compute_stealth_release_plan, decode_fixed_b64, extract_angle_or_bare_email,
-    extract_email_domain, extract_header_value, format_post_hold_quantized_utc_date,
-    format_quantized_utc_date_secs, format_sanitized_delivery_warning, generate_msg_id,
-    normalize_crlf_in_ram, replace_or_insert_date_header_in_ram,
+    compute_stealth_release_plan, decode_fixed_b64, extract_email_domain, extract_header_value,
+    format_post_hold_quantized_utc_date, format_quantized_utc_date_secs,
+    format_sanitized_delivery_warning, generate_msg_id, normalize_crlf_in_ram,
+    parse_strict_single_mailbox, replace_or_insert_date_header_in_ram,
     strip_dkim_signatures_for_domain_in_ram, strip_jpeg_exif_in_raw_mime_parts,
     strip_privacy_leaking_client_headers_in_ram,
 };
@@ -197,11 +197,17 @@ impl PhoenixOutboundServer {
             }
             zeroize_with_fence(&mut *body_bytes);
             drop(body_bytes);
-            let expected_sender_binding = parsed_val
+            let expected_sender_binding = match parsed_val
                 .get("expected_sender")
                 .and_then(|v| v.as_str())
-                .map(extract_angle_or_bare_email)
-                .filter(|s| !s.is_empty());
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(parse_strict_single_mailbox(raw).map_err(|e| {
+                    SendHttpError::Status(400, format!("invalid outer expected_sender: {e}"))
+                })?),
+                None => None,
+            };
             let expected_sender_sha256_binding = parsed_val
                 .get("expected_sender_sha256")
                 .and_then(|v| v.as_str())
@@ -366,13 +372,25 @@ impl PhoenixOutboundServer {
         let defer_hold_ms = stealth_plan.map(|p| p.hold_ms).unwrap_or(min_delay_ms);
         let defer_in_ram = stealth_plan.is_some() || defer_hold_ms > 0;
 
-        let envelope_from = extract_angle_or_bare_email(
-            req.sender
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or(req.from.as_deref())
-                .unwrap_or(""),
-        );
+        let parsed_req_from = match req.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_from) => Some(
+                parse_strict_single_mailbox(raw_from)
+                    .map_err(|e| (400, format!("invalid From header: {e}")))?,
+            ),
+            None => None,
+        };
+        let parsed_req_sender = match req.sender.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            Some(raw_sender) => Some(
+                parse_strict_single_mailbox(raw_sender)
+                    .map_err(|e| (400, format!("invalid sender address: {e}")))?,
+            ),
+            None => None,
+        };
+        let envelope_from = parsed_req_sender
+            .clone()
+            .or_else(|| parsed_req_from.clone())
+            .unwrap_or_default();
 
         let all_recipients = collect_unique_recipients(&req);
         if all_recipients.is_empty() {
@@ -392,21 +410,20 @@ impl PhoenixOutboundServer {
         }
 
         let explicit_sign_domain = extract_email_domain(&envelope_from).or_else(|| {
-            req.from
+            parsed_req_from
                 .as_deref()
-                .and_then(|f| extract_email_domain(&extract_angle_or_bare_email(f)))
+                .and_then(extract_email_domain)
         });
 
         if let Some(exp_sender) = expected_sender {
-            if !envelope_from.eq_ignore_ascii_case(exp_sender) {
+            if envelope_from.is_empty() || !envelope_from.eq_ignore_ascii_case(exp_sender) {
                 return Err((
                     403,
                     "inner envelope sender does not match authenticated outer expected_sender"
                         .into(),
                 ));
             }
-            if let Some(hdr_from) = req.from.as_deref().map(extract_angle_or_bare_email)
-                && !hdr_from.is_empty()
+            if let Some(ref hdr_from) = parsed_req_from
                 && !hdr_from.eq_ignore_ascii_case(exp_sender)
             {
                 return Err((
@@ -419,6 +436,12 @@ impl PhoenixOutboundServer {
             use subtle::ConstantTimeEq;
 
             let salt = expected_sender_salt.unwrap_or("");
+            if envelope_from.is_empty() {
+                return Err((
+                    403,
+                    "inner envelope sender missing for authenticated expected_sender_sha256".into(),
+                ));
+            }
             let actual_env_hash = compute_sender_binding_hash(&envelope_from, salt);
             if !bool::from(actual_env_hash.as_bytes().ct_eq(exp_hash_hex.as_bytes())) {
                 return Err((
@@ -427,10 +450,8 @@ impl PhoenixOutboundServer {
                         .into(),
                 ));
             }
-            if let Some(hdr_from) = req.from.as_deref().map(extract_angle_or_bare_email)
-                && !hdr_from.is_empty()
-            {
-                let actual_hdr_hash = compute_sender_binding_hash(&hdr_from, salt);
+            if let Some(ref hdr_from) = parsed_req_from {
+                let actual_hdr_hash = compute_sender_binding_hash(hdr_from, salt);
                 if !bool::from(actual_hdr_hash.as_bytes().ct_eq(exp_hash_hex.as_bytes())) {
                     return Err((
                         403,
@@ -479,9 +500,8 @@ impl PhoenixOutboundServer {
                     "raw_base64 From address does not match envelope sender".into(),
                 ));
             }
-            if let Some(hdr_from) = req.from.as_deref().map(extract_angle_or_bare_email)
-                && !hdr_from.is_empty()
-                && !raw_from_email.eq_ignore_ascii_case(&hdr_from)
+            if let Some(ref hdr_from) = parsed_req_from
+                && !raw_from_email.eq_ignore_ascii_case(hdr_from)
             {
                 zeroize_with_fence(&mut *normalized);
                 return Err((
@@ -549,12 +569,31 @@ impl PhoenixOutboundServer {
             let sign_domain = explicit_sign_domain.unwrap_or_else(|| self.primary_domain.clone());
             let date_override =
                 stealth_plan.map(|plan| format_quantized_utc_date_secs(plan.date_epoch_secs));
-            let (mime, msg_id) = build_structured_mime_with_date_override(
+            let (mut mime, msg_id) = build_structured_mime_with_date_override(
                 &mut req,
                 &sign_domain,
                 date_override.as_deref(),
             )
             .map_err(|e| (400, e))?;
+            // Verify the final emitted From: header parses as a single mailbox
+            // matching envelope_from before DKIM signing.
+            let emitted_from_email =
+                match validate_raw_mime_single_from_alignment(&mime, &sign_domain) {
+                    Ok(addr) => addr,
+                    Err(err) => {
+                        zeroize_with_fence(&mut *mime);
+                        return Err(err);
+                    }
+                };
+            if envelope_from.is_empty()
+                || !emitted_from_email.eq_ignore_ascii_case(&envelope_from)
+            {
+                zeroize_with_fence(&mut *mime);
+                return Err((
+                    403,
+                    "structured From header does not match envelope sender".into(),
+                ));
+            }
             (mime, msg_id, sign_domain)
         };
 
@@ -865,48 +904,6 @@ impl PhoenixOutboundServer {
     }
 }
 
-fn split_rfc5322_address_list(input: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut comment_depth = 0usize;
-    let mut angle_depth = 0usize;
-
-    for (i, ch) in input.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_quotes {
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_quotes = false,
-                _ => {}
-            }
-            continue;
-        }
-        match ch {
-            '\\' if comment_depth > 0 => escaped = true,
-            '(' => comment_depth += 1,
-            ')' => comment_depth = comment_depth.saturating_sub(1),
-            '"' if comment_depth == 0 => in_quotes = true,
-            '<' if comment_depth == 0 => angle_depth += 1,
-            '>' if comment_depth == 0 => angle_depth = angle_depth.saturating_sub(1),
-            ',' if comment_depth == 0 && angle_depth == 0 => {
-                parts.push(input[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    let tail = input[start..].trim();
-    if !tail.is_empty() || parts.is_empty() {
-        parts.push(tail);
-    }
-    parts
-}
-
 fn parse_outer_max_recipients(parsed_val: &JsonValue) -> Result<Option<usize>, SendHttpError> {
     match parsed_val.get("max_recipients") {
         None | Some(JsonValue::Null) => Ok(None),
@@ -1010,22 +1007,12 @@ pub(crate) fn validate_raw_mime_single_from_alignment(
             "raw_base64 message contains multiple top-level From headers".into(),
         ));
     }
-    let addrs = split_rfc5322_address_list(&from_headers[0]);
-    if addrs.len() != 1 || addrs[0].is_empty() {
-        return Err((
+    let from_email = parse_strict_single_mailbox(&from_headers[0]).map_err(|e| {
+        (
             400,
-            "raw_base64 From header must contain exactly one sender address".into(),
-        ));
-    }
-    // Reject multiple angle-bracketed addresses hidden without commas.
-    let single = addrs[0];
-    if single.matches('<').count() > 1 || single.matches('>').count() > 1 {
-        return Err((
-            400,
-            "raw_base64 From header contains malformed or multiple angle addresses".into(),
-        ));
-    }
-    let from_email = extract_angle_or_bare_email(single);
+            format!("raw_base64 From header must contain a single valid sender address: {e}"),
+        )
+    })?;
     let from_dom = extract_email_domain(&from_email)
         .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
         .filter(|d| !d.is_empty())
@@ -1058,21 +1045,14 @@ pub(crate) fn validate_raw_mime_single_from_alignment(
         ));
     }
     if let Some(sender_hdr) = sender_headers.first() {
-        let sender_addrs = split_rfc5322_address_list(sender_hdr);
-        if sender_addrs.len() != 1 || sender_addrs[0].is_empty() {
-            return Err((
+        let sender_email = parse_strict_single_mailbox(sender_hdr).map_err(|e| {
+            (
                 400,
-                "raw_base64 Sender header must contain exactly one sender address".into(),
-            ));
-        }
-        let single_sender = sender_addrs[0];
-        if single_sender.matches('<').count() > 1 || single_sender.matches('>').count() > 1 {
-            return Err((
-                400,
-                "raw_base64 Sender header contains malformed or multiple angle addresses".into(),
-            ));
-        }
-        let sender_email = extract_angle_or_bare_email(single_sender);
+                format!(
+                    "raw_base64 Sender header must contain a single valid sender address: {e}"
+                ),
+            )
+        })?;
         if sender_email.is_empty() || !sender_email.eq_ignore_ascii_case(&canonical_from) {
             return Err((
                 403,
@@ -1126,5 +1106,185 @@ mod tests {
         );
         assert!(parse_outer_max_recipients(&serde_json::json!({"max_recipients": 0})).is_err());
         assert!(parse_outer_max_recipients(&serde_json::json!({"max_recipients": -5})).is_err());
+    }
+
+    #[test]
+    fn h03_strict_single_mailbox_rejects_spoofing_and_accepts_valid_mailboxes() {
+        // Valid single mailboxes must pass.
+        assert_eq!(
+            parse_strict_single_mailbox("Display Name <user@elektrine.com>").unwrap(),
+            "user@elektrine.com"
+        );
+        assert_eq!(
+            parse_strict_single_mailbox("\"Doe, Jane\" <user@elektrine.com>").unwrap(),
+            "user@elektrine.com"
+        );
+        assert_eq!(
+            parse_strict_single_mailbox("user@elektrine.com").unwrap(),
+            "user@elektrine.com"
+        );
+        assert_eq!(
+            parse_strict_single_mailbox("<user@elektrine.com>").unwrap(),
+            "user@elektrine.com"
+        );
+        assert_eq!(
+            parse_strict_single_mailbox("=?UTF-8?B?w4lsb2RpZQ==?= <user@elektrine.com>").unwrap(),
+            "user@elektrine.com"
+        );
+
+        // Multi-address spoofing must be rejected.
+        assert!(
+            parse_strict_single_mailbox("Admin <admin@elektrine.com>, <attacker@elektrine.com>")
+                .is_err()
+        );
+        assert!(
+            parse_strict_single_mailbox("admin@elektrine.com, attacker@elektrine.com").is_err()
+        );
+        assert!(parse_strict_single_mailbox("Group: attacker@elektrine.com;").is_err());
+
+        // Comment spoofing and trailing text after `>` must be rejected.
+        assert!(parse_strict_single_mailbox("victim@elektrine.com (Admin)").is_err());
+        assert!(
+            parse_strict_single_mailbox("Admin <attacker@elektrine.com> (victim@elektrine.com)")
+                .is_err()
+        );
+        assert!(parse_strict_single_mailbox("Admin <attacker@elektrine.com> trailing").is_err());
+
+        // Unquoted `@` in display name and multiple angle brackets must be rejected.
+        assert!(
+            parse_strict_single_mailbox("admin@elektrine.com <attacker@elektrine.com>").is_err()
+        );
+        assert!(
+            parse_strict_single_mailbox("<admin@elektrine.com> <attacker@elektrine.com>").is_err()
+        );
+        assert!(
+            parse_strict_single_mailbox("\"<admin@elektrine.com>\" <attacker@elektrine.com>")
+                .is_err()
+        );
+
+        // RFC 2047 display names decoding to `<`, `>`, or `@` must be rejected.
+        assert!(
+            parse_strict_single_mailbox(
+                "=?UTF-8?B?PGFkbWluQGVsa3RyaW5lLmNvbT4=?= <attacker@elektrine.com>"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_strict_single_mailbox(
+                "=?UTF-8?Q?admin=40elektrine.com?= <attacker@elektrine.com>"
+            )
+            .is_err()
+        );
+
+        // Malformed addresses must fail closed.
+        assert!(parse_strict_single_mailbox("<invalid>").is_err());
+        assert!(parse_strict_single_mailbox("<>").is_err());
+        assert!(parse_strict_single_mailbox("").is_err());
+    }
+
+    #[tokio::test]
+    async fn h03_structured_sender_binding_rejects_spoofed_and_malformed_req_from() {
+        use crate::phoenix_api::{PhoenixOutboundConfig, StringOrVec, build_structured_mime};
+
+        let cfg = PhoenixOutboundConfig {
+            mx_hostname: "mx-test.elektrine.com".to_string(),
+            primary_domain: "elektrine.com".to_string(),
+            api_key: Zeroizing::new("test-h03-api-key-32-bytes-012345".to_string()),
+            dkim_dir: None,
+            legacy_dkim_dirs: Vec::new(),
+            default_dkim_selector: "default".to_string(),
+            dns_servers: Vec::new(),
+            dnssec_validate: false,
+            bind_ipv4: None,
+            bind_ipv6: None,
+            smtp_port_override: None,
+        };
+        let srv = PhoenixOutboundServer::new(cfg).unwrap();
+        let salt = "h03-test-salt";
+        let attacker = "attacker@elektrine.com";
+        let attacker_hash = compute_sender_binding_hash(attacker, salt);
+
+        let spoofed_cases = [
+            "Admin <admin@elektrine.com>, <attacker@elektrine.com>",
+            "victim@elektrine.com (Admin)",
+            "<invalid>",
+            "admin@elektrine.com <attacker@elektrine.com>",
+            "Admin <attacker@elektrine.com> (spoof)",
+            "=?UTF-8?B?PGFkbWluQGVsa3RyaW5lLmNvbT4=?= <attacker@elektrine.com>",
+            "=?UTF-8?Q?admin=40elektrine.com?= <attacker@elektrine.com>",
+        ];
+
+        for bad_from in spoofed_cases {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "sender": attacker,
+                "from": bad_from,
+                "to": ["recipient@example.org"],
+                "subject": "Spoof attempt",
+                "text_body": "hello"
+            }))
+            .unwrap();
+
+            let err1 = srv
+                .handle_send_payload_outcome_inner_bound(
+                    Zeroizing::new(payload.clone()),
+                    None,
+                    Duration::from_secs(5),
+                    None,
+                    Some(attacker),
+                    None,
+                    None,
+                    Some("elektrine.com"),
+                    None,
+                )
+                .await
+                .expect_err(&format!(
+                    "expected_sender must reject spoofed/malformed req.from: {bad_from}"
+                ));
+            assert!(
+                err1.0 == 400 || err1.0 == 403,
+                "unexpected status {} for {bad_from}: {}",
+                err1.0,
+                err1.1
+            );
+
+            let err2 = srv
+                .handle_send_payload_outcome_inner_bound(
+                    Zeroizing::new(payload),
+                    None,
+                    Duration::from_secs(5),
+                    None,
+                    None,
+                    Some(&attacker_hash),
+                    Some(salt),
+                    Some("elektrine.com"),
+                    None,
+                )
+                .await
+                .expect_err(&format!(
+                    "expected_sender_sha256 must reject spoofed/malformed req.from: {bad_from}"
+                ));
+            assert!(
+                err2.0 == 400 || err2.0 == 403,
+                "unexpected status {} for {bad_from}: {}",
+                err2.0,
+                err2.1
+            );
+        }
+
+        // Valid single-mailbox structured MIME with non-ASCII display name passes builder
+        // and emitted From verification.
+        let mut ok_req = SendApiRequest {
+            from: Some("Élodie <user@elektrine.com>".to_string()),
+            to: Some(StringOrVec::One("bob@example.org".to_string())),
+            subject: Some("Hi".to_string()),
+            text_body: Some("Body".to_string()),
+            ..SendApiRequest::default()
+        };
+        let (mime, _) = build_structured_mime(&mut ok_req, "elektrine.com")
+            .expect("valid non-ASCII single mailbox must build");
+        assert_eq!(
+            validate_raw_mime_single_from_alignment(&mime, "elektrine.com").unwrap(),
+            "user@elektrine.com"
+        );
     }
 }

@@ -414,6 +414,11 @@ pub fn verify_sev_snp_bundle(
         .map_err(|e| format!("VCEK signature under ASK invalid: {e}"))?;
 
     // 3. Verify VCEK AMD custom extensions match report chip_id & reported_tcb.
+    if bundle.generation == AmdGeneration::Turin && !parsed.chip_id[8..64].iter().all(|&b| b == 0) {
+        return Err(
+            "Turin SEV-SNP report chip_id trailing bytes [8..64] must be all zeros".to_string(),
+        );
+    }
     let hw_id = vcek
         .amd_ext
         .hw_id
@@ -435,10 +440,11 @@ pub fn verify_sev_snp_bundle(
         return Err("VCEK TCB SPL extensions do not match SEV-SNP reported_tcb".to_string());
     }
     if bundle.generation == AmdGeneration::Turin
-        && let Some(fmc) = vcek.amd_ext.fmc_spl
-        && fmc != reported_tcb.fmc_spl
+        && vcek.amd_ext.fmc_spl != Some(reported_tcb.fmc_spl)
     {
-        return Err("VCEK fmcSPL extension does not match Turin reported_tcb".to_string());
+        return Err(
+            "VCEK fmcSPL extension missing or does not match Turin reported_tcb".to_string(),
+        );
     }
 
     // 4. Verify ECDSA P-384 SHA-384 signature over report[0..672] using VCEK public key.
@@ -959,4 +965,203 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         pos += size + 2;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod turin_tests {
+    use super::*;
+    use crate::handshake::test_fixtures::SyntheticAmdCa;
+    use ring::rand::SystemRandom;
+    use ring::signature::{
+        ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair, RSA_PSS_SHA384, RsaKeyPair,
+    };
+
+    fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(val.len() + 5);
+        out.push(tag);
+        let len = val.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        out.extend_from_slice(val);
+        out
+    }
+
+    fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        for p in parts {
+            inner.extend_from_slice(p);
+        }
+        der_tlv(0x30, &inner)
+    }
+
+    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(bytes.len() + 1);
+        v.push(0);
+        v.extend_from_slice(bytes);
+        der_tlv(0x03, &v)
+    }
+
+    fn der_oid(val: &[u8]) -> Vec<u8> {
+        der_tlv(0x06, val)
+    }
+
+    fn der_int_u8(v: u8) -> Vec<u8> {
+        if v >= 0x80 {
+            der_tlv(0x02, &[0x00, v])
+        } else {
+            der_tlv(0x02, &[v])
+        }
+    }
+
+    fn build_turin_vcek(
+        ask_key: &RsaKeyPair,
+        vcek_pub: &[u8],
+        hw_id: &[u8],
+        fmc_spl: Option<u8>,
+    ) -> Vec<u8> {
+        let rsa_pss_alg = der_seq(&[der_oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a])]);
+        let name = |cn: &str| {
+            let attr = der_seq(&[der_oid(&[0x55, 0x04, 0x03]), der_tlv(0x0c, cn.as_bytes())]);
+            der_seq(&[der_tlv(0x31, &attr)])
+        };
+        let spki = der_seq(&[
+            der_seq(&[
+                der_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
+                der_oid(&[0x2b, 0x81, 0x04, 0x00, 0x22]),
+            ]),
+            der_bit_string(vcek_pub),
+        ]);
+        let amd_ext = |oid: &[u8], val: Vec<u8>| der_seq(&[der_oid(oid), der_tlv(0x04, &val)]);
+        let bc_ext = der_seq(&[
+            der_oid(&[0x55, 0x1d, 0x13]),
+            der_tlv(0x01, &[0xff]),
+            der_tlv(0x04, &der_seq(&[])),
+        ]);
+        let mut exts = vec![
+            bc_ext,
+            amd_ext(&[0x2b, 0x06, 0x01, 0x04, 0x01, 0x9c, 0x78, 0x01, 0x03, 0x01], der_int_u8(6)),
+            amd_ext(&[0x2b, 0x06, 0x01, 0x04, 0x01, 0x9c, 0x78, 0x01, 0x03, 0x02], der_int_u8(0)),
+            amd_ext(&[0x2b, 0x06, 0x01, 0x04, 0x01, 0x9c, 0x78, 0x01, 0x03, 0x03], der_int_u8(8)),
+            amd_ext(&[0x2b, 0x06, 0x01, 0x04, 0x01, 0x9c, 0x78, 0x01, 0x03, 0x08], der_int_u8(20)),
+            amd_ext(&[0x2b, 0x06, 0x01, 0x04, 0x01, 0x9c, 0x78, 0x01, 0x04], hw_id.to_vec()),
+        ];
+        if let Some(fmc) = fmc_spl {
+            exts.push(amd_ext(
+                &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x9c, 0x78, 0x01, 0x03, 0x09],
+                der_int_u8(fmc),
+            ));
+        }
+        let tbs = der_seq(&[
+            der_tlv(0xa0, &der_int_u8(2)),
+            der_int_u8(1),
+            rsa_pss_alg.clone(),
+            name("Synthetic-AMD-ASK"),
+            der_seq(&[
+                der_tlv(0x17, b"200101000000Z"),
+                der_tlv(0x17, b"491231235959Z"),
+            ]),
+            name("Synthetic-AMD-Turin-VCEK"),
+            spki,
+            der_tlv(0xa3, &der_seq(&exts)),
+        ]);
+        let rng = SystemRandom::new();
+        let mut sig = vec![0u8; ask_key.public().modulus_len()];
+        ask_key.sign(&RSA_PSS_SHA384, &rng, &tbs, &mut sig).unwrap();
+        der_seq(&[tbs, rsa_pss_alg, der_bit_string(&sig)])
+    }
+
+    fn build_turin_bundle(
+        ca: &SyntheticAmdCa,
+        report_data: [u8; 64],
+        measurement: [u8; 48],
+        chip_id: [u8; 64],
+        vcek_fmc_spl: Option<u8>,
+        report_fmc_spl: u8,
+    ) -> SevSnpAttestationBundle {
+        let rng = SystemRandom::new();
+        let pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng).unwrap();
+        let vcek_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+                .unwrap();
+        let vcek_der = build_turin_vcek(
+            &ca.ask_ring,
+            vcek_kp.public_key().as_ref(),
+            &chip_id[..8],
+            vcek_fmc_spl,
+        );
+
+        let mut report = vec![0u8; 1184];
+        report[0..4].copy_from_slice(&3u32.to_le_bytes());
+        report[52..56].copy_from_slice(&1u32.to_le_bytes());
+        // Turin TCB layout: [fmc_spl, bl_spl, tee_spl, snp_spl, 0, 0, 0, ucode_spl]
+        let tcb_raw = [report_fmc_spl, 6, 0, 8, 0, 0, 0, 20];
+        report[56..64].copy_from_slice(&tcb_raw);
+        report[80..144].copy_from_slice(&report_data);
+        report[144..192].copy_from_slice(&measurement);
+        report[384..392].copy_from_slice(&tcb_raw);
+        report[416..480].copy_from_slice(&chip_id);
+        report[480..488].copy_from_slice(&tcb_raw);
+        report[496..504].copy_from_slice(&tcb_raw);
+
+        let sig = vcek_kp.sign(&rng, &report[..672]).unwrap();
+        let sig_be = sig.as_ref();
+        for i in 0..48 {
+            report[672 + i] = sig_be[47 - i];
+            report[744 + i] = sig_be[95 - i];
+        }
+
+        SevSnpAttestationBundle {
+            generation: AmdGeneration::Turin,
+            report_bytes: report,
+            vcek_der,
+            ask_der: ca.ask_der.clone(),
+            ark_der: ca.ark_der.clone(),
+        }
+    }
+
+    #[test]
+    fn m07_turin_requires_zero_chip_id_padding_and_strict_fmc_spl_match() {
+        let ca = SyntheticAmdCa::generate();
+        let rd = [0x42u8; 64];
+        let meas = [0x7Au8; 48];
+        let mut opts = VerifyOptions {
+            allowed_measurements: vec![meas],
+            ..Default::default()
+        };
+        opts.pinned_ark_fingerprints
+            .insert(AmdGeneration::Turin, ca.ark_fp.clone());
+
+        let mut valid_chip = [0u8; 64];
+        valid_chip[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // 1. Valid Turin bundle with zero chip_id[8..64] and matching fmc_spl succeeds.
+        let ok_bundle = build_turin_bundle(&ca, rd, meas, valid_chip, Some(2), 2);
+        assert!(verify_sev_snp_bundle(&ok_bundle, &rd, &opts).is_ok());
+
+        // 2. Missing VCEK fmcSPL extension (None) MUST fail closed on Turin!
+        let missing_fmc = build_turin_bundle(&ca, rd, meas, valid_chip, None, 2);
+        let err_missing = verify_sev_snp_bundle(&missing_fmc, &rd, &opts).unwrap_err();
+        assert!(err_missing.contains("fmcSPL"), "unexpected err: {err_missing}");
+
+        // 3. Mismatched VCEK fmcSPL extension MUST fail closed on Turin!
+        let mismatch_fmc = build_turin_bundle(&ca, rd, meas, valid_chip, Some(1), 2);
+        let err_mismatch = verify_sev_snp_bundle(&mismatch_fmc, &rd, &opts).unwrap_err();
+        assert!(err_mismatch.contains("fmcSPL"), "unexpected err: {err_mismatch}");
+
+        // 4. Non-zero trailing bytes in Turin report chip_id[8..64] MUST fail closed!
+        let mut dirty_chip = valid_chip;
+        dirty_chip[8] = 0xFF;
+        let dirty_bundle = build_turin_bundle(&ca, rd, meas, dirty_chip, Some(2), 2);
+        let err_chip = verify_sev_snp_bundle(&dirty_bundle, &rd, &opts).unwrap_err();
+        assert!(err_chip.contains("chip_id"), "unexpected err: {err_chip}");
+    }
 }

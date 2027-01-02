@@ -78,7 +78,7 @@ pub fn verify_omr_v2_security_parameters() -> Result<(), CoreError> {
     if OMR_V2_LWE_N < 512 || OMR_V2_LWE_M < 1024 || OMR_V2_LWE_Q != 65537 {
         return Err(CoreError::InvalidPublicKeyBundle);
     }
-    if OMR_V2_T != 65537 || (OMR_V2_T - 1) % (2 * OMR_V2_N as u64) != 0 {
+    if OMR_V2_T != 65537 || !(OMR_V2_T - 1).is_multiple_of(2 * OMR_V2_N as u64) {
         return Err(CoreError::InvalidPublicKeyBundle);
     }
     // Variance of CBD_eta is eta / 2; require sigma >= 3.2 => eta / 2 >= 10.24 => eta >= 21.
@@ -1354,7 +1354,7 @@ mod tests {
         assert_eq!(OMR_V2_LWE_N, 512);
         assert_eq!(OMR_V2_LWE_M, 1024);
         assert_eq!(OMR_V2_LWE_Q, 65537);
-        assert!(OMR_V2_SIGMA_MILLIS >= 3200);
+        const { assert!(OMR_V2_SIGMA_MILLIS >= 3200) };
         // Verify log2(Q) <= 218 bits.
         let mut q = U512::ONE;
         for l in 0..OMR_V2_Q_LIMBS {

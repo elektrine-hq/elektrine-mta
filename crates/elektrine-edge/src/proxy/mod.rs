@@ -973,12 +973,21 @@ async fn handle_single_request<S: AsyncRead + AsyncWrite + Unpin>(
                 .await
                 .map(|_| false)
         }
-        ("GET", "/_edge/tls/allow") => handle_tls_allow(stream, peer_ip, state, head)
-            .await
-            .map(|_| false),
-        ("POST", "/_edge/unfurl") => handle_direct_unfurl_connection(stream, peer_ip, state, head, leftover)
-            .await
-            .map(|_| false),
+        ("GET", "/_edge/tls/allow") => {
+            handle_tls_allow(stream, peer_ip, state, head, negotiated_sni)
+                .await
+                .map(|_| false)
+        }
+        ("POST", "/_edge/unfurl") => handle_direct_unfurl_connection(
+            stream,
+            peer_ip,
+            state,
+            head,
+            leftover,
+            negotiated_sni,
+        )
+        .await
+        .map(|_| false),
         ("OPTIONS", "/_edge/pir/query") => {
             state.metrics.record_response(204, 0);
             write_ohttp_preflight_response(stream, "POST, OPTIONS")
@@ -1001,11 +1010,16 @@ async fn handle_single_request<S: AsyncRead + AsyncWrite + Unpin>(
                 .await
                 .map(|_| false)
         }
-        ("POST", "/_edge/pir/sync") => {
-            handle_pir_sync_connection(stream, peer_ip, state, head, leftover)
-                .await
-                .map(|_| false)
-        }
+        ("POST", "/_edge/pir/sync") => handle_pir_sync_connection(
+            stream,
+            peer_ip,
+            state,
+            head,
+            leftover,
+            negotiated_sni,
+        )
+        .await
+        .map(|_| false),
         ("OPTIONS", "/ohttp/relay") => {
             state.metrics.record_response(204, 0);
             write_ohttp_preflight_response(stream, "POST, OPTIONS")
@@ -1041,8 +1055,15 @@ async fn handle_single_request<S: AsyncRead + AsyncWrite + Unpin>(
             let body = read_bounded_body(stream, &head.headers, leftover, MAX_OHTTP_BODY_BYTES)
                 .await?;
             let (source_token, _) = resolve_source_token(peer_ip, &head.headers, state);
-            let (status, content_type, resp_body) =
-                handle_ohttp_request(state, peer_ip, &head.headers, &source_token, &body).await;
+            let (status, content_type, resp_body) = handle_ohttp_request_with_sni(
+                state,
+                peer_ip,
+                &head.headers,
+                &source_token,
+                &body,
+                negotiated_sni,
+            )
+            .await;
             write_ohttp_cors_response(
                 stream,
                 status,
@@ -1189,16 +1210,6 @@ fn is_proxied_external_request(headers: &[(String, String)]) -> bool {
         || first_header(headers, "x-forwarded-proto").is_some()
 }
 
-fn is_wg_cgnat_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            a == 100 && (64..=127).contains(&b)
-        }
-        IpAddr::V6(_) => false,
-    }
-}
-
 fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -1238,8 +1249,9 @@ async fn handle_tls_allow<S: AsyncRead + AsyncWrite + Unpin>(
     peer_ip: IpAddr,
     state: &EdgeProxyState,
     head: &ParsedHttpHead,
+    negotiated_sni: Option<&str>,
 ) -> Result<(), ()> {
-    if !is_tls_allow_permitted(peer_ip, &head.headers) {
+    if negotiated_sni.is_some() || !is_tls_allow_permitted(peer_ip, &head.headers) {
         state.metrics.record_response(403, 9);
         return write_http_response(stream, 403, "text/plain", b"forbidden").await;
     }
@@ -1281,11 +1293,12 @@ async fn handle_direct_unfurl_connection<S: AsyncRead + AsyncWrite + Unpin>(
     state: &EdgeProxyState,
     head: &ParsedHttpHead,
     leftover: Vec<u8>,
+    negotiated_sni: Option<&str>,
 ) -> Result<(), ()> {
-    let proxied_external = is_proxied_external_request(&head.headers);
-    let direct_internal = (peer_ip.is_loopback() || is_wg_cgnat_ip(peer_ip)) && !proxied_external;
+    let proxied_external = negotiated_sni.is_some() || is_proxied_external_request(&head.headers);
+    let direct_loopback = peer_ip.is_loopback() && !proxied_external;
     let token_authed = has_valid_site_bearer_token(&head.headers, state.site_token.as_ref());
-    if !direct_internal && !token_authed {
+    if negotiated_sni.is_some() || (!direct_loopback && !token_authed) {
         let err = br#"{"error":"unfurl_forbidden"}"#;
         state.metrics.record_response(403, err.len());
         return write_http_response(stream, 403, "application/json", err).await;
@@ -1431,11 +1444,13 @@ async fn handle_pir_sync_connection<S: AsyncRead + AsyncWrite + Unpin>(
     state: &EdgeProxyState,
     head: &ParsedHttpHead,
     leftover: Vec<u8>,
+    negotiated_sni: Option<&str>,
 ) -> Result<(), ()> {
-    let proxied_external = is_proxied_external_request(&head.headers);
-    let direct_internal = (peer_ip.is_loopback() || is_wg_cgnat_ip(peer_ip)) && !proxied_external;
+    let proxied_external = negotiated_sni.is_some() || is_proxied_external_request(&head.headers);
+    let loopback_unconfigured =
+        state.site_token.is_none() && peer_ip.is_loopback() && !proxied_external;
     let token_authed = has_valid_site_bearer_token(&head.headers, state.site_token.as_ref());
-    if !direct_internal && !token_authed {
+    if negotiated_sni.is_some() || (!loopback_unconfigured && !token_authed) {
         let err = br#"{"error":"pir_sync_forbidden"}"#;
         state.metrics.record_response(403, err.len());
         return write_http_response(stream, 403, "application/json", err).await;
@@ -2859,6 +2874,20 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             .map(|_| false);
     };
 
+    // Strict RFC 9112 upstream response header framing validation before forwarding
+    // or caching any bytes: reject TE+CL conflicts, conflicting CLs, non-canonical TE,
+    // or Connection headers nominating transfer-encoding / content-length.
+    let framing = match validate_upstream_response_framing(&resp_headers) {
+        Ok(f) => f,
+        Err(()) => {
+            return write_origin_error_response(client, state, &origin, 502, b"Bad Gateway\n", None)
+                .await
+                .map(|_| false);
+        }
+    };
+    let expected_cl = framing.expected_cl;
+    let has_chunked_te = framing.has_chunked_te;
+
     if matches!(status, 502..=504) {
         if let Some((ref key, _)) = cache_lookup_key
             && let Some(stale) = state.cache.get_stale(key)
@@ -2909,21 +2938,43 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         && let Some((ref cache_key, ttl_seconds)) = cache_lookup_key
         && !bodyless
         && EdgeResponseCache::is_cacheable_response(status, &resp_headers)
-        && !resp_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+        && !has_chunked_te
     {
-        let content_len_opt = first_header(&resp_headers, "content-length")
-            .and_then(|v| v.trim().parse::<usize>().ok());
-        if let Some(cl) = content_len_opt.filter(|len| *len <= MAX_CACHE_ENTRY_BYTES)
+        if let Some(cl) = expected_cl.filter(|len| *len <= MAX_CACHE_ENTRY_BYTES)
             && can_reuse_upstream
         {
-            let (full_body, clean_boundary) = try_buffer_for_cache_exact(
+            let Ok((full_body, clean_boundary)) = try_buffer_for_cache_exact(
                 &mut upstream,
                 &initial_body,
                 cl,
                 state.stream_idle_timeout,
             )
-            .await?;
-            if clean_boundary && let Some(ref pkey) = upstream_pool_key {
+            .await
+            else {
+                return write_origin_error_response(
+                    client,
+                    state,
+                    &origin,
+                    502,
+                    b"Bad Gateway\n",
+                    None,
+                )
+                .await
+                .map(|_| false);
+            };
+            if !clean_boundary || full_body.len() != cl {
+                return write_origin_error_response(
+                    client,
+                    state,
+                    &origin,
+                    502,
+                    b"Bad Gateway\n",
+                    None,
+                )
+                .await
+                .map(|_| false);
+            }
+            if let Some(ref pkey) = upstream_pool_key {
                 state.upstream_pool.put(pkey.clone(), upstream).await;
             }
             state.cache.put_with_stale(
@@ -2952,12 +3003,24 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             .await
             .map(|_| can_keep_alive_req);
         } else if !can_reuse_upstream
-            && content_len_opt.is_none_or(|len| len <= MAX_CACHE_ENTRY_BYTES)
+            && expected_cl.is_none_or(|len| len <= MAX_CACHE_ENTRY_BYTES)
         {
             match try_buffer_for_cache(&mut upstream, &initial_body, state.stream_idle_timeout)
-                .await?
+                .await
             {
-                CacheBufferOutcome::Complete(full_body) => {
+                Ok(CacheBufferOutcome::Complete(full_body)) => {
+                    if expected_cl.is_some_and(|cl| full_body.len() != cl) {
+                        return write_origin_error_response(
+                            client,
+                            state,
+                            &origin,
+                            502,
+                            b"Bad Gateway\n",
+                            None,
+                        )
+                        .await
+                        .map(|_| false);
+                    }
                     state.cache.put_with_stale(
                         cache_key.clone(),
                         status,
@@ -2984,20 +3047,42 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     .await
                     .map(|_| can_keep_alive_req);
                 }
-                CacheBufferOutcome::Overflow(buffered) => {
+                Ok(CacheBufferOutcome::Overflow(buffered)) => {
+                    if expected_cl.is_some() {
+                        // Upstream declared Content-Length <= MAX_CACHE_ENTRY_BYTES but sent
+                        // more bytes than MAX_CACHE_ENTRY_BYTES: reject framing mismatch.
+                        return write_origin_error_response(
+                            client,
+                            state,
+                            &origin,
+                            502,
+                            b"Bad Gateway\n",
+                            None,
+                        )
+                        .await
+                        .map(|_| false);
+                    }
                     initial_body = buffered;
+                }
+                Err(()) => {
+                    return write_origin_error_response(
+                        client,
+                        state,
+                        &origin,
+                        502,
+                        b"Bad Gateway\n",
+                        None,
+                    )
+                    .await
+                    .map(|_| false);
                 }
             }
         }
     }
 
-    let expected_cl = first_header(&resp_headers, "content-length")
-        .and_then(|v| v.trim().parse::<usize>().ok());
-    let has_chunked_te = resp_headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
-    });
+    let unframed_eof = !bodyless && !has_chunked_te && expected_cl.is_none();
     let resp_keep_alive =
-        can_keep_alive_req && (bodyless || expected_cl.is_some() || has_chunked_te);
+        can_keep_alive_req && !unframed_eof && (bodyless || expected_cl.is_some() || has_chunked_te);
 
     let resp_head_bytes = build_response_head_bytes(
         status,
@@ -3016,10 +3101,12 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut forwarded_bytes = 0usize;
     let mut copy_ok = true;
+    let mut clean_framing = false;
     let mut return_upstream_to_pool = false;
     if bodyless {
+        clean_framing = initial_body.is_empty();
         return_upstream_to_pool = can_reuse_upstream && initial_body.is_empty();
-    } else if can_reuse_upstream && has_chunked_te {
+    } else if has_chunked_te {
         match copy_chunked_with_idle_timeout(
             &mut upstream,
             client,
@@ -3030,15 +3117,15 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
         {
             Ok((copied, clean_boundary)) => {
                 forwarded_bytes = copied;
-                return_upstream_to_pool = clean_boundary;
+                clean_framing = clean_boundary;
+                return_upstream_to_pool = can_reuse_upstream && clean_boundary;
             }
             Err(_) => {
                 copy_ok = false;
             }
         }
-    } else if can_reuse_upstream
-        && let Some(cl) = expected_cl
-    {
+    } else if let Some(cl) = expected_cl {
+        let excess_in_initial = initial_body.len() > cl;
         let take = initial_body.len().min(cl);
         if take > 0 {
             if timeout(state.stream_idle_timeout, client.write_all(&initial_body[..take]))
@@ -3067,9 +3154,12 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
         }
-        return_upstream_to_pool =
-            copy_ok && initial_body.len() <= cl && forwarded_bytes == cl;
+        clean_framing = copy_ok && !excess_in_initial && forwarded_bytes == cl;
+        return_upstream_to_pool = can_reuse_upstream && clean_framing;
     } else {
+        // Unframed EOF-delimited body: headers already emitted Connection: close and
+        // downstream connection will always close after copying.
+        debug_assert!(!resp_keep_alive);
         if !initial_body.is_empty() {
             forwarded_bytes = forwarded_bytes.saturating_add(initial_body.len());
             if timeout(state.stream_idle_timeout, client.write_all(&initial_body))
@@ -3103,9 +3193,7 @@ async fn proxy_http_stream<S: AsyncRead + AsyncWrite + Unpin>(
             .record_host_forwarded_bytes(metric_host, forwarded_bytes as u64);
     }
     client.flush().await.map_err(|_| ())?;
-    let keep_after = resp_keep_alive
-        && copy_ok
-        && (bodyless || has_chunked_te || expected_cl == Some(forwarded_bytes));
+    let keep_after = resp_keep_alive && copy_ok && clean_framing;
     Ok(keep_after)
 }
 
@@ -3202,6 +3290,9 @@ where
             buf.extend_from_slice(&tmp[..n]);
         };
 
+        if buf[..line_end].contains(&b'\r') || buf[..line_end].contains(&b'\n') {
+            return Err(());
+        }
         let size_line = std::str::from_utf8(&buf[..line_end]).map_err(|_| ())?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -3229,6 +3320,9 @@ where
                 }
                 if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                     let end = pos + 4;
+                    if has_bare_cr_or_lf(&buf[..end]) {
+                        return Err(());
+                    }
                     timeout(idle_timeout, writer.write_all(&buf[..end]))
                         .await
                         .map_err(|_| ())?
@@ -3511,7 +3605,7 @@ fn build_response_head_bytes(
     let mut head_bytes = Vec::with_capacity(1024);
     head_bytes.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
     let conn_nominated = connection_nominated_headers(resp_headers);
-    let mut has_cl = false;
+    let mut emitted_cl = false;
     for (k, v) in resp_headers {
         let lower = k.to_ascii_lowercase();
         if HOP_BY_HOP_HEADERS.contains(&lower.as_str())
@@ -3524,20 +3618,35 @@ fn build_response_head_bytes(
         {
             continue;
         }
+        if explicit_content_length.is_some()
+            && (lower == "content-length" || lower == "transfer-encoding")
+        {
+            continue;
+        }
         if lower == "content-length" {
-            has_cl = true;
+            if emitted_cl {
+                continue;
+            }
+            emitted_cl = true;
         }
         head_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
     for (k, v) in response_rewrites {
+        if explicit_content_length.is_some()
+            && (k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("transfer-encoding"))
+        {
+            continue;
+        }
         if k.eq_ignore_ascii_case("content-length") {
-            has_cl = true;
+            if emitted_cl {
+                continue;
+            }
+            emitted_cl = true;
         }
         head_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
-    if !has_cl
-        && let Some(cl) = explicit_content_length
-    {
+    if let Some(cl) = explicit_content_length {
         head_bytes.extend_from_slice(format!("Content-Length: {cl}\r\n").as_bytes());
     }
     if let Some(tag) = cache_tag {
@@ -4009,7 +4118,10 @@ async fn stream_request_body<S: AsyncRead + AsyncWrite + Unpin>(
                     buf.extend_from_slice(&tmp[..n]);
                 };
 
-                let size_line = std::str::from_utf8(&buf[..line_end]).map_err(|_| ())?;
+                if buf[..line_end].contains(&b'\r') || buf[..line_end].contains(&b'\n') {
+            return Err(());
+        }
+        let size_line = std::str::from_utf8(&buf[..line_end]).map_err(|_| ())?;
                 let size_hex = size_line.split(';').next().unwrap_or("").trim();
                 if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(());
@@ -4382,6 +4494,387 @@ fn is_atomine_exempt_request(
     is_atomine_exempt_for_origin(&platform, method, path_with_query, headers, false)
 }
 
+
+#[cfg(test)]
+mod wave3d_security_tests {
+    use super::*;
+    use crate::config_sync::OriginTable;
+    use crate::rules::RuleMatch;
+    use elektrine_core::ohttp::{
+        decapsulate_response, decode_bhttp_response, encode_bhttp_request,
+        encapsulate_request_deterministic, BhttpRequest,
+    };
+
+    fn make_public_origin_state(origin_port: u16, cache_ttl: u64) -> EdgeProxyState {
+        let mut table = OriginTable::default();
+        table.insert_for_test(OriginEntry {
+            host: "smuggle.example".to_string(),
+            origin_type: "public".to_string(),
+            origin_scheme: Some("http".to_string()),
+            origin_host: Some("127.0.0.1".to_string()),
+            origin_port: Some(origin_port),
+            atomine_gate: false,
+            ..OriginEntry::default()
+        });
+        if cache_ttl > 0 {
+            table.insert_rule_for_test(EdgeRuleEntry {
+                id: 1,
+                zone_id: 1,
+                zone_domain: "smuggle.example".to_string(),
+                name: "cache-test".to_string(),
+                priority: 1,
+                match_cfg: RuleMatch::default(),
+                action: serde_json::json!({"type": "cache", "ttl_seconds": cache_ttl}),
+            });
+        }
+        EdgeProxyState::new(
+            Arc::new(EdgeRuntimeIdentity::generate("edge-crit03-test", 1, None)),
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        )
+        .with_allow_private_origins_for_test(true)
+    }
+
+    async fn run_keepalive_exchange(
+        cache_ttl: u64,
+        raw_upstream_resp: &'static [u8],
+        req_path: &str,
+    ) -> (Vec<u8>, bool, EdgeProxyState) {
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        let st = make_public_origin_state(origin_port, cache_ttl);
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = origin_listener.accept().await {
+                let _ = read_http_head(&mut sock, 65536, Duration::from_secs(5)).await;
+                let _ = sock.write_all(raw_upstream_resp).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let (mut client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let peer_ip: IpAddr = "198.51.100.42".parse().unwrap();
+        let st_srv = st.clone();
+        let server_task = tokio::spawn(async move {
+            handle_stream_keepalive(server_end, peer_ip, st_srv).await
+        });
+
+        let req1 = format!(
+            "GET {req_path} HTTP/1.1\r\nHost: smuggle.example\r\nConnection: keep-alive\r\n\r\n"
+        );
+        client_end.write_all(req1.as_bytes()).await.unwrap();
+
+        let mut received = Vec::new();
+        let read_res = timeout(Duration::from_secs(3), client_end.read_to_end(&mut received)).await;
+        let closed_by_edge = read_res.is_ok();
+        let _ = server_task.await;
+        (received, closed_by_edge, st)
+    }
+
+    #[tokio::test]
+    async fn crit03_chunked_with_connection_close_and_trailing_smuggled_bytes_does_not_poison_keepalive() {
+        // Vector 1: Upstream sends Connection: close + Transfer-Encoding: chunked + trailing smuggled response.
+        let malicious_upstream = b"HTTP/1.1 200 OK\r\n\
+            Transfer-Encoding: chunked\r\n\
+            Connection: close\r\n\
+            Content-Type: text/plain\r\n\r\n\
+            5\r\nhello\r\n0\r\n\r\n\
+            HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nPOISON!";
+
+        let (received, closed_by_edge, _) =
+            run_keepalive_exchange(0, malicious_upstream, "/chunked").await;
+        let text = String::from_utf8_lossy(&received);
+
+        assert!(
+            closed_by_edge,
+            "edge must close downstream keep-alive socket when chunked response has trailing smuggled bytes"
+        );
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "first response should be forwarded: {text}"
+        );
+        assert!(
+            text.contains("5\r\nhello\r\n0\r\n\r\n"),
+            "chunked body up to terminal chunk should be forwarded: {text}"
+        );
+        assert!(
+            !text.contains("POISON!"),
+            "trailing smuggled bytes MUST NEVER be forwarded downstream: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn crit03_rejects_te_cl_conflict_conflicting_cl_bad_te_and_connection_nominated_framing() {
+        let vectors: &[(&str, &[u8])] = &[
+            (
+                "TE+CL conflict",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            ),
+            (
+                "conflicting Content-Length",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhelloworld",
+            ),
+            (
+                "unsupported Transfer-Encoding",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+            ),
+            (
+                "Connection nominating transfer-encoding",
+                b"HTTP/1.1 200 OK\r\nConnection: close, transfer-encoding\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            ),
+            (
+                "Connection nominating content-length",
+                b"HTTP/1.1 200 OK\r\nConnection: Content-Length\r\nContent-Length: 5\r\n\r\nhello",
+            ),
+        ];
+
+        for (label, raw) in vectors {
+            let (received, closed_by_edge, _) = run_keepalive_exchange(0, raw, "/bad").await;
+            let text = String::from_utf8_lossy(&received);
+            assert!(
+                closed_by_edge,
+                "{label}: downstream connection must be closed"
+            );
+            assert!(
+                text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+                "{label}: expected 502 Bad Gateway, got: {text}"
+            );
+            assert!(
+                text.to_ascii_lowercase().contains("connection: close\r\n"),
+                "{label}: expected Connection: close, got: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn crit03_cached_mismatched_content_length_rejected_and_head_strips_origin_cl_te() {
+        // Vector 3a: Cacheable GET with Connection: close and excess smuggled bytes beyond Content-Length.
+        let excess_cache_resp = b"HTTP/1.1 200 OK\r\n\
+            Content-Length: 5\r\n\
+            Cache-Control: public, max-age=60\r\n\
+            Connection: close\r\n\r\n\
+            helloHTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nPOISON";
+
+        let (received, closed_by_edge, state) =
+            run_keepalive_exchange(60, excess_cache_resp, "/cached-excess").await;
+        let text = String::from_utf8_lossy(&received);
+        assert!(closed_by_edge);
+        assert!(
+            text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "mismatched excess Content-Length on cacheable response must return 502: {text}"
+        );
+        assert!(!text.contains("POISON"));
+        let key1 = EdgeResponseCache::build_key_with_epoch("smuggle.example", "/cached-excess", &[], 0);
+        assert!(
+            state.cache.get(&key1).is_none(),
+            "mismatched response must never be inserted into cache"
+        );
+
+        // Vector 3b: Cacheable GET with Connection: close and truncated body shorter than Content-Length.
+        let truncated_cache_resp = b"HTTP/1.1 200 OK\r\n\
+            Content-Length: 50\r\n\
+            Cache-Control: public, max-age=60\r\n\
+            Connection: close\r\n\r\n\
+            short";
+
+        let (received2, closed_by_edge2, state2) =
+            run_keepalive_exchange(60, truncated_cache_resp, "/cached-short").await;
+        let text2 = String::from_utf8_lossy(&received2);
+        assert!(closed_by_edge2);
+        assert!(
+            text2.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "truncated Content-Length on cacheable response must return 502: {text2}"
+        );
+        let key2 = EdgeResponseCache::build_key_with_epoch("smuggle.example", "/cached-short", &[], 0);
+        assert!(state2.cache.get(&key2).is_none());
+
+        // Vector 3c: build_response_head_bytes with explicit_content_length strips origin CL & TE
+        // and emits exactly one canonical Content-Length.
+        let origin_hdrs = vec![
+            ("Content-Type".to_string(), "text/plain".to_string()),
+            ("Content-Length".to_string(), "999".to_string()),
+            ("Transfer-Encoding".to_string(), "chunked".to_string()),
+        ];
+        let head = build_response_head_bytes(
+            200,
+            "OK",
+            &origin_hdrs,
+            &[],
+            Some("HIT"),
+            true,
+            false,
+            Some(5),
+        );
+        let head_str = String::from_utf8_lossy(&head);
+        assert!(head_str.contains("Content-Length: 5\r\n"), "{head_str}");
+        assert!(!head_str.contains("999"), "{head_str}");
+        assert!(
+            !head_str.to_ascii_lowercase().contains("transfer-encoding"),
+            "{head_str}"
+        );
+        assert_eq!(
+            head_str.to_ascii_lowercase().matches("content-length:").count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn crit03_content_length_with_connection_close_and_unframed_eof_enforce_boundaries() {
+        // Streaming Content-Length + Connection: close + trailing smuggled bytes:
+        // Edge must copy strictly 5 bytes and close downstream (never forwarding POISON).
+        let cl_smuggle = b"HTTP/1.1 200 OK\r\n\
+            Content-Length: 5\r\n\
+            Connection: close\r\n\r\n\
+            helloHTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nPOISON";
+        let (received, closed_by_edge, _) =
+            run_keepalive_exchange(0, cl_smuggle, "/cl-smuggle").await;
+        let text = String::from_utf8_lossy(&received);
+        assert!(closed_by_edge);
+        assert!(text.ends_with("hello"), "expected strictly 5-byte body: {text}");
+        assert!(!text.contains("POISON"));
+
+        // Unframed EOF-delimited response (no TE, no CL): must force Connection: close before headers.
+        let unframed = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\neof-body";
+        let (received2, closed_by_edge2, _) =
+            run_keepalive_exchange(0, unframed, "/eof").await;
+        let text2 = String::from_utf8_lossy(&received2);
+        assert!(closed_by_edge2);
+        assert!(
+            text2.to_ascii_lowercase().contains("connection: close\r\n"),
+            "unframed EOF response must emit Connection: close: {text2}"
+        );
+        assert!(text2.ends_with("eof-body"));
+    }
+
+    #[tokio::test]
+    async fn m02_rejects_internal_endpoints_over_sni_and_removes_cgnat_auth_bypass() {
+        let mut table = OriginTable::default();
+        table.insert_for_test(OriginEntry {
+            host: "allowed.example".to_string(),
+            origin_type: "public".to_string(),
+            origin_host: Some("93.184.216.34".to_string()),
+            ..OriginEntry::default()
+        });
+        let identity = Arc::new(EdgeRuntimeIdentity::generate("edge-m02-test", 1, None));
+        let state = EdgeProxyState::new(
+            identity.clone(),
+            Arc::new(RwLock::new(table)),
+            Arc::new(EdgeMetrics::default()),
+            None,
+        )
+        .with_site_token(Some(Zeroizing::new("ess_m02_secret".to_string())))
+        .with_unfurl_config(UnfurlConfig::default().with_jitter_range_ms(0, 0));
+
+        // 1. Over public SNI listener (negotiated_sni = Some(...)), /_edge/tls/allow,
+        // /_edge/pir/sync, and direct /_edge/unfurl MUST all be rejected with 403 even
+        // from loopback and even with a valid site bearer token.
+        let sni_cases: &[(&str, String)] = &[
+            (
+                "tls/allow over SNI",
+                "GET /_edge/tls/allow?domain=allowed.example HTTP/1.1\r\nHost: allowed.example\r\nConnection: close\r\n\r\n".to_string(),
+            ),
+            (
+                "pir/sync over SNI with valid bearer",
+                "POST /_edge/pir/sync HTTP/1.1\r\nHost: allowed.example\r\nAuthorization: Bearer ess_m02_secret\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+            ),
+            (
+                "direct unfurl over SNI with valid bearer",
+                "POST /_edge/unfurl HTTP/1.1\r\nHost: allowed.example\r\nAuthorization: Bearer ess_m02_secret\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+            ),
+        ];
+
+        for (label, raw_req) in sni_cases {
+            let (mut client_end, server_end) = tokio::io::duplex(16 * 1024);
+            let st = state.clone();
+            let srv = tokio::spawn(async move {
+                handle_stream_keepalive_with_sni(
+                    server_end,
+                    "127.0.0.1".parse().unwrap(),
+                    st,
+                    Some("allowed.example".to_string()),
+                )
+                .await
+            });
+            client_end.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            client_end.read_to_end(&mut resp).await.unwrap();
+            let _ = srv.await;
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 403 "),
+                "{label}: expected 403, got {text}"
+            );
+        }
+
+        // 2. Unauthenticated 100.64.0.5 (WG/CGNAT) peer MUST be rejected on /_edge/pir/sync
+        // and direct /_edge/unfurl (no CGNAT auth bypass).
+        let cgnat_ip: IpAddr = "100.64.0.5".parse().unwrap();
+        for (label, raw_req, expected_err) in [
+            (
+                "cgnat pir/sync without token",
+                "POST /_edge/pir/sync HTTP/1.1\r\nHost: edge\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                "pir_sync_forbidden",
+            ),
+            (
+                "cgnat direct unfurl without token",
+                "POST /_edge/unfurl HTTP/1.1\r\nHost: edge\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                "unfurl_forbidden",
+            ),
+        ] {
+            let (mut client_end, server_end) = tokio::io::duplex(16 * 1024);
+            let st = state.clone();
+            let srv = tokio::spawn(async move { handle_stream(server_end, cgnat_ip, st).await });
+            client_end.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            client_end.read_to_end(&mut resp).await.unwrap();
+            let _ = srv.await;
+            let parsed = parse_http_response(&resp).unwrap();
+            assert_eq!(parsed.status, 403, "{label}");
+            assert!(
+                String::from_utf8_lossy(&parsed.body).contains(expected_err),
+                "{label}: expected {expected_err}"
+            );
+        }
+
+        // 3. OHTTP inner /_edge/unfurl from 100.64.0.5 without bearer token MUST return 403 unfurl_forbidden.
+        let inner_req = encode_bhttp_request(&BhttpRequest {
+            method: "POST".into(),
+            scheme: "https".into(),
+            authority: "elektrine.com".into(),
+            path: "/_edge/unfurl".into(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: br#"{"url":"http://169.254.169.254/"}"#.to_vec(),
+        })
+        .unwrap();
+        let (enc, ctx) =
+            encapsulate_request_deterministic(&identity.ohttp_key_config, &[0x77; 32], &inner_req)
+                .unwrap();
+        let (outer_status, _, outer_body) =
+            handle_ohttp_request(&state, cgnat_ip, &[], "src-cgnat", &enc).await;
+        assert_eq!(outer_status, 200);
+        let dec = decapsulate_response(&ctx, &outer_body).unwrap();
+        let inner_resp = decode_bhttp_response(&dec).unwrap();
+        assert_eq!(inner_resp.status, 403);
+        assert!(String::from_utf8_lossy(&inner_resp.body).contains("unfurl_forbidden"));
+
+        // 4. Valid bearer token on non-SNI /_edge/pir/sync passes auth (reaches payload validation -> 400, not 403).
+        let (mut client_end, server_end) = tokio::io::duplex(16 * 1024);
+        let st = state.clone();
+        let srv = tokio::spawn(async move { handle_stream(server_end, cgnat_ip, st).await });
+        client_end
+            .write_all(
+                b"POST /_edge/pir/sync HTTP/1.1\r\nHost: edge\r\nAuthorization: Bearer ess_m02_secret\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        client_end.read_to_end(&mut resp).await.unwrap();
+        let _ = srv.await;
+        let parsed = parse_http_response(&resp).unwrap();
+        assert_eq!(parsed.status, 400);
+    }
+}
 
 #[cfg(test)]
 mod tests;

@@ -345,6 +345,76 @@ pub(super) fn has_bare_cr_or_lf(buf: &[u8]) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ValidatedUpstreamFraming {
+    pub expected_cl: Option<usize>,
+    pub has_chunked_te: bool,
+}
+
+/// Strict RFC 9112 upstream response header framing validation.
+/// Rejects responses with:
+/// - a `Connection` header nominating `transfer-encoding` or `content-length`
+/// - both `Transfer-Encoding` and `Content-Length`
+/// - malformed or unsupported `Transfer-Encoding` (anything other than canonical `chunked`)
+/// - malformed `Content-Length` or multiple conflicting `Content-Length` headers
+pub(super) fn validate_upstream_response_framing(
+    headers: &[(String, String)],
+) -> Result<ValidatedUpstreamFraming, ()> {
+    let mut saw_te_header = false;
+    let mut te_tokens: Vec<String> = Vec::new();
+    let mut expected_cl: Option<usize> = None;
+
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("connection") {
+            for tok in v.split(',') {
+                let lower = tok.trim().to_ascii_lowercase();
+                if lower == "transfer-encoding" || lower == "content-length" {
+                    return Err(());
+                }
+            }
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+            saw_te_header = true;
+            for tok in v.split(',') {
+                let trimmed = tok.trim();
+                if trimmed.is_empty() {
+                    return Err(());
+                }
+                te_tokens.push(trimmed.to_ascii_lowercase());
+            }
+        } else if k.eq_ignore_ascii_case("content-length") {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            let parsed = trimmed.parse::<usize>().map_err(|_| ())?;
+            if let Some(prev) = expected_cl
+                && prev != parsed
+            {
+                return Err(());
+            }
+            expected_cl = Some(parsed);
+        }
+    }
+
+    if saw_te_header && expected_cl.is_some() {
+        return Err(());
+    }
+
+    let has_chunked_te = if saw_te_header {
+        if te_tokens.len() != 1 || te_tokens[0] != "chunked" {
+            return Err(());
+        }
+        true
+    } else {
+        false
+    };
+
+    Ok(ValidatedUpstreamFraming {
+        expected_cl,
+        has_chunked_te,
+    })
+}
+
 pub(super) fn parse_http_response(raw: &[u8]) -> Result<BhttpResponse, ()> {
     let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err(());
@@ -362,18 +432,22 @@ pub(super) fn parse_http_response(raw: &[u8]) -> Result<BhttpResponse, ()> {
         return Err(());
     }
     let status = resp.code.unwrap_or(502);
-    let mut is_chunked = false;
-    let headers: Vec<(String, String)> = resp
+    let raw_headers: Vec<(String, String)> = resp
         .headers
         .iter()
-        .filter_map(|h| {
-            let lower = h.name.to_ascii_lowercase();
-            let val = String::from_utf8_lossy(h.value).to_string();
-            if lower == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
-                return None;
-            }
-            if lower == "set-cookie" {
+        .map(|h| {
+            (
+                h.name.to_string(),
+                String::from_utf8_lossy(h.value).to_string(),
+            )
+        })
+        .collect();
+    let framing = validate_upstream_response_framing(&raw_headers)?;
+    let headers: Vec<(String, String)> = raw_headers
+        .into_iter()
+        .filter_map(|(name, val)| {
+            let lower = name.to_ascii_lowercase();
+            if lower == "transfer-encoding" || lower == "set-cookie" {
                 return None;
             }
             Some((lower, val))
@@ -381,7 +455,7 @@ pub(super) fn parse_http_response(raw: &[u8]) -> Result<BhttpResponse, ()> {
         .collect();
 
     let raw_body = &raw[header_len..];
-    let body = if is_chunked {
+    let body = if framing.has_chunked_te {
         decode_chunked_body(raw_body)?
     } else {
         raw_body.to_vec()

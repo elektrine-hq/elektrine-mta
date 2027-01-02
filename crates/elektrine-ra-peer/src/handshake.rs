@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -28,6 +28,7 @@ const MAX_RA_HTTP_SESSIONS: usize = 256;
 const MAX_RA_SESSIONS_PER_PEER: usize = 4;
 const MAX_CLIENT_NONCE_REPLAY_ENTRIES: usize = 4_096;
 const CLIENT_NONCE_REPLAY_TTL: Duration = Duration::from_secs(300);
+const CLIENT_HELLO_MAX_SKEW_SECS: u64 = 60;
 pub const DEFAULT_RA_HTTP_SESSION_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,10 +161,24 @@ pub fn load_allowed_measurements_env_or_file(
     Vec::new()
 }
 
+pub fn parse_allow_v1_hello_env() -> bool {
+    let raw = std::env::var("ELEKTRINE_RA_ALLOW_V1_HELLO")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "disabled" | "no")
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct RaVerifyPolicy {
     pub allowed_roles: Vec<String>,
     pub verify_opts: VerifyOptions,
+    /// Allow legacy v1 `RaClientHello` (without `client_timestamp_unix`) during rolling UKI
+    /// upgrades. Still enforces full mutual SEV-SNP verification and the 5-minute nonce replay
+    /// cache. Set `ELEKTRINE_RA_ALLOW_V1_HELLO=0` once all UKI peers run v2.
+    pub allow_legacy_v1_hello: bool,
 }
 
 impl RaVerifyPolicy {
@@ -175,6 +190,7 @@ impl RaVerifyPolicy {
         Self {
             allowed_roles: roles.iter().map(|r| r.trim().to_ascii_lowercase()).collect(),
             verify_opts,
+            allow_legacy_v1_hello: parse_allow_v1_hello_env(),
         }
     }
 }
@@ -412,10 +428,27 @@ impl LocalRaIdentity {
         })
     }
 
-    /// Initiates a mutual SEV-SNP RA handshake as the client.
+    /// Initiates a mutual SEV-SNP RA handshake as the client (v2 with signed client timestamp).
     pub fn begin_client_handshake(
         &self,
         context: &str,
+    ) -> Result<(RaHandshakeState, RaClientHello), String> {
+        self.begin_client_handshake_with_version(context, 2)
+    }
+
+    /// Initiates a legacy v1 mutual SEV-SNP RA handshake for rolling UKI upgrades against
+    /// pre-v2 peers that have not yet rolled forward.
+    pub fn begin_client_handshake_v1(
+        &self,
+        context: &str,
+    ) -> Result<(RaHandshakeState, RaClientHello), String> {
+        self.begin_client_handshake_with_version(context, 1)
+    }
+
+    fn begin_client_handshake_with_version(
+        &self,
+        context: &str,
+        version: u8,
     ) -> Result<(RaHandshakeState, RaClientHello), String> {
         let mut client_nonce = [0u8; 32];
         getrandom::fill(&mut client_nonce).map_err(|e| format!("CSPRNG failed: {e}"))?;
@@ -429,19 +462,37 @@ impl LocalRaIdentity {
         let mut client_eph_x25519 = [0u8; 32];
         client_eph_x25519.copy_from_slice(eph_pub_bytes.as_ref());
 
-        let sig_input = build_c2s_sig_input(
-            context,
-            &self.role,
-            &client_nonce,
-            &client_eph_x25519,
-            &self.bundle_hash,
-        );
+        let (client_timestamp_unix, sig_input) = if version == 2 {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "system clock before UNIX_EPOCH".to_string())?
+                .as_secs();
+            let input = build_c2s_sig_input_v2(
+                context,
+                &self.role,
+                &client_nonce,
+                ts,
+                &client_eph_x25519,
+                &self.bundle_hash,
+            );
+            (Some(ts), input)
+        } else {
+            let input = build_c2s_sig_input_v1(
+                context,
+                &self.role,
+                &client_nonce,
+                &client_eph_x25519,
+                &self.bundle_hash,
+            );
+            (None, input)
+        };
         let client_sig = self.sign(&sig_input);
 
         let hello = RaClientHello {
-            version: 1,
+            version,
             role: self.role.clone(),
             client_nonce_b64: BASE64.encode(&client_nonce),
+            client_timestamp_unix,
             client_eph_x25519_b64: BASE64.encode(&client_eph_x25519),
             client_ed25519_pub_b64: BASE64.encode(&self.ed25519_pub),
             client_sig_b64: BASE64.encode(&client_sig),
@@ -466,14 +517,46 @@ impl LocalRaIdentity {
         policy: &RaVerifyPolicy,
         psk: Option<&[u8]>,
     ) -> Result<(RaServerHello, RaSessionKeys), String> {
-        if hello.version != 1 {
-            return Err(format!("unsupported RA client hello version {}", hello.version));
-        }
+        let verified_v2_ts = match hello.version {
+            2 => {
+                let ts = hello.client_timestamp_unix.ok_or_else(|| {
+                    "RA v2 client hello missing client_timestamp_unix".to_string()
+                })?;
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| "system clock before UNIX_EPOCH".to_string())?
+                    .as_secs();
+                if now_unix.abs_diff(ts) > CLIENT_HELLO_MAX_SKEW_SECS {
+                    return Err(format!(
+                        "RA client_timestamp_unix {ts} outside allowed +/-{CLIENT_HELLO_MAX_SKEW_SECS}s window"
+                    ));
+                }
+                Some(ts)
+            }
+            1 => {
+                if !policy.allow_legacy_v1_hello {
+                    return Err(
+                        "unsupported RA client hello version 1 (legacy v1 disabled)".to_string()
+                    );
+                }
+                if hello.client_timestamp_unix.is_some() {
+                    return Err("unexpected client_timestamp_unix in RA v1 client hello".to_string());
+                }
+                None
+            }
+            other => {
+                return Err(format!("unsupported RA client hello version {other}"));
+            }
+        };
         let client_nonce: [u8; 32] = decode_b64_fixed(&hello.client_nonce_b64, "client_nonce")?;
-        if let Ok(mut guard) = self.seen_client_nonces.lock()
-            && guard.contains(&client_nonce)
         {
-            return Err("replayed RA client_nonce".to_string());
+            let mut guard = self
+                .seen_client_nonces
+                .lock()
+                .map_err(|_| "RA nonce cache lock poisoned".to_string())?;
+            if guard.contains(&client_nonce) {
+                return Err("replayed RA client_nonce".to_string());
+            }
         }
         let client_eph_pub: [u8; 32] =
             decode_b64_fixed(&hello.client_eph_x25519_b64, "client_eph_x25519")?;
@@ -482,13 +565,23 @@ impl LocalRaIdentity {
         let client_sig: [u8; 64] = decode_b64_fixed(&hello.client_sig_b64, "client_sig")?;
 
         let client_bundle_hash = hello.bundle.sha256_digest();
-        let sig_input = build_c2s_sig_input(
-            context,
-            &hello.role,
-            &client_nonce,
-            &client_eph_pub,
-            &client_bundle_hash,
-        );
+        let sig_input = match verified_v2_ts {
+            Some(ts) => build_c2s_sig_input_v2(
+                context,
+                &hello.role,
+                &client_nonce,
+                ts,
+                &client_eph_pub,
+                &client_bundle_hash,
+            ),
+            None => build_c2s_sig_input_v1(
+                context,
+                &hello.role,
+                &client_nonce,
+                &client_eph_pub,
+                &client_bundle_hash,
+            ),
+        };
         verify_ed25519_sig(&client_ed25519_pub, &sig_input, &client_sig)
             .map_err(|_| "peer RA client Ed25519 signature invalid".to_string())?;
 
@@ -499,7 +592,11 @@ impl LocalRaIdentity {
             policy,
         )?;
 
-        if let Ok(mut guard) = self.seen_client_nonces.lock() {
+        {
+            let mut guard = self
+                .seen_client_nonces
+                .lock()
+                .map_err(|_| "RA nonce cache lock poisoned".to_string())?;
             guard
                 .check_and_insert(client_nonce)
                 .map_err(str::to_string)?;
@@ -628,6 +725,8 @@ pub struct RaClientHello {
     pub version: u8,
     pub role: String,
     pub client_nonce_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_timestamp_unix: Option<u64>,
     pub client_eph_x25519_b64: String,
     pub client_ed25519_pub_b64: String,
     pub client_sig_b64: String,
@@ -904,7 +1003,7 @@ pub fn verify_ra_http_mac_hex(
     expected_bytes.len() == 32 && bool::from(provided_bytes.as_slice().ct_eq(&expected_bytes))
 }
 
-fn build_c2s_sig_input(
+fn build_c2s_sig_input_v1(
     context: &str,
     client_role: &str,
     client_nonce: &[u8; 32],
@@ -918,6 +1017,27 @@ fn build_c2s_sig_input(
     out.extend_from_slice(client_role.trim().to_ascii_lowercase().as_bytes());
     out.push(0);
     out.extend_from_slice(client_nonce);
+    out.extend_from_slice(client_eph_pub);
+    out.extend_from_slice(client_bundle_hash);
+    out
+}
+
+fn build_c2s_sig_input_v2(
+    context: &str,
+    client_role: &str,
+    client_nonce: &[u8; 32],
+    client_timestamp_unix: u64,
+    client_eph_pub: &[u8; 32],
+    client_bundle_hash: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(168);
+    out.extend_from_slice(b"elektrine-ra-c2s-v2\0");
+    out.extend_from_slice(context.as_bytes());
+    out.push(0);
+    out.extend_from_slice(client_role.trim().to_ascii_lowercase().as_bytes());
+    out.push(0);
+    out.extend_from_slice(client_nonce);
+    out.extend_from_slice(&client_timestamp_unix.to_be_bytes());
     out.extend_from_slice(client_eph_pub);
     out.extend_from_slice(client_bundle_hash);
     out
@@ -1593,5 +1713,103 @@ mod tests {
         assert_eq!(edge_only, vec![[0xaau8; 48]]);
         let mx_only = parse_uki_measurements_json(sample_json.as_bytes(), &["mx"]);
         assert_eq!(mx_only, vec![[0xbbu8; 48]]);
+    }
+
+    #[test]
+    fn m06_enforces_signed_client_timestamp_window_and_poisoned_nonce_cache_fails_closed() {
+        let ca = SyntheticAmdCa::generate();
+        let meas = [0x66u8; 48];
+        let server = ca.issue_peer("monarch", meas, [0xF1u8; 64], false, 29);
+        let client = ca.issue_peer("edge", meas, [0xF2u8; 64], false, 29);
+        let pol = ca.verify_policy(&["edge"], vec![meas]);
+
+        // 1. Tampering or omitting client_timestamp_unix on v2 breaks handshake.
+        let (_, mut ch_tamper_ts) = client.begin_client_handshake("edge-monarch-v1").unwrap();
+        assert_eq!(ch_tamper_ts.version, 2);
+        ch_tamper_ts.client_timestamp_unix =
+            ch_tamper_ts.client_timestamp_unix.map(|t| t.saturating_sub(1));
+        let sig_err = server
+            .respond_server_handshake("edge-monarch-v1", &ch_tamper_ts, &pol, None)
+            .err()
+            .unwrap();
+        assert!(sig_err.contains("signature invalid"), "unexpected err: {sig_err}");
+
+        let (_, mut ch_missing_ts) = client.begin_client_handshake("edge-monarch-v1").unwrap();
+        ch_missing_ts.client_timestamp_unix = None;
+        let missing_err = server
+            .respond_server_handshake("edge-monarch-v1", &ch_missing_ts, &pol, None)
+            .err()
+            .unwrap();
+        assert!(
+            missing_err.contains("missing client_timestamp_unix"),
+            "unexpected err: {missing_err}"
+        );
+
+        // 2. Stale (> 60s old) and future (> 60s ahead) timestamps fail closed.
+        let (_, mut ch_stale) = client.begin_client_handshake("edge-monarch-v1").unwrap();
+        ch_stale.client_timestamp_unix = ch_stale.client_timestamp_unix.map(|t| t.saturating_sub(61));
+        let stale_err = server
+            .respond_server_handshake("edge-monarch-v1", &ch_stale, &pol, None)
+            .err()
+            .unwrap();
+        assert!(stale_err.contains("client_timestamp_unix"), "unexpected err: {stale_err}");
+
+        let (_, mut ch_future) = client.begin_client_handshake("edge-monarch-v1").unwrap();
+        ch_future.client_timestamp_unix =
+            ch_future.client_timestamp_unix.map(|t| t.saturating_add(61));
+        let future_err = server
+            .respond_server_handshake("edge-monarch-v1", &ch_future, &pol, None)
+            .err()
+            .unwrap();
+        assert!(future_err.contains("client_timestamp_unix"), "unexpected err: {future_err}");
+
+        // 2b. Legacy v1 rolling-upgrade compatibility: succeeds when allowed (still enforces
+        //     nonce replay cache), and fails closed when allow_legacy_v1_hello is false.
+        let (st_v1, ch_v1) = client.begin_client_handshake_v1("edge-monarch-v1").unwrap();
+        assert_eq!(ch_v1.version, 1);
+        assert!(ch_v1.client_timestamp_unix.is_none());
+        let (sh_v1, srv_keys_v1) = server
+            .respond_server_handshake("edge-monarch-v1", &ch_v1, &pol, None)
+            .unwrap();
+        let cli_keys_v1 = client
+            .finish_client_handshake(st_v1, &sh_v1, &ca.verify_policy(&["monarch"], vec![meas]), None)
+            .unwrap();
+        assert_eq!(srv_keys_v1.session_id, cli_keys_v1.session_id);
+        assert!(
+            server
+                .respond_server_handshake("edge-monarch-v1", &ch_v1, &pol, None)
+                .is_err(),
+            "replayed v1 client_nonce must fail closed"
+        );
+        let mut strict_pol = pol.clone();
+        strict_pol.allow_legacy_v1_hello = false;
+        let (_, ch_v1_strict) = client.begin_client_handshake_v1("edge-monarch-v1").unwrap();
+        let v1_disabled_err = server
+            .respond_server_handshake("edge-monarch-v1", &ch_v1_strict, &strict_pol, None)
+            .err()
+            .unwrap();
+        assert!(
+            v1_disabled_err.contains("legacy v1 disabled"),
+            "unexpected err: {v1_disabled_err}"
+        );
+
+        // 3. Poisoned seen_client_nonces mutex MUST fail closed rather than bypassing replay check.
+        let cache_clone = Arc::clone(&server.seen_client_nonces);
+        let _ = std::thread::spawn(move || {
+            let _guard = cache_clone.lock().unwrap();
+            panic!("intentional test panic to poison mutex");
+        })
+        .join();
+        assert!(server.seen_client_nonces.is_poisoned());
+
+        let (_, ch_fresh) = client.begin_client_handshake("edge-monarch-v1").unwrap();
+        let poison_err = server
+            .respond_server_handshake("edge-monarch-v1", &ch_fresh, &pol, None)
+            .err()
+            .unwrap();
+        assert!(
+            poison_err.contains("RA nonce cache lock poisoned"),
+            "unexpected err: {poison_err}"
+        );
     }
 }

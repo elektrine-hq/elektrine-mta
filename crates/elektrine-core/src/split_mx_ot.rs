@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use subtle::{Choice as SubtleChoice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{BeaverTripleShareU8, CoreError, fill_random, split_mx_gmw::gf128_mul};
+use crate::{CoreError, fill_random, split_mx_gmw::gf128_mul};
 
 pub const IKNP_KAPPA: usize = 128;
 /// KOS15 active-security consistency check padding (256 random check OTs = 32 bytes,
@@ -435,12 +435,6 @@ impl IknpSenderBatch {
         b.copy_from_slice(&h1[..16]);
         (a, b)
     }
-
-    #[inline]
-    pub fn hash_pair_bit(&self, idx: usize) -> (u8, u8) {
-        let (h0, h1) = self.hash_pair_32(idx);
-        (h0[0] & 1, h1[0] & 1)
-    }
 }
 
 impl IknpReceiverBatch {
@@ -455,11 +449,6 @@ impl IknpReceiverBatch {
         let mut a = [0u8; 16];
         a.copy_from_slice(&h[..16]);
         a
-    }
-
-    #[inline]
-    pub fn hash_chosen_bit(&self, idx: usize) -> u8 {
-        self.hash_chosen_32(idx)[0] & 1
     }
 }
 
@@ -512,91 +501,6 @@ fn transpose_128_by_m(cols: &[u8], col_bytes: usize, num_ots: usize) -> Vec<[u8;
 
 /// Given `u_sender` (`count` bytes) on the OT sender side and an IKNP sender batch of
 /// `count * 8` OTs where the receiver's choice bits were `v_receiver`, returns
-/// `(sender_share_bytes, correction_bytes)` such that `sender_share ^ receiver_share == u_sender & v_receiver`.
-pub fn ot_bool_cross_sender(
-    u_sender: &[u8],
-    batch: &IknpSenderBatch,
-) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
-    let n = u_sender.len();
-    if batch.rows_q.len() != n * 8 {
-        return Err(CoreError::FrostError(
-            "OT bool cross-term batch length mismatch",
-        ));
-    }
-    let mut share_out = vec![0u8; n];
-    let mut corr_out = vec![0u8; n];
-    for byte_i in 0..n {
-        let u_b = u_sender[byte_i];
-        let mut s_byte = 0u8;
-        let mut c_byte = 0u8;
-        for bit in 0..8 {
-            let idx = byte_i * 8 + bit;
-            let (p0, p1) = batch.hash_pair_bit(idx);
-            let u_bit = (u_b >> bit) & 1;
-            s_byte |= p0 << bit;
-            c_byte |= (p0 ^ p1 ^ u_bit) << bit;
-        }
-        share_out[byte_i] = s_byte;
-        corr_out[byte_i] = c_byte;
-    }
-    Ok((share_out, corr_out))
-}
-
-/// Completes the receiver's side of `u_sender & v_receiver` using the sender's correction bytes.
-pub fn ot_bool_cross_receiver(
-    v_receiver: &[u8],
-    corr_bytes: &[u8],
-    batch: &IknpReceiverBatch,
-) -> Result<Vec<u8>, CoreError> {
-    let n = v_receiver.len();
-    if corr_bytes.len() != n || batch.rows_t.len() != n * 8 {
-        return Err(CoreError::FrostError(
-            "OT bool cross-term receiver length mismatch",
-        ));
-    }
-    let mut share_out = vec![0u8; n];
-    for byte_i in 0..n {
-        let v_b = v_receiver[byte_i];
-        let c_b = corr_bytes[byte_i];
-        let mut s_byte = 0u8;
-        for bit in 0..8 {
-            let idx = byte_i * 8 + bit;
-            let pr = batch.hash_chosen_bit(idx);
-            let v_bit = (v_b >> bit) & 1;
-            let c_bit = (c_b >> bit) & 1;
-            s_byte |= (pr ^ (v_bit & c_bit)) << bit;
-        }
-        share_out[byte_i] = s_byte;
-    }
-    Ok(share_out)
-}
-
-/// Combines local `(u, v)` and both OT cross-term shares (`u_self & v_peer`, `u_peer & v_self`)
-/// into genuine dealerless byte-wide Beaver triples.
-pub fn assemble_bool_beaver_triples(
-    u: &[u8],
-    v: &[u8],
-    cross_out: &[u8],
-    cross_in: &[u8],
-) -> Result<Vec<BeaverTripleShareU8>, CoreError> {
-    let n = u.len();
-    if v.len() != n || cross_out.len() != n || cross_in.len() != n {
-        return Err(CoreError::FrostError(
-            "Beaver triple vector length mismatch",
-        ));
-    }
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let w = (u[i] & v[i]) ^ cross_out[i] ^ cross_in[i];
-        out.push(BeaverTripleShareU8 {
-            u: u[i],
-            v: v[i],
-            w,
-        });
-    }
-    Ok(out)
-}
-
 // ----------------------------------------------------------------------------
 // Dealerless GF(2^128) Beaver Triples (for interactive 2PC AES-GCM GHASH)
 // ----------------------------------------------------------------------------
@@ -954,43 +858,6 @@ mod tests {
                 assert_eq!(pr, p1);
                 assert_ne!(pr, p0);
             }
-        }
-    }
-
-    #[test]
-    fn dealerless_bool_beaver_triples_satisfy_exact_and_invariant() {
-        let (mut a_sender, mut b_receiver) = setup_iknp_pair();
-        let (mut b_sender, mut a_receiver) = setup_iknp_pair();
-
-        let count = 512;
-        let mut u_a = vec![0u8; count];
-        let mut v_a = vec![0u8; count];
-        let mut u_b = vec![0u8; count];
-        let mut v_b = vec![0u8; count];
-        fill_random(&mut u_a).unwrap();
-        fill_random(&mut v_a).unwrap();
-        fill_random(&mut u_b).unwrap();
-        fill_random(&mut v_b).unwrap();
-
-        // Cross 1: u_a & v_b
-        let (m1, rb1) = b_receiver.extend(&v_b, count * 8).unwrap();
-        let sb1 = a_sender.process_matrix(&m1).unwrap();
-        let (s1_a, c1) = ot_bool_cross_sender(&u_a, &sb1).unwrap();
-        let s1_b = ot_bool_cross_receiver(&v_b, &c1, &rb1).unwrap();
-
-        // Cross 2: u_b & v_a
-        let (m2, rb2) = a_receiver.extend(&v_a, count * 8).unwrap();
-        let sb2 = b_sender.process_matrix(&m2).unwrap();
-        let (s2_b, c2) = ot_bool_cross_sender(&u_b, &sb2).unwrap();
-        let s2_a = ot_bool_cross_receiver(&v_a, &c2, &rb2).unwrap();
-
-        let ta = assemble_bool_beaver_triples(&u_a, &v_a, &s1_a, &s2_a).unwrap();
-        let tb = assemble_bool_beaver_triples(&u_b, &v_b, &s2_b, &s1_b).unwrap();
-
-        for i in 0..count {
-            let lhs = (ta[i].u ^ tb[i].u) & (ta[i].v ^ tb[i].v);
-            let rhs = ta[i].w ^ tb[i].w;
-            assert_eq!(lhs, rhs, "mismatch at triple {i}");
         }
     }
 

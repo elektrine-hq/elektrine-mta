@@ -256,11 +256,13 @@ pub const EXACT_ALLOWLIST: &[&str] = &[
     "etc/elektrine-maid-credentials.env",
     "etc/elektrine-kt-witness.env",
     "etc/elektrine-node/node.env",
+    "etc/elektrine-node/node.env.sig",
     "etc/systemd/network/10-elektrine-disk-wan.network",
     "etc/wireguard/wg-mesh.conf",
     "opt/elektrine-mta/mta.env",
     "opt/elektrine-monarch/monarch.env",
     "run/elektrine/node.env",
+    "run/elektrine/node.env.sig",
 ];
 
 pub const SUBTREE_ALLOWLIST: &[&str] = &[
@@ -1414,6 +1416,10 @@ mod tests {
     fn path_allowlist_accepts_only_expected_secrets_and_blocks_traversal() {
         assert!(is_allowed_secret_path("opt/elektrine-mta/mta.env"));
         assert!(is_allowed_secret_path("etc/wireguard/wg-mesh.conf"));
+        assert!(is_allowed_secret_path("run/elektrine/node.env"));
+        assert!(is_allowed_secret_path("run/elektrine/node.env.sig"));
+        assert!(is_allowed_secret_path("etc/elektrine-node/node.env"));
+        assert!(is_allowed_secret_path("etc/elektrine-node/node.env.sig"));
         assert!(is_allowed_secret_path(
             "opt/elektrine/certs/elektrine.com.key.pem"
         ));
@@ -2023,5 +2029,60 @@ mod tests {
         }
         let re_probed = probe_process_memory_hardening();
         assert_eq!(re_probed, status);
+    }
+
+    #[test]
+    fn node_env_sig_preserved_across_raw_seal_and_raw_unseal() {
+        let root = temp_dir("raw_node_env_sig");
+        let img = root.join("raw-vault.img");
+        {
+            let f = File::create(&img).unwrap();
+            f.set_len(crate::raw_store::MIN_DEVICE_BYTES + 1024 * 1024)
+                .unwrap();
+        }
+        crate::raw_store::init_raw_store(&img, false).unwrap();
+
+        let src = root.join("src");
+        fs::create_dir_all(src.join("run/elektrine")).unwrap();
+        fs::create_dir_all(src.join("etc/elektrine-node")).unwrap();
+        let node_env_bytes = b"NODE_PUBLIC_ID=nod_sigtest01\nNODE_ROLES=edge_proxy\n";
+        let run_sig_bytes = b"ed25519-sig-run-elektrine-node-env-payload-0123456789abcdef\n";
+        let etc_sig_bytes = b"ed25519-sig-etc-elektrine-node-env-payload-fedcba9876543210\n";
+        fs::write(src.join("run/elektrine/node.env"), node_env_bytes).unwrap();
+        fs::write(src.join("run/elektrine/node.env.sig"), run_sig_bytes).unwrap();
+        fs::write(src.join("etc/elektrine-node/node.env"), node_env_bytes).unwrap();
+        fs::write(src.join("etc/elektrine-node/node.env.sig"), etc_sig_bytes).unwrap();
+
+        let hw = fake_hw_key(0x7A, 0xCC);
+        let (sealed_count, sealed_seq) =
+            crate::raw_store::seal_directory_to_raw_store(&src, &img, &hw, VaultDomain::Secrets)
+                .expect("raw-seal succeeds");
+        assert_eq!(sealed_count, 4);
+        assert_eq!(sealed_seq, 1);
+
+        let dest = root.join("dest");
+        let (unsealed_count, unsealed_seq) =
+            crate::raw_store::unseal_from_raw_store(&img, &dest, &hw, VaultDomain::Secrets)
+                .expect("raw-unseal succeeds");
+        assert_eq!(unsealed_count, 4);
+        assert_eq!(unsealed_seq, 1);
+        assert_eq!(
+            fs::read(dest.join("run/elektrine/node.env")).unwrap(),
+            node_env_bytes
+        );
+        assert_eq!(
+            fs::read(dest.join("run/elektrine/node.env.sig")).unwrap(),
+            run_sig_bytes
+        );
+        assert_eq!(
+            fs::read(dest.join("etc/elektrine-node/node.env")).unwrap(),
+            node_env_bytes
+        );
+        assert_eq!(
+            fs::read(dest.join("etc/elektrine-node/node.env.sig")).unwrap(),
+            etc_sig_bytes
+        );
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

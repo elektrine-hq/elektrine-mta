@@ -179,12 +179,24 @@ pub(super) fn is_allowed_default_ohttp_authority(inner_authority: &str, default_
     !expected_host.is_empty() && inner_host == expected_host
 }
 
+#[cfg(test)]
 pub(super) async fn handle_ohttp_request(
     state: &EdgeProxyState,
     peer_ip: IpAddr,
     outer_headers: &[(String, String)],
     source_token: &str,
     enc_req: &[u8],
+) -> (u16, &'static str, Vec<u8>) {
+    handle_ohttp_request_with_sni(state, peer_ip, outer_headers, source_token, enc_req, None).await
+}
+
+pub(super) async fn handle_ohttp_request_with_sni(
+    state: &EdgeProxyState,
+    peer_ip: IpAddr,
+    outer_headers: &[(String, String)],
+    source_token: &str,
+    enc_req: &[u8],
+    negotiated_sni: Option<&str>,
 ) -> (u16, &'static str, Vec<u8>) {
     let now = AtomineEdgeGate::unix_now();
     if !state.rate_limiter.check_and_increment(
@@ -335,12 +347,13 @@ pub(super) async fn handle_ohttp_request(
     } else if inner.method.eq_ignore_ascii_case("POST")
         && bare_inner_path == "/_edge/unfurl"
     {
-        let proxied_external = is_proxied_external_request(outer_headers);
-        let direct_internal =
-            (peer_ip.is_loopback() || is_wg_cgnat_ip(peer_ip)) && !proxied_external;
+        let proxied_external =
+            negotiated_sni.is_some() || is_proxied_external_request(outer_headers);
+        let loopback_unconfigured =
+            state.site_token.is_none() && peer_ip.is_loopback() && !proxied_external;
         let token_authed = has_valid_site_bearer_token(&inner.headers, state.site_token.as_ref())
             || has_valid_site_bearer_token(outer_headers, state.site_token.as_ref());
-        if !direct_internal && !token_authed {
+        if !loopback_unconfigured && !token_authed {
             let err = br#"{"error":"unfurl_forbidden"}"#;
             state.metrics.record_response(403, err.len());
             BhttpResponse {

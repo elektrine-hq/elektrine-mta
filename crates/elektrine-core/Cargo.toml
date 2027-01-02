@@ -46,6 +46,7 @@ hkdf = { version = "0.13.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 kem = { version = "0.3.0", default-features = false }
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"] }
+p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa"] }
 rand_core = { version = "0.10.1", default-features = false }
 rsa = { version = "0.10.0", default-features = false, features = ["encoding", "hazmat"] }
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }

@@ -621,9 +621,9 @@ pub fn compute_admin_hmac_hex(
 }
 
 /// Verifies constant-time bearer auth plus `X-Elektrine-Timestamp` (+/- 300s),
-/// optional `X-Elektrine-Nonce` (with fail-closed replay protection when present),
-/// and `X-Elektrine-Signature` bound to `METHOD`, `path`, `ts`, optional `nonce`,
-/// and raw `body`.
+/// mandatory `X-Elektrine-Nonce` (with fail-closed replay protection), and
+/// `X-Elektrine-Signature` bound to `METHOD`, `path` (including `?query` when
+/// non-empty), `ts`, `nonce`, and raw `body`.
 pub fn verify_signed_admin_request(admin_token: &str, req: &HttpRequest, now_unix: i64) -> bool {
     verify_signed_admin_request_with_cache(admin_token, req, now_unix, None)
 }
@@ -652,19 +652,16 @@ pub fn verify_signed_admin_request_with_cache(
     if now_unix.abs_diff(ts) > MAX_ADMIN_HMAC_SKEW_SECS as u64 {
         return false;
     }
-    let nonce = match req.header("x-elektrine-nonce") {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.len() < 8
-                || trimmed.len() > 128
-                || !trimmed.bytes().all(|b| b.is_ascii_graphic())
-            {
-                return false;
-            }
-            Some(trimmed)
-        }
-        None => None,
+    let Some(raw_nonce) = req.header("x-elektrine-nonce") else {
+        return false;
     };
+    let nonce = raw_nonce.trim();
+    if nonce.len() < 8
+        || nonce.len() > 128
+        || !nonce.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return false;
+    }
     let Some(sig_hex) = req.header("x-elektrine-signature") else {
         return false;
     };
@@ -678,23 +675,26 @@ pub fn verify_signed_admin_request_with_cache(
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(admin_token.as_bytes()) else {
         return false;
     };
+    let canonical_path: std::borrow::Cow<'_, str> = if req.query.is_empty() {
+        std::borrow::Cow::Borrowed(req.path.as_str())
+    } else {
+        std::borrow::Cow::Owned(format!("{}?{}", req.path, req.query))
+    };
     mac.update(req.method.to_ascii_uppercase().as_bytes());
     mac.update(b"\n");
-    mac.update(req.path.as_bytes());
+    mac.update(canonical_path.as_bytes());
     mac.update(b"\n");
     mac.update(ts.to_string().as_bytes());
     mac.update(b"\n");
-    if let Some(n) = nonce {
-        mac.update(n.as_bytes());
-        mac.update(b"\n");
-    }
+    mac.update(nonce.as_bytes());
+    mac.update(b"\n");
     mac.update(&req.body);
     if mac.verify_slice(&sig_bytes).is_err() {
         return false;
     }
-    if let (Some(n), Some(cache_lock)) = (nonce, replay_cache) {
+    if let Some(cache_lock) = replay_cache {
         let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !cache.check_and_insert(n, now_unix) {
+        if !cache.check_and_insert(nonce, now_unix) {
             return false;
         }
     }
@@ -718,9 +718,19 @@ pub fn verify_signed_admin_request_now(admin_token: &str, req: &HttpRequest) -> 
 mod tests {
     use super::*;
 
-    fn signed_req(token: &str, ts: i64, nonce: Option<&str>, body: &[u8]) -> HttpRequest {
-        let sig = compute_admin_hmac_hex(token, "POST", "/api/admin/theme", ts, nonce, body)
-            .unwrap();
+    fn signed_req_with_query(
+        token: &str,
+        ts: i64,
+        nonce: Option<&str>,
+        query: &str,
+        body: &[u8],
+    ) -> HttpRequest {
+        let canonical_path = if query.is_empty() {
+            "/api/admin/theme".to_string()
+        } else {
+            format!("/api/admin/theme?{query}")
+        };
+        let sig = compute_admin_hmac_hex(token, "POST", &canonical_path, ts, nonce, body).unwrap();
         let mut headers = HashMap::new();
         headers.insert("authorization".to_string(), format!("Bearer {token}"));
         headers.insert("x-elektrine-timestamp".to_string(), ts.to_string());
@@ -731,10 +741,14 @@ mod tests {
         HttpRequest {
             method: "POST".to_string(),
             path: "/api/admin/theme".to_string(),
-            query: String::new(),
+            query: query.to_string(),
             headers,
             body: body.to_vec(),
         }
+    }
+
+    fn signed_req(token: &str, ts: i64, nonce: Option<&str>, body: &[u8]) -> HttpRequest {
+        signed_req_with_query(token, ts, nonce, "", body)
     }
 
     #[test]
@@ -742,28 +756,44 @@ mod tests {
         let tok = "admin_secret_tok";
         let now = 1_770_000_000i64;
         let body = br##"{"preset":"obsidian","accent":"#ff6a24"}"##;
+        let default_nonce = Some("nonce-default-1234");
 
-        let ok_req = signed_req(tok, now - 10, None, body);
+        let ok_req = signed_req(tok, now - 10, default_nonce, body);
         assert!(verify_signed_admin_request(tok, &ok_req, now));
 
+        // L04: Missing X-Elektrine-Nonce MUST be rejected even with a valid signature.
+        let no_nonce_req = signed_req(tok, now, None, body);
+        assert!(!verify_signed_admin_request(tok, &no_nonce_req, now));
+
+        // L04: Query string is bound into the HMAC canonical path; matching query succeeds,
+        // while tampering or appending an unsigned query is rejected.
+        let ok_query_req = signed_req_with_query(tok, now, Some("nonce-query-1234"), "limit=10", body);
+        assert!(verify_signed_admin_request(tok, &ok_query_req, now));
+        let mut tampered_query = ok_query_req.clone();
+        tampered_query.query = "limit=999".to_string();
+        assert!(!verify_signed_admin_request(tok, &tampered_query, now));
+        let mut injected_query = ok_req.clone();
+        injected_query.query = "force=1".to_string();
+        assert!(!verify_signed_admin_request(tok, &injected_query, now));
+
         // C5: i64::MIN timestamp rejected cleanly without overflow panic.
-        let min_ts_req = signed_req(tok, i64::MIN, None, body);
+        let min_ts_req = signed_req(tok, i64::MIN, default_nonce, body);
         assert!(!verify_signed_admin_request(tok, &min_ts_req, now));
 
         // Stale timestamp (> 300s) rejected.
-        let stale_req = signed_req(tok, now - 301, None, body);
+        let stale_req = signed_req(tok, now - 301, default_nonce, body);
         assert!(!verify_signed_admin_request(tok, &stale_req, now));
 
         // Future timestamp (> 300s) rejected.
-        let future_req = signed_req(tok, now + 301, None, body);
+        let future_req = signed_req(tok, now + 301, default_nonce, body);
         assert!(!verify_signed_admin_request(tok, &future_req, now));
 
         // M14: Cross-endpoint or cross-method replay rejected.
-        let mut wrong_path = signed_req(tok, now, None, body);
+        let mut wrong_path = signed_req(tok, now, default_nonce, body);
         wrong_path.path = "/_arblarg/api/admin/theme".to_string();
         assert!(!verify_signed_admin_request(tok, &wrong_path, now));
 
-        let mut wrong_method = signed_req(tok, now, None, body);
+        let mut wrong_method = signed_req(tok, now, default_nonce, body);
         wrong_method.method = "PUT".to_string();
         assert!(!verify_signed_admin_request(tok, &wrong_method, now));
 
@@ -784,12 +814,12 @@ mod tests {
         ));
 
         // Tampered body rejected.
-        let mut tampered = signed_req(tok, now, None, body);
+        let mut tampered = signed_req(tok, now, default_nonce, body);
         tampered.body = br#"{"preset":"brutalist"}"#.to_vec();
         assert!(!verify_signed_admin_request(tok, &tampered, now));
 
         // Missing signature header rejected even with valid bearer token.
-        let mut bearer_only = signed_req(tok, now, None, body);
+        let mut bearer_only = signed_req(tok, now, default_nonce, body);
         bearer_only.headers.remove("x-elektrine-signature");
         assert!(!verify_signed_admin_request(tok, &bearer_only, now));
 
